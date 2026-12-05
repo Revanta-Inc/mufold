@@ -22,7 +22,7 @@ __all__ = ["ESMFold2Experimental"]
 
 class ESMFold2Experimental(ESMFold2Common):
     pair_loop_proj: list[LayerNorm | Linear]
-    confidence_head: ExperimentalConfidenceHead | None
+    confidence_head: ExperimentalConfidenceHead | None  # ty: ignore[incompatible-mutable-override]
     msa_encoder: ExperimentalMSAEncoder | None
 
     def __init__(self, config: ModelConfig, *, key: PRNGKeyArray, esmc: EsmcModel | None = None) -> None:

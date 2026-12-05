@@ -14,7 +14,6 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import Precision, cast, precision_jit
-from mufold.weights import resolve_model
 
 from .config import Esm2Config, esm2_t33_650m
 
@@ -420,7 +419,7 @@ def embed_sequence(
     """`nesso.data.esm.extract_esm_embedding` exactly: `[1, len(sequence) + 2, c]`."""
     from .tokenizer import Esm2Tokenizer
 
-    resolved = resolve_model(model)
+    resolved: Esm2Model | Esm2ForMaskedLM = model.result() if isinstance(model, Pending) else model
     encoder = resolved.esm if isinstance(resolved, Esm2ForMaskedLM) else resolved
     ids = jnp.asarray(Esm2Tokenizer().encode(sequence), dtype=jnp.int32)
     out = encoder(ids, jnp.ones_like(ids, dtype=jnp.float32), remat=remat, precision=precision)
@@ -438,7 +437,7 @@ def embed_soft_sequence(
     """`embed_sequence` for a relaxed sequence, with the gradient intact."""
     from .tokenizer import AMINO_ACIDS, Esm2Tokenizer, amino_acid_probabilities, one_hot
 
-    resolved = resolve_model(model)
+    resolved: Esm2Model | Esm2ForMaskedLM = model.result() if isinstance(model, Pending) else model
     encoder = resolved.esm if isinstance(resolved, Esm2ForMaskedLM) else resolved
     vocab = encoder.config.vocab_size
     if alphabet is None and probabilities.shape[-1] == vocab:

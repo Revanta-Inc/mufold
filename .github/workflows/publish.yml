@@ -26,7 +26,7 @@ jobs:
       - name: Lint and typecheck
         run: |
           uv run --no-sync ruff check .
-          uv run --no-sync ty check src/
+          uv run --no-sync ty check
 
       - name: Build wheel and sdist
         run: uv build
