@@ -111,7 +111,7 @@ _INCOMING = "kjc,kic->ijc"
 
 def _present[T](*fields: T | None) -> tuple[T, ...]:
     assert all(f is not None for f in fields)
-    return fields  # ty: ignore[invalid-return-type]
+    return fields  # ty: ignore[invalid-explicit-return]
 
 
 class Transition(eqx.Module):

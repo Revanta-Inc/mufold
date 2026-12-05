@@ -50,7 +50,7 @@ class _Digesting(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def readinto(self, buffer: memoryview) -> int:  # ty: ignore[invalid-method-override]
+    def readinto(self, buffer: memoryview) -> int:  # ty: ignore[incompatible-method-override]
         data = self.raw.read(len(buffer))
         self.md5.update(data)
         buffer[: len(data)] = data

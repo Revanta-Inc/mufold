@@ -324,10 +324,10 @@ def standardize(smiles: str) -> str:
     from rdkit.Chem.MolStandardize import rdMolStandardize
 
     try:
-        from chembl_structure_pipeline.exclude_flag import (  # ty: ignore[unresolved-import]
+        from chembl_structure_pipeline.exclude_flag import (  # ty: ignore[import-not-found]
             exclude_flag,
         )
-        from chembl_structure_pipeline.standardizer import (  # ty: ignore[unresolved-import]
+        from chembl_structure_pipeline.standardizer import (  # ty: ignore[import-not-found]
             standardize_mol,
         )
     except ImportError as err:  # pragma: no cover - depends on the environment
@@ -350,7 +350,7 @@ def standardize(smiles: str) -> str:
 def _mol_weight(mol: Any) -> float:
     from rdkit.Chem import Descriptors
 
-    return float(Descriptors.MolWt(mol))  # ty: ignore[unresolved-attribute]
+    return float(Descriptors.MolWt(mol))  # ty: ignore[missing-attribute]
 
 
 def _check_affinity_size(num_atoms: int) -> None:

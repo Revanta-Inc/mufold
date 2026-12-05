@@ -47,7 +47,7 @@ def to_numpy_state_dict(
             array = value.detach().cpu()
             if preserve_dtype and str(array.dtype) == "torch.bfloat16":
                 import ml_dtypes
-                import torch  # ty: ignore[unresolved-import]  (the optional 'convert' extra)
+                import torch  # ty: ignore[import-not-found]  (the optional 'convert' extra)
 
                 array = array.contiguous().view(torch.uint16).numpy().view(ml_dtypes.bfloat16)
             elif preserve_dtype:
@@ -69,7 +69,7 @@ def read_torch_checkpoint(
     preserve_dtype: bool = False,
 ) -> dict[str, np.ndarray]:
     # Deliberately a local import: this keeps torch off every import path.
-    import torch  # ty: ignore[unresolved-import]  (the optional 'convert' extra)
+    import torch  # ty: ignore[import-not-found]  (the optional 'convert' extra)
 
     if expected_sha256 is not None:
         actual = sha256(source)

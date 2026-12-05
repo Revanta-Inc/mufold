@@ -109,7 +109,7 @@ def convert_conformers(
 
 def verify_store(store: ConformerStore, source: Path | None = None, *, limit: int | None = None) -> dict[str, int]:
     """Check atom names, elements, charges, and coordinates against the source molecules."""
-    from esm.models.esmfold2 import conformers as ref  # ty: ignore[unresolved-import]
+    from esm.models.esmfold2 import conformers as ref  # ty: ignore[import-not-found]
 
     ref._CCD_MOLECULES = read_pickle(source or default_pickle_path())
     checked, absent = 0, Counter[str]()

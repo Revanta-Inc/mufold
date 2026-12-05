@@ -87,7 +87,7 @@ _CUEQ_DEPENDENCIES = ("libnvrtc.so.[0-9]*", "libcublasLt.so.[0-9]*", "libcublas.
 def _preload_cuda_libraries() -> None:
     """Preload pip-installed NVIDIA shared libraries globally so ``libcue_ops.so`` resolves them."""
     try:
-        import nvidia  # ty: ignore[unresolved-import]
+        import nvidia  # ty: ignore[import-not-found]
     except ImportError:
         return
     roots = [Path(root) for root in nvidia.__path__]
@@ -105,7 +105,7 @@ def load_cueq() -> ModuleType | None:
     """Import ``cuequivariance_jax`` if installed, else return None."""
     _preload_cuda_libraries()
     try:
-        import cuequivariance_jax  # ty: ignore[unresolved-import]
+        import cuequivariance_jax  # ty: ignore[import-not-found]
     except ImportError:
         return None
     _memoize_cueq_kernel_lookup()
@@ -115,7 +115,7 @@ def load_cueq() -> ModuleType | None:
 def _memoize_cueq_kernel_lookup() -> None:
     """Cache cuEquivariance's Triton dual-GEMM lookup and skip its unused 1.6M-entry AOT table."""
     try:
-        from cuequivariance_jax.triangle import (  # ty: ignore[unresolved-import]
+        from cuequivariance_jax.triangle import (  # ty: ignore[import-not-found]
             _sigmoid_gated_dual_gemm as gemm,
         )
     except ImportError:
@@ -144,7 +144,7 @@ def cueq_available() -> bool:
     if load_cueq() is None or not any(d.platform == "gpu" for d in jax.devices()):
         return False
     try:
-        import triton  # noqa: F401  # ty: ignore[unresolved-import]
+        import triton  # noqa: F401  # ty: ignore[import-not-found]
     except ImportError:
         return False
     return True
