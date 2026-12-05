@@ -1,8 +1,13 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from mufold.ccd import Component
+
+if TYPE_CHECKING:
+    import httpx
+
+    from mufold.sequences import ResiduesLike
 from mufold.requests import (
     AtomRef,
     Bond,
@@ -90,6 +95,41 @@ class Protein(Polymer):
 
     def has_msa(self) -> bool:
         return self.unpaired_msa is not None or self.paired_msa is not None
+
+    @classmethod
+    def from_uniprot(
+        cls,
+        accession: str,
+        *,
+        residues: ResiduesLike | None = None,
+        client: httpx.Client | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        """Build a `Protein` from a canonical UniProt sequence with optional 1-based slicing."""
+        from mufold.sequences import fetch_uniprot
+
+        return cls(fetch_uniprot(accession, residues=residues, client=client), **kwargs)
+
+    @classmethod
+    def from_pdb(
+        cls,
+        pdb_id: str,
+        chain: str | None = None,
+        *,
+        residues: ResiduesLike | None = None,
+        client: httpx.Client | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        """Build a `Protein` from a canonical RCSB PDB chain sequence with optional 1-based slicing."""
+        from mufold.sequences import fetch_pdb
+
+        if chain is not None and "," in chain:
+            raise ValueError("Protein.from_pdb expects a single chain; use Job.from_pdb for multiple chains")
+        seqs = fetch_pdb(pdb_id, chains=None if chain is None else (chain,), residues=residues, client=client)
+        if len(seqs) != 1:
+            chains = ", ".join(seqs)
+            raise ValueError(f"PDB {pdb_id.strip().upper()!r} has multiple protein chains ({chains}); pass chain=...")
+        return cls(next(iter(seqs.values())), **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +269,25 @@ class Job:
                 for chain_id, _, _ in (bond.atom1, bond.atom2):
                     if chain_id not in seen:
                         raise ValueError(f"bond names unknown chain {chain_id!r}")
+
+    @classmethod
+    def from_pdb(
+        cls,
+        pdb_id: str,
+        *,
+        chains: str | Sequence[str] | None = None,
+        residues: ResiduesLike | None = None,
+        name: str | None = None,
+        client: httpx.Client | None = None,
+    ) -> Self:
+        """Build a `Job` from canonical protein chains in an RCSB PDB entry."""
+        from mufold.sequences import fetch_pdb
+
+        seqs = fetch_pdb(pdb_id, chains=chains, residues=residues, client=client)
+        return cls(
+            name=pdb_id.strip().upper() if name is None else name,
+            sequences=tuple(Protein(seq, ids=cid) for cid, seq in seqs.items()),
+        )
 
 
 def resolved_chain_ids(job: Job) -> list[tuple[str, ...]]:

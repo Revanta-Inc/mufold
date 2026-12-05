@@ -326,7 +326,21 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
 
     # Multi-chain, multi-sample ranked export via CLI main() with --msa and --name override.
     code = main(
-        ["predict", "AA", "GG", "-m", "boltz2", "--msa", "--num-samples", "2", "-o", str(tmp_path), "--name", "multi", "-q"]
+        [
+            "predict",
+            "AA",
+            "GG",
+            "-m",
+            "boltz2",
+            "--msa",
+            "--num-samples",
+            "2",
+            "-o",
+            str(tmp_path),
+            "--name",
+            "multi",
+            "-q",
+        ]
     )
     assert code == 0
     assert msa_calls == ["multi"]
@@ -337,10 +351,28 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert (multi_dir / "a0002_pae.npz").is_file()
     multi_run = PredictionJobInput.model_validate(yaml.safe_load((multi_dir / "run.yaml").read_text()))
     assert [c.sequence for c in multi_run.assembly.components] == ["AA", "GG"]
+    assert [c.source for c in multi_run.assembly.components] == [None, None]
     multi_result = PredictionJob.model_validate(yaml.safe_load((multi_dir / "result.yaml").read_text()))
     assert [(g.component_index, g.kind, g.chain_ids) for g in multi_result.resolved_chains] == [
         (0, "protein", ["A"]),
         (1, "protein", ["B"]),
+    ]
+
+    # PDB + UniProt specs resolve into sequences and record provenance in run.yaml.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            predict_mod,
+            "resolve_chains",
+            lambda specs: [("MQIF", "pdb:1UBQ:A:1-4"), ("MEE", "uniprot:P04637-2:1-3")],
+        )
+        ref_code = main(
+            ["predict", "pdb:1UBQ:A:1-4", "uniprot:P04637-2:1-3", "-o", str(tmp_path), "--name", "refs", "-q"]
+        )
+    assert ref_code == 0
+    ref_run = PredictionJobInput.model_validate(yaml.safe_load((tmp_path / "refs" / "run.yaml").read_text()))
+    assert [(c.sequence, c.source) for c in ref_run.assembly.components] == [
+        ("MQIF", "pdb:1UBQ:A:1-4"),
+        ("MEE", "uniprot:P04637-2:1-3"),
     ]
     assert [s.structure for s in multi_result.samples] == ["a0001.bcif", "a0002.bcif"]
     assert [s.rank for s in multi_result.samples] == [0, 1]

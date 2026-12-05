@@ -35,7 +35,7 @@ mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
 
 | Argument | Description |
 | --- | --- |
-| `SEQUENCE` | One or more amino-acid sequences using standard one-letter codes (case-insensitive, stripped of whitespace). Pass multiple sequences as separate arguments (e.g. `mufold predict MKTAY... GSLVQ...`) to predict a complex. |
+| `SEQUENCE` | One or more protein inputs: raw amino-acid sequences (case-insensitive, stripped of whitespace), `uniprot:<accession>[:<range>]`, or `pdb:<id>[:<chains>][:<range>]`. Ranges are 1-based inclusive into the canonical sequence (e.g. `1-76`, `25-`, `-120`, `1-50,80-150`). Pass multiple arguments to predict a complex. |
 
 **Options**
 
@@ -67,6 +67,9 @@ mufold predict AAAAAAAA --msa -o out --name poly_ala
 
 # Fold a two-chain complex with OpenDDE v2 (co), MSA enabled, and 3 ranked samples
 mufold predict MKTAYIAKQRQISFVKSHFSRQ GSLVQKTR -m opendde2:co --msa --num-samples 3 -o out --name complex
+
+# Fold canonical sequences fetched from PDB and UniProt with 1-based ranges
+mufold predict pdb:1UBQ:A:1-70 uniprot:P0CG48:1-76 --msa
 
 # Fast single-sequence prediction with ESMFold2 Fast
 mufold predict AAAAAAAA -m esmfold2:fast

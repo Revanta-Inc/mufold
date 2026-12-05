@@ -40,6 +40,7 @@ class ProteinMsa(_Schema):
 class ProteinComponent(_Schema):
     kind: Literal["protein"] = "protein"
     sequence: str = Field(pattern=r"^[ARNDCQEGHILKMFPSTWYVX]+$")
+    source: str | None = None
     chain_ids: list[ChainId] | None = Field(default=None, min_length=1)
     copies: int | None = Field(default=None, ge=1)
     msa: ProteinMsa | None = None
