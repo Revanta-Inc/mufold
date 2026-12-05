@@ -72,4 +72,4 @@ def affinity_crop(
 def affinity_mw(mol: object) -> float:
     from rdkit.Chem import Descriptors
 
-    return float(Descriptors.MolWt(mol))  # ty: ignore[unresolved-attribute]
+    return float(Descriptors.MolWt(mol))  # ty: ignore[missing-attribute]

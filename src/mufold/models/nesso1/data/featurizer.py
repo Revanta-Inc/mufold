@@ -45,7 +45,7 @@ def _pad_dim(data: np.ndarray, dim: int, pad_len: int, value: float = 0.0) -> np
 
 def convert_atom_name(name: str) -> tuple[int, int, int, int]:
     chars = [ord(c) - 32 for c in name]
-    return tuple(chars + [0] * (4 - len(chars)))  # ty: ignore[invalid-return-type]
+    return tuple(chars + [0] * (4 - len(chars)))  # ty: ignore[invalid-explicit-return]
 
 
 # Token features ----------------------------------------------------------------------------------
