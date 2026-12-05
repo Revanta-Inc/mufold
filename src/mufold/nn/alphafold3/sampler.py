@@ -4,6 +4,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.geometry import center_coordinates
@@ -60,7 +61,7 @@ def noise_schedule(
     sigma_min: float = 4e-4,
     rho: float = 7.0,
     sigma_data: float = 16.0,
-    dtype: jnp.dtype = jnp.float32,
+    dtype: DTypeLike = jnp.float32,
 ) -> Float[Array, " num_steps_plus_one"]:
     steps = jnp.arange(num_steps + 1, dtype=dtype) / num_steps
     edge = sigma_max ** (1 / rho)

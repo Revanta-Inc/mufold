@@ -117,4 +117,7 @@ def test_resolve_sequence_and_constructors():
 
     job = Job.from_pdb("4HHB", chains=("A", "B"), residues="1-5", client=client)
     assert job.name == "4HHB"
-    assert [(p.ids, p.sequence) for p in job.sequences] == [(("A",), "VLSPA"), (("B",), "VHLTP")]
+    assert [(p.ids, p.sequence) for p in job.sequences if isinstance(p, Protein)] == [
+        (("A",), "VLSPA"),
+        (("B",), "VHLTP"),
+    ]

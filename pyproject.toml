@@ -141,6 +141,7 @@ ignore = [
 
 [tool.ty.src]
 include = ["src"]
+exclude = ["**/tests/**"]
 
 [tool.ty.analysis]
 # These optional backend dependencies may be absent from the type-checking environment.

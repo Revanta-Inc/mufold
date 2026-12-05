@@ -112,17 +112,17 @@ def _blob_key(value: Any) -> str:
 
 
 def entity_key(entry: Entry) -> tuple:
-    if entry.entity_type == "protein":
-        esm = entry.esm  # ty: ignore[unresolved-attribute]
-        return ("protein", entry.sequence, None if esm is None else _blob_key(esm))  # ty: ignore[unresolved-attribute]
-    if entry.ccd is not None:  # ty: ignore[unresolved-attribute]
-        return ("ligand", "ccd", entry.ccd)  # ty: ignore[unresolved-attribute]
-    if entry.sdf is not None:  # ty: ignore[unresolved-attribute]
-        return ("ligand", "sdf", str(entry.sdf))  # ty: ignore[unresolved-attribute]
-    conformer = entry.conformer  # ty: ignore[unresolved-attribute]
+    if isinstance(entry, Protein):
+        esm = entry.esm
+        return ("protein", entry.sequence, None if esm is None else _blob_key(esm))
+    if entry.ccd is not None:
+        return ("ligand", "ccd", entry.ccd)
+    if entry.sdf is not None:
+        return ("ligand", "sdf", str(entry.sdf))
+    conformer = entry.conformer
     return (
         "ligand",
         "smiles",
-        entry.smiles,  # ty: ignore[unresolved-attribute]
+        entry.smiles,
         None if conformer is None else _blob_key(conformer),
     )

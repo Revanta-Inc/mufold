@@ -29,7 +29,7 @@ class ESMFold2(ESMFold2Common):
     parcae_b_cont: Float[Array, "c c"]
     parcae_readout: Linear
     parcae_coda: FoldingTrunk
-    confidence_head: ConfidenceHead | None
+    confidence_head: ConfidenceHead | None  # ty: ignore[incompatible-mutable-override]
     msa_encoder: MSAEncoder | None
 
     def __init__(self, config: ModelConfig, *, key: PRNGKeyArray, esmc: EsmcModel | None = None) -> None:

@@ -53,7 +53,7 @@ def compact_score(model: ScoreFunction | _PairScore | _OneBodyScore) -> eqx.Modu
             atoms.append(np.asarray(backbone.indices).ravel())
         if isinstance(component, Beta2016):
             atoms.append(np.asarray(component.statistical.dunbrack.indices).ravel())
-    selected = np.unique(np.concatenate(atoms))
+    selected = np.unique(np.concatenate(atoms).astype(np.int64))
     selected = selected[selected >= 0]
     capacity = max(32, 1 << (len(selected) - 1).bit_length())
     if capacity > 256:

@@ -80,18 +80,22 @@ class Esm2Tokenizer:
         *,
         add_special_tokens: bool = True,
         return_tensors: str | None = None,
-    ) -> dict[str, list[int]] | dict[str, Array]:
+    ) -> dict[str, list[int]] | dict[str, np.ndarray] | dict[str, Array]:
         ids = self.encode(sequence, add_special_tokens=add_special_tokens)
         mask = [1] * len(ids)
         if return_tensors is None:
             return {"input_ids": ids, "attention_mask": mask}
-        if return_tensors not in ("np", "jax"):
-            raise ValueError("return_tensors must be 'np' or 'jax'")
-        xp = np if return_tensors == "np" else jnp
-        return {
-            "input_ids": xp.asarray([ids], dtype=jnp.int32),
-            "attention_mask": xp.asarray([mask], dtype=jnp.int32),
-        }
+        if return_tensors == "np":
+            return {
+                "input_ids": np.asarray([ids], dtype=np.int32),
+                "attention_mask": np.asarray([mask], dtype=np.int32),
+            }
+        if return_tensors == "jax":
+            return {
+                "input_ids": jnp.asarray([ids], dtype=jnp.int32),
+                "attention_mask": jnp.asarray([mask], dtype=jnp.int32),
+            }
+        raise ValueError("return_tensors must be 'np' or 'jax'")
 
 
 def one_hot(input_ids: Int[Array, " l"]) -> Float[Array, "l 33"]:
