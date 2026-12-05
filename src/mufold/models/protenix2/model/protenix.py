@@ -1,0 +1,426 @@
+from collections.abc import Callable
+from typing import Any
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Bool, Float, PRNGKeyArray
+
+from mufold.models.protenix2.config import ModelConfig
+from mufold.nn.alphafold3.diffusion import DiffusionModule, hoist_token_biases
+from mufold.nn.alphafold3.embedders import InputFeatureEmbedder, RelativePositionEncoding
+from mufold.nn.alphafold3.heads import ConfidenceHead, ConfidencePredictions, DistogramHead
+from mufold.nn.alphafold3.msa import MSAModule
+from mufold.nn.alphafold3.pairformer import PairformerStack
+from mufold.nn.alphafold3.sampler import SamplerConfig, sample_diffusion
+from mufold.nn.alphafold3.template import TemplateEmbedder, template_pair_features
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.linear import Linear
+from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.sampling import SamplerDraws
+
+__all__ = ["Protenix", "RecyclingState", "TrunkDraws", "TrunkOutputs", "draw_trunk", "key_mask_bias"]
+
+# Additive attention bias that keeps a padding key out of every softmax.
+MASKED = -1e9
+
+
+class TrunkOutputs(eqx.Module):
+    s_inputs: Float[Array, "n c_s_inputs"]
+    s: Float[Array, "n c_s"]
+    z: Float[Array, "n n c_z"]
+
+    @property
+    def recycling_state(self) -> RecyclingState:
+        return RecyclingState(self.s, self.z)
+
+
+class TrunkDraws(eqx.Module):
+    msa_rows: Bool[Array, "n_cycle n_msa"]
+    mc_dropout: Bool[Array, ""]
+    dropout_key: PRNGKeyArray | None = None
+    dropout_mask: Bool[Array, "n_cycle n n c_z"] | None = None
+
+
+def draw_trunk(
+    key: PRNGKeyArray,
+    config: ModelConfig,
+    msa_row_mask: Bool[Array, " n_msa"],
+    *,
+    n_cycle: int,
+    mc_dropout: bool | None = None,
+    msa_sampling: bool = True,
+) -> TrunkDraws:
+    key_apply, key_dropout, key_rows = jax.random.split(key, 3)
+    if mc_dropout is None:
+        apply = jax.random.bernoulli(key_apply, config.mc_dropout_apply_rate)
+    else:
+        apply = jnp.asarray(mc_dropout)
+    if msa_sampling:
+        rows = jax.vmap(lambda k: sample_msa_rows(k, msa_row_mask, config.msa_min_rows, config.msa_max_rows))(
+            jax.random.split(key_rows, n_cycle)
+        )
+    else:
+        rows = jnp.broadcast_to(msa_row_mask, (n_cycle, msa_row_mask.shape[0]))
+    # Dropout off for certain (mc_dropout=False): no masks to draw.
+    dropout_key = None if mc_dropout is False else jax.random.split(key_dropout, n_cycle)
+    return TrunkDraws(rows, apply, dropout_key)
+
+
+def sample_msa_rows(
+    key: PRNGKeyArray, valid: Bool[Array, " n_msa"], min_rows: int = 1, max_rows: int = 16384
+) -> Bool[Array, " n_msa"]:
+    """`sample_msa_feature_dict_random_without_replacement`, as a mask over the real rows."""
+    key_perm, key_depth = jax.random.split(key)
+    n = valid.sum()
+    order = jnp.argsort(jnp.where(valid, jax.random.uniform(key_perm, valid.shape), 2.0))
+    rank = jnp.zeros(valid.shape, jnp.int32).at[order].set(jnp.arange(valid.shape[0], dtype=jnp.int32))
+    depth = jax.random.randint(key_depth, (), jnp.minimum(min_rows, n), n + 1)
+    return valid & (rank < jnp.minimum(depth, max_rows))
+
+
+def key_mask_bias(token_mask: Bool[Array, " n"]) -> Float[Array, "n n"]:
+    """The additive attention bias that keeps padding tokens out as keys."""
+    return jnp.broadcast_to(jnp.where(token_mask, 0.0, MASKED)[None, :], (token_mask.shape[0],) * 2)
+
+
+class Protenix(eqx.Module):
+    input_embedder: InputFeatureEmbedder
+    relative_position_encoding: RelativePositionEncoding
+    template_embedder: TemplateEmbedder
+    msa_module: MSAModule
+    pairformer_stack: PairformerStack
+    diffusion_module: DiffusionModule
+    distogram_head: DistogramHead
+    confidence_head: ConfidenceHead
+
+    linear_no_bias_sinit: Linear
+    linear_no_bias_zinit1: Linear
+    linear_no_bias_zinit2: Linear
+    linear_no_bias_token_bond: Linear
+    linear_no_bias_z_cycle: Linear
+    linear_no_bias_s: Linear
+    layernorm_z_cycle: LayerNorm
+    layernorm_s: LayerNorm
+
+    config: ModelConfig = eqx.field(static=True)
+
+    def __init__(self, config: ModelConfig, *, key: PRNGKeyArray) -> None:
+        c = config
+        keys = jax.random.split(key, 14)
+        self.input_embedder = InputFeatureEmbedder(
+            key=keys[0],
+            c_atom=c.c_atom,
+            c_atompair=c.c_atompair,
+            c_token=c.c_token,
+            n_blocks=c.input_encoder.n_blocks,
+            n_heads=c.input_encoder.n_heads,
+            n_queries=c.n_queries,
+            n_keys=c.n_keys,
+        )
+        self.relative_position_encoding = RelativePositionEncoding(key=keys[1], c_z=c.c_z)
+        self.template_embedder = TemplateEmbedder(
+            key=keys[2], n_blocks=c.template_n_blocks, c=c.template_c, c_z=c.c_z, hidden_scale_up=c.hidden_scale_up
+        )
+        self.msa_module = MSAModule(
+            key=keys[3],
+            n_blocks=c.msa_n_blocks,
+            c_m=c.c_m,
+            c_z=c.c_z,
+            c_s_inputs=c.c_s_inputs,
+            hidden_scale_up=c.hidden_scale_up,
+            opm_first=True,
+        )
+        self.pairformer_stack = PairformerStack(
+            key=keys[4],
+            n_blocks=c.n_blocks,
+            n_heads=c.n_heads,
+            c_z=c.c_z,
+            c_s=c.c_s,
+            hidden_scale_up=c.hidden_scale_up,
+            n_pairmixer_blocks=c.n_pairmixer_blocks,
+            c_z_pairmixer=c.c_z_pairmixer,
+            c_z_pairformer=c.c_z_pairformer,
+            fp32_single=c.fp32_single,
+        )
+        stage = lambda s: {"n_blocks": s.n_blocks, "n_heads": s.n_heads}  # noqa: E731
+        self.diffusion_module = DiffusionModule(
+            key=keys[5],
+            sigma_data=c.sigma_data,
+            c_atom=c.c_atom,
+            c_atompair=c.c_atompair,
+            c_token=c.diffusion_c_token,
+            c_s=c.c_s,
+            c_z=c.c_z,
+            c_s_inputs=c.c_s_inputs,
+            atom_encoder=stage(c.atom_encoder),
+            transformer=stage(c.diffusion_transformer),
+            atom_decoder=stage(c.atom_decoder),
+        )
+        self.distogram_head = DistogramHead(key=keys[6], c_z=c.c_z, no_bins=c.no_bins)
+        self.confidence_head = ConfidenceHead(
+            key=keys[7],
+            n_blocks=c.confidence_n_blocks,
+            c_s=c.c_s,
+            c_z=c.c_z,
+            c_s_inputs=c.c_s_inputs,
+            max_atoms_per_token=c.max_atoms_per_token,
+            hidden_scale_up=c.hidden_scale_up,
+        )
+
+        def nobias(c_in: int, c_out: int, k: PRNGKeyArray, **kw: Any) -> Linear:
+            return Linear(c_in, c_out, key=k, use_bias=False, **kw)
+
+        self.linear_no_bias_sinit = nobias(c.c_s_inputs, c.c_s, keys[8])
+        self.linear_no_bias_zinit1 = nobias(c.c_s, c.c_z, keys[9])
+        self.linear_no_bias_zinit2 = nobias(c.c_s, c.c_z, keys[10])
+        self.linear_no_bias_token_bond = nobias(1, c.c_z, keys[11])
+        # The first recycle starts with zero feedback.
+        self.linear_no_bias_z_cycle = nobias(c.c_z, c.c_z, keys[12], initializer="zeros")
+        self.linear_no_bias_s = nobias(c.c_s, c.c_s, keys[13], initializer="zeros")
+        self.layernorm_z_cycle = LayerNorm(c.c_z)
+        self.layernorm_s = LayerNorm(c.c_s)
+        self.config = config
+
+    # ----------------------------------------------------------------------------------------- trunk
+
+    def embed_inputs(self, batch: dict[str, Any]) -> tuple[Float[Array, "n c_s_inputs"], Float[Array, "n c_s"]]:
+        with autocast(None if self.config.fp32_single else compute_dtype()):
+            s_inputs = self.input_embedder(batch, batch["restype"].shape[-2])
+            return s_inputs, self.linear_no_bias_sinit(s_inputs)
+
+    def initial_pair(self, s_init: Float[Array, "n c_s"], batch: dict[str, Any]) -> Float[Array, "n n c_z"]:
+        """Algorithm 1 lines 3-5: the pair representation before any recycling."""
+        z = self.linear_no_bias_zinit1(s_init)[..., None, :] + self.linear_no_bias_zinit2(s_init)[..., None, :, :]
+        z = z + self.relative_position_encoding.from_batch(batch)
+        return z + self.linear_no_bias_token_bond(batch["token_bonds"][..., None])
+
+    def relative_positions(self, batch: dict[str, Any]) -> Float[Array, "n n 139"]:
+        """Algorithm 3's one-hot block, built on the device from the token ids (it is quadratic)."""
+        return self.relative_position_encoding.features(batch)
+
+    def template_features(self, batch: dict[str, Any]) -> Float[Array, "n_templ n n 108"]:
+        asym = batch["asym_id"]
+        valid = (asym[:, None] == asym[None, :]).astype(jnp.float32) * pair_mask(batch["token_mask"])
+
+        def one(i: int) -> Array:
+            return template_pair_features(
+                distogram=batch["template_distogram"][i],
+                pseudo_beta_mask=batch["template_pseudo_beta_mask"][i],
+                aatype=batch["template_aatype"][i],
+                unit_vector=batch["template_unit_vector"][i],
+                backbone_frame_mask=batch["template_backbone_frame_mask"][i],
+                valid=valid,
+            )
+
+        return jnp.stack([one(i) for i in range(batch["template_aatype"].shape[0])])
+
+    def embed_trunk(
+        self,
+        batch: dict[str, Any],
+        draws: TrunkDraws,
+        *,
+        n_cycle: int | None = None,
+        initial_state: RecyclingState | None = None,
+        trimul_kernel: TriangleKernel = "auto",
+        triatt_kernel: TriangleKernel = "auto",
+        stop_recycling_gradient: bool = False,
+        remat: bool = False,
+        padded: bool = True,
+        fp32_residuals: bool = False,
+    ) -> TrunkOutputs:
+        n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
+        token_mask = batch["token_mask"]
+        pairs = pair_mask(token_mask) if padded else None
+        attn_bias = key_mask_bias(token_mask) if padded else None
+
+        with autocast(None if fp32_residuals else compute_dtype()):
+            s_inputs, s_init = self.embed_inputs(batch)
+            z_init = self.initial_pair(s_init, batch)
+        # Match the residual stream dtype to avoid widening bfloat16 activations.
+        pairs = None if pairs is None else pairs.astype(z_init.dtype)
+        has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
+        if has_templates:
+            asym = batch["asym_id"]
+            tpl_valid = (asym[:, None] == asym[None, :]).astype(jnp.float32) * pair_mask(token_mask)
+            templates: Any = (batch, tpl_valid)
+        else:
+            templates = None
+        rate = self.config.mc_dropout_rate
+        s, z = initial_carry(initial_state, s_init, z_init, dtype=jnp.float32 if fp32_residuals else None)
+        msa = batch["msa"]
+        msa_in = msa.astype(s_inputs.dtype) if msa.ndim == 3 else msa
+
+        def cycle(carry: tuple[Array, Array], drawn: tuple) -> tuple[Array, Array]:
+            s, z = carry
+            rows, dropout_key, dropout_mask = drawn
+            update = self.linear_no_bias_z_cycle(self.layernorm_z_cycle(z))
+            if dropout_mask is None and dropout_key is not None:
+                dropout_mask = jax.random.bernoulli(dropout_key, 1 - rate, update.shape)
+            if dropout_mask is not None:
+                dropped = jnp.where(dropout_mask, update / (1 - rate), 0.0).astype(update.dtype)
+                update = jnp.where(draws.mc_dropout, dropped, update)
+            z = z_init + update
+
+            if templates is not None:
+                z = z + self.template_embedder(
+                    templates,
+                    z,
+                    pairs,
+                    multiplicity=batch.get("template_multiplicity"),
+                    trimul_kernel=trimul_kernel,
+                    triatt_kernel=triatt_kernel,
+                    remat=remat,
+                )
+
+            # Embed the alignment per recycle rather than holding [S, N, c_m] across all recycles and Pairformer.
+            with autocast(None if fp32_residuals else compute_dtype()):
+                embedded_msa = self.msa_module.embed_msa(
+                    msa_in,
+                    batch["has_deletion"][..., None],
+                    batch["deletion_value"][..., None],
+                    s_inputs,
+                )
+            msa_mask = (rows[:, None] & token_mask[None, :]).astype(z.dtype)
+            z = self.msa_module(
+                embedded_msa,
+                z,
+                pairs,
+                msa_mask=msa_mask,
+                token_mask=token_mask if padded else None,
+                trimul_kernel=trimul_kernel,
+                triatt_kernel=triatt_kernel,
+                remat=remat,
+            )
+            with autocast(None if self.config.fp32_single else compute_dtype()):
+                s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
+            s_next, z = self.pairformer_stack(
+                s,
+                z,
+                pairs,
+                extra_attn_bias=attn_bias,
+                trimul_kernel=trimul_kernel,
+                triatt_kernel=triatt_kernel,
+                remat=remat,
+            )
+            assert s_next is not None  # the trunk stack is built with c_s > 0
+            return s_next, z
+
+        xs = (draws.msa_rows, draws.dropout_key, draws.dropout_mask)
+        s, z = recycle(cycle, (s, z), n_cycle, xs, stop_gradient=stop_recycling_gradient)
+        return TrunkOutputs(s_inputs=s_inputs, s=s, z=z)
+
+    # ------------------------------------------------------------------------------------- diffusion
+
+    def denoiser(
+        self, batch: dict[str, Any], trunk: TrunkOutputs, *, padded: bool = True
+    ) -> Callable[[Float[Array, "..."], Float[Array, " n_sample"]], Float[Array, "..."]]:
+        """Bind the trunk conditioning and return a `(x_noisy, sigma) -> x` step."""
+        diffusion = self.diffusion_module
+        attn_bias = key_mask_bias(batch["token_mask"]) if padded else None
+        pair_z = diffusion.diffusion_conditioning.prepare_pair(batch, trunk.z)
+        cache = diffusion.atom_attention_encoder.prepare_cache(
+            batch["ref_pos"],
+            batch["ref_charge"],
+            batch["ref_mask"],
+            batch["ref_element"],
+            batch["ref_atom_name_chars"],
+            batch["d_lm"],
+            batch["v_lm"],
+            batch["atom_to_token_idx"],
+            z=pair_z,
+        )
+        transformer = diffusion.diffusion_transformer
+        context = diffusion.prepare(
+            batch,
+            trunk.s,
+            pair_z,
+            cache,
+            extra_attn_bias=attn_bias,
+            hoist_token_biases=hoist_token_biases(transformer.n_blocks, transformer.n_heads, pair_z.shape[-2]),
+        )
+
+        def denoise(x_noisy: Float[Array, "... n_sample n_atom 3"], noise_level: Float[Array, " n_sample"]) -> Array:
+            return diffusion(
+                x_noisy,
+                noise_level,
+                batch,
+                trunk.s_inputs,
+                trunk.s,
+                pair_z,
+                cache,
+                extra_attn_bias=attn_bias,
+                context=context,
+            )
+
+        return denoise
+
+    def sample_coordinates(
+        self,
+        batch: dict[str, Any],
+        trunk: TrunkOutputs,
+        *,
+        key: PRNGKeyArray,
+        config: SamplerConfig | None = None,
+        draws: SamplerDraws | None = None,
+        padded: bool = True,
+    ) -> Float[Array, "n_sample n_atom 3"]:
+        config = config or SamplerConfig()
+        n_atom = batch["atom_to_token_idx"].shape[-1]
+        with jax.named_scope("diffusion_context"):
+            denoise = self.denoiser(batch, trunk, padded=padded)
+        with jax.named_scope("diffusion_steps"):
+            x = sample_diffusion(
+                denoise,
+                key,
+                (config.num_samples, n_atom, 3),
+                config=config,
+                mask=batch["atom_mask"].astype(jnp.float32),
+                draws=draws,
+            )
+        return jnp.where(batch["atom_mask"][:, None], x, 0.0)
+
+    # ----------------------------------------------------------------------------------------- heads
+
+    def distogram(self, trunk: TrunkOutputs) -> Float[Array, "n n no_bins"]:
+        return self.distogram_head(trunk.z)
+
+    def confidence(
+        self,
+        batch: dict[str, Any],
+        trunk: TrunkOutputs,
+        coords: Float[Array, "n_sample n_atom 3"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triatt_kernel: TriangleKernel = "auto",
+        padded: bool = True,
+    ) -> ConfidencePredictions:
+        """Algorithm 31 for every sample; the trunk conditioning is shared, the stack runs per sample."""
+        head = self.confidence_head
+        token_mask = batch["token_mask"]
+        pairs = pair_mask(token_mask) if padded else None
+        attn_bias = key_mask_bias(token_mask) if padded else None
+        s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+        rep = batch["rep_atom_idx"]
+
+        def score(x: Float[Array, "n_atom 3"]) -> ConfidencePredictions:
+            return head.score(
+                s,
+                z,
+                x[rep],
+                batch["atom_to_token_idx"],
+                batch["atom_to_tokatom_idx"],
+                pairs,
+                extra_attn_bias=attn_bias,
+                trimul_kernel=trimul_kernel,
+                triatt_kernel=triatt_kernel,
+            )
+
+        return jax.lax.map(score, coords)
+
+
+def pair_mask(token_mask: Bool[Array, " n"]) -> Float[Array, "n n"]:
+    """Pairs of real tokens, as the float mask the triangle layers multiply by."""
+    return (token_mask[:, None] & token_mask[None, :]).astype(jnp.float32)

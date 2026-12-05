@@ -1,0 +1,106 @@
+from dataclasses import replace
+
+import jax
+import jax.numpy as jnp
+
+from mufold.design import (
+    EvaluationOptions,
+    GradientPolicy,
+    OutputCapabilities,
+    OutputConventions,
+    OutputLoss,
+    OutputRequirements,
+    StructureDesignLoss,
+    StructureOutput,
+)
+
+
+def output_for(logits, length):
+    n = logits.shape[0]
+    return StructureOutput(
+        logits,
+        jnp.linspace(2, 22, logits.shape[-1]),
+        jnp.full((n, 20), 0.05),
+        jnp.arange(n),
+        (jnp.arange(n) >= length).astype(int),
+        jnp.ones(n, bool),
+        jnp.arange(length),
+        jnp.arange(length, n),
+    )
+
+
+def confidence_output(n=25, binder_length=8):
+    logits = jax.random.normal(jax.random.key(1), (n, n, 64))
+    bins = jnp.arange(0.25, 32, 0.5)
+    return replace(
+        output_for(logits, binder_length),
+        plddt=jax.random.uniform(jax.random.key(2), (n,)),
+        pae=(jax.nn.softmax(logits, -1) * bins).sum(-1),
+        pae_logits=logits,
+        pae_bins=bins,
+        asym_id=jnp.where(jnp.arange(n) < binder_length, 0, 1 + jnp.arange(n) % 2),
+    )
+
+
+class TinyAdapter(StructureDesignLoss):
+    output_loss: OutputLoss
+    weights: jax.Array
+
+    def __init__(self, terms, *, evaluation=None, gradients=None):
+        self.output_loss = terms
+        self.weights = jnp.linspace(-1, 1, 20)
+        self.evaluation = EvaluationOptions() if evaluation is None else evaluation
+        self.gradients = GradientPolicy() if gradients is None else gradients
+        self.validate_requirements()
+
+    @property
+    def design_length(self):
+        return 2
+
+    @property
+    def terms(self):
+        return self.output_loss
+
+    @property
+    def capabilities(self):
+        return OutputCapabilities(
+            OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt=True),
+            OutputConventions(plddt="token"),
+        )
+
+    def trunk(self, sequence, *, key):
+        full = jnp.full((5, 20), 0.05).at[jnp.array([2, 0])].set(sequence)
+        return full, full @ self.weights + jax.random.normal(key)
+
+    def sample(self, state, *, key):
+        _, s = self.gradients.sampling_inputs(state)
+        return self.gradients.coordinates(s.mean() + jax.random.normal(key, (self.num_samples, 20, 3)))
+
+    def output(self, state, coordinates, *, requirements):
+        full, s = state
+        xyz = None if coordinates is None else self.gradients.coordinates(coordinates)
+        plddt = None
+        if requirements.confidence:
+            assert xyz is not None
+            plddt = jax.nn.sigmoid(s + xyz.mean())
+        return StructureOutput(
+            distogram_logits=(s[:, None, None] + s[None, :, None]) * jnp.arange(4),
+            distogram_bins=jnp.array([2.0, 7.0, 15.0, 25.0]),
+            full_sequence=full,
+            residue_idx=jnp.arange(5),
+            asym_id=jnp.array([0, 1, 0, 1, 0]),
+            token_mask=jnp.array([1, 1, 1, 1, 0], bool),
+            binder_rows=jnp.array([2, 0]),
+            target_rows=jnp.array([1, 3]),
+            structure_coordinates=xyz,
+            structure_mask=None if xyz is None else jnp.repeat(jnp.arange(5) < 4, 4),
+            backbone_coordinates=None if xyz is None else xyz.reshape(5, 4, 3),
+            backbone_mask=None if xyz is None else jnp.repeat((jnp.arange(5) < 4)[:, None], 4, axis=1),
+            plddt=plddt,
+            conventions=self.capabilities.conventions,
+        )
+
+
+def inputs(batch=3):
+    x = jax.nn.softmax(jax.random.normal(jax.random.key(3), (batch, 2, 20)) * 0.1, -1)
+    return x, jax.random.split(jax.random.key(4), batch)

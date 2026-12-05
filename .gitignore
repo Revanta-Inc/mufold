@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Environments (the reference and MPS venvs are throwaway)
+.venv/
+.venv-*/
+venv/
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.ty_cache/
+.mypy_cache/
+.hypothesis/
+
+*.pt
+*.safetensors
+
+# Converted checkpoints and conformer stores written by the conversion scripts (MUFOLD_WEIGHTS=weights)
+/weights/
+
+# Inference outputs
+/output/
+/outputs/
+
+# Benchmark structures are rebuilt with scripts/benchmarks/build_*.py.
+# Their .json provenance siblings are tracked.
+/benchmarks/**/*.cif
+/benchmarks/steering/*
+!/benchmarks/steering/README.md
+
+# Vendored reference implementations (pinned in scripts/vendor.txt; scripts/fetch_vendor.sh)
+/vendor/
+
+# Local editor and OS noise
+.DS_Store
+.idea/
+.vscode/
+
+.env*
+
+fixtures/
+!src/mufold/models/bioemu2/tests/fixtures/
+!src/mufold/models/bioemu2/tests/fixtures/*.npz

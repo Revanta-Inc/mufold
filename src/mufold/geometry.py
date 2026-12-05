@@ -1,0 +1,219 @@
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float, PRNGKeyArray
+
+__all__ = [
+    "augment_coordinates",
+    "center_coordinates",
+    "random_rotations",
+    "rotations_from_normals",
+    "weighted_rigid_align",
+]
+
+
+def center_coordinates(
+    coords: Float[Array, "... N 3"],
+    mask: Float[Array, "... N"] | None = None,
+    *,
+    min_weight: float = 0.0,
+    eps: float = 0.0,
+) -> Float[Array, "... N 3"]:
+    """With a mask, subtracts the weighted atom centroid."""
+    if mask is None:
+        return coords - coords.mean(axis=-2, keepdims=True)
+    weight = mask[..., None]
+    denom = jnp.maximum(weight.sum(axis=-2, keepdims=True), min_weight) + eps
+    return coords - (coords * weight).sum(axis=-2, keepdims=True) / denom
+
+
+def augment_coordinates(
+    coords: Float[Array, "... N 3"],
+    rotation: Float[Array, "... 3 3"],
+    translation: Float[Array, "... 3"],
+    *,
+    mask: Float[Array, "... N"] | None = None,
+    min_weight: float = 0.0,
+    precision: jax.lax.Precision | None = None,
+) -> Float[Array, "... N 3"]:
+    """Center, right-multiply by a rotation, and translate; padded atoms are retained."""
+    centered = center_coordinates(coords, mask, min_weight=min_weight)
+    return jnp.matmul(centered, rotation, precision=precision) + translation[..., None, :]
+
+
+def rotations_from_normals(normals: Float[Array, "... 4"]) -> Float[Array, "... 3 3"]:
+    """Uses four independent standard-normal draws per quaternion."""
+    o = normals
+    s = jnp.sum(o * o, axis=-1)
+    o = o / jnp.where(o[..., 0] < 0, -1.0, 1.0)[..., None] / jnp.sqrt(s)[..., None]
+    r, i, j, k = o[..., 0], o[..., 1], o[..., 2], o[..., 3]
+    two_s = 2.0 / jnp.sum(o * o, axis=-1)
+    m = jnp.stack(
+        [
+            1 - two_s * (j * j + k * k),
+            two_s * (i * j - k * r),
+            two_s * (i * k + j * r),
+            two_s * (i * j + k * r),
+            1 - two_s * (i * i + k * k),
+            two_s * (j * k - i * r),
+            two_s * (i * k - j * r),
+            two_s * (j * k + i * r),
+            1 - two_s * (i * i + j * j),
+        ],
+        axis=-1,
+    )
+    return m.reshape(*o.shape[:-1], 3, 3)
+
+
+def random_rotations(key: PRNGKeyArray, n: int) -> Float[Array, "n 3 3"]:
+    """A uniform rotation from a normalized quaternion."""
+    return rotations_from_normals(jax.random.normal(key, (n, 4)))
+
+
+def _svd_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
+    """Proper rotation maximizing ``tr(R^T cov)`` via 3x3 SVD."""
+    u, _, vh = jnp.linalg.svd(cov)
+    v = jnp.swapaxes(vh, -1, -2)
+    rot = jnp.einsum("...ij,...kj->...ik", u, v, precision=jax.lax.Precision.HIGHEST)
+    f = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32), rot.shape).at[..., -1, -1].set(jnp.linalg.det(rot))
+    return jnp.einsum("...ij,...jk,...lk->...il", u, f, v, precision=jax.lax.Precision.HIGHEST)
+
+
+def _horn_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
+    """Proper rotation maximizing `tr(R^T cov)` via Horn's 4x4 quaternion eigensystem (5 Jacobi sweeps)."""
+    # Pre-scale cov into [-1, 1] so the Davenport matrix sums cannot overflow float32 for huge inputs.
+    cov_scale = jnp.max(jnp.abs(cov), axis=(-2, -1))
+    cov_degenerate = cov_scale < 1e-30
+    inv_cov_scale = jnp.where(cov_degenerate, 0.0, 1.0 / jnp.where(cov_degenerate, 1.0, cov_scale))
+    cov_s = cov * inv_cov_scale[..., None, None]
+    c00, c01, c02 = cov_s[..., 0, 0], cov_s[..., 0, 1], cov_s[..., 0, 2]
+    c10, c11, c12 = cov_s[..., 1, 0], cov_s[..., 1, 1], cov_s[..., 1, 2]
+    c20, c21, c22 = cov_s[..., 2, 0], cov_s[..., 2, 1], cov_s[..., 2, 2]
+
+    # Symmetric 4x4 Davenport/Horn matrix.
+    k01, k02, k03 = c21 - c12, c02 - c20, c10 - c01
+    k12, k13, k23 = c01 + c10, c02 + c20, c12 + c21
+    a: list[list[Array]] = [
+        [c00 + c11 + c22, k01, k02, k03],
+        [k01, c00 - c11 - c22, k12, k13],
+        [k02, k12, -c00 + c11 - c22, k23],
+        [k03, k13, k23, -c00 - c11 + c22],
+    ]
+
+    scale = jnp.zeros_like(c00)
+    for i in range(4):
+        for j in range(i, 4):
+            scale = jnp.maximum(scale, jnp.abs(a[i][j]))
+    degenerate = scale < 1e-30
+    inv_scale = jnp.where(degenerate, 0.0, 1.0 / jnp.where(degenerate, 1.0, scale))
+    a = [[a[i][j] * inv_scale for j in range(4)] for i in range(4)]
+
+    zeros = jnp.zeros_like(c00)
+    ones = jnp.ones_like(c00)
+    v = [[ones if i == j else zeros for j in range(4)] for i in range(4)]
+
+    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+
+    def sweep(a: list[list[Array]], v: list[list[Array]]) -> tuple[list[list[Array]], list[list[Array]]]:
+        a, v = [row.copy() for row in a], [row.copy() for row in v]
+        for p, q in pairs:
+            apq = a[p][q]
+            active = jnp.abs(apq) > 1e-12
+            safe_apq = jnp.where(active, apq, 1.0)
+            tau = (a[q][q] - a[p][p]) / (2.0 * safe_apq)
+            denom = jnp.abs(tau) + jnp.sqrt(1.0 + tau * tau)
+            t = jnp.where(tau >= 0.0, 1.0 / denom, -1.0 / denom)
+            t = jnp.where(active, t, 0.0)
+            c = jax.lax.rsqrt(1.0 + t * t)
+            s = t * c
+            a[p][p] = a[p][p] - t * apq
+            a[q][q] = a[q][q] + t * apq
+            a[p][q] = jnp.where(active, 0.0, apq)
+            a[q][p] = a[p][q]
+            for r in range(4):
+                if r != p and r != q:
+                    arp, arq = a[r][p], a[r][q]
+                    nrp = c * arp - s * arq
+                    nrq = s * arp + c * arq
+                    a[r][p] = a[p][r] = nrp
+                    a[r][q] = a[q][r] = nrq
+            for r in range(4):
+                vrp, vrq = v[r][p], v[r][q]
+                v[r][p] = c * vrp - s * vrq
+                v[r][q] = s * vrp + c * vrq
+        return a, v
+
+    a, v = jax.lax.fori_loop(0, 5, lambda _, state: sweep(*state), (a, v))
+
+    # Select eigenvector for the largest eigenvalue.
+    d0, d1, d2, d3 = a[0][0], a[1][1], a[2][2], a[3][3]
+    best = d0
+    q0, q1, q2, q3 = v[0][0], v[1][0], v[2][0], v[3][0]
+    for col, dc in ((1, d1), (2, d2), (3, d3)):
+        take = dc > best
+        best = jnp.where(take, dc, best)
+        q0 = jnp.where(take, v[0][col], q0)
+        q1 = jnp.where(take, v[1][col], q1)
+        q2 = jnp.where(take, v[2][col], q2)
+        q3 = jnp.where(take, v[3][col], q3)
+
+    inv_n = jax.lax.rsqrt(jnp.maximum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3, 1e-30))
+    w, x, y, z = q0 * inv_n, q1 * inv_n, q2 * inv_n, q3 * inv_n
+    rot = jnp.stack(
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+        axis=-1,
+    ).reshape(*cov.shape[:-2], 3, 3)
+    eye = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32), rot.shape)
+    return jnp.where(degenerate[..., None, None], eye, rot)
+
+
+@jax.custom_vjp
+def _kabsch_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
+    return _horn_rotation(cov)
+
+
+def _kabsch_rotation_fwd(cov: Float[Array, "... 3 3"]) -> tuple[Float[Array, "... 3 3"], Float[Array, "... 3 3"]]:
+    return _horn_rotation(cov), cov
+
+
+def _kabsch_rotation_bwd(
+    cov: Float[Array, "... 3 3"], g_rot: Float[Array, "... 3 3"]
+) -> tuple[Float[Array, "... 3 3"]]:
+    _, vjp_fn = jax.vjp(_svd_rotation, cov)
+    return vjp_fn(g_rot)
+
+
+_kabsch_rotation.defvjp(_kabsch_rotation_fwd, _kabsch_rotation_bwd)
+
+
+def weighted_rigid_align(
+    true_coords: Float[Array, "... N 3"],
+    pred_coords: Float[Array, "... N 3"],
+    weights: Float[Array, "... N"],
+    mask: Float[Array, "... N"],
+    *,
+    stop_alignment_gradient: bool = True,
+    min_weight: float = 0.0,
+    precision: jax.lax.Precision | None = None,
+) -> Float[Array, "... N 3"]:
+    w = (mask * weights)[..., None]
+    denom = jnp.maximum(w.sum(axis=-2, keepdims=True), min_weight)
+    true_centroid = (true_coords * w).sum(axis=-2, keepdims=True) / denom
+    pred_centroid = (pred_coords * w).sum(axis=-2, keepdims=True) / denom
+    true_c = true_coords - true_centroid
+    pred_c = pred_coords - pred_centroid
+    cov = jnp.einsum("...ni,...nj->...ij", w * pred_c, true_c, precision=precision).astype(jnp.float32)
+    rot = _kabsch_rotation(cov)
+    if stop_alignment_gradient:
+        rot = jax.lax.stop_gradient(rot)
+        pred_centroid = jax.lax.stop_gradient(pred_centroid)
+    return jnp.einsum("...ni,...ji->...nj", true_c, rot, precision=precision) + pred_centroid

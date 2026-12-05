@@ -1,0 +1,166 @@
+from collections.abc import Callable
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jaxtyping import Array, PRNGKeyArray
+
+from mufold.progress import emit_step
+
+
+class SamplerSchedule(NamedTuple):
+    sigma_prev: Array
+    sigma_next: Array
+    gamma: Array
+    t_hat: Array
+    noise_var: Array
+    noise_std: Array
+    step_coef: Array
+
+    @property
+    def sigma_init(self) -> Array:
+        return self.sigma_prev[0]
+
+    @property
+    def num_steps(self) -> int:
+        return len(self.t_hat)
+
+
+class StepDraws(NamedTuple):
+    """Unit churn noise, a right-multiplied rotation, translation, and optional guidance key."""
+
+    noise: Array
+    rotation: Array
+    translation: Array
+    key: PRNGKeyArray | None = None
+
+
+class SamplerDraws(NamedTuple):
+    """Replay arrays in sample-major order: `init_noise [..., atoms, 3]`, `noise [..., steps, atoms, 3]`, `rotation
+    [..., steps, 3, 3]`, and `translation [..., steps, 3]`.
+    """
+
+    init_noise: Array
+    noise: Array
+    rotation: Array
+    translation: Array
+
+    @property
+    def steps(self) -> StepDraws:
+        """Move the step axis first for ``lax.scan``."""
+        return StepDraws(
+            jnp.moveaxis(self.noise, -3, 0),
+            jnp.moveaxis(self.rotation, -3, 0),
+            jnp.moveaxis(self.translation, -2, 0),
+        )
+
+
+class StepInfo(NamedTuple):
+    step: Array
+    num_steps: int
+    schedule: SamplerSchedule
+    eps: Array
+    key: PRNGKeyArray | None
+
+
+class SamplerTrajectory(NamedTuple):
+    """Incoming, noisy, denoised, and aligned coordinates, stacked over steps."""
+
+    x_in: Array
+    x_noisy: Array
+    x_denoised: Array
+    x_aligned: Array
+
+
+def karras_schedule(
+    num_steps: int,
+    *,
+    sigma_min: float = 4e-4,
+    sigma_max: float = 160.0,
+    sigma_data: float = 16.0,
+    rho: float = 7.0,
+) -> np.ndarray:
+    """Float32 Karras levels including both bounds, followed by zero (Boltz convention)."""
+    if num_steps < 1:
+        raise ValueError(f"{num_steps=} must be positive")
+    if num_steps == 1:
+        return np.array([sigma_max * sigma_data, 0.0], dtype=np.float32)
+    f32 = np.float32
+    edge = sigma_max ** (1 / rho)
+    ramp = np.arange(num_steps, dtype=f32) / f32(num_steps - 1)
+    base = f32(edge) + ramp * f32(sigma_min ** (1 / rho) - edge)
+    return np.concatenate([f32(sigma_data) * np.power(base, f32(rho)), np.zeros(1, f32)])
+
+
+def edm_schedule(
+    sigmas: np.ndarray,
+    *,
+    gamma_0: float = 0.8,
+    gamma_min: float = 1.0,
+    noise_scale: float = 1.003,
+    step_scale: float = 1.5,
+    variance_first: bool = False,
+) -> SamplerSchedule:
+    """Churn and Euler coefficients in float64, rounded to float32 at the tensor boundary."""
+    prev, following = sigmas[:-1].astype(np.float64), sigmas[1:].astype(np.float64)
+    gamma = np.where(sigmas[1:] > gamma_min, np.asarray(gamma_0, sigmas.dtype), 0.0).astype(np.float64)
+    t_hat = prev * (1 + gamma)
+    delta = np.maximum(t_hat**2 - prev**2, 0.0)
+    variance = noise_scale**2 * delta
+    std = np.sqrt(variance) if variance_first else noise_scale * np.sqrt(delta)
+    return SamplerSchedule(
+        *(
+            jnp.asarray(x, jnp.float32)
+            for x in (prev, following, gamma, t_hat, variance, std, step_scale * (following - t_hat))
+        )
+    )
+
+
+def integrate(
+    denoise: Callable[[Array, Array], Array],
+    coords: Array,
+    schedule: SamplerSchedule,
+    inputs: Any,
+    *,
+    augment: Callable[[Array, Any, StepDraws], tuple[Array, Any]],
+    draw: Callable[[Any], StepDraws] | None = None,
+    align: Callable[[Array, Array], Array] | None = None,
+    guide: Callable[[Any, StepInfo, Array, Array], tuple[Array, Array, Any]] | None = None,
+    predictor: Callable[[Array, StepInfo], Array] | None = None,
+    state: Any = None,
+    noise_first: bool = False,
+    remat: bool = False,
+    trajectory: bool = False,
+) -> tuple[tuple[Array, Any], SamplerTrajectory | None]:
+    if trajectory and predictor is not None:
+        raise ValueError("a custom predictor does not expose a denoising trajectory")
+
+    def step(carry: tuple, xs: tuple) -> tuple:
+        coords, state = carry
+        sched, index, data = xs
+        incoming = coords
+        draws = data if draw is None else draw(data)
+        if not noise_first:
+            coords, state = augment(coords, state, draws)
+        eps = sched.noise_std * draws.noise
+        noisy = coords + eps
+        if noise_first:
+            noisy, state = augment(noisy, state, draws)
+        info = StepInfo(index, schedule.num_steps, sched, eps, draws.key)
+        if predictor is not None:
+            predicted = predictor(noisy, info)
+            emit_step("diffusion", index, schedule.num_steps, predicted)
+            return (predicted, state), None
+
+        denoised = denoise(noisy, sched.t_hat)
+        if guide is not None:
+            noisy, denoised, state = guide(state, info, noisy, denoised)
+        aligned = noisy if align is None else align(noisy, denoised)
+        coords = aligned + sched.step_coef * ((aligned - denoised) / sched.t_hat)
+        record = SamplerTrajectory(incoming, noisy, denoised, aligned) if trajectory else None
+        emit_step("diffusion", index, schedule.num_steps, coords)
+        return (coords, state), record
+
+    xs = (schedule, jnp.arange(schedule.num_steps), inputs)
+    return jax.lax.scan(jax.checkpoint(step) if remat else step, (coords, state), xs)

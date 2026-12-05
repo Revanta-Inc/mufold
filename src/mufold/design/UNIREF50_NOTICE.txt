@@ -1,0 +1,13 @@
+uniref50_marginals.npz
+----------------------
+Amino-acid (unigram) and adjacent-pair (bigram) frequencies, the first-position and
+first-two-position marginals of the UniRef50 trigram frequencies bundled with Mosaic
+(trigram_seg.pkl at b94b9d4; see MOSAIC_LICENSE.txt). Regenerate them with
+scripts/mufold/extract_ngram_marginals.py.
+
+The frequencies are computed from UniRef50 (UniProt), which is distributed under the
+Creative Commons Attribution 4.0 International (CC BY 4.0) license:
+https://www.uniprot.org/help/license. UniProt is credited below.
+
+Citation: The UniProt Consortium, "UniProt: the Universal Protein Knowledgebase",
+Nucleic Acids Research.

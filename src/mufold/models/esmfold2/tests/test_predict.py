@@ -1,0 +1,191 @@
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from mufold import Job, Ligand, Protein
+from mufold.models.esmfold2.data import features_for_job
+from mufold.models.esmfold2.inference import PadTo, SamplerConfig, precompile, predict
+from mufold.models.esmfold2.tests._fixtures import CCD_STORE, needs_ccd_store, random_lm_states, tiny_model
+
+pytestmark = needs_ccd_store
+
+
+@pytest.fixture(scope="module")
+def job():
+    return features_for_job(Job("pair", [Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
+
+
+@pytest.fixture(scope="module")
+def quick(job):
+    return {
+        "sampler": SamplerConfig(num_steps=3, num_samples=1),
+        "recycling_steps": 1,
+        "lm_hidden_states": random_lm_states(job.n_token),
+    }
+
+
+@pytest.mark.parametrize("kind", ["experimental", "release"])
+def test_predict_returns_a_scored_set_of_samples(kind, job):
+    model = tiny_model(kind)
+    sampler = SamplerConfig(num_steps=4, num_samples=3)
+    result = predict(
+        model,
+        job,
+        key=jax.random.key(1),
+        sampler=sampler,
+        recycling_steps=1,
+        lm_hidden_states=random_lm_states(job.n_token),
+    )
+    assert result.coords.shape == (3, job.n_allocated_atom, 3)
+    assert result.distogram.shape[:2] == (job.n_token, job.n_token)
+    assert result.confidence.plddt.shape[:2] == (3, job.n_allocated_atom)
+    assert (result.confidence.pde is None) == (kind == "experimental")
+    assert np.isfinite(np.asarray(result.coords)).all()
+    assert len(result.summaries) == 3
+    assert sorted(result.ranking.tolist()) == [0, 1, 2]
+    plddt = np.asarray(result.plddt())
+    assert plddt.shape == (3, job.n_allocated_atom)
+    assert (plddt >= 0).all()
+    assert (plddt <= 100).all()
+
+
+def test_samples_are_the_summaries_and_the_written_structure_in_the_shared_form(job):
+    sampler = SamplerConfig(num_steps=3, num_samples=2)
+    result = predict(
+        tiny_model("release"),
+        job,
+        key=jax.random.key(1),
+        sampler=sampler,
+        recycling_steps=1,
+        lm_hidden_states=random_lm_states(job.n_token),
+    )
+    samples = result.samples()
+    real = np.asarray(job.features["atom_attention_mask"], bool)
+    assert [s.index for s in samples] == [0, 1]
+    for s, summary in zip(samples, result.summaries, strict=True):
+        assert s.n_atom == job.n_atom
+        assert s.n_token == job.n_token
+        np.testing.assert_array_equal(s.atoms.coord, np.asarray(result.coords[s.index])[real])
+        np.testing.assert_allclose(s.atoms.b_factor, np.asarray(result.plddt()[s.index])[real], rtol=1e-5)
+        assert s.token_plddt is not None
+        np.testing.assert_allclose(s.token_plddt, 100 * summary.plddt, rtol=1e-6)
+        np.testing.assert_array_equal(s.pae, summary.pae)
+        assert (s.ptm, s.iptm) == (summary.ptm, summary.iptm)
+    tokens = samples[0]
+    assert tokens.token_mol_type.tolist() == ["protein"] * 10 + ["ligand"] * (job.n_token - 10)
+    assert tokens.chain_ids == tuple(c.chain_id for c in job.chains)
+    assert tokens.token_res_id[:10].tolist() == list(range(1, 11))
+    with pytest.raises(ValueError, match="carries no job"):
+        dataclasses.replace(result, job=None).samples()
+
+
+def test_same_key_same_structure_and_different_key_different_structure(job, quick, on_cpu):
+    model = tiny_model("experimental")
+    a = predict(model, job, key=jax.random.key(1), **quick).coords
+    b = predict(model, job, key=jax.random.key(1), **quick).coords
+    c = predict(model, job, key=jax.random.key(2), **quick).coords
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    assert not np.allclose(np.asarray(a), np.asarray(c))
+
+
+@pytest.mark.parametrize("kind", ["experimental", "release"])
+def test_pair_steering_uses_the_recurrence_carry(kind):
+    from mufold.models.esmfold2.inference import steered_predict
+    from mufold.tests._steering import check_prediction
+
+    job = features_for_job(Job("steering", [Protein("ACDE")]), ccd=CCD_STORE)
+    check_prediction(
+        predict,
+        steered_predict,
+        tiny_model(kind),
+        job,
+        precision="fp32",
+        kernel="xla",
+        sampler=SamplerConfig(num_steps=2, num_samples=1),
+        recycling_steps=0,
+        lm_dropout=0.0,
+        lm_hidden_states=random_lm_states(job.n_token),
+    )
+
+
+def test_a_model_without_esmc_and_without_hidden_states_is_refused(job):
+    with pytest.raises(ValueError, match="no ESM-C"):
+        predict(tiny_model("experimental"), job, key=jax.random.key(0))
+
+
+def test_hidden_states_may_be_bfloat16(job, quick):
+    options = quick | {"recycling_steps": 0, "lm_hidden_states": quick["lm_hidden_states"].astype(jnp.bfloat16)}
+    result = predict(tiny_model("experimental"), job, key=jax.random.key(1), **options)
+    assert np.isfinite(np.asarray(result.coords)).all()
+
+
+@pytest.mark.parametrize("entrypoint", [predict, precompile])
+@pytest.mark.parametrize("axis", [0, 1, 2, None], ids=["tokens", "layers", "channels", "extra-batch"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_cached_hidden_states_cannot_broadcast_or_have_an_extra_batch(entrypoint, axis, padded, job, quick):
+    states = quick["lm_hidden_states"]
+    invalid = states[None] if axis is None else states[tuple(slice(1) if i == axis else slice(None) for i in range(3))]
+    options = quick | {"lm_hidden_states": invalid}
+    if padded:
+        options["pad_to"] = PadTo(job.n_token + 4, job.n_allocated_atom + 32, 1)
+    with pytest.raises(ValueError, match="lm_hidden_states must have shape"):
+        entrypoint(tiny_model("experimental"), job, key=jax.random.key(0), **options)
+
+
+@pytest.mark.parametrize("entrypoint", [predict, precompile])
+@pytest.mark.parametrize("dtype", [jnp.int32, jnp.bool_, jnp.complex64])
+def test_cached_hidden_states_require_a_floating_dtype(entrypoint, dtype, job, quick):
+    options = quick | {"lm_hidden_states": quick["lm_hidden_states"].astype(dtype)}
+    with pytest.raises(ValueError, match="lm_hidden_states must have a floating-point dtype"):
+        entrypoint(tiny_model("experimental"), job, key=jax.random.key(0), **options)
+
+
+MSA_DIR = Path(__file__).resolve().parents[2] / "opendde" / "tests" / "fixtures" / "msa_pairing"
+
+
+@pytest.mark.skipif(not (MSA_DIR / "alpha_unpaired.a3m").exists(), reason="no tracked hemoglobin a3m files")
+@pytest.mark.parametrize("kind", ["experimental", "release"])
+def test_real_alignments_reach_the_trunk(kind):
+    sequences = json.loads((MSA_DIR / "sequences.json").read_text())
+
+    def entry(name: str, chain: str, *, aligned: bool) -> Protein:
+        if not aligned:
+            return Protein(sequences[name], ids=chain)
+        return Protein(
+            sequences[name],
+            ids=chain,
+            unpaired_msa=(MSA_DIR / f"{name}_unpaired.a3m").read_text(),
+            paired_msa=(MSA_DIR / f"{name}_pair.a3m").read_text(),
+        )
+
+    pair = [("alpha", "A"), ("beta", "B")]
+    with_msa = features_for_job(Job("hb", [entry(n, c, aligned=True) for n, c in pair]), ccd=CCD_STORE)
+    without = features_for_job(Job("hb", [entry(n, c, aligned=False) for n, c in pair]), ccd=CCD_STORE)
+    assert with_msa.features["msa"].shape[0] > 8 > without.features["msa"].shape[0]
+    model = tiny_model(kind)
+    kwargs: dict[str, Any] = {"sampler": SamplerConfig(num_steps=3, num_samples=1), "recycling_steps": 1}
+    a = predict(model, with_msa, key=jax.random.key(1), lm_hidden_states=random_lm_states(with_msa.n_token), **kwargs)
+    b = predict(model, without, key=jax.random.key(1), lm_hidden_states=random_lm_states(without.n_token), **kwargs)
+    assert np.isfinite(np.asarray(a.coords)).all()
+    assert not np.allclose(np.asarray(a.distogram), np.asarray(b.distogram))
+
+
+@pytest.mark.parametrize("kind", ["experimental", "release"])
+def test_disable_msa_features_zeros_profile_and_deletion_mean(kind, job):
+    model = tiny_model(kind, disable_msa_features=True)
+    f = dict(job.features)
+    f_alt = f | {
+        "profile": np.full((job.n_token, 33), 0.25, dtype=np.float32),
+        "deletion_mean": np.ones((job.n_token,), dtype=np.float32),
+    }
+    in_a = model.embed_inputs(f)
+    in_b = model.embed_inputs(f_alt)
+    np.testing.assert_array_equal(np.asarray(in_a.x_inputs), np.asarray(in_b.x_inputs))
+    np.testing.assert_array_equal(np.asarray(in_a.z_init), np.asarray(in_b.z_init))
+    np.testing.assert_array_equal(np.asarray(in_a.x_inputs)[:, -34:], 0.0)

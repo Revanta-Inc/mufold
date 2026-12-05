@@ -1,0 +1,168 @@
+import numpy as np
+import pytest
+
+from mufold.models.protenix2.summary import (
+    DISTOGRAM_BINS,
+    PAE_BINS,
+    PDE_BINS,
+    PLDDT_BINS,
+    SummaryConfidence,
+    chain_pair_pae,
+    contact_probabilities,
+    has_af3_clash,
+    logits_to_score,
+    rank_samples,
+    sample_ranks,
+    summarize_sample,
+)
+from mufold.models.protenix2.tests._fixtures import load_fixture, needs
+
+CASES = ["clash", "complex", "quirk", "termini"]
+BINS = {"plddt": PLDDT_BINS, "pae": PAE_BINS, "pde": PDE_BINS, "distogram": DISTOGRAM_BINS}
+
+
+def _summaries(fx: dict[str, np.ndarray]) -> list[SummaryConfidence]:
+    contact = contact_probabilities(fx["in.distogram_logits"])
+    return [
+        summarize_sample(
+            plddt_logits=fx["in.plddt_logits"][i],
+            pae_logits=fx["in.pae_logits"][i],
+            pde_logits=fx["in.pde_logits"][i],
+            contact_probs=contact,
+            coords=fx["in.coords"][i],
+            asym_id=fx["in.asym_id"],
+            has_frame=fx["in.has_frame"],
+            atom_to_token_idx=fx["in.atom_to_token_idx"],
+            is_ligand=fx["in.is_ligand"],
+            num_recycles=int(fx["in.num_recycles"]),
+        )
+        for i in range(len(fx["in.coords"]))
+    ]
+
+
+@needs("summary")
+@pytest.mark.parametrize("head", list(BINS))
+def test_bin_centers_match_reference(head):
+    np.testing.assert_allclose(BINS[head].centers(), load_fixture("summary", "complex")[f"out.bins.{head}"], atol=1e-7)
+
+
+@needs("summary")
+@pytest.mark.parametrize("case", CASES)
+def test_contact_probabilities_match_reference(case):
+    fx = load_fixture("summary", case)
+    np.testing.assert_allclose(contact_probabilities(fx["in.distogram_logits"]), fx["out.contact_probs"], atol=1e-6)
+
+
+def test_contact_counts_the_bins_whose_centers_are_below_8_angstrom():
+    centers = DISTOGRAM_BINS.centers()
+    assert centers[18] < 8.0 < centers[19]
+    logits = np.full((2, 1, 64), -1e4, np.float32)
+    logits[0, 0, 18] = logits[1, 0, 19] = 0.0
+    np.testing.assert_allclose(contact_probabilities(logits)[:, 0], [1.0, 0.0])
+
+
+@needs("summary")
+@pytest.mark.parametrize("case", CASES)
+def test_summary_matches_reference(case):
+    fx = load_fixture("summary", case)
+    for sample, summary in enumerate(_summaries(fx)):
+        for key, value in summary.to_json().items():
+            ref = fx[f"out.summary.{key}"][sample]
+            ours = np.asarray(value)
+            assert ours.shape == ref.shape, key
+            if ref.dtype.kind in "biu":
+                np.testing.assert_array_equal(ours, ref, err_msg=key)
+            else:
+                np.testing.assert_allclose(ours, ref, rtol=2e-6, atol=1e-6, err_msg=f"{key} (sample {sample})")
+
+
+@needs("summary")
+def test_summary_keys_are_in_reference_order():
+    fx = load_fixture("summary", "complex")
+    assert list(_summaries(fx)[0].to_json()) == fx["out.summary_keys"].tolist()
+
+
+@needs("summary")
+@pytest.mark.parametrize("case", CASES)
+def test_ranks_match_reference(case):
+    fx = load_fixture("summary", case)
+    summaries = _summaries(fx)
+    np.testing.assert_array_equal(sample_ranks(summaries), fx["out.rank"])
+    np.testing.assert_array_equal(rank_samples(summaries), np.argsort(fx["out.rank"]))
+
+
+def test_chain_pair_pae_index_zero_quirk_without_fixtures():
+    pae = np.arange(16, dtype=np.float32).reshape(4, 4)
+    asym = np.array([0, 0, 1, 1])
+    first = chain_pair_pae(pae, asym, np.array([True, False, True, False]))
+    assert np.isnan(first["chain_pair_pae_mean"]).all()
+    assert np.isnan(first["chain_pair_pae_min"]).all()
+    second = chain_pair_pae(pae, asym, np.array([False, True, False, True]))
+    np.testing.assert_allclose(second["chain_pair_pae_min"], [[5, 7], [13, 15]])
+    np.testing.assert_allclose(second["chain_pair_pae_mean"], [[5, 7], [13, 15]], rtol=1e-7)
+
+
+def test_one_token_polymer_chain_counts_as_a_ligand():
+    rng = np.random.default_rng(0)
+    n_token = 7
+    asym = np.array([0, 0, 0, 1, 1, 1, 2])
+    summary = summarize_sample(
+        plddt_logits=rng.normal(size=(n_token, 50)).astype(np.float32),
+        pae_logits=rng.normal(size=(n_token, n_token, 64)).astype(np.float32),
+        pde_logits=rng.normal(size=(n_token, n_token, 64)).astype(np.float32),
+        contact_probs=np.full((n_token, n_token), 0.5, np.float32),
+        coords=np.arange(n_token * 3, dtype=np.float32).reshape(n_token, 3) * 10,
+        asym_id=asym,
+        has_frame=np.ones(n_token, np.int64),
+        atom_to_token_idx=np.arange(n_token),
+        is_ligand=np.zeros(n_token, np.int64),
+        num_recycles=1,
+    )
+    chain_iptm, table = summary.chain_iptm, summary.chain_pair_iptm_global
+    assert len(set(chain_iptm.tolist())) == 3
+    assert table[0, 1] == (chain_iptm[0] + chain_iptm[1]) * np.float32(0.5)
+    assert table[0, 2] == table[2, 0] == table[1, 2] == chain_iptm[2]
+
+
+def test_a_chain_of_mixed_ligand_and_polymer_atoms_is_an_error():
+    coords = np.zeros((4, 3), np.float32)
+    with pytest.raises(ValueError, match="mixes"):
+        has_af3_clash(coords, np.array([0, 1]), np.array([0, 0, 1, 1]), np.array([0, 1, 0, 0]))
+
+
+@needs("summary")
+@pytest.mark.parametrize("case", CASES)
+def test_full_data_scores_match_reference(case):
+    fx = load_fixture("summary", case)
+    for sample in range(len(fx["in.coords"])):
+        for key, logits, bins in (
+            ("atom_plddt", "plddt_logits", PLDDT_BINS),
+            ("token_pair_pde", "pde_logits", PDE_BINS),
+            ("token_pair_pae", "pae_logits", PAE_BINS),
+        ):
+            ours = logits_to_score(fx[f"in.{logits}"][sample], bins)
+            np.testing.assert_allclose(ours, fx[f"out.full.{key}"][sample], rtol=1e-6, atol=1e-6, err_msg=key)
+
+
+def test_summary_json_keeps_nan_and_plain_types():
+    rng = np.random.default_rng(1)
+    n_token = 3
+    summary = summarize_sample(
+        plddt_logits=rng.normal(size=(n_token, 50)).astype(np.float32),
+        pae_logits=rng.normal(size=(n_token, n_token, 64)).astype(np.float32),
+        pde_logits=rng.normal(size=(n_token, n_token, 64)).astype(np.float32),
+        contact_probs=np.full((n_token, n_token), 0.5, np.float32),
+        coords=np.arange(n_token * 3, dtype=np.float32).reshape(n_token, 3) * 10,
+        asym_id=np.array([0, 0, 1]),
+        has_frame=np.array([1, 1, 0]),
+        atom_to_token_idx=np.arange(n_token),
+        is_ligand=np.array([0, 0, 1]),
+        num_recycles=10,
+    )
+    values = summary.to_json()
+    assert isinstance(values["has_clash"], bool)
+    assert isinstance(values["num_recycles"], int)
+    assert isinstance(values["plddt"], float)
+    assert isinstance(values["chain_pair_pae_mean"], list)
+    assert np.isnan(values["chain_pair_pae_mean"][1][1])
+    assert not np.isnan(values["chain_pair_pae_mean"][0][0])

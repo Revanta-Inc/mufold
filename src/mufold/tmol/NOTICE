@@ -1,0 +1,71 @@
+Tmol protein scoring JAX port
+
+Derived from RosettaCommons/tmol release 0.2.0, revision
+33fd3e9eed8b497638d8a7bf32955dcde0c181fd, under the Apache License 2.0
+in LICENSE. The scalar potentials follow tmol/score/ljlk/potentials/lj.hh,
+lk_isotropic.hh, common.hh, tmol/score/elec/potentials/potentials.hh, and
+tmol/score/common/cubic_hermite_polynomial.hh at that revision.
+Directional hydrogen bonds additionally follow tmol/score/hbond/identification.hh,
+tmol/score/hbond/potentials/potentials.hh, and the count-pair behavior in
+tmol/score/hbond/potentials/hbond_pose_score.impl.hh.
+
+The generated parameter files described below are external runtime assets,
+stored under tmol/33fd3e9eed8b497638d8a7bf32955dcde0c181fd/ in the weights root.
+The loader pins this revision. The tables retain this Apache-2.0 provenance;
+the implementation package includes this notice and LICENSE.
+
+parameters.json.zst preserves the reference protein atom-type parameters, resolved
+residue templates, partial charges, electrostatic count-pair representatives,
+global constants, and the four selected beta2016 score weights. Regenerate it
+with scripts/tmol/capture_reference.py in the isolated reference environment.
+hbond_parameters.json.zst retains the original hydrogen-bond polynomial tables,
+an exact polynomial basis conversion for float32 evaluation, weights, globals,
+and donor/acceptor/base assignments. Regenerate it with
+scripts/tmol/capture_hbond_reference.py in the same reference environment.
+completion_parameters.json.zst exports canonical leaf-atom construction frames,
+backup frames, connection traversal, and template bond orders from
+tmol/io/details/_build_missing_leaf_atoms.py. The JAX coordinate builder follows
+tmol/score/common/gen_coord.hh, including the collinear derivative convention.
+Regenerate the tables and native placement/VJP fixtures with
+scripts/tmol/capture_completion_reference.py.
+cartbonded_parameters.json.zst exports resolved local subgraphs, harmonic and
+sinusoidal parameters, connection paths, and native atom-name lookup namespaces
+from tmol/score/cartbonded/_cartbonded_energy_term.py. Cartesian potentials and
+analytic torsion derivatives follow tmol/score/cartbonded/potentials/potentials.hh,
+cartbonded_pose_score.impl.hh, and tmol/score/common/geom.hh. Regenerate the table
+and score/gradient fixtures with scripts/tmol/capture_cartbonded_reference.py.
+Cartesian minimization follows tmol/optimization/_lbfgs_armijo.py and
+tmol/optimization/armijo_compiled.impl.hh, including compact history algebra,
+direction repairs, line-search transitions, and convergence/restart semantics.
+Fixed-atom selection follows CartesianSfxnNetwork in _sfxn_modules.py.
+Capture native optimizer primitives and Cartesian trajectories with
+scripts/tmol/capture_minimization_reference.py.
+
+statistical_parameters.json.zst and statistical_parameters.npz retain the native
+cubic B-spline coefficients and resolved canonical backbone/Dunbrack topology
+from tmol/score/backbone_torsion, tmol/score/dunbrack, and tmol/score/ref.
+rotamer_sampling.npz retains the native
+sampling probabilities, rotamer order, and table offsets. Regenerate these with
+scripts/tmol/capture_statistical_reference.py. Interpolation follows
+tmol/numeric/bspline_compiled/bspline.hh.
+The inline LKBall geometry constants and virtual-water scoring follow
+tmol/score/lk_ball and tmol/score/common/gen_coord.hh at the pinned revision.
+Capture native scores and gradients with scripts/tmol/capture_lkball_reference.py.
+packing_parameters.json.zst retains native per-residue kinematic trees, ideal DOFs,
+mainchain ownership, and supplemental proton samples from tmol/pack/rotamer.
+Regenerate it and native conformers with scripts/tmol/capture_packing_reference.py.
+The residue transform implementation follows tmol/kinematics/compiled/common.hh.
+Annealing follows the CPU schedule and Metropolis rules in
+tmol/pack/compiled/compiled.cpu.cpp and simulated_annealing.hh, with an explicit
+JAX random stream. FastRelax follows tmol/relax/_fast_relax.py's MonomerRelax2019
+ramp and best-repeat acceptance. Capture native stages with
+scripts/tmol/capture_fast_relax_reference.py.
+
+The JAX implementation replaces native scalar kernels and manual coordinate
+derivatives with pure energies and JAX autodiff, retaining analytic torsion
+derivatives at planar geometry. It covers beta2016's active terms for the
+supported canonical, uncrosslinked proteins and fixed-identity Cartesian
+FastRelax. Missing side-chain completion, constraints, kinematic relaxation,
+design, CUDA batch packing, crosslinks, and nonprotein chemistry remain outside
+the port. Unused chemistry-specific beta2016 terms are verified zero on all
+84 supported templates rather than silently approximated.

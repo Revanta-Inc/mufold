@@ -1,0 +1,64 @@
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .alphabet import AMINO_ACIDS, AMINO_ACIDS_WITH_X
+    from .ccd import Component
+    from .job import DNA, RNA, Bond, Entry, Job, Ligand, Modification, Polymer, Protein, Template
+    from .msa_server import fetch_msas
+    from .padding import PadTo
+    from .soft import RoundedResidue, SoftInputs, SoftSequence
+
+__all__ = [
+    "AMINO_ACIDS",
+    "AMINO_ACIDS_WITH_X",
+    "DNA",
+    "RNA",
+    "Bond",
+    "Component",
+    "Entry",
+    "Job",
+    "Ligand",
+    "Modification",
+    "PadTo",
+    "Polymer",
+    "Protein",
+    "RoundedResidue",
+    "SoftInputs",
+    "SoftSequence",
+    "Template",
+    "fetch_msas",
+]
+
+_MODULES = {
+    "AMINO_ACIDS": ".alphabet",
+    "AMINO_ACIDS_WITH_X": ".alphabet",
+    "Bond": ".job",
+    "Component": ".ccd",
+    "DNA": ".job",
+    "Entry": ".job",
+    "Job": ".job",
+    "Ligand": ".job",
+    "Modification": ".job",
+    "PadTo": ".padding",
+    "Polymer": ".job",
+    "Protein": ".job",
+    "RNA": ".job",
+    "RoundedResidue": ".soft",
+    "SoftInputs": ".soft",
+    "SoftSequence": ".soft",
+    "Template": ".job",
+    "fetch_msas": ".msa_server",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _MODULES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(_MODULES[name], __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

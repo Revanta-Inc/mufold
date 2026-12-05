@@ -1,0 +1,548 @@
+import math
+import time
+from dataclasses import dataclass, field, replace
+from typing import Any, NamedTuple, Protocol
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from highpairformer import jax as _mlx
+
+from mufold.design.optimizers import COMPILER_OPTIONS
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
+from mufold.design.structure import OutputLoss, PairContacts, StructureOutput
+from mufold.distributions import DistanceDistribution
+from mufold.nn.kernels import fast_inference
+from mufold.nn.recycling import RecyclingState
+from mufold.prediction import StructurePrediction
+
+_BETA1 = 0.8
+_BETA2 = 0.99
+_MAX_PAIR_STEP_MULT = 5.0
+
+
+@dataclass(frozen=True)
+class SteeringConfig:
+    """Each round adds a scaled offset to the anchor pair state. Look-ahead passes evaluate that change before the trunk
+    resumes.
+    """
+
+    steps: int = 30
+    lr: float = 0.08
+    tolerance: float | None = None
+    release: int = 1
+    lookahead: int = 2
+    rounds: int = 2
+    pass1_weight: float = 0.25
+    jsd_weight: float = 0.3
+    reg_weight: float = 0.05
+    max_pair_norm: float | None = 3.0
+    lr_floor: float = 0.1
+    jsd_entropy_weighting: bool = True
+    jsd_interchain_weight: float = 0.25
+    # Optional objective readouts on unforced passes of the same carry. Sampling still uses release.
+    probe_releases: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.probe_releases, tuple) or any(type(n) is not int or n < 1 for n in self.probe_releases):
+            raise ValueError("probe_releases must be a tuple of positive integer depths")
+        for name, minimum in (("steps", 0), ("release", 1), ("lookahead", 1), ("rounds", 1)):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                raise ValueError(f"{name} must be an integer >= {minimum}")
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("lr must be finite and positive")
+        for name in ("lr_floor", "jsd_interchain_weight"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f"{name} must be finite and in [0, 1]")
+        if not isinstance(self.jsd_entropy_weighting, bool):
+            raise ValueError("jsd_entropy_weighting must be boolean")
+        if self.tolerance is not None and not math.isfinite(self.tolerance):
+            raise ValueError("tolerance must be finite or None")
+        if not math.isfinite(self.pass1_weight) or not (0.0 <= self.pass1_weight <= 1.0):
+            raise ValueError("pass1_weight must be finite and in [0, 1]")
+        for name in ("jsd_weight", "reg_weight"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and >= 0")
+        if self.max_pair_norm is not None and (not math.isfinite(self.max_pair_norm) or self.max_pair_norm <= 0):
+            raise ValueError("max_pair_norm must be finite and positive, or None")
+
+    @property
+    def extra_passes(self) -> int:
+        """Maximum depth added after the initial anchor, for depth-matched unsteered controls."""
+        if self.steps == 0:
+            return 0
+        return min(self.rounds, self.steps) - 1 + self.lookahead + self.release
+
+
+DEFAULT_STEERING_CONFIG = SteeringConfig()
+
+
+class TrunkState(eqx.Module):
+    output: Any
+    carry: RecyclingState
+    distribution: DistanceDistribution
+
+    def sampling_output_like(self, native: Any) -> Any:
+        return jax.tree.map(lambda released, original: released.astype(original.dtype), self.output, native)
+
+
+class SteeringAdapter(Protocol):
+    def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState:
+        ...
+
+
+@dataclass(frozen=True)
+class SteeringReport:
+    loss_before: float
+    loss_at_zero_offset: float
+    loss_before_release: float
+    loss_after_release: float
+    loss_curve: np.ndarray
+    steps: int
+    offset_rms: float
+    scale: float
+    seconds_per_step: float | None
+    metrics_before: dict[str, Any]
+    metrics_before_release: dict[str, Any]
+    metrics_after_release: dict[str, Any]
+    sampled_pair_distances: np.ndarray | None = None
+    sampled_pair_satisfied: np.ndarray | None = None
+    max_pair_offset_rms: float = 0.0
+    distogram_jsd: float = 0.0
+    release_metrics: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def probabilities_before(self) -> np.ndarray | None:
+        return self.metrics_before.get("pair_probability")
+
+    @property
+    def probabilities_before_release(self) -> np.ndarray | None:
+        return self.metrics_before_release.get("pair_probability")
+
+    @property
+    def probabilities_after(self) -> np.ndarray | None:
+        return self.metrics_after_release.get("pair_probability")
+
+    @property
+    def effective_cutoff(self) -> float | None:
+        value = self.metrics_after_release.get("effective_cutoff")
+        return None if value is None else float(value)
+
+    @property
+    def effective_range(self) -> np.ndarray | None:
+        return self.metrics_after_release.get("effective_range")
+
+    @property
+    def contact_probability(self) -> np.ndarray | None:
+        return self.metrics_after_release.get("contact_probability")
+
+
+def sampled_report(prediction: StructurePrediction, report: SteeringReport) -> SteeringReport:
+    """Measure direct pair restraints on native distogram atoms in sampling order."""
+    metrics = report.metrics_after_release
+    if "pairs" not in metrics or ("contact" not in metrics and "requested_range" not in metrics):
+        return report
+    pairs = np.asarray(metrics["pairs"])
+    distribution = prediction.distogram_distribution
+    if distribution is None:
+        raise ValueError("sampled contact checks require the prediction's native token mask")
+    # Samples omit padding rows; objective indices refer to the prepared axis.
+    compact = np.cumsum(np.asarray(distribution.token_mask, bool)) - 1
+    sample_pairs = compact[pairs]
+    indices = getattr(getattr(prediction, "job", None), "distogram_atom", None)
+    distances = []
+    for sample in prediction.samples():
+        if indices is not None:
+            representatives = np.where(indices[:, None] >= 0, sample.atoms.coord[indices], np.nan)
+        else:
+            # Without native metadata a single-atom token still has an unambiguous representative.
+            representatives = np.full((sample.n_token, 3), np.nan, dtype=np.float32)
+            for row in np.unique(sample_pairs):
+                atoms = sample.atoms[sample.atom_token == row]
+                if sample.token_mol_type[row] == "protein":
+                    atoms = atoms[(atoms.atom_name == "CB") | ((atoms.res_name == "GLY") & (atoms.atom_name == "CA"))]
+                if len(atoms) == 1:
+                    representatives[row] = atoms.coord[0]
+        distances.append(
+            np.linalg.norm(representatives[sample_pairs[:, 0]] - representatives[sample_pairs[:, 1]], axis=-1)
+        )
+    distances = np.asarray(distances)
+    if "requested_range" in metrics:
+        lower, upper = np.asarray(metrics["requested_range"]).T
+        satisfied = (lower <= distances) & (distances <= upper)
+    else:
+        contacts = distances <= float(metrics["effective_cutoff"])
+        satisfied = np.isfinite(distances) & (contacts == np.asarray(metrics["contact"])[None])
+    return replace(report, sampled_pair_distances=distances, sampled_pair_satisfied=satisfied)
+
+
+def _validate_objective(objective: OutputLoss, distribution: DistanceDistribution) -> None:
+    OutputCapabilities(OutputRequirements(distogram=True)).validate(objective.requirements)
+    if objective.requires_sequence:
+        raise ValueError("steering requires an objective independent of sequence")
+    boundaries = distribution.boundaries
+    if boundaries is not None and objective.distogram_cutoffs:
+        arr = np.asarray(boundaries)
+        if arr.size > 0:
+            last = float(arr[-1])
+            for cutoff in objective.distogram_cutoffs:
+                try:
+                    value = float(cutoff)
+                except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
+                    continue
+                if value > last:
+                    raise ValueError(
+                        f"distogram cutoff {value:g} A exceeds the model's last finite bin boundary ({last:g} A)"
+                    )
+
+
+def bypass_report(objective: OutputLoss, distribution: DistanceDistribution) -> SteeringReport:
+    """Describe a zero-step prediction without running another trunk pass."""
+    _validate_objective(objective, distribution)
+    rows = jnp.asarray(np.flatnonzero(distribution.token_mask))
+    if distribution.representation == "probabilities":
+        probabilities = jnp.asarray(distribution.values, jnp.float32)
+        distribution = replace(
+            distribution,
+            values=jnp.log(jnp.maximum(probabilities, jnp.finfo(jnp.float32).tiny)),
+            representation="logits",
+        )
+    loss, metrics = objective(jnp.zeros((rows.size, 20)), _output(distribution, rows), key=jax.random.key(0))
+    value, metrics = float(loss), jax.device_get(metrics)
+    return SteeringReport(value, value, value, value, np.empty(0), 0, 0.0, 0.0, None, metrics, metrics, metrics)
+
+
+def _output(distribution: DistanceDistribution, rows: jax.Array) -> StructureOutput:
+    n = distribution.values.shape[0]
+    if distribution.representation != "logits":
+        raise ValueError("steering adapters must supply distogram logits")
+    return StructureOutput(
+        distogram_logits=jnp.asarray(distribution.values),
+        distogram_bins=None if distribution.bins is None else jnp.asarray(distribution.bins),
+        distogram_boundaries=None if distribution.boundaries is None else jnp.asarray(distribution.boundaries),
+        full_sequence=jnp.zeros((n, 20)),
+        residue_idx=jnp.asarray(distribution.token_index),
+        asym_id=jnp.zeros(n, jnp.int32) if distribution.asym_id is None else jnp.asarray(distribution.asym_id),
+        token_mask=jnp.asarray(distribution.token_mask),
+        binder_rows=rows,
+        target_rows=rows,
+        shared_contact_rows=distribution.asym_id is not None,
+    )
+
+
+def _evaluate(objective: OutputLoss, state: TrunkState, rows: jax.Array, key: jax.Array) -> tuple:
+    return objective(jnp.zeros((rows.size, 20)), _output(state.distribution, rows), key=key)
+
+
+@eqx.filter_jit
+def _jsd_weights(distribution: DistanceDistribution, entropy_weighting: bool, interchain_weight: float) -> jax.Array:
+    """Normalized preservation weights from the unsteered anchor."""
+    weights = jnp.asarray(distribution.pair_mask, jnp.float32)
+    if entropy_weighting:
+        p = jnp.asarray(distribution.probabilities, jnp.float32)
+        # KL(p || uniform) / log(K) equals 1 - H(p) / log(K), and is zero for a uniform pair.
+        k = p.shape[-1]
+        certainty = jnp.sum(p * jnp.log(jnp.maximum(p * k, 1e-30)), axis=-1) / math.log(k) if k > 1 else 0.0
+        weights = jnp.where(distribution.pair_mask, jnp.clip(certainty, 0.0, 1.0), 0.0)
+    if distribution.asym_id is not None and interchain_weight != 1.0:
+        chain = jnp.asarray(distribution.asym_id)
+        weights *= jnp.where(chain[:, None] == chain[None, :], 1.0, interchain_weight)
+    total = weights.sum()
+    return weights / jnp.where(total > 0, total, 1.0)
+
+
+@eqx.filter_jit
+def _jsd_distogram(ref_probs: jax.Array, logits: jax.Array | np.ndarray, weights: jax.Array) -> jax.Array:
+    """Weighted mean Jensen-Shannon divergence for normalized pair weights."""
+    valid = weights[..., None] > 0
+    p = jnp.where(valid, ref_probs, 0.0)
+    log_q = jax.nn.log_softmax(jnp.where(valid, jnp.asarray(logits, jnp.float32), 0.0), axis=-1)
+    q = jnp.exp(log_q)
+    log_m = jnp.log(jnp.maximum(0.5 * (p + q), 1e-30))
+    kl_pm = jnp.sum(p * (jnp.log(jnp.maximum(p, 1e-30)) - log_m), axis=-1)
+    kl_qm = jnp.sum(q * (jnp.where(q > 0, log_q, 0.0) - log_m), axis=-1)
+    jsd = jnp.maximum(0.5 * (kl_pm + kl_qm), 0.0)
+    return (jsd * weights).sum()
+
+
+def _advance_body(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) -> TrunkState:
+    # Probe and release with the same differentiable kernels as the gradient.
+    with fast_inference(False):
+        return adapter.advance(carry, key=key)
+
+
+@_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
+def _advance(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) -> TrunkState:
+    return _advance_body(adapter, carry, key)
+
+
+class _RoundEvaluation(NamedTuple):
+    first: TrunkState
+    last: TrunkState
+    total: jax.Array
+    task: jax.Array
+    satisfied: jax.Array
+
+
+class _RoundLoss(eqx.Module):
+    objective: OutputLoss
+    rows: jax.Array
+    pair_mask: jax.Array
+    scale: jax.Array
+    elem_count: jax.Array
+    reference: tuple[jax.Array, jax.Array] | None  # reference probabilities and normalized weights
+    pass1_weight: float = eqx.field(static=True)
+    jsd_weight: float = eqx.field(static=True)
+    reg_weight: float = eqx.field(static=True)
+
+    def task(self, state: TrunkState, key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        loss, metrics = _evaluate(self.objective, state, self.rows, key)
+        satisfied = jnp.array(False)
+        if isinstance(self.objective, PairContacts) and self.objective.target_probability < 1:
+            satisfied = jnp.all(metrics["pair_probability"] >= self.objective.target_probability)
+        return loss, satisfied
+
+    def __call__(
+        self, adapter: SteeringAdapter, anchor: RecyclingState, offset: jax.Array, keys: tuple[jax.Array, ...]
+    ) -> _RoundEvaluation:
+        masked = offset * self.pair_mask
+        first = _advance_body(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
+        task_loss, satisfied = self.task(first, keys[0])
+        last = first
+        for key in keys[1:]:
+            last = _advance_body(adapter, last.carry, key)
+        if len(keys) > 1:
+            last_loss, last_satisfied = self.task(last, keys[-1])
+            task_loss = self.pass1_weight * task_loss + (1 - self.pass1_weight) * last_loss
+            satisfied = satisfied & last_satisfied
+        total = task_loss
+        if self.reference is not None:
+            p, weights = self.reference
+            total = total + self.jsd_weight * _jsd_distogram(p, last.distribution.values, weights)
+        if self.reg_weight > 0:
+            total = total + self.reg_weight * (0.5 * jnp.square(masked).sum() / self.elem_count)
+        return _RoundEvaluation(first, last, total, task_loss, satisfied)
+
+
+@_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
+def _gradient(
+    loss: _RoundLoss, adapter: SteeringAdapter, anchor: RecyclingState, offset: jax.Array, keys: tuple[jax.Array, ...]
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def loss_fn(delta: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+        result = loss(adapter, anchor, delta, keys)
+        return result.total, (result.task, result.satisfied)
+
+    (total, (task, satisfied)), grad = jax.value_and_grad(loss_fn, has_aux=True)(offset)
+    return total, task, satisfied, grad
+
+
+def steer(
+    adapter: SteeringAdapter,
+    initial: TrunkState,
+    objective: OutputLoss,
+    *,
+    key: jax.Array,
+    config: SteeringConfig = DEFAULT_STEERING_CONFIG,
+) -> tuple[TrunkState, SteeringReport]:
+    _validate_objective(objective, initial.distribution)
+    mask = np.asarray(initial.distribution.token_mask, bool)
+    if not mask.any():
+        raise ValueError("steering needs at least one real token")
+    rows = jnp.asarray(np.flatnonzero(mask))
+    pair_mask = jnp.asarray(mask[:, None] & mask[None, :])[..., None]
+    anchor0 = jax.tree.map(jax.lax.stop_gradient, initial.carry)
+    z0 = anchor0.z.astype(jnp.float32)
+    pair_count = pair_mask.sum(dtype=jnp.float32)
+    elem_count = pair_count * z0.shape[-1]
+    mean = jnp.where(pair_mask, z0, 0).sum() / elem_count
+    scale = jnp.sqrt(jnp.where(pair_mask, (z0 - mean) ** 2, 0).sum() / elem_count)
+    # A constant/zero carry has no empirical scale; use unit scale in that case.
+    scale = jnp.where(scale > 0, scale, 1.0)
+
+    def evaluate(state: TrunkState) -> tuple[jax.Array, dict]:
+        return _evaluate(objective, state, rows, key)
+
+    before, metrics_before = evaluate(initial)
+    before = float(before)
+    if not math.isfinite(before):
+        raise ValueError("initial steering loss is not finite")
+    curve: list[float] = []
+    timings: list[float] = []
+    updates = 0
+    probe_key = jax.random.fold_in(key, 0)
+    off_rms_sq: list[float] = []
+    max_pair_rms = 0.0
+    distogram_jsd = 0.0
+
+    release_metrics = {}
+    if config.steps:
+        n_rounds = min(config.rounds, config.steps)
+        base_steps, rem = divmod(config.steps, n_rounds)
+        round_steps = [base_steps + (1 if r < rem else 0) for r in range(n_rounds)]
+
+        # Keep one unsteered carry. Adjacent round probes overlap by lookahead - 1 passes.
+        depth = n_rounds - 1 + config.lookahead
+        probe_keys = tuple(jax.random.fold_in(probe_key, d) for d in range(depth)) if depth > 1 else (probe_key,)
+        zero_state = initial
+        for k in probe_keys[: config.lookahead - 1]:
+            zero_state = _advance(adapter, zero_state.carry, k)
+        weights = (
+            _jsd_weights(initial.distribution, config.jsd_entropy_weighting, config.jsd_interchain_weight)
+            if config.jsd_weight > 0
+            else None
+        )
+        cur_anchor = anchor0
+        probed = initial
+        stopped_early = False
+
+        for rnd, n_steps in enumerate(round_steps):
+            fixed_keys = probe_keys[rnd : rnd + config.lookahead]
+            zero_state = _advance(adapter, zero_state.carry, fixed_keys[-1])
+            reference = None if weights is None else (jnp.asarray(zero_state.distribution.probabilities), weights)
+            loss = _RoundLoss(
+                objective,
+                rows,
+                pair_mask,
+                scale,
+                elem_count,
+                reference,
+                config.pass1_weight,
+                config.jsd_weight,
+                config.reg_weight,
+            )
+            r_key = key if n_rounds == 1 else jax.random.fold_in(key, 1000 + rnd)
+
+            offset = jnp.zeros_like(z0)
+            m_buf = jnp.zeros_like(z0)
+            v_scalar = jnp.array(0.0, dtype=jnp.float32)
+            best_offset = offset
+            best_total = float("inf")
+            best_is_last = True
+            fixed_eval = None
+            round_updates = 0
+
+            for step in range(n_steps):
+                began = time.perf_counter()
+                step_key = jax.random.fold_in(r_key, step + 1)
+                step_keys = (
+                    tuple(jax.random.fold_in(step_key, i) for i in range(config.lookahead))
+                    if config.lookahead > 1
+                    else (step_key,)
+                )
+                total, task_loss, satisfied, grad = _gradient(loss, adapter, cur_anchor, offset, step_keys)
+                jax.block_until_ready((total, task_loss, grad))
+                timings.append(time.perf_counter() - began)
+                total_f, task_f = float(total), float(task_loss)
+                grad = jnp.where(pair_mask, grad, 0.0)
+                g_rms2 = jnp.square(grad).sum() / elem_count
+                norm = float(jnp.sqrt(g_rms2))
+                if not math.isfinite(total_f) or not math.isfinite(task_f) or not math.isfinite(norm):
+                    raise FloatingPointError("nonfinite steering loss or gradient")
+                curve.append(task_f)
+                if total_f < best_total:
+                    best_total = total_f
+                    best_offset = offset
+                    best_is_last = True
+
+                at_tolerance = config.tolerance is not None and task_f <= config.tolerance
+                reached_margin = bool(satisfied)
+                if reached_margin or at_tolerance:
+                    probe = loss(adapter, cur_anchor, offset, fixed_keys)
+                    stopped_early = (
+                        at_tolerance and config.tolerance is not None and float(probe.task) <= config.tolerance
+                    )
+                    if stopped_early or (reached_margin and bool(probe.satisfied)):
+                        fixed_eval = probe
+                        best_is_last = True
+                        break
+                    del probe
+                if norm == 0.0:
+                    if reached_margin:  # The optimization draw cleared the margin but the fixed probe missed.
+                        continue
+                    break
+
+                round_updates += 1
+                m_buf = _BETA1 * m_buf + (1.0 - _BETA1) * grad
+                v_scalar = _BETA2 * v_scalar + (1.0 - _BETA2) * g_rms2
+                m_hat = m_buf / (1.0 - _BETA1**round_updates)
+                v_hat = v_scalar / (1.0 - _BETA2**round_updates)
+                cosine = 0.5 * (1.0 + math.cos(math.pi * step / n_steps))
+                lr_t = config.lr * (config.lr_floor + (1 - config.lr_floor) * cosine)
+                step_vec = lr_t * m_hat / jnp.maximum(jnp.sqrt(v_hat), 1e-12)
+                s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
+                step_vec = step_vec * jnp.minimum(1.0, (_MAX_PAIR_STEP_MULT * lr_t) / s_rms)
+                offset = jnp.where(pair_mask, offset - step_vec, 0.0)
+                if config.max_pair_norm is not None:
+                    p_rms = jnp.sqrt(jnp.mean(jnp.square(offset), axis=-1, keepdims=True) + 1e-12)
+                    offset = offset * jnp.minimum(1.0, config.max_pair_norm / p_rms)
+                best_is_last = False
+
+            if fixed_eval is None:
+                fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys)
+            chosen_off = offset
+            if not best_is_last:
+                candidate = loss(adapter, cur_anchor, best_offset, fixed_keys)
+                if float(candidate.total) < float(fixed_eval.total):
+                    fixed_eval = candidate
+                    chosen_off = best_offset
+                del candidate
+
+            off_rms_sq.append(float(jnp.square(chosen_off * pair_mask).sum() / elem_count))
+            max_pair_rms = max(
+                max_pair_rms, float(jnp.sqrt(jnp.max(jnp.mean(jnp.square(chosen_off * pair_mask), axis=-1))))
+            )
+            probed = fixed_eval.last
+            cur_anchor = jax.tree.map(jax.lax.stop_gradient, fixed_eval.first.carry)
+            del fixed_eval
+            updates += round_updates
+            if stopped_early:
+                break
+
+        loss_at_zero = float(evaluate(zero_state)[0])
+        pre_release, metrics_pre = evaluate(probed)
+        probe_state = released = probed
+        for step in range(max((config.release, *config.probe_releases))):
+            release_key = jax.random.fold_in(probe_key, max(200, depth) + step)
+            probe_state = _advance(adapter, probe_state.carry, release_key)
+            if step < config.release:
+                zero_state = _advance(adapter, zero_state.carry, release_key)
+                released = probe_state
+            if step + 1 in config.probe_releases:
+                release_metrics[step + 1] = jax.device_get(evaluate(probe_state)[1])
+        after, metrics_after = evaluate(released)
+        distogram_jsd = float(
+            _jsd_distogram(
+                jnp.asarray(zero_state.distribution.probabilities),
+                released.distribution.values,
+                pair_mask[..., 0] / pair_count,
+            )
+        )
+    else:
+        loss_at_zero = before
+        released = initial
+        pre_release, after = before, before
+        metrics_pre = metrics_after = metrics_before
+    if not math.isfinite(float(pre_release)) or not math.isfinite(float(after)):
+        raise FloatingPointError("nonfinite released steering loss")
+    report = SteeringReport(
+        loss_before=before,
+        loss_at_zero_offset=loss_at_zero,
+        loss_before_release=float(pre_release),
+        loss_after_release=float(after),
+        loss_curve=np.asarray(curve),
+        steps=updates,
+        offset_rms=float(math.sqrt(sum(off_rms_sq) / len(off_rms_sq))) if off_rms_sq else 0.0,
+        scale=float(scale),
+        seconds_per_step=float(np.median(timings[1:])) if len(timings) > 1 else None,
+        metrics_before=jax.device_get(metrics_before),
+        metrics_before_release=jax.device_get(metrics_pre),
+        metrics_after_release=jax.device_get(metrics_after),
+        max_pair_offset_rms=max_pair_rms,
+        distogram_jsd=distogram_jsd,
+        release_metrics=release_metrics,
+    )
+    return released, report

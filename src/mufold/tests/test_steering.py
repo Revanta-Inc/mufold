@@ -1,0 +1,486 @@
+import dataclasses
+from types import SimpleNamespace
+from typing import cast
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from biotite.structure import AtomArray
+
+from mufold.design import (
+    BinderTargetContact,
+    DistogramCE,
+    ESMFoldInterContact,
+    PairContacts,
+    PairDistanceRange,
+    TargetTemplateDistogram,
+    WithinBinderContact,
+)
+from mufold.design.structure import OutputCombination
+from mufold.distributions import DistanceDistribution
+from mufold.nn.recycling import RecyclingState
+from mufold.prediction import StructurePrediction, make_sample
+from mufold.prepared import PreparedJob
+from mufold.steering import (
+    SteeringConfig,
+    TrunkState,
+    _gradient,
+    _jsd_distogram,
+    _jsd_weights,
+    _output,
+    _RoundLoss,
+    bypass_report,
+    sampled_report,
+    steer,
+)
+
+
+class ToyAdapter(eqx.Module):
+    mask: jax.Array
+    gain: float = eqx.field(static=True, default=0.8)
+
+    def state(self, carry):
+        logits = jnp.stack([carry.z[..., 0], -carry.z[..., 0]], axis=-1)
+        distribution = DistanceDistribution(
+            logits,
+            representation="logits",
+            bins=jnp.array([3.0, 8.0]),
+            boundaries=jnp.array([5.0]),
+            token_mask=self.mask,
+        )
+        return TrunkState({"s": carry.s, "z": carry.z}, carry, distribution)
+
+    def advance(self, carry, *, key):
+        return self.state(RecyclingState(carry.s + 1, self.gain * carry.z + 0.1))
+
+
+def fixture(padding=0, gain=0.8):
+    n = 3 + padding
+    z = np.zeros((n, n, 2), np.float32)
+    z[:3, :3] = np.linspace(-1, 1, 18).reshape(3, 3, 2)
+    mask = jnp.arange(n) < 3
+    adapter = ToyAdapter(mask, gain)
+    return adapter, adapter.state(RecyclingState(jnp.zeros((n, 2)), jnp.asarray(z)))
+
+
+def test_one_update_then_release_uses_the_final_offset_once():
+    adapter, initial = fixture()
+    objective = PairContacts([[0, 2]], cutoff=5.0)
+    config = SteeringConfig(
+        steps=1, lr=0.07, release=2, lookahead=1, rounds=1, jsd_weight=0.0, reg_weight=0.0, max_pair_norm=None
+    )
+    key = jax.random.key(3)
+    result, report = steer(adapter, initial, objective, key=key, config=config)
+    z = initial.carry.z
+    scale = z.std()
+    mask = jnp.ones((3, 3, 1), bool)
+    loss = _RoundLoss(objective, jnp.arange(3), mask, scale, jnp.array(z.size), None, 1.0, 0.0, 0.0)
+    *_, grad = _gradient(loss, adapter, initial.carry, jnp.zeros_like(z), (jax.random.fold_in(key, 1),))
+    step_vec = config.lr * grad / jnp.sqrt(jnp.mean(grad**2))
+    s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
+    step_vec = step_vec * jnp.minimum(1.0, (5.0 * config.lr) / s_rms)
+    offset = -step_vec
+    expected = RecyclingState(initial.carry.s, z + scale * offset)
+    for _ in range(config.lookahead + config.release):
+        expected = adapter.advance(expected, key=key).carry
+    np.testing.assert_allclose(result.carry.z, expected.z, atol=1e-6)
+    np.testing.assert_array_equal(result.output["s"], expected.s)
+    assert report.steps == 1
+    assert report.offset_rms == pytest.approx(float(jnp.sqrt(jnp.mean(offset**2))), rel=1e-5)
+
+
+def test_steering_improves_the_released_contact_and_preserves_the_anchor():
+    adapter, initial = fixture(gain=1.0)
+    original = np.asarray(initial.carry.z).copy()
+    result, report = steer(
+        adapter, initial, PairContacts([[0, 2]], cutoff=5.0), key=jax.random.key(0), config=SteeringConfig(steps=16)
+    )
+    assert report.loss_before_release < report.loss_at_zero_offset
+    assert report.loss_after_release < report.loss_before
+    assert report.probabilities_after is not None
+    assert report.probabilities_before is not None
+    assert report.probabilities_after[0] > report.probabilities_before[0]
+    assert report.effective_cutoff == pytest.approx(5.0)
+    assert report.contact_probability is not None
+    assert report.max_pair_offset_rms > 0.0
+    assert report.distogram_jsd >= 0.0
+    np.testing.assert_array_equal(initial.carry.z, original)
+    assert not np.array_equal(result.carry.z, original)
+
+
+def test_release_probes_follow_same_trajectory_without_changing_sampling_state():
+    adapter, initial = fixture()
+    objective = PairContacts([[0, 2]], cutoff=5.0)
+    cfg = SteeringConfig(steps=3, release=1)
+    key = jax.random.key(11)
+    plain, base = steer(adapter, initial, objective, key=key, config=cfg)
+    sampled, traced = steer(
+        adapter, initial, objective, key=key, config=dataclasses.replace(cfg, probe_releases=(2, 4))
+    )
+    np.testing.assert_array_equal(plain.carry.z, sampled.carry.z)
+    np.testing.assert_array_equal(base.probabilities_after, traced.probabilities_after)
+    for depth in (2, 4):
+        _, direct = steer(adapter, initial, objective, key=key, config=dataclasses.replace(cfg, release=depth))
+        np.testing.assert_array_equal(traced.release_metrics[depth]["pair_probability"], direct.probabilities_after)
+
+
+@pytest.mark.parametrize(("rounds", "lookahead"), [(1, 1), (1, 2), (2, 2)])
+def test_padding_does_not_change_the_real_entry_update(rounds, lookahead):
+    runs = []
+    config = SteeringConfig(steps=4, rounds=rounds, lookahead=lookahead)
+    for padding in (0, 3):
+        adapter, initial = fixture(padding)
+        result, report = steer(
+            adapter, initial, PairContacts([[0, 2]], cutoff=5.0), key=jax.random.key(0), config=config
+        )
+        runs.append((result, report))
+    np.testing.assert_allclose(runs[0][0].carry.z, runs[1][0].carry.z[:3, :3], atol=1e-5)
+    assert runs[0][1].scale == pytest.approx(runs[1][1].scale)
+    assert runs[0][1].offset_rms == pytest.approx(runs[1][1].offset_rms, abs=1e-5)
+    assert runs[0][1].max_pair_offset_rms == pytest.approx(runs[1][1].max_pair_offset_rms, abs=1e-5)
+    assert runs[0][1].distogram_jsd == pytest.approx(runs[1][1].distogram_jsd, abs=1e-5)
+    np.testing.assert_allclose(runs[0][1].loss_curve, runs[1][1].loss_curve, atol=1e-5)
+
+
+def test_zero_steps_bypasses_advance_and_tolerance_still_releases():
+    adapter, initial = fixture()
+    objective = PairContacts([[0, 2]], cutoff=5.0)
+    result, report = steer(adapter, initial, objective, key=jax.random.key(0), config=SteeringConfig(steps=0))
+    assert result is initial
+    assert report.steps == len(report.loss_curve) == 0
+    assert SteeringConfig(steps=0).extra_passes == 0
+    assert SteeringConfig(steps=30, rounds=2, lookahead=2, release=1).extra_passes == 4
+    cfg = SteeringConfig(steps=10, tolerance=100)
+    result, report = steer(adapter, initial, objective, key=jax.random.key(0), config=cfg)
+    assert report.steps == 0
+    assert len(report.loss_curve) == 1
+    np.testing.assert_array_equal(result.carry.s, initial.carry.s + cfg.lookahead + cfg.release)
+
+
+def test_zero_gradient_is_a_finite_no_update():
+    adapter, initial = fixture(gain=0.0)
+    _, report = steer(
+        adapter, initial, PairContacts([[0, 2]], cutoff=5), key=jax.random.key(0), config=SteeringConfig(steps=3)
+    )
+    assert report.steps == 0
+    assert report.offset_rms == 0
+    assert np.isfinite(report.loss_after_release)
+
+
+def test_per_pair_trust_region_clamps_offset():
+    adapter, initial = fixture(gain=1.0)
+    config = SteeringConfig(steps=12, lr=0.5, lookahead=1, rounds=1, jsd_weight=0.0, reg_weight=0.0, max_pair_norm=0.4)
+    _, report = steer(adapter, initial, PairContacts([[0, 2]], cutoff=5.0), key=jax.random.key(0), config=config)
+    assert report.max_pair_offset_rms <= 0.4 + 1e-5
+
+
+@pytest.mark.parametrize(("lookahead", "jsd_w", "reg_w"), [(1, 0.0, 0.0), (2, 0.3, 0.05)])
+def test_carry_gradient_matches_finite_difference(lookahead, jsd_w, reg_w):
+    adapter, initial = fixture()
+    term = PairContacts([[0, 2], [1, 2]], cutoff=5, contact=[True, False])
+    offset = jnp.zeros_like(initial.carry.z)
+    key = jax.random.key(0)
+    mask = jnp.ones((3, 3, 1), bool)
+    ref_probs = jax.nn.softmax(initial.distribution.values, axis=-1)
+    weights = _jsd_weights(initial.distribution, True, 0.25)
+    loss = _RoundLoss(
+        term, jnp.arange(3), mask, jnp.array(0.7), jnp.array(18.0), (ref_probs, weights), 0.25, jsd_w, reg_w
+    )
+    keys = tuple(jax.random.split(key, lookahead))
+    out = _gradient(loss, adapter, initial.carry, offset, keys)
+    grad = out[-1]
+    direction = jnp.asarray(np.random.default_rng(2).normal(size=offset.shape), jnp.float32)
+    eps = 0.001
+    plus = _gradient(loss, adapter, initial.carry, offset + eps * direction, keys)[0]
+    minus = _gradient(loss, adapter, initial.carry, offset - eps * direction, keys)[0]
+    np.testing.assert_allclose((plus - minus) / (2 * eps), (grad * direction).sum(), rtol=2e-3, atol=1e-4)
+
+
+def test_repeatability_and_existing_objectives():
+    adapter, initial = fixture()
+    objectives = [
+        DistogramCE(jnp.array([0.9, 0.1])),
+        TargetTemplateDistogram(jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]])),
+        BinderTargetContact(contact_distance=4.0),
+        WithinBinderContact(max_contact_distance=4.0, min_sequence_separation=1, num_contacts_per_residue=1),
+    ]
+    for objective in objectives:
+        a, ra = steer(adapter, initial, objective, key=jax.random.key(1), config=SteeringConfig(steps=2))
+        b, rb = steer(adapter, initial, objective, key=jax.random.key(1), config=SteeringConfig(steps=2))
+        np.testing.assert_array_equal(a.carry.z, b.carry.z)
+        np.testing.assert_array_equal(ra.loss_curve, rb.loss_curve)
+    assert ra.steps >= 0
+    probabilities = dataclasses.replace(
+        initial.distribution, values=initial.distribution.probabilities, representation="probabilities"
+    )
+    report = bypass_report(objectives[0], probabilities)
+    assert report.steps == 0
+    assert np.isfinite(report.loss_before)
+
+
+def test_open_ended_distogram_cutoffs_are_rejected():
+    adapter, initial = fixture()
+    for objective in (BinderTargetContact(contact_distance=20.0), ESMFoldInterContact(contact_distance=22.0)):
+        with pytest.raises(ValueError, match="exceeds the model's last finite bin boundary"):
+            steer(adapter, initial, objective, key=jax.random.key(0), config=SteeringConfig(steps=1))
+        with pytest.raises(ValueError, match="exceeds the model's last finite bin boundary"):
+            bypass_report(objective, initial.distribution)
+
+
+@pytest.mark.parametrize(
+    "objective",
+    [
+        DistogramCE(jnp.array([0.9, 0.1])),
+        TargetTemplateDistogram(jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]]), cutoff=3.0),
+    ],
+)
+def test_weighted_and_nested_objectives_retain_pair_probabilities(objective):
+    adapter, initial = fixture()
+    key = jax.random.key(1)
+    config = SteeringConfig(steps=2, jsd_weight=0.0, reg_weight=0.0)
+    _, direct = steer(adapter, initial, objective, key=key, config=config)
+    _, weighted = steer(adapter, initial, 2.0 * objective, key=key, config=config)
+    nested = OutputCombination((2.0 * objective,), (jnp.array(3.0),))
+    _, combined = steer(adapter, initial, nested, key=key, config=config)
+    for phase in ("metrics_before", "metrics_before_release", "metrics_after_release"):
+        expected = getattr(direct, phase)["pair_probability"]
+        np.testing.assert_allclose(getattr(weighted, phase)["0"]["pair_probability"], expected, atol=2e-6)
+        np.testing.assert_allclose(getattr(combined, phase)["0"]["0"]["pair_probability"], expected, atol=2e-6)
+    bypass = bypass_report(nested, initial.distribution)
+    np.testing.assert_array_equal(
+        bypass.metrics_after_release["0"]["0"]["pair_probability"], direct.probabilities_before
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"steps": -1},
+        {"steps": True},
+        {"release": 0},
+        {"probe_releases": (0,)},
+        {"probe_releases": (True,)},
+        {"probe_releases": [2, 4]},
+        {"lookahead": 0},
+        {"rounds": 0},
+        {"lr": 0},
+        {"lr": float("nan")},
+        {"lr_floor": -0.01},
+        {"lr_floor": 1.1},
+        {"jsd_interchain_weight": 1.1},
+        {"jsd_entropy_weighting": "yes"},
+        {"tolerance": float("inf")},
+        {"pass1_weight": -0.1},
+        {"pass1_weight": 1.5},
+        {"jsd_weight": -0.1},
+        {"reg_weight": -0.1},
+        {"max_pair_norm": 0.0},
+    ],
+)
+def test_invalid_configuration(kwargs):
+    with pytest.raises(ValueError, match="must be"):
+        SteeringConfig(**kwargs)
+
+
+def test_invalid_pairs_are_rejected_instead_of_clamped():
+    adapter, initial = fixture(padding=1)
+    for pairs in ([[0, 9]], [[0, 3]]):
+        with pytest.raises(eqx.EquinoxRuntimeError):
+            steer(
+                adapter, initial, PairContacts(pairs, cutoff=5), key=jax.random.key(0), config=SteeringConfig(steps=0)
+            )
+    with pytest.raises(ValueError, match="unique"):
+        PairContacts([[0, 1], [1, 0]], cutoff=5)
+    with pytest.raises(ValueError, match="out of range"):
+        PairContacts([[0, 2**32]], cutoff=5)
+    for probability in (0.0, 1.1, np.nan):
+        with pytest.raises(ValueError, match="target_probability"):
+            PairContacts([[0, 1]], cutoff=5, target_probability=probability)
+
+
+def test_contacts_snap_training_boundaries_and_normalize_over_pairs():
+    distribution = DistanceDistribution(
+        jnp.broadcast_to(jnp.log(jnp.array([0.1, 0.2, 0.3, 0.4])), (3, 3, 4)),
+        representation="logits",
+        bins=jnp.array([1.0, 2.0, 3.0, 99.0]),
+        boundaries=jnp.array([4.0, 6.0, 8.0]),
+    )
+    output = _output(distribution, jnp.arange(3))
+    objective = PairContacts([[0, 1], [0, 2]], cutoff=6.1, contact=[True, False])
+    loss, metrics = objective(jnp.zeros((3, 20)), output, key=jax.random.key(0))
+    np.testing.assert_allclose(metrics["pair_probability"], [0.3, 0.7], atol=1e-7)
+    assert metrics["effective_cutoff"] == 6.0
+    assert float(loss) == pytest.approx(-np.log([0.3, 0.7]).mean())
+    tied = PairContacts([[0, 1]], cutoff=5.0)
+    assert float(tied(jnp.zeros((3, 20)), output, key=jax.random.key(0))[1]["effective_cutoff"]) == 4.0
+
+
+def test_contact_log_likelihood_does_not_subtract_from_one():
+    _, initial = fixture()
+    logits = jnp.broadcast_to(jnp.array([1000.0, -1000.0]), (3, 3, 2))
+    distribution = dataclasses.replace(initial.distribution, values=logits)
+    objective = PairContacts([[0, 1]], cutoff=5.0, contact=False)
+    loss, _ = objective(jnp.zeros((3, 20)), _output(distribution, jnp.arange(3)), key=jax.random.key(0))
+    assert float(loss) == 2000.0
+    grad = jax.grad(
+        lambda values: objective(
+            jnp.zeros((3, 20)),
+            _output(dataclasses.replace(distribution, values=values), jnp.arange(3)),
+            key=jax.random.key(0),
+        )[0]
+    )(logits)
+    assert np.isfinite(grad).all()
+    assert float(jnp.linalg.norm(grad)) > 0
+
+
+def test_contact_margin_drops_only_satisfied_pair_gradients():
+    _, initial = fixture()
+    objective = PairContacts([[0, 1], [1, 2]], cutoff=5, contact=[False, True], target_probability=0.9)
+    logits = jnp.zeros((3, 3, 2)).at[0, 1].set(jnp.array([-3.0, 3.0]))
+
+    def loss(values):
+        output = _output(dataclasses.replace(initial.distribution, values=values), jnp.arange(3))
+        return objective(jnp.zeros((3, 20)), output, key=jax.random.key(0))
+
+    (value, metrics), grad = jax.value_and_grad(loss, has_aux=True)(logits)
+    assert float(value) == pytest.approx(-np.log([0.9, 0.5]).mean())
+    assert metrics["pair_probability"][0] > 0.99
+    assert metrics["contact_probability"][0] < 0.01
+    np.testing.assert_array_equal(grad[0, 1], 0)
+    assert jnp.linalg.norm(grad[1, 2]) > 0
+
+
+def test_satisfied_round_advances_and_rechecks_after_the_carry_changes():
+    adapter, initial = fixture(gain=0.5)
+    initial = adapter.state(RecyclingState(initial.carry.s, jnp.full_like(initial.carry.z, 4.0)))
+    objective = PairContacts([[0, 1]], cutoff=5.0, target_probability=0.97)
+    config = SteeringConfig(steps=8, rounds=2, lookahead=1)
+    out, report = steer(adapter, initial, objective, key=jax.random.key(0), config=config)
+    assert 0 < report.steps <= 4
+    assert len(report.loss_curve) <= 5
+    np.testing.assert_array_equal(out.carry.s, initial.carry.s + config.extra_passes)
+
+
+def test_entropy_and_chain_weights_use_only_valid_pairs_and_preserve_scale():
+    logits = jnp.broadcast_to(jnp.array([3.0, -3.0]), (4, 4, 2)).at[0, 1].set(0)
+    d = DistanceDistribution(
+        logits, representation="logits", asym_id=jnp.array([5, 5, 9, 0]), token_mask=jnp.arange(4) < 3
+    )
+    w = np.asarray(_jsd_weights(d, True, 0.25))
+    np.testing.assert_array_equal(_output(d, jnp.arange(3)).asym_id, d.asym_id)
+    assert w.sum() == pytest.approx(1)
+    assert w[0, 1] == 0
+    assert w[1, 2] == pytest.approx(0.25 * w[1, 0])
+    np.testing.assert_array_equal(w[3], 0)
+    np.testing.assert_allclose(_jsd_weights(d, False, 1), d.pair_mask / 9)
+    np.testing.assert_array_equal(_jsd_weights(dataclasses.replace(d, values=jnp.zeros_like(logits)), True, 1), 0)
+
+
+def test_jsd_ignores_absent_bins_and_padding_in_the_forward_and_backward_pass():
+    p = jnp.array([[[1.0, 0.0], [jnp.nan, jnp.nan]]])
+    logits = jnp.array([[[-jnp.inf, 0.0], [-jnp.inf, -jnp.inf]]])
+    weights = jnp.array([[1.0, 0.0]])
+    value, grad = jax.value_and_grad(lambda q: _jsd_distogram(p, q, weights))(logits)
+    assert float(value) == pytest.approx(np.log(2))
+    assert np.isfinite(grad).all()
+    np.testing.assert_array_equal(grad[0, 1], 0)
+
+
+def test_lr_floor_keeps_late_updates_larger_at_the_same_budget():
+    adapter, initial = fixture(gain=1.0)
+    term = PairContacts([[0, 2]], cutoff=5.0, target_probability=1)
+    config = SteeringConfig(steps=5, lr=0.01, lookahead=1, rounds=1, jsd_weight=0, reg_weight=0, lr_floor=0)
+    _, decay = steer(adapter, initial, term, key=jax.random.key(0), config=config)
+    _, constant = steer(adapter, initial, term, key=jax.random.key(0), config=dataclasses.replace(config, lr_floor=1))
+    assert decay.steps == constant.steps == config.steps
+    assert decay.offset_rms < constant.offset_rms
+
+
+def test_binder_target_contact_uses_cross_chain_partners_on_shared_steering_rows():
+    _, initial = fixture()
+    chains = jnp.array([8, 8, 3])
+    same = chains[:, None] == chains[None, :]
+    logits = jnp.where(same[..., None], jnp.array([10.0, -10.0]), jnp.array([-1.0, 1.0]))
+    distribution = dataclasses.replace(initial.distribution, values=logits, asym_id=chains)
+    wanted = float(-jax.nn.log_softmax(jnp.array([-1.0, 1.0]))[0])
+    for target in (None, (2,)):
+        objective = BinderTargetContact(contact_distance=4.0, epitope_idx=target)
+        assert bypass_report(objective, distribution).loss_before == pytest.approx(wanted)
+    with pytest.raises(eqx.EquinoxRuntimeError, match="too few eligible"):
+        bypass_report(BinderTargetContact(contact_distance=4.0, epitope_idx=(0,), paratope_idx=(1,)), distribution)
+
+
+def test_interval_probability_uses_native_bins_and_rejects_empty_intervals():
+    p = jnp.array([0.1, 0.2, 0.3, 0.4])
+    d = DistanceDistribution(
+        jnp.broadcast_to(jnp.log(p), (3, 3, 4)), representation="logits", boundaries=jnp.array([4.0, 6.0, 25.0])
+    )
+    objective = PairDistanceRange([[0, 1], [0, 2]], min_distance=[0, 5.8], max_distance=[6.1, 24.9])
+    report = bypass_report(objective, d)
+    assert report.probabilities_after is not None
+    np.testing.assert_allclose(report.probabilities_after, [0.3, 0.3], atol=1e-6)
+    np.testing.assert_allclose(report.metrics_after_release["effective_range"], [[0, 6], [6, 25]])
+    assert report.loss_before == pytest.approx(-np.log(0.3))
+    with pytest.raises(eqx.EquinoxRuntimeError, match="no resolvable native bin"):
+        bypass_report(PairDistanceRange([[0, 1]], min_distance=23, max_distance=25), d)
+    with pytest.raises(ValueError, match="min_distance"):
+        PairDistanceRange([[0, 1]], min_distance=7, max_distance=6)
+
+
+@pytest.mark.parametrize("rep_key", ["token_to_rep_atom", "one_hot", "distogram_atom_idx", "distogram_rep_atom_mask"])
+def test_chain_pairs_and_sampled_intervals_use_native_atoms_across_padding(rep_key):
+    atoms = AtomArray(5)
+    atoms.chain_id = np.array(["R", "R", "L", "L", "A"])
+    atoms.res_id = np.array([7, 7, 1, 1, 9])
+    atoms.atom_name = np.array(["P", "C4", "C1", "C2", "N"])
+    atoms.coord = np.zeros((5, 3), np.float32)
+    atoms.coord[:, 0] = [0, 2, 24, 27, 28]
+    features = {
+        "token_index": np.arange(5),
+        "ref_pos": np.zeros((6, 3)),
+        "atom_pad_mask": np.array([1, 1, 0, 1, 1, 1], bool),
+        "token_pad_mask": np.array([1, 0, 1, 1, 1], bool),
+        "atom_to_token": np.array([0, 0, 0, 2, 3, 4]),
+    }
+    if rep_key == "distogram_rep_atom_mask":
+        features[rep_key] = np.array([0, 1, 0, 1, 1, 0])
+    elif rep_key == "one_hot":
+        matrix = np.zeros((5, 6), int)
+        matrix[[0, 2, 3], [1, 3, 4]] = 1
+        features["token_to_rep_atom"] = matrix
+    else:
+        features[rep_key] = np.array([1, 0, 3, 4, -1])
+    job = PreparedJob("mixture", features, atoms)
+    pairs = job.resolve_pairs([(("R", 7), ("L", 1, "C1")), (("L", 1, "C2"), ("R", 7)), (("A", 9), ("R", 7))])
+    np.testing.assert_array_equal(pairs, [[0, 2], [3, 0], [4, 0]])
+    with pytest.raises(ValueError, match="ambiguous"):
+        job.resolve_pairs([(("R", 7), ("L", 1))])
+    with pytest.raises(ValueError, match="no prepared token"):
+        job.resolve_pairs([(("R", 1), ("A", 9))])
+
+    sample = make_sample(
+        index=0,
+        atoms=atoms,
+        coords=atoms.coord,
+        atom_token=np.array([0, 0, 1, 2, 3]),
+        token_mol_type=["rna", "ligand", "ligand", "protein"],
+    )
+    d = DistanceDistribution(
+        np.zeros((5, 5, 3), np.float32),
+        representation="logits",
+        boundaries=np.array([6.0, 22.0]),
+        token_mask=job.token_mask,
+    )
+    pred = cast(StructurePrediction, SimpleNamespace(job=job, distogram_distribution=d, samples=lambda: [sample]))
+    ranges = PairDistanceRange(pairs, min_distance=[6, 6, 0], max_distance=25)
+    report = sampled_report(pred, bypass_report(ranges, d))
+    assert report.sampled_pair_distances is not None
+    np.testing.assert_allclose(report.sampled_pair_distances, [[22, 25, np.nan]])
+    np.testing.assert_array_equal(report.sampled_pair_satisfied, [[True, True, False]])
+    np.testing.assert_array_equal(report.metrics_after_release["effective_range"][:, 1], 22)
+    contact = PairContacts(pairs, cutoff=22, contact=[True, False, False])
+    np.testing.assert_array_equal(
+        sampled_report(pred, bypass_report(contact, d)).sampled_pair_satisfied, [[True, True, False]]
+    )

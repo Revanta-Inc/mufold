@@ -1,0 +1,338 @@
+from typing import Any
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, Float, PRNGKeyArray
+
+from mufold.nn.attention import AttentionPairBias
+from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import autocast, compute_dtype, dropout_residual
+from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.transition import PackedTransition, Transition
+from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
+from mufold.progress import active_recycle, emit_trunk_block
+
+__all__ = [
+    "PairformerLayer",
+    "PairformerModule",
+    "PairformerNoSeqLayer",
+    "PairformerNoSeqModule",
+]
+
+type PairUpdates = tuple[TriangleMultiplication, TriangleMultiplication, TriangleAttention, TriangleAttention]
+
+
+def _plan_pair_layer(sample: "PairformerLayer | PairformerNoSeqLayer", z: Array, kernel: TriangleKernel) -> Any:
+    if compute_dtype() != jnp.bfloat16:
+        return None
+    infer = cuda_infer(kernel)
+    if infer is None:
+        return None
+    if sample.tri_att_start.mha.c_hidden != 32 or sample.tri_att_end.mha.c_hidden != 32:
+        return None
+    tr = sample.transition_z
+    if tr.norm is None or tr.norm.weight is None or tr.norm.bias is None:
+        return None
+    return infer.plan_pair_block(
+        z,
+        n_heads=int(sample.tri_att_start.mha.num_heads),
+        swiglu_hidden=int(tr.fc3.in_features),
+        check_small_fp32=True,
+        require_all=True,
+        eps_tm=sample.tri_mul_out.norm_in.eps,
+        eps_ta=sample.tri_att_start.layer_norm.eps,
+        eps_sw=tr.norm.eps,
+    )
+
+
+def _tm_weights(tm: TriangleMultiplication, infer: Any) -> Any:
+    return infer.TriMulWeights(
+        tm.g_in.weight,
+        tm.p_in.weight,
+        tm.p_out.weight,
+        tm.g_out.weight,
+        tm.norm_in.weight,
+        tm.norm_in.bias,
+        tm.norm_out.weight,
+        tm.norm_out.bias,
+    )
+
+
+def _ta_weights(ta: TriangleAttention, infer: Any) -> Any:
+    assert ta.mha.linear_g is not None
+    return infer.TriAttnWeights(
+        ta.mha.linear_q.weight,
+        ta.mha.linear_k.weight,
+        ta.mha.linear_v.weight,
+        ta.linear.weight,
+        ta.mha.linear_g.weight,
+        ta.mha.linear_o.weight,
+        ta.layer_norm.weight,
+        ta.layer_norm.bias,
+    )
+
+
+def _prepare_pair_layer(layer: "PairformerLayer | PairformerNoSeqLayer", plan: Any, infer: Any) -> Any:
+    tr = layer.transition_z
+    assert tr.norm is not None
+    h = int(tr.fc3.weight.shape[-1])
+    w1, w2 = (
+        (tr.fc12_weight[..., :h, :], tr.fc12_weight[..., h:, :])
+        if isinstance(tr, PackedTransition)
+        else (tr.fc1.weight, tr.fc2.weight)
+    )
+    return plan.prepare(
+        tri_mul_out=_tm_weights(layer.tri_mul_out, infer),
+        tri_mul_in=_tm_weights(layer.tri_mul_in, infer),
+        tri_att_start=_ta_weights(layer.tri_att_start, infer),
+        tri_att_end=_ta_weights(layer.tri_att_end, infer),
+        swiglu=infer.SwiGluWeights(w1, w2, tr.fc3.weight, tr.norm.weight, tr.norm.bias),
+    )
+
+
+def _triangles(c_z: int, head_width: int, num_heads: int, key: PRNGKeyArray) -> PairUpdates:
+    k = jax.random.split(key, 4)
+    return (
+        TriangleMultiplication(c_z, outgoing=True, key=k[0]),
+        TriangleMultiplication(c_z, outgoing=False, key=k[1]),
+        TriangleAttention(c_z, head_width, num_heads, starting=True, inf=1e9, key=k[2]),
+        TriangleAttention(c_z, head_width, num_heads, starting=False, inf=1e9, key=k[3]),
+    )
+
+
+def _pair_stack(
+    layer: "PairformerLayer | PairformerNoSeqLayer",
+    z: Float[Array, "n n c_z"],
+    pair_mask: Float[Array, "n n"] | None,
+    kernel: TriangleKernel,
+    pair_plan: Any = None,
+    prepared_pair: Any = None,
+) -> Float[Array, "n n c_z"]:
+    if pair_plan is not None and prepared_pair is not None:
+        return pair_plan.apply(z, pair_mask, prepared_pair)
+    if (plan := _plan_pair_layer(layer, z, kernel)) is not None:
+        infer = cuda_infer(kernel)
+        assert infer is not None
+        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, plan, infer))
+    z = z + dropout_residual(layer.tri_mul_out(z, pair_mask, kernel=kernel))
+    z = z + dropout_residual(layer.tri_mul_in(z, pair_mask, kernel=kernel))
+    z = z + dropout_residual(layer.tri_att_start(z, pair_mask, kernel=kernel))
+    return layer.transition_z(
+        z, kernel=kernel, residual=True, update=dropout_residual(layer.tri_att_end(z, pair_mask, kernel=kernel))
+    )
+
+
+class PairformerLayer(eqx.Module):
+    """One v2 pairformer block: the pair track, then a float32 sequence track."""
+
+    pre_norm_s: LayerNorm
+    attention: AttentionPairBias
+    tri_mul_out: TriangleMultiplication
+    tri_mul_in: TriangleMultiplication
+    tri_att_start: TriangleAttention
+    tri_att_end: TriangleAttention
+    transition_s: Transition
+    transition_z: Transition
+
+    def __init__(
+        self,
+        token_s: int,
+        token_z: int,
+        num_heads: int = 16,
+        pairwise_head_width: int = 32,
+        pairwise_num_heads: int = 4,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        keys = jax.random.split(key, 4)
+        self.pre_norm_s = LayerNorm(token_s)
+        # AttentionPairBiasV2: no norm of its own (pre_norm_s is the layer's),
+        # proj_z = [LayerNorm, Linear, Rearrange], inf 1e6, float32 core.
+        self.attention = AttentionPairBias(token_s, token_z, num_heads, initial_norm=False, fp32_core=True, key=keys[0])
+        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(
+            token_z, pairwise_head_width, pairwise_num_heads, keys[1]
+        )
+        self.transition_s = Transition(token_s, token_s * 4, key=keys[2])
+        self.transition_z = Transition(token_z, token_z * 4, key=keys[3])
+
+    def __call__(
+        self,
+        s: Float[Array, "n c_s"],
+        z: Float[Array, "n n c_z"],
+        mask: Float[Array, " n"],
+        pair_mask: Float[Array, "n n"] | None,
+        *,
+        kernel: TriangleKernel = "auto",
+        pair_plan: Any = None,
+        prepared_pair: Any = None,
+    ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
+        z = _pair_stack(self, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
+        f32 = jnp.float32
+        with autocast(None):
+            s = s.astype(f32)
+            s_normed = self.pre_norm_s(s)
+            bias = self.attention.pair_bias(z.astype(f32))
+            s = s + self.attention(s_normed, bias, None if pair_mask is None else mask.astype(f32))
+            s = s + self.transition_s(s)
+        return s, z
+
+
+class PairformerModule(eqx.Module):
+    layers: list[PairformerLayer] | Stacked
+
+    def __init__(
+        self,
+        token_s: int,
+        token_z: int,
+        num_blocks: int,
+        num_heads: int = 16,
+        pairwise_head_width: int = 32,
+        pairwise_num_heads: int = 4,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        self.layers = [
+            PairformerLayer(token_s, token_z, num_heads, pairwise_head_width, pairwise_num_heads, key=k)
+            for k in jax.random.split(key, num_blocks)
+        ]
+
+    def __call__(
+        self,
+        s: Float[Array, "n c_s"],
+        z: Float[Array, "n n c_z"],
+        mask: Float[Array, " n"],
+        pair_mask: Float[Array, "n n"] | None,
+        *,
+        kernel: TriangleKernel = "auto",
+        remat: bool = False,
+    ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
+        carry = (s.astype(jnp.float32), z.astype(jnp.float32))
+        if not self.layers:
+            return carry
+        stacked, static = stack_blocks(self.layers, "Pairformer")
+        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
+        plan = _plan_pair_layer(sample, carry[1], kernel)
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(kernel)
+            assert infer is not None
+            prepared = _prepare_pair_layer(stacked, plan, infer)
+
+        if active_recycle() is not None:
+            n_blocks = len(self.layers)
+
+            def tracked_step(
+                carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any]
+            ) -> tuple[tuple[Array, Array], None]:
+                params, q_params, idx = xs
+                layer = eqx.combine(params, static)
+                out_ = layer(*carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params)
+                emit_trunk_block(idx, n_blocks, out_)
+                return out_, None
+
+            out, _ = jax.lax.scan(
+                jax.checkpoint(tracked_step) if remat else tracked_step,
+                carry,
+                (stacked, prepared, jnp.arange(n_blocks)),
+            )
+            return out
+
+        def step(carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any]) -> tuple[tuple[Array, Array], None]:
+            params, q_params = xs
+            layer = eqx.combine(params, static)
+            return layer(*carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
+
+        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, carry, (stacked, prepared))
+        return out
+
+
+class PairformerNoSeqLayer(eqx.Module):
+    """The pair track of a pairformer block alone."""
+
+    tri_mul_out: TriangleMultiplication
+    tri_mul_in: TriangleMultiplication
+    tri_att_start: TriangleAttention
+    tri_att_end: TriangleAttention
+    transition_z: Transition
+
+    def __init__(
+        self,
+        token_z: int,
+        pairwise_head_width: int = 32,
+        pairwise_num_heads: int = 4,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        k_tri, k_trans = jax.random.split(key)
+        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(
+            token_z, pairwise_head_width, pairwise_num_heads, k_tri
+        )
+        self.transition_z = Transition(token_z, token_z * 4, key=k_trans)
+
+    def __call__(
+        self,
+        z: Float[Array, "n n c_z"],
+        pair_mask: Float[Array, "n n"] | None,
+        *,
+        kernel: TriangleKernel = "auto",
+        pair_plan: Any = None,
+        prepared_pair: Any = None,
+    ) -> Float[Array, "n n c_z"]:
+        return _pair_stack(self, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
+
+
+class PairformerNoSeqModule(eqx.Module):
+    layers: list[PairformerNoSeqLayer] | Stacked
+
+    def __init__(
+        self,
+        token_z: int,
+        num_blocks: int,
+        pairwise_head_width: int = 32,
+        pairwise_num_heads: int = 4,
+        *,
+        key: PRNGKeyArray,
+    ) -> None:
+        self.layers = [
+            PairformerNoSeqLayer(token_z, pairwise_head_width, pairwise_num_heads, key=k)
+            for k in jax.random.split(key, num_blocks)
+        ]
+
+    def __call__(
+        self,
+        z: Float[Array, "n n c_z"],
+        pair_mask: Float[Array, "n n"] | None,
+        *,
+        kernel: TriangleKernel = "auto",
+        remat: bool = False,
+    ) -> Float[Array, "n n c_z"]:
+        z32 = z.astype(jnp.float32)
+        if not self.layers:
+            return z32
+        stacked, static = stack_blocks(self.layers, "PairformerNoSeq")
+        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
+        plan = _plan_pair_layer(sample, z32, kernel)
+        if plan is None:
+
+            def apply(layer: PairformerNoSeqLayer, carry: Array) -> Array:
+                return layer(carry, pair_mask, kernel=kernel)
+
+            return scan_blocks(
+                self.layers,
+                z32,
+                eqx.filter_checkpoint(apply) if remat else apply,
+                what="PairformerNoSeq",
+            )
+        infer = cuda_infer(kernel)
+        assert infer is not None
+        prepared = _prepare_pair_layer(stacked, plan, infer)
+
+        def step(carry_: Array, xs: tuple[PairformerNoSeqLayer, Any]) -> tuple[Array, None]:
+            params, q_params = xs
+            layer = eqx.combine(params, static)
+            return layer(carry_, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
+
+        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, z32, (stacked, prepared))
+        return out

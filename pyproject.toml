@@ -1,0 +1,147 @@
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
+
+[project]
+name = "mufold"
+version = "0.1.0"
+description = "Biomolecular structure prediction, co-folding, protein design, affinity scoring, and biophysical relaxation."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Revanta" }]
+keywords = [
+  "bioinformatics",
+  "protein-folding",
+  "protein-design",
+  "structural-biology",
+  "jax",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Typing :: Typed",
+]
+
+# The runtime is deliberately torch-free: torch is an offline conversion dependency only.
+dependencies = [
+  # Keep the base floor compatible with cuda13-fractional.
+  "jax>=0.10.0",
+  "equinox>=0.13.8",
+  "highpairformer>=0.4.4",
+  "jaxtyping>=0.2.36",
+  "safetensors>=0.4.5",
+  "numpy>=2.0",
+  "scipy>=1.14",
+  "rdkit>=2024.3",
+  "biotite>=2.0",
+  "pydantic>=2.9",
+  "httpx>=0.28",
+  "chembl_structure_pipeline>=1.2.2",
+  "tensorferry>=0.2.1",
+  "zstandard>=0.25.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Revanta-Inc/mufold"
+Repository = "https://github.com/Revanta-Inc/mufold"
+Issues = "https://github.com/Revanta-Inc/mufold/issues"
+
+[project.scripts]
+mufold = "mufold.cli:entrypoint"
+
+[project.optional-dependencies]
+cuda13 = [
+  "jax[cuda13]>=0.12.1",
+  "cuequivariance-jax>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "cuequivariance-ops-jax-cu13>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "triton>=3.6; platform_system == 'Linux' and platform_machine == 'x86_64'",
+]
+
+# Fractional NVIDIA GPUs expose a vGPU without CUDA virtual memory management; jaxlib 0.10.1+ refuses to start on them.
+cuda13-fractional = [
+  "jax[cuda13]==0.10.0",
+  "cuequivariance-jax>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "cuequivariance-ops-jax-cu13>=0.14.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "triton>=3.6; platform_system == 'Linux' and platform_machine == 'x86_64'",
+]
+mlx = ["highpairformer[mlx]; platform_system == 'Darwin' and platform_machine == 'arm64'"]
+cli = ["rich>=13.9", "pyyaml>=6.0"]
+# Offline torch checkpoint conversion.
+convert = ["torch>=2.7.1"]
+
+[tool.uv]
+required-version = ">=0.12.5"
+conflicts = [
+  [{ extra = "cuda13" }, { extra = "cuda13-fractional" }],
+  [{ extra = "cuda13" }, { extra = "convert" }],
+  [{ extra = "cuda13-fractional" }, { extra = "convert" }],
+]
+# biotraj ships no cp314 wheels
+exclude-dependencies = ["biotraj"]
+
+[dependency-groups]
+dev = [
+  "ruff>=0.17",
+  "ty>=1.0.0",
+  "pytest>=9",
+  "pytest-xdist>=3.6",
+]
+
+[tool.uv.build-backend]
+source-exclude = [
+  "**/tests/**",
+  ".DS_Store",
+]
+wheel-exclude = [
+  "**/README.md",
+]
+
+[tool.pytest]
+minversion = "9.0"
+testpaths = ["src"]
+addopts = ["--strict-markers", "--strict-config"]
+markers = [
+  "parity: numerical parity checks against upstream reference fixtures",
+  "slow: slow end-to-end or multi-step tests",
+  "eager: eager-mode gradient tests skipped on GPU by default",
+]
+
+[tool.ruff]
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "N", "C4", "PIE", "PT", "PTH", "ANN"]
+ignore = [
+  "F722",    # jaxtyping shape specs (`Float[Array, "n c"]`) are not forward refs
+  "UP037",   # ...and their quotes are necessary
+  "E741",    # l/I/O are conventional tensor-axis names here
+  "N803",    # argument names mirror the paper and checkpoint (Q, K, V, N_step)
+  "N806",    # ditto for locals
+  "ANN401",  # Any is legitimate in the pytree/feature-dict plumbing
+  "SIM108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/*" = ["ANN", "B018"]
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.analysis]
+# These optional backend dependencies may be absent from the type-checking environment.
+allowed-unresolved-imports = ["triton", "triton.**", "cuequivariance_jax.**", "highpairformer.kernels.cuda.**", "mlx.**"]
+
+[tool.ty.rules]
+invalid-type-form = "ignore"
+unused-ignore-comment = "ignore"

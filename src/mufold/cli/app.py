@@ -1,0 +1,150 @@
+"""Argument parser and entrypoint for the ``mufold`` CLI."""
+
+import argparse
+import os
+import sys
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, cast
+
+from mufold.cli.models import DEFAULT_MODEL, MODELS
+
+if TYPE_CHECKING:
+    from mufold.nn.kernels import TriangleKernel
+    from mufold.nn.precision import Precision
+
+__all__ = ["build_parser", "main"]
+
+
+def _int_range(lo: int, hi: int | None = None) -> Callable[[str], int]:
+    def parse(value: str) -> int:
+        parsed = int(value)
+        if parsed < lo or (hi is not None and parsed > hi):
+            msg = f"must be between {lo} and {hi}" if hi is not None else f"must be >= {lo}"
+            raise argparse.ArgumentTypeError(msg)
+        return parsed
+
+    return parse
+
+
+def _format_models_help() -> str:
+    width = max(len(spec) for spec in MODELS)
+    lines = ["Supported --model specs:"]
+    for spec, info in MODELS.items():
+        tags = ("" if info.supports_msa else " [no MSA]") + (" (default)" if spec == DEFAULT_MODEL else "")
+        lines.append(f"  {spec:<{width}}  {info.description}{tags}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mufold",
+        description="Torch-free JAX/Equinox protein structure prediction CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    predict = subparsers.add_parser(
+        "predict",
+        help="Fold an amino-acid sequence and write .bcif structure and _pae.npz confidence files.",
+        epilog=_format_models_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    predict.add_argument(
+        "sequences",
+        metavar="SEQUENCE",
+        nargs="+",
+        help="One or more protein amino-acid sequences (pass multiple arguments to predict a complex).",
+    )
+    predict.add_argument(
+        "-m",
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Model spec (<name> or <name>:<variant>). Default: {DEFAULT_MODEL}.",
+    )
+    predict.add_argument("-o", "--out", default=".", help="Parent directory for the run folder. Default: current dir.")
+    predict.add_argument("--name", default=None, help="Run folder name (defaults to r-<lowercase ULID>).")
+    predict.add_argument(
+        "--weights", default=None, help="Override checkpoint path or URL (defaults to $MUFOLD_WEIGHTS)."
+    )
+    predict.add_argument(
+        "--msa", action="store_true", help="Fetch MSAs from ColabFold MMseqs2 (cached on disk; disabled by default)."
+    )
+    predict.add_argument(
+        "--msa-server",
+        default=os.environ.get("MMSEQS_SERVICE_HOST_URL", "https://api.colabfold.com"),
+        help="ColabFold MMseqs2 server URL (defaults to $MMSEQS_SERVICE_HOST_URL or https://api.colabfold.com).",
+    )
+    predict.add_argument(
+        "--recycling-steps",
+        type=_int_range(0),
+        default=None,
+        help="Additional trunk passes (0 runs one pass; omitted keeps the model preset).",
+    )
+    predict.add_argument(
+        "--sampling-steps",
+        type=_int_range(1),
+        default=None,
+        help="Diffusion denoising steps (omitted keeps the model preset).",
+    )
+    predict.add_argument(
+        "--num-samples", type=_int_range(1), default=1, help="Number of structures to sample, ranked best-first."
+    )
+    predict.add_argument(
+        "--seed", type=_int_range(0, 4_294_967_295), default=0, help="Integer random seed (0..4294967295). Default: 0."
+    )
+    predict.add_argument(
+        "--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Projection precision."
+    )
+    predict.add_argument(
+        "--kernel", choices=("auto", "highpairformer", "cueq", "xla"), default="auto", help="Triangle kernel backend."
+    )
+    predict.add_argument("--no-progress", action="store_true", help="Disable interactive progress bars.")
+    predict.add_argument("-q", "--quiet", action="store_true", help="Suppress progress bars and summary output.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        import yaml  # noqa: F401
+        from rich.console import Console
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            "mufold CLI requires optional dependencies; install with `pip install 'mufold[cli]'`."
+        ) from exc
+    console = Console(stderr=True)
+
+    if args.command != "predict":
+        return 2
+
+    from mufold.cli.predict import PredictRequest, run_predict_command
+
+    request = PredictRequest(
+        sequences=tuple(args.sequences),
+        model=args.model,
+        out=args.out,
+        name=args.name,
+        weights=args.weights,
+        msa=args.msa,
+        msa_server=args.msa_server,
+        recycling_steps=args.recycling_steps,
+        sampling_steps=args.sampling_steps,
+        num_samples=args.num_samples,
+        seed=args.seed,
+        precision=None if args.precision == "auto" else cast("Precision", args.precision),
+        kernel=cast("TriangleKernel", args.kernel),
+        no_progress=args.no_progress,
+        quiet=args.quiet,
+    )
+    try:
+        run_predict_command(request, console=console)
+        return 0
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Interrupted.[/]", highlight=False)
+        return 130
+    except Exception as exc:
+        console.print(f"[bold red]Error:[/] {exc}", highlight=False)
+        return 1
+
+
+def entrypoint() -> None:
+    raise SystemExit(main(sys.argv[1:]))

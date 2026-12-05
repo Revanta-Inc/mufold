@@ -1,0 +1,24 @@
+RFD4-Proteina JAX inference port
+
+Derived from RosettaCommons/RFD4-Proteina, revision
+59e5abb1baa46bb10901812b875b738a15aa2d77, under the BSD 3-Clause license
+in LICENSE-BSD. The ordered residue vocabulary and released model configuration
+are preserved in vocabulary.json and release.json.
+
+Pair-biased attention derives from MattMcPartlon's 2022 implementation under
+the MIT license in LICENSE-MIT. Adaptive normalization and transitions follow
+RFD4's adaptation of lucidrains/alphafold3-pytorch. OpenFold pair transitions
+and triangle multiplicative updates use the repository's existing shared
+Apache-2.0 implementations.
+
+The port replaces PyTorch with JAX/Equinox, exposes explicit random keys, and
+integrates generation with mufold.design.search. Training, distributed
+execution, BioIR, upstream CLI/oracle environments, and the general AtomWorks
+input specification language are not included. The input and mmCIF APIs cover
+proteins, nucleic acids, modified residues, glycans, and atomized components.
+Stereochemistry template geometry and frame packing derive from the pinned
+RFD4 utils/chirals.py and transforms/chirality_feature.py under LICENSE-BSD.
+
+Checkpoint source hashes: src/mufold/models/rfd4/README.md.
+Checkpoint revision: nvidia/RFD4-Proteina at a06e2509c7033b010fc43614e9fd840303588502.
+MuFold bundle verification: scripts/rfd4/download_weights.sh.

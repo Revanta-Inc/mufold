@@ -1,0 +1,89 @@
+from pathlib import Path
+from typing import Unpack
+
+import equinox as eqx
+import jax
+from tensorferry import Pending
+from tensorferry.cache import CacheLike
+
+from mufold.convert.load import load_weights_async
+from mufold.design.structure import OutputLoss
+from mufold.job import Job
+from mufold.models.mol1.catalog import CATALOG, DEFAULT_WEIGHTS
+from mufold.models.mol1.config import mol1_base
+from mufold.models.mol1.data import JobFeatures, features_for_job
+from mufold.models.mol1.model import Mol
+from mufold.models.protenix2.config import ModelConfig
+from mufold.models.protenix2.inference import FoldOptions as FoldOptions
+from mufold.models.protenix2.inference import Prediction as Prediction
+from mufold.models.protenix2.inference import SamplerConfig as SamplerConfig
+from mufold.models.protenix2.inference import _run_precompile, _run_predict, _run_steered_predict
+from mufold.models.protenix2.inference import compilation_cache as compilation_cache
+from mufold.models.protenix2.inference import prepare as prepare
+from mufold.options import RandomKey
+from mufold.padding import PadTo as PadTo
+from mufold.steering import DEFAULT_STEERING_CONFIG, SteeringConfig, SteeringReport
+from mufold.weights import checkpoint_path
+
+__all__ = [
+    "FoldOptions",
+    "PadTo",
+    "Prediction",
+    "SamplerConfig",
+    "compilation_cache",
+    "load_model",
+    "precompile",
+    "predict",
+    "prepare",
+    "steered_predict",
+]
+
+
+def load_model(
+    weights: str | Path = DEFAULT_WEIGHTS,
+    *,
+    config: ModelConfig | None = None,
+    stacked: bool = True,
+    cache: CacheLike = None,
+) -> Pending[Mol]:
+    entry = CATALOG.get(str(weights))
+    if entry is not None:
+        config = config or entry.config()
+    source = checkpoint_path(None if entry is not None else weights, "mol1", (entry or CATALOG[DEFAULT_WEIGHTS]).file)
+    shape = eqx.filter_eval_shape(Mol, config or mol1_base(), key=jax.random.key(0))
+    return load_weights_async(shape, source, prepare=prepare if stacked else None, cache=cache)
+
+
+def predict(
+    model: Mol | Pending[Mol],
+    job: Job | JobFeatures,
+    *,
+    key: RandomKey = 0,
+    **options: Unpack[FoldOptions],
+) -> Prediction:
+    return _run_predict(model, job, key=key, options=options, featurize=features_for_job)
+
+
+def steered_predict(
+    model: Mol | Pending[Mol],
+    job: Job | JobFeatures,
+    *,
+    objective: OutputLoss,
+    key: RandomKey = 0,
+    config: SteeringConfig = DEFAULT_STEERING_CONFIG,
+    **options: Unpack[FoldOptions],
+) -> tuple[Prediction, SteeringReport]:
+    return _run_steered_predict(
+        model, job, objective=objective, key=key, config=config, options=options, featurize=features_for_job
+    )
+
+
+def precompile(
+    model: Mol | Pending[Mol],
+    job: Job | JobFeatures,
+    *,
+    key: RandomKey = 0,
+    **options: Unpack[FoldOptions],
+) -> None:
+    """Compile everything :func:`predict` will need for `job`, without running it."""
+    _run_precompile(model, job, key=key, options=options, featurize=features_for_job)

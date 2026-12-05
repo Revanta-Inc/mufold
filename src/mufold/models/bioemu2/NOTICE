@@ -1,0 +1,21 @@
+BioEmu2 JAX/Equinox port
+
+Reference: https://github.com/microsoft/bioemu2
+Revision: 621fbe4d4338548ec8d0c74f4f16ea9e1d779232
+Microsoft-authored code and the converted polymer template asset: MIT License
+(LICENSE-MIT). The reference's Boltz-derived modules and constants are also
+covered by LICENSE-BOLTZ-MIT. Parameter names and tensor layouts are retained.
+
+Propagation, steering, and physicality checks additionally follow revision
+06be369dd555849165a737472d42d936959e46fc (MIT/Boltz MIT).
+
+Bond and angle steering parameters and physicality bond windows are computed
+with the existing RDKit dependency's UFF implementation and parameters (BSD
+3-Clause), using explicit tolerance margins. The upstream experimental
+stereochemistry reference data and OpenStructure implementation are not included.
+RDKit license: https://github.com/rdkit/rdkit/blob/master/license.txt
+UFF parameters: https://github.com/rdkit/rdkit/blob/master/Code/ForceField/UFF/Params.cpp
+
+This port does not include the reference's MDTraj patches, OpenMM patches,
+context-parallel implementation, or PyTorch3D
+augmentation code. Rotations and alignment use existing mufold geometry.

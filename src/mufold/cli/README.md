@@ -1,0 +1,221 @@
+# mufold.cli
+
+Command-line interface for MuFold.
+
+## Quick start
+
+```bash
+mufold predict AAAAAAAA
+```
+
+Folds the sequence with `boltz2` (the default model) in single-sequence mode
+(pass `--msa` to fetch and cache an MSA), and writes the predicted BinaryCIF
+structure alongside its PAE confidence archive into a new run folder named
+`r-<lowercase ULID>`:
+
+```text
+r-01j9x5q7y2k8m4p6v9w0z3b5c7/
+  run.yaml
+  result.yaml
+  a0001.bcif
+  a0001_pae.npz
+```
+
+Also runnable as `python -m mufold.cli ...` (or `uv run --no-sync mufold ...`).
+
+## Command interface
+
+### `mufold predict`
+
+```text
+mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
+```
+
+**Positional arguments**
+
+| Argument | Description |
+| --- | --- |
+| `SEQUENCE` | One or more amino-acid sequences using standard one-letter codes (case-insensitive, stripped of whitespace). Pass multiple sequences as separate arguments (e.g. `mufold predict MKTAY... GSLVQ...`) to predict a complex. |
+
+**Options**
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `-m, --model SPEC` | `boltz2` | Model spec (`<name>` or `<name>:<variant>`). See [Models](#models) below. |
+| `-o, --out DIR` | `.` | Parent directory where the run folder is created. |
+| `--name NAME` | `r-<lowercase ULID>` | Run folder name created inside `--out` (and entry prefix in BinaryCIF headers). |
+| `--weights SOURCE` | `$MUFOLD_WEIGHTS` | Override the checkpoint path or URL for the selected model. |
+| `--msa` | off | Fetch MSAs from the ColabFold MMseqs2 server (cached on disk). Disabled by default. |
+| `--msa-server URL` | `$MMSEQS_SERVICE_HOST_URL` | Override the MMseqs2 server URL (defaults to `https://api.colabfold.com`). |
+| `--recycling-steps N` | model preset | Additional trunk passes (`0` runs one pass). |
+| `--sampling-steps N` | model preset | Diffusion denoising steps. |
+| `--num-samples N` | `1` | Number of structure samples to generate (ranked best-first). |
+| `--seed INT` | `0` | Integer random seed passed as `key` to `predict`. |
+| `--precision MODE` | `auto` | Projection precision: `auto`, `bf16`, `fp16`, or `fp32`. |
+| `--kernel BACKEND` | `auto` | Triangle kernel backend: `auto`, `highpairformer`, `cueq`, or `xla`. |
+| `--no-progress` | off | Disable interactive progress bars (also disabled automatically when `stderr` is not a TTY). |
+| `-q, --quiet` | off | Suppress progress bars and summary tables; emit errors only. |
+
+**Examples**
+
+```bash
+# Fold a single sequence with defaults (Boltz-2, single-sequence)
+mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLE
+
+# Enable ColabFold MSA search (cached on disk) and write into out/poly_ala/
+mufold predict AAAAAAAA --msa -o out --name poly_ala
+
+# Fold a two-chain complex with OpenDDE v2 (co), MSA enabled, and 3 ranked samples
+mufold predict MKTAYIAKQRQISFVKSHFSRQ GSLVQKTR -m opendde2:co --msa --num-samples 3 -o out --name complex
+
+# Fast single-sequence prediction with ESMFold2 Fast
+mufold predict AAAAAAAA -m esmfold2:fast
+```
+
+## Models
+
+`--model` selects a model family and optional weight variant using
+`<name>` or `<name>:<variant>`:
+
+| `--model` | Family | Checkpoint | Supports MSA |
+| --- | --- | --- | --- |
+| `boltz2` *(default)* | Boltz-2 | `boltz2_conf` | yes |
+| `opendde` | OpenDDE v1 | `opendde-v1` | yes |
+| `opendde:abag` | OpenDDE v1 (Ab/Ag) | `opendde-v1-abag` | yes |
+| `opendde2` | OpenDDE v2 | `opendde-v2` | yes |
+| `opendde2:co` | OpenDDE v2 (co) | `opendde-v2-co` | yes |
+| `mol1` | Mol-1 | `mol-1-base` | yes |
+| `promera` | Promera | `promera` | yes |
+| `esmfold2` | ESMFold2.1 | `esmfold2` (`esmfold2_1`, + `esmc-6b-bf16`) | yes |
+| `esmfold2:fast` | ESMFold2 Fast2.1 | `esmfold2_fast` (`esmfold2_1_fast`, + `esmc-6b-bf16`) | no |
+| `esmfold2:experimental` | ESMFold2 Experimental | `esmfold2_experimental` (+ `esmc-6b-bf16`) | yes |
+| `esmfold2:experimental-fast` | ESMFold2 Experimental Fast | `esmfold2_experimental_fast` (+ `esmc-6b-bf16`) | no |
+| `esmfold2:experimental-cutoff2025` | ESMFold2 Experimental (2025) | `esmfold2_experimental_cutoff2025` (+ `esmc-6b-bf16`) | yes |
+| `esmfold2:experimental-fast-cutoff2025` | ESMFold2 Experimental Fast (2025) | `esmfold2_experimental_fast_cutoff2025` (+ `esmc-6b-bf16`) | no |
+
+*(Protenix-v2 requires an authorized private checkpoint and is available via the Python API `mufold.models.protenix2`.)*
+
+## Outputs
+
+Every `mufold predict` invocation writes into a run folder `<out>/<name>/`,
+where `<name>` defaults to `r-<lowercase ULID>` and can be overridden with
+`--name`. Generated assemblies are numbered sequentially in confidence ranking
+order using an `a{04d}` prefix starting at `a0001`:
+
+```text
+<out>/<name>/
+  run.yaml
+  result.yaml
+  a0001.bcif
+  a0001_pae.npz
+  a0002.bcif
+  a0002_pae.npz
+  ...
+```
+
+The folder contains:
+
+1. **`run.yaml`** — Run configuration validated by Pydantic v2
+   (`mufold.cli.schema.PredictionJobInput`), mirroring the supported subset of
+   `PredictionJobInput` (`kind`, `model`, `assembly.components`, `options`,
+   `output`, plus cached local MSA paths when `--msa` is used).
+2. **`result.yaml`** — Run status and outputs validated by Pydantic v2
+   (`mufold.cli.schema.PredictionJob`), recording `id`, `status` (`running`,
+   `succeeded`, `failed`, or `canceled`), `model`, UTC timestamps,
+   `resolved_chains`, `resolved_options`, and ranked `samples` (metrics and
+   relative paths to each structure and confidence file).
+3. **`a{04d}.bcif`** — BinaryCIF structure written via `mufold.cif.write_bcif`.
+   Atom B-factors store atom-level pLDDT on a `0–100` scale.
+4. **`a{04d}_pae.npz`** — Compressed NumPy `.npz` archive written via
+   `mufold.output.write_confidence` (`allow_pickle=False`). Contains `pae`
+   (`float32`, `[N_tokens, N_tokens]`, in Ångströms) together with `token_plddt`,
+   `atom_plddt`, `pde` (when produced by the model), and token/chain mappings
+   (`atom_token`, `token_chain_id`, `token_res_id`, `token_mol_type`).
+
+After writing files, the CLI prints a compact `rich` summary to `stderr`
+listing the model, sequence length, mean pLDDT, pTM (and ipTM for multi-chain
+inputs), wall time, run folder, and output file paths.
+
+## Progress bars (`rich`)
+
+Progress is rendered to `stderr` using `rich.progress.Progress` so `stdout`
+stays clean for scripts and pipelines. Every run tracks four top-level phases,
+with the inference phase explicitly tracking **`trunk`**, **`diffusion`**, and
+**`confidence`**:
+
+```text
+mufold predict · boltz2 · 76 tokens
+
+  Weights     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.42 / 1.42 GB   118 MB/s   0:12
+  MSA         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ complete (412 seqs)         0:09
+  Compile     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3/3 stages                  0:18
+  Predict     ━━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━ 1/3 · diffusion             0:06
+    ├─ trunk        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4/4 passes                  0:03
+    ├─ diffusion    ━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━ 112/200 steps               0:03
+    └─ confidence   ────────────────────────────────── pending
+```
+
+### Phase semantics and concurrency
+
+MuFold overlaps I/O and compilation rather than running everything serially; the
+`rich` multi-task display reflects that directly:
+
+1. **Weights** (`TensorFerry`)
+   - Starts immediately via `load_model()` (`tensorferry.Pending`).
+   - Polls `tensorferry.track_downloads()` (and `Pending.progress` for local
+     reads) to drive a determinate byte bar with transferred size, speed, and
+     ETA.
+   - Displays `cached` when weights are already present on disk or in
+     `TENSORFERRY_CACHE`.
+2. **MSA** (`mufold.msa_server.fetch_msas`)
+   - Runs concurrently with weight loading when MSA search is enabled.
+   - Cached on disk under `$MUFOLD_MSA_CACHE` (default
+     `$XDG_CACHE_HOME/mufold/msa`, or `~/.cache/mufold/msa`), keyed by server
+     URL, query sequences, and pairing mode. Cache hits complete immediately
+     and report `cached`.
+   - On cache misses, reports server states (`submitting` → `pending` /
+     `running` → `downloading` → `complete`) and final sequence count.
+   - Shown as `skipped` by default (unless `--msa` is passed). Passing `--msa`
+     with a single-sequence-only model (such as `esmfold2:fast`) raises an error.
+3. **Compile** (`mufold.nn.stages.compile_stages`)
+   - Begins as soon as MSA + featurization produce input shapes, compiling
+     against `Pending.shape` **while weights finish downloading**.
+   - Advances deterministically per compiled stage (`trunk`, `diffusion`,
+     `confidence`, plus `esm-c` for ESMFold2 or `expand` for OpenDDE).
+   - Shows `cached` on warm `StageCache` hits. On Apple Silicon MLX, where
+     HighPairformer's JIT compiles stages lazily on first call, the row reports
+     shape preparation and notes lazy compilation during execution.
+4. **Predict (`[trunk, diffusion, confidence]`)**
+   - Driven by a lightweight `ContextVar` progress context (`mufold.progress`,
+     modeled on `tensorferry.progress`) so library calls stay clean and incur
+     zero overhead when no observer is active.
+   - Top-level `Predict` bar tracks completion across the three stages (`0/3` →
+     `3/3`), while nested rows track each stage:
+     - **`trunk`**: per-recycle progress (`0/R` → `R/R`) emitted from
+       `mufold.nn.recycling.recycle`.
+     - **`diffusion`**: per-step progress (`0/T` → `T/T`) emitted from
+       `mufold.sampling.integrate`.
+     - **`confidence`**: per-sample scoring progress (`0/S` → `S/S`).
+   - Uses `jax.debug.callback` across XLA (CPU/CUDA) and Apple Silicon MLX so
+     per-pass and per-step progress updates live on every backend.
+
+### Non-interactive output and cancellation
+
+- When `stderr` is not a TTY or `--no-progress` is set, live `rich` bars are
+  replaced with concise single-line phase logs.
+- Pressing `Ctrl-C` cancels any in-flight `Pending` TensorFerry download
+  (`pending.cancel()`), restores the terminal cleanly, and exits with code
+  `130`.
+- Exit codes: `0` success, `1` runtime/network/model error, `2` invalid CLI
+  arguments, `130` interrupted.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `MUFOLD_WEIGHTS` | Checkpoint root directory or URL (default `https://mufold.revanta.bio/v1/weights/`). |
+| `TENSORFERRY_CACHE` | Set to `1` or a directory path to cache downloaded checkpoints on disk. |
+| `MUFOLD_MSA_CACHE` | Directory for cached ColabFold MSAs (default `$XDG_CACHE_HOME/mufold/msa` or `~/.cache/mufold/msa`; set to `0` to disable). |
+| `MMSEQS_SERVICE_HOST_URL` | Default ColabFold MMseqs2 API endpoint. |
+| `HIGHPAIRFORMER_MLX` | Set to `0` on Apple Silicon to force CPU JAX instead of MLX. |
+| `NO_COLOR` | Disables ANSI colors in `rich` output. |

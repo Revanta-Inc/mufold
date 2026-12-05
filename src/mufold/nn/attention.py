@@ -1,0 +1,446 @@
+import math
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from highpairformer import jax as hpf_jax
+from jaxtyping import Array, Bool, Float, PRNGKeyArray
+
+from mufold.nn.kernels import FUSED, TriangleKernel, cuda_dt, load_fused, mlx_available, resolve_kernel
+from mufold.nn.linear import Linear, linear
+from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import autocast, cast, compute_dtype
+
+__all__ = [
+    "Attention",
+    "AttentionPairBias",
+    "dot_product_attention",
+    "local_attention",
+    "trunk_indices",
+    "trunk_pad_mask",
+]
+
+
+def _valid_grid(n: int, q_pad: int, pad_left: int, pad_right: int) -> Array:
+    key_pos = jnp.arange(n + pad_left + pad_right) - pad_left
+    return (jnp.arange(n + q_pad) < n)[:, None] & ((key_pos >= 0) & (key_pos < n))
+
+
+def trunk_pad_mask(n: int, n_queries: int, n_keys: int) -> Array:
+    """Per-window validity mask, `[n_trunks, n_queries, n_keys]`."""
+    q_idx, k_idx, q_pad, pad_left, pad_right = trunk_indices(n, n_queries, n_keys)
+    grid = _valid_grid(n, q_pad, pad_left, pad_right)
+    return grid[q_idx[:, :, None], k_idx[:, None, :]]
+
+
+def dot_product_attention(
+    q: Float[Array, "... q h d"],
+    k: Float[Array, "... k h d"],
+    v: Float[Array, "... k h d"],
+    bias: Float[Array, "... h q k"] | None = None,
+    mask: Bool[Array, "... h q k"] | None = None,
+) -> Float[Array, "... q h d"]:
+    """Attention with a pre-scaled query, an additive bias and an optional mask."""
+    *lead, n_q, n_heads, head_dim = q.shape
+    n_kv = k.shape[-3]
+    out_dtype = q.dtype
+    half = compute_dtype()
+    half = half if half is not None and jnp.dtype(half).itemsize == 2 else None
+    work = half or jnp.float32
+
+    def flat(x: Array, n: int) -> Array:
+        return x.astype(work).reshape(-1, n, n_heads, x.shape[-1])
+
+    bias_flat = None
+    if bias is not None:
+        # Keep large padding penalties finite when FP16 projections feed Metal attention.
+        bias_dtype = jnp.float32 if work == jnp.float16 and mlx_available() else work
+        bias_lead = bias.shape[:-3]
+        if all(d == 1 for d in bias_lead):
+            # Shared across every batch row (e.g. one pair bias for all
+            # diffusion samples): pass a size-1 batch axis and let the kernel
+            # broadcast, rather than materializing one copy per row.
+            bias_flat = bias.astype(bias_dtype).reshape(1, *bias.shape[-3:])
+        else:
+            bias = jnp.broadcast_to(bias, (*lead, n_heads, n_q, n_kv))
+            bias_flat = bias.astype(bias_dtype).reshape(-1, n_heads, n_q, n_kv)
+
+    mask_flat = None
+    if mask is not None:
+        mask = jnp.broadcast_to(mask, (*lead, *mask.shape[-3:]))
+        mask_flat = mask.reshape(-1, *mask.shape[-3:])
+
+    args = (flat(q, n_q), flat(k, n_kv), flat(v, n_kv))
+    out = None
+    if (
+        bias_flat is not None
+        and mlx_available()
+        and jax.config.jax_default_matmul_precision is None
+        and head_dim <= 128
+        and (mask_flat is None or (mask_flat.shape[-3] == 1 and mask_flat.shape[-2] == 1))
+    ):
+        out = hpf_jax.biased_attention(*args, bias_flat, mask_flat, scale=1.0)
+    elif half is not None and mask is None and _cudnn_attention_enabled(head_dim):
+        fused_args, fused_bias = args, bias_flat
+        if bias_flat is not None and (n_q % 2 or n_kv % 2):
+            # cuDNN's biased backward requires even Q/K lengths, although its
+            # forward accepts odd lengths. Pad before tracing either path.
+            # Extra queries attend to real keys (no all-masked softmax row)
+            # and are discarded; extra keys are excluded by the additive bias.
+            fused_args = tuple(
+                jnp.pad(a, ((0, 0), (0, pad), (0, 0), (0, 0)))
+                for a, pad in zip(args, (n_q % 2, n_kv % 2, n_kv % 2), strict=True)
+            )
+            fused_bias = jnp.broadcast_to(bias_flat, (*bias_flat.shape[:-2], n_q, n_kv))
+            fused_bias = jnp.pad(fused_bias, ((0, 0), (0, 0), (0, n_q % 2), (0, 0)))
+            fused_bias = jnp.pad(fused_bias, ((0, 0), (0, 0), (0, 0), (0, n_kv % 2)), constant_values=-jnp.inf)
+        # Try the broadcastable bias first, then a batch-sized one; a shape
+        # cuDNN rejects (it validates at trace time) falls through to XLA.
+        biases = [fused_bias]
+        if fused_bias is not None and fused_bias.shape[0] != args[0].shape[0]:
+            biases.append(jnp.broadcast_to(fused_bias, (args[0].shape[0], *fused_bias.shape[1:])))
+        for candidate in biases:
+            try:
+                out = jax.nn.dot_product_attention(*fused_args, bias=candidate, scale=1.0, implementation="cudnn")
+                out = out[:, :n_q]
+                break
+            except (ValueError, NotImplementedError, TypeError, RuntimeError):
+                continue
+    if out is None:
+        out = jax.nn.dot_product_attention(*args, bias=bias_flat, mask=mask_flat, scale=1.0)
+    return out.reshape(*lead, n_q, n_heads, head_dim).astype(half or out_dtype)
+
+
+def _cudnn_attention_enabled(head_dim: int) -> bool:
+    """cuDNN fused attention: CUDA only, head width a multiple of 8 up to 128."""
+    return jax.default_backend() == "gpu" and head_dim % 8 == 0 and head_dim <= 128
+
+
+def trunk_indices(n: int, n_queries: int, n_keys: int) -> tuple[np.ndarray, np.ndarray, int, int, int]:
+    """Index arrays that block a length-`n` sequence into local attention windows."""
+    if n_keys < n_queries:
+        raise ValueError(f"{n_keys=} must be at least {n_queries=}")
+    if n_queries % 2 or n_keys % 2:
+        raise ValueError(f"{n_queries=} and {n_keys=} must both be even")
+
+    n_trunks = math.ceil(n / n_queries)
+    q_pad = n_trunks * n_queries - n
+    pad_left = (n_keys - n_queries) // 2
+    pad_right = int((n_trunks - 1 / 2) * n_queries + n_keys / 2 - n + 1 / 2)
+
+    # numpy rather than jax: these are static under trace, and the feature
+    # pipeline needs the same blocking without pulling in jax.
+    q_idx = np.arange(n_trunks * n_queries).reshape(n_trunks, n_queries)
+    k_idx = np.arange(n_trunks)[:, None] * n_queries + np.arange(n_keys)[None, :]
+    return q_idx, k_idx, q_pad, pad_left, pad_right
+
+
+def local_attention(
+    q: Float[Array, "... n h d"],
+    k: Float[Array, "... n h d"],
+    v: Float[Array, "... n h d"],
+    n_queries: int,
+    n_keys: int,
+    bias: Float[Array, "... h n n"] | None = None,
+    trunked_bias: Float[Array, "... h t q k"] | None = None,
+    inf: float = 1e10,
+) -> Float[Array, "... n h d"]:
+    n = q.shape[-3]
+    q_idx, k_idx, q_pad, pad_left, pad_right = trunk_indices(n, n_queries, n_keys)
+
+    # Pad along the sequence axis (-3), leaving heads and channels alone.
+    seq_pad = [(0, 0)] * q.ndim
+    seq_pad[-3] = (0, q_pad)
+    q_trunked = jnp.pad(q, seq_pad)[..., q_idx, :, :]
+
+    seq_pad[-3] = (pad_left, pad_right)
+    k_trunked = jnp.pad(k, seq_pad)[..., k_idx, :, :]
+    v_trunked = jnp.pad(v, seq_pad)[..., k_idx, :, :]
+
+    # The bias is padded and gathered with an explicit head axis at -3, so the
+    # trunk axis the gather introduces lands at -3 and the head axis at -4.
+    if bias is None:
+        padded = jnp.zeros((1, n + q_pad, n + pad_left + pad_right), q.dtype)
+    else:
+        bias_pad = [(0, 0)] * bias.ndim
+        bias_pad[-2] = (0, q_pad)
+        bias_pad[-1] = (pad_left, pad_right)
+        padded = jnp.pad(bias, bias_pad, constant_values=-inf)
+
+    padded = jnp.where(_valid_grid(n, q_pad, pad_left, pad_right), padded, -inf)
+
+    bias_trunked = padded[..., q_idx[:, :, None], k_idx[:, None, :]]
+    if trunked_bias is not None:
+        bias_trunked = bias_trunked + trunked_bias
+    # [..., h, n_trunks, q, k] -> [..., n_trunks, h, q, k]: trunks are a batch
+    # axis for the attention call, so they must precede heads.
+    bias_trunked = jnp.swapaxes(bias_trunked, -4, -3)
+
+    out = dot_product_attention(q_trunked, k_trunked, v_trunked, bias_trunked)
+    out = out.reshape(*out.shape[:-4], -1, *out.shape[-2:])
+    return out[..., :n, :, :]
+
+
+class Attention(eqx.Module):
+    """Gated multi-head attention over an arbitrary number of batch axes."""
+
+    linear_q: Linear
+    linear_k: Linear
+    linear_v: Linear
+    linear_o: Linear
+    linear_g: Linear | None
+    num_heads: int = eqx.field(static=True)
+    c_hidden: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        c_q: int,
+        c_k: int,
+        c_v: int,
+        c_hidden: int,
+        num_heads: int,
+        *,
+        key: PRNGKeyArray,
+        gating: bool = True,
+        q_linear_bias: bool = True,
+        zero_init: bool = True,
+    ) -> None:
+        keys = jax.random.split(key, 5)
+        inner = c_hidden * num_heads
+        self.linear_q = Linear(c_q, inner, key=keys[0], use_bias=q_linear_bias)
+        self.linear_k = Linear(c_k, inner, key=keys[1], use_bias=False)
+        self.linear_v = Linear(c_v, inner, key=keys[2], use_bias=False)
+        self.linear_o = Linear(
+            inner,
+            c_q,
+            key=keys[3],
+            use_bias=False,
+            initializer="zeros" if zero_init else "default",
+        )
+        self.linear_g = Linear(c_q, inner, key=keys[4], use_bias=False, initializer="zeros") if gating else None
+        self.num_heads = num_heads
+        self.c_hidden = c_hidden
+
+    def split_heads(self, x: Float[Array, "... n c"]) -> Float[Array, "... n h d"]:
+        return x.reshape(*x.shape[:-1], self.num_heads, self.c_hidden)
+
+    def __call__(
+        self,
+        q_x: Float[Array, "... q c_q"],
+        kv_x: Float[Array, "... k c_k"],
+        attn_bias: Float[Array, "... h q k"] | None = None,
+        trunked_attn_bias: Float[Array, "... h t q k"] | None = None,
+        n_queries: int | None = None,
+        n_keys: int | None = None,
+        inf: float = 1e10,
+    ) -> Float[Array, "... q c_q"]:
+        """An additive logit bias must include a head axis. Use size one to broadcast across heads."""
+        q = self.split_heads(self.linear_q(q_x)) / math.sqrt(self.c_hidden)
+        k = self.split_heads(self.linear_k(kv_x))
+        v = self.split_heads(self.linear_v(kv_x))
+
+        if n_queries and n_keys:
+            out = local_attention(q, k, v, n_queries, n_keys, attn_bias, trunked_attn_bias, inf)
+        else:
+            out = dot_product_attention(q, k, v, attn_bias)
+
+        if self.linear_g is not None:
+            out = out * self.split_heads(jax.nn.sigmoid(self.linear_g(q_x)))
+        return self.linear_o(out.reshape(*out.shape[:-2], -1))
+
+
+def _heads_first(x: Array) -> Array:
+    """`Rearrange("b ... h -> b h ...")` for an unbatched tensor."""
+    return jnp.moveaxis(x, -1, -3)
+
+
+class AttentionPairBias(eqx.Module):
+    """The pair bias can be computed once and reused across diffusion steps."""
+
+    norm_s: LayerNorm | None
+    proj_q: Linear
+    proj_k: Linear
+    proj_v: Linear
+    proj_g: Linear
+    # nn.Sequential(LayerNorm, Linear, Rearrange): weights at .0 and .1.
+    proj_z: list | None
+    proj_o: Linear
+    num_heads: int = eqx.field(static=True)
+    inf: float = eqx.field(static=True)
+    fp32_core: bool = eqx.field(static=True)
+
+    def __init__(
+        self,
+        c_s: int,
+        c_z: int | None,
+        num_heads: int,
+        *,
+        inf: float = 1e6,
+        initial_norm: bool = True,
+        compute_pair_bias: bool = True,
+        fp32_core: bool = False,
+        key: PRNGKeyArray,
+    ) -> None:
+        keys = jax.random.split(key, 6)
+        self.norm_s = LayerNorm(c_s) if initial_norm else None
+        self.proj_q = linear(c_s, c_s, keys[0], bias=True)
+        self.proj_k = linear(c_s, c_s, keys[1])
+        self.proj_v = linear(c_s, c_s, keys[2])
+        self.proj_g = linear(c_s, c_s, keys[3])
+        if compute_pair_bias:
+            if c_z is None:
+                raise ValueError("compute_pair_bias needs the pair width c_z")
+            self.proj_z = [
+                LayerNorm(c_z),
+                linear(c_z, num_heads, keys[4]),
+                eqx.nn.Lambda(_heads_first),
+            ]
+        else:
+            self.proj_z = None
+        self.proj_o = linear(c_s, c_s, keys[5], init="final")
+        self.num_heads = num_heads
+        self.inf = inf
+        self.fp32_core = fp32_core
+
+    def pair_bias(self, z: Float[Array, "... q k c"]) -> Float[Array, "... h q k"]:
+        """The `[..., h, q, k]` bias: projected from `z`, or `z` itself (`[..., q, k, h]`) with its head axis moved when
+        the module has no `proj_z`.
+        """
+        if self.proj_z is None:
+            return _heads_first(z)
+        norm_z, lin_z = self.proj_z[0], self.proj_z[1]
+        out_dtype = compute_dtype() or jnp.result_type(z.dtype, lin_z.weight.dtype)
+        if (
+            z.ndim >= 3
+            and z.shape[-3] == z.shape[-2]
+            and norm_z.weight is not None
+            and lin_z.bias is None
+            and lin_z.precision is None
+            and jax.config.jax_default_matmul_precision is None
+            and (dt := cuda_dt()) is not None
+            and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), self.num_heads)
+        ):
+            return dt.pair_bias_ln(
+                z,
+                norm_z.weight,
+                norm_z.bias,
+                lin_z.weight,
+                eps=norm_z.eps,
+                out_dtype=out_dtype,
+            )
+        return self.proj_z[2](lin_z(norm_z(z)))
+
+    def __call__(
+        self,
+        s: Float[Array, "... q c"],
+        bias: Float[Array, "... h q k"],
+        mask: Float[Array, "... k"] | None = None,
+        to_keys=None,  # noqa: ANN001  (a callable mapping queries to key windows)
+        *,
+        kernel: TriangleKernel = "auto",
+        bias_includes_mask: bool = False,
+        qkvg_weight: Array | None = None,
+    ) -> Float[Array, "... q c"]:
+        """`kernel` picks the fp32 core's implementation (self-attention only)."""
+        if self.norm_s is not None:
+            s = self.norm_s(s)
+        if to_keys is not None:
+            k_in = to_keys(s)
+            if mask is not None and not bias_includes_mask:
+                mask = to_keys(mask[..., None])[..., 0]
+        else:
+            k_in = s
+
+        c_s = s.shape[-1]
+        head_dim = c_s // self.num_heads
+
+        def heads(x: Array) -> Array:
+            return x.reshape(*x.shape[:-1], self.num_heads, head_dim)
+
+        # The projections run in the autocast dtype either way.
+        if qkvg_weight is None or to_keys is not None:
+            q = heads(self.proj_q(s))
+            k = heads(self.proj_k(k_in))
+            v = heads(self.proj_v(k_in))
+            g = jax.nn.sigmoid(self.proj_g(s))
+        else:
+            # Packed only for self-attention, where all four projections share their input.
+            (s_proj,) = cast(s)
+            q, k, v, g = jnp.split(s_proj @ qkvg_weight.T, 4, axis=-1)
+            if self.proj_q.bias is not None:
+                q = q + self.proj_q.bias.astype(q.dtype)
+            q, k, v, g = heads(q), heads(k), heads(v), jax.nn.sigmoid(g)
+        effective_mask = None if bias_includes_mask else mask
+        if self.fp32_core and not (
+            to_keys is not None
+            and compute_dtype() == jnp.bfloat16
+            and _cudnn_attention_enabled(head_dim)
+            and jax.config.jax_default_matmul_precision is None
+        ):
+            f32 = jnp.float32
+            # The fused kernels take one bias shared by every batch row.
+            shared = to_keys is None and all(d == 1 for d in bias.shape[:-3])
+            which = resolve_kernel(kernel, supported=shared)
+            if which == "cueq" and not (head_dim <= 32 and head_dim % 4 == 0):
+                # cuEquivariance's float32 kernels take head dims <= 32, divisible by 4.
+                if kernel == "cueq":
+                    raise RuntimeError(f"kernel='cueq' cannot run fp32 head dim {head_dim}")
+                which = "xla"
+            elif which == "highpairformer" and not load_fused("highpairformer").supports_triangle_attention(
+                f32, head_dim
+            ):
+                if kernel == "highpairformer":
+                    raise RuntimeError(f"kernel='highpairformer' cannot run fp32 head dim {head_dim}")
+                which = "xla"
+            with autocast(None):
+                if which in FUSED:
+                    o = _fused_core(q.astype(f32), k.astype(f32), v.astype(f32), bias, effective_mask, which)
+                else:
+                    q = q.astype(f32) / math.sqrt(head_dim)
+                    attn_bias = bias.astype(f32)
+                    if effective_mask is not None:
+                        attn_bias = attn_bias + (1 - effective_mask[..., None, None, :].astype(f32)) * -self.inf
+                    o = dot_product_attention(q, k.astype(f32), v.astype(f32), attn_bias)
+            o = o.astype(v.dtype)
+        else:
+            attn_bias = bias.astype(jnp.float32) if bias.dtype == jnp.float16 else bias
+            if effective_mask is not None:
+                attn_bias = attn_bias + (1 - effective_mask[..., None, None, :].astype(attn_bias.dtype)) * -self.inf
+            o = dot_product_attention(q / math.sqrt(head_dim), k, v, attn_bias)
+        return self.proj_o(g * o.reshape(*o.shape[:-2], c_s))
+
+
+def _fused_core(
+    q: Float[Array, "... n h d"],
+    k: Float[Array, "... n h d"],
+    v: Float[Array, "... n h d"],
+    bias: Float[Array, "... h n n"],
+    mask: Float[Array, "... n"] | None,
+    which: str,
+) -> Float[Array, "... n h d"]:
+    """Float32 pair-bias self-attention on a fused triangle-attention kernel."""
+    *lead, n, h, d = q.shape
+    fused = load_fused(which)
+    native = which == "highpairformer"
+
+    def to_kernel(t: Array) -> Array:
+        t = t.reshape(1, -1, n, h, d)
+        return t if native else jnp.swapaxes(t, -2, -3)
+
+    rows = int(np.prod(lead, dtype=np.int64)) if lead else 1
+    keep = (
+        None if mask is None else jnp.broadcast_to(mask.astype(jnp.float32) != 0, (*lead, n)).reshape(1, rows, 1, 1, n)
+    )
+    out, *_ = fused.triangle_attention(
+        to_kernel(q),
+        to_kernel(k),
+        to_kernel(v),
+        bias=bias.astype(jnp.float32).reshape(1, 1, h, n, n),
+        mask=keep,
+        scale=d**-0.5,
+        **({"layout": "BNSHD"} if native else {}),
+    )
+    if not native:
+        out = jnp.swapaxes(out, -2, -3)
+    return out.reshape(*lead, n, h, d)

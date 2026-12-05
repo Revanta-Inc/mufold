@@ -1,0 +1,23 @@
+{
+  "reference": {
+    "repository": "https://github.com/molence/Mol-1",
+    "revision": "e6e64866ee89640a91cef7ee777a85f1d8be03bb"
+  },
+  "checkpoint": {
+    "name": "mol-1-base",
+    "source_url": "https://mol-1-release.oss-cn-shanghai.aliyuncs.com/checkpoint/mol-1-base.pt",
+    "source_sha256": "d5b83a86884aa6870565b1a249e8f13c232dfc6dfa311089ab0c7868212b6bd6",
+    "converted_file": "mol1/mol-1-base.safetensors",
+    "tensors": 4048,
+    "parameters": 576788351,
+    "conversion": "Native state dict, DDP module. prefix removed; weight layouts preserved."
+  },
+  "ccd": {
+    "source_url": "https://mol-1-release.oss-cn-shanghai.aliyuncs.com/common.tar.gz",
+    "components_cif_sha256": "64f53e4d72c8f919d9d2afd34183df7c0b6211929dfe0eeb865fad82cd1374d5",
+    "rdkit_pickle_sha256": "b59c9ec2ee52b8e695d8669096d0496933ff374b8bf7d2e56025387d22df863a",
+    "converted_file": "mol1/conformers.npz",
+    "components": 51345
+  },
+  "verification": "SHA-256 values computed from the public release on 2026-10-30; upstream publishes no separate checksums."
+}
