@@ -52,7 +52,10 @@ def build_parser() -> argparse.ArgumentParser:
         "sequences",
         metavar="SEQUENCE",
         nargs="+",
-        help="One or more protein amino-acid sequences (pass multiple arguments to predict a complex).",
+        help=(
+            "Protein sequence(s), 'uniprot:<id>[:<range>]', or 'pdb:<id>[:<chains>][:<range>]' "
+            "(pass multiple args for a complex)."
+        ),
     )
     predict.add_argument(
         "-m",

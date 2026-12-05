@@ -129,11 +129,15 @@ ignore = [
   "N803",    # argument names mirror the paper and checkpoint (Q, K, V, N_step)
   "N806",    # ditto for locals
   "ANN401",  # Any is legitimate in the pytree/feature-dict plumbing
+  "RUF002",  # Cα, C–CA, and 0–100 are standard scientific notation in docstrings
+  "RUF003",  # ditto for comments
   "SIM108",
 ]
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["ANN", "B018"]
+"src/mufold/models/alphafold2/_presets.py" = ["E501"]
+"src/mufold/models/alphafold2/common/residue_constants.py" = ["ANN", "PTH", "RUF005", "UP031"]
 
 [tool.ty.src]
 include = ["src"]

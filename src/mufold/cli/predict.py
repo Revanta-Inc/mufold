@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from rich.console import Console
@@ -39,6 +39,10 @@ from mufold.nn.precision import Precision
 from mufold.output import write_confidence
 from mufold.prediction import Sample, StructurePrediction
 from mufold.progress import track_progress
+from mufold.sequences import resolve_sequence
+
+if TYPE_CHECKING:
+    import httpx
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
 _CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
@@ -97,6 +101,17 @@ def parse_chains(raw: Sequence[str]) -> tuple[str, ...]:
                 "use standard one-letter codes (A-Y, X)"
             )
     return tuple(parts)
+
+
+def resolve_chains(
+    raw: Sequence[str], *, client: httpx.Client | None = None
+) -> list[tuple[str, str | None]]:
+    """Resolve raw sequences and ``uniprot:`` / ``pdb:`` specs into ``(sequence, source)`` pairs."""
+    if isinstance(raw, str):
+        raw = (raw,)
+    if not raw:
+        raise ValueError("sequences must contain at least one non-empty amino-acid sequence")
+    return [item for spec in raw for item in resolve_sequence(spec, client=client)]
 
 
 def resolve_run_dir(out: str, name: str | None) -> tuple[Path, str]:
@@ -200,13 +215,14 @@ def _warn_without_mlx(console: Console) -> None:
 
 def run_predict_command(request: PredictRequest, *, console: Console | None = None) -> list[WrittenSample]:
     """Execute ``mufold predict`` end to end and return the written sample paths."""
-    chains = parse_chains(request.sequences)
+    resolved_inputs = resolve_chains(request.sequences)
+    chains = tuple(seq for seq, _ in resolved_inputs)
     spec = resolve_model(request.model)
     if request.msa and not spec.supports_msa:
         raise ValueError(f"model {spec.spec!r} does not use MSA features; omit --msa")
     run_config = PredictionJobInput(
         model=spec.spec,
-        assembly=Assembly(components=[ProteinComponent(sequence=seq) for seq in chains]),
+        assembly=Assembly(components=[ProteinComponent(sequence=seq, source=src) for seq, src in resolved_inputs]),
         options=PredictionOptions(
             seed=request.seed,
             recycling_steps=request.recycling_steps,

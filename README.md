@@ -40,22 +40,23 @@ Pick the extra for your architecture (use `uv tool install "mufold[<extra>,cli]"
 
 ### Protein folding from the command line
 
-`mufold predict` folds inline canonical protein sequences (pass multiple arguments for complexes). Use the Python API below for ligands, DNA/RNA, templates, local `.a3m` MSAs, mmCIF output, or batch bucketing.
+`mufold predict` folds inline canonical protein sequences as well as `pdb:` and `uniprot:` references with optional 1-based canonical ranges (pass multiple arguments for complexes). Use the Python API below for ligands, DNA/RNA, templates, local `.a3m` MSAs, mmCIF output, or batch bucketing.
 
-To fold human ubiquitin (76 residues) from the terminal, pass its sequence directly. On first run, checkpoints stream in parallel with stage compilation and are cached in `~/.cache/tensorferry`:
+To fold human ubiquitin (76 residues) from the terminal, pass its sequence or a PDB/UniProt reference directly. On first run, checkpoints stream in parallel with stage compilation and are cached in `~/.cache/tensorferry`:
 
 ```bash
 # Fold ubiquitin with Boltz-2 (default, single-sequence mode)
 mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG
 
-# Add ColabFold MMseqs2 alignments (cached on disk by default in the CLI)
-mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG --msa
+# Or fetch directly from PDB / UniProt (with optional 1-based canonical residue ranges)
+mufold predict pdb:1UBQ:A
+mufold predict uniprot:P0CG48:1-76 --msa
 
 # Fast single-sequence folding with ESMFold2.1 Fast (~13 GB weights including ESM-C 6B)
-mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG -m esmfold2:fast
+mufold predict pdb:1UBQ:A -m esmfold2:fast
 
-# Fold a two-chain complex with OpenDDE v2 and 3 ranked samples
-mufold predict MKTAYIAKQRQISFVKSHFSRQ GSLVQKTR -m opendde2:co --msa --num-samples 3 -o out --name complex
+# Fold a multi-chain complex (mix raw sequences, PDB chains/ranges, and UniProt entries freely)
+mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 -m opendde2:co --msa --num-samples 3 -o out --name complex
 ```
 
 > **Data privacy:** `--msa` (and `fetch_msas` in Python) sends protein sequences to `https://api.colabfold.com`. For proprietary sequences, point `--msa-server` or `MMSEQS_SERVICE_HOST_URL` at an internal MMseqs2 server, or pass local `.a3m` files in Python.
@@ -105,7 +106,7 @@ print(best.ptm, best.iptm, best.ranking_score, best.chain_plddt)
 write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
 ```
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top-ranked `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (0–100) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files; pass `binary=True` for `.bcif` instead.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top-ranked `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (0–100) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files; pass `binary=True` for `.bcif` instead. You can also construct entries directly from UniProt or RCSB PDB with 1-based canonical ranges: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
 
 To run the same complex through another co-folding model, swap `boltz2` for `opendde`, `mol1`, or `promera`. `esmfold2` follows the same contract but takes an explicit `esmc=` backbone so multiple variants can share one ESM-C 6B instance (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)). `alphafold2` is protein-only and requires `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
