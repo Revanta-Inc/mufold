@@ -33,7 +33,7 @@ uv add "mufold[mlx]"
 Pick the extra for your architecture (use `uv tool install "mufold[<extra>,cli]"` for the CLI, or `uv add "mufold[<extra>]"` for the Python library):
 
 - **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs staged folding, ensembles, steering, and design on Metal (`bf16` default; `precision="fp16"` or `"fp32"` supported; stages compile lazily on first call). On 16 GB Macs, start with Boltz-2 (~1.4 GB) rather than ESMFold2 (~13 GB with ESM-C 6B). `mufold.tmol`, `mpnn`, `proton_potts`, `esm2`, and `esmc` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere.
-- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles current JAX with cuEquivariance fused triangle kernels and Triton (CUDA 13 / PTX 9.x required; CUDA 12 is unsupported by `cueq`, and ARM64 NVIDIA hosts fall back to XLA).
+- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles current JAX with `highpairformer[cuda]` (cuEquivariance fused triangle kernels and Triton; CUDA 13 / PTX 9.x required, and ARM64 NVIDIA hosts fall back to XLA).
 - **CPU only**: `uv tool install "mufold[cli]"` (or `uv add mufold` for the Python library).
 
 ## Quick start
@@ -117,7 +117,7 @@ Shared prediction options across diffusion folding ports:
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
 - `precision`: `"bf16"` (GPU/MLX only), `"fp16"` (MLX only), `"fp32"`, or `None` for the backend/model default.
-- `kernel`: `"auto"`, `"cueq"` (CUDA 13), `"highpairformer"` (Apple Silicon MLX on PyPI), or `"xla"`.
+- `kernel`: `"auto"`, `"highpairformer"` (CUDA/cuEquivariance on Linux `x86_64`, MLX on Apple Silicon), or `"xla"`. Set `HIGHPAIRFORMER_CUDA=0` or `HIGHPAIRFORMER_CUEQ=0` to disable individual GPU backends.
 - `pad_to=PadTo(...)`: pad inputs to fixed bucket sizes to reuse compiled executables across sweeps.
 
 ## Models & deep dives

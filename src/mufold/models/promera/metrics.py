@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -99,18 +100,25 @@ def compute_ipsae(
 def summarize_sample(
     pae: np.ndarray,
     plddt: np.ndarray,
-    pae_logits: np.ndarray,
+    pae_logits: np.ndarray | None,
     contact_logits: np.ndarray,
     pred_dist: np.ndarray,
     asym_id: np.ndarray,
     frame_mask: np.ndarray,
     msa_depth: dict[str, int] | None = None,
+    *,
+    tm_tables: Mapping[int, np.ndarray] | None = None,
 ) -> Summary:
     pae_value = np.arange(0.25, 32, 0.5)
     asym_id = np.asarray(asym_id)
     frame_mask = np.asarray(frame_mask, dtype=bool)
     n_res = len(asym_id)
-    ptm_arr = (softmax(pae_logits, axis=-1) * tm_function(pae_value, n_res)).sum(-1)
+    if tm_tables is not None:
+        ptm_arr = tm_tables[n_res]
+    else:
+        if pae_logits is None:
+            raise ValueError("summarize_sample requires pae_logits or tm_tables")
+        ptm_arr = (softmax(pae_logits, axis=-1) * tm_function(pae_value, n_res)).sum(-1)
     unique_ids = np.unique(asym_id)
     diff_chain = asym_id[:, None] != asym_id[None, :]
     iptm = None
@@ -127,8 +135,13 @@ def summarize_sample(
             sel_frames = frame_mask[sel]
             if not sel_frames.any():
                 continue
-            sub = pae_logits[sel][:, sel]
-            sub_ptm = (softmax(sub, axis=-1) * tm_function(pae_value, int(sel.sum()))).sum(-1)
+            sz = int(sel.sum())
+            if tm_tables is not None:
+                sub_ptm = tm_tables[sz][sel][:, sel]
+            else:
+                assert pae_logits is not None
+                sub = pae_logits[sel][:, sel]
+                sub_ptm = (softmax(sub, axis=-1) * tm_function(pae_value, sz)).sum(-1)
             if i1 == i2:
                 chain_ptm[str(i1)] = float(sub_ptm.mean(-1)[sel_frames].max())
             else:

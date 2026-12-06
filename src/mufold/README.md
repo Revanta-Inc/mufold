@@ -28,7 +28,7 @@ bit for bit anyway.
 | `nn/linear.py`, `nn/norm.py`, `nn/embedding.py` | `Linear`, `LayerNorm`, `Embedding`, stored `(out, in)` as torch does |
 | `nn/attention.py` | Multi-head attention and the windowed variant used on atom sequences |
 | `nn/triangle.py`, `nn/trimul.py` | Triangle attention and the triangle multiplicative update (AF3 Alg. 11–14) |
-| `nn/kernels.py` | `kernel="auto" \| "xla" \| "cueq" \| "highpairformer"` dispatch |
+| `nn/kernels.py` | `kernel="auto" \| "xla" \| "highpairformer"` dispatch |
 | `nn/transition.py`, `nn/msa.py` | SwiGLU transition, outer product mean, pair-weighted averaging |
 | `nn/conditioning.py`, `nn/diffusion_transformer.py` | Adaptive-norm conditioning and the diffusion transformer |
 | `nn/atoms.py` | Atom windows, atom↔token maps as gathers and segment sums |
@@ -48,11 +48,10 @@ The cache holds executables, with model weights supplied at execution time;
 shape-only and loaded models share them. Stage boundaries, precision scopes and
 compiler options remain defined by each port.
 
-`kernel="auto"` prefers `highpairformer` where its
-build is present, then cuEquivariance, then XLA. An explicit choice that cannot
-be honored raises rather than silently degrading; the XLA path is the parity
-baseline everywhere. `load_fused` returns the module a resolved name refers to,
-so a call site is the same for either fused backend.
+`kernel="auto"` prefers `highpairformer` (which dispatches to CUDA, cuEquivariance,
+or Apple Silicon MLX depending on the device) and falls back to XLA. An explicit
+choice that cannot be honored raises rather than silently degrading; the XLA path
+is the parity baseline everywhere.
 
 `nn.transition.pack_transitions(model)` optionally assembles SwiGLU input
 projections once before rolled loops. It composes with `nn.scan.prestack` in
