@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
+import httpx
 import numpy as np
 from rich.console import Console
 from rich.table import Table
@@ -40,9 +41,6 @@ from mufold.output import write_confidence
 from mufold.prediction import Sample, StructurePrediction
 from mufold.progress import track_progress
 from mufold.sequences import resolve_sequence
-
-if TYPE_CHECKING:
-    import httpx
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
 _CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"

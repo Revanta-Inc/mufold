@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tensorferry.jax as tfj
-from safetensors.numpy import save_file
 from tensorferry import Index, Part, Pending, Stack, exists, index, join, resolve
 from tensorferry.cache import CacheLike, resolve_cache
 
@@ -154,6 +153,8 @@ def load_model(
 
 def save_pretrained(model: Any, directory: str | Path) -> None:
     """Write the native layout, directly reloadable by this port and Biohub."""
+    from safetensors.numpy import save_file
+
     directory = Path(directory)
     model.config.save_pretrained(directory)
     encoder = getattr(model, "esmc", model)

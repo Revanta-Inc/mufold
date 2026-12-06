@@ -5,8 +5,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from safetensors import safe_open
-from safetensors.numpy import save_file
 
 __all__ = [
     "DDP_PREFIX",
@@ -165,6 +163,8 @@ def write_safetensors(
     *,
     max_shard_bytes: int = MAX_SHARD_BYTES,
 ) -> Path:
+    from safetensors.numpy import save_file
+
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     stem, force_index = _safetensors_stem(destination)
@@ -198,6 +198,8 @@ def write_safetensors(
 
 
 def _verify_shard_file(shard_path: Path, expected: Mapping[str, np.ndarray]) -> None:
+    from safetensors import safe_open
+
     with safe_open(str(shard_path), framework="numpy") as handle:
         got_keys = set(handle.keys())
         if got_keys != set(expected):
@@ -223,6 +225,7 @@ def repack_safetensors(
 ) -> Path:
     """Losslessly repack any local or remote safetensors checkpoint into shards <= `max_shard_bytes`."""
     import tensorferry as tf
+    from safetensors.numpy import save_file
 
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
