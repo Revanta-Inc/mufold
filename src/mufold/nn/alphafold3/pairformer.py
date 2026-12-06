@@ -10,7 +10,7 @@ from mufold.nn.alphafold3.transition import Transition
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.precision import autocast, compute_dtype
-from mufold.nn.scan import Grouped, Stacked, group_blocks, stack_blocks
+from mufold.nn.scan import Grouped, Stacked, cast_stacked_bf16, group_blocks, stack_blocks
 from mufold.nn.triangle import TriangleAttention
 from mufold.nn.trimul import TriangleMultiplicativeUpdate
 from mufold.progress import active_recycle, emit_trunk_block
@@ -463,6 +463,11 @@ class PairformerStack(eqx.Module):
             infer = cuda_infer(trimul_kernel)
             assert infer is not None
             prepared = _prepare_pair_block(stacked, plan, infer)
+        else:
+            targets = ("tri_mul_out", "tri_mul_in", "pair_transition") + (
+                ("tri_att_start", "tri_att_end") if sample.tri_att_start is not None else ()
+            )
+            stacked = cast_stacked_bf16(stacked, *targets)
 
         if progress_total > 0:
 

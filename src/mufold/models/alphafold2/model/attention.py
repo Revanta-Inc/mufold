@@ -6,12 +6,13 @@ from typing import Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
 
 from mufold.models.alphafold2.config import Config
 from mufold.models.alphafold2.nn import LayerNorm, chunk_size, chunked
 from mufold.nn.attention import dot_product_attention
-from mufold.nn.kernels import FUSED, TriangleKernel, load_fused, resolve_triattn_kernel
+from mufold.nn.kernels import TriangleKernel, resolve_triattn_kernel
 from mufold.nn.precision import cast as cast_projection
 
 __all__ = [
@@ -403,35 +404,23 @@ class TriangleAttention(eqx.Module):
             masked=True,
             supported=head_dim == int(self.attention.value_w.shape[-1]),
         )
-        if which in FUSED:
-            out = self._fused(pair_act, pair_mask, bias, which)
+        if which == "highpairformer":
+            out = self._fused(pair_act, pair_mask, bias)
         else:
             out = self.attention(pair_act, pair_act, pair_mask[:, None, None, :], bias)
         return jnp.swapaxes(out, -2, -3) if self.per_column else out
 
-    def _fused(self, x: Array, mask: Array, bias: Array, which: str) -> Array:
-        fused = load_fused(which)
+    def _fused(self, x: Array, mask: Array, bias: Array) -> Array:
         q, k, v = self.attention.project(x, x)
         n_rows, n_seq, n_heads, head_dim = q.shape
-        native = which == "highpairformer"
-
-        def to_kernel(t: Array) -> Array:
-            if native:
-                return t[None]
-            # [rows, seq, h, d] -> the kernel's [B, rows, h, seq, d]
-            return jnp.swapaxes(t, -2, -3)[None]
-
-        out, *_ = fused.triangle_attention(
-            to_kernel(q),
-            to_kernel(k),
-            to_kernel(v),
+        out, *_ = hpf_jax.triangle_attention(
+            q[None],
+            k[None],
+            v[None],
             bias=bias[None, None].astype(jnp.float32),
             mask=mask.astype(bool).reshape(1, n_rows, 1, 1, n_seq),
             scale=1.0,  # the queries already carry 1/sqrt(d)
-            **({"layout": "BNSHD"} if native else {}),
+            layout="BNSHD",
         )
-        if native:
-            weighted_avg = out.reshape(n_rows, n_seq, n_heads, head_dim)
-        else:
-            weighted_avg = jnp.swapaxes(out.reshape(n_rows, n_heads, n_seq, head_dim), -2, -3)
+        weighted_avg = out.reshape(n_rows, n_seq, n_heads, head_dim)
         return self.attention.finish(weighted_avg.astype(x.dtype), x)

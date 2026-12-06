@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -102,9 +103,9 @@ class SummaryConfidence:
 
 def summarize_sample(
     *,
-    plddt_logits: np.ndarray,
-    pae_logits: np.ndarray,
-    pde_logits: np.ndarray,
+    plddt_logits: np.ndarray | None = None,
+    pae_logits: np.ndarray | None = None,
+    pde_logits: np.ndarray | None = None,
     contact_probs: np.ndarray,
     coords: np.ndarray,
     asym_id: np.ndarray,
@@ -112,6 +113,7 @@ def summarize_sample(
     atom_to_token_idx: np.ndarray,
     is_ligand: np.ndarray,
     num_recycles: int,
+    reduced: tuple[np.ndarray, np.ndarray, np.ndarray, Mapping[int, np.ndarray]] | None = None,
 ) -> SummaryConfidence:
     raw_asym_id = np.asarray(asym_id)
     asym_id = contiguous_chain_ids(raw_asym_id)
@@ -124,13 +126,18 @@ def summarize_sample(
     np.add.at(token_is_ligand, atom_to_token_idx, is_ligand)
     token_is_ligand = token_is_ligand > 0
 
-    atom_plddt = logits_to_score(plddt_logits, PLDDT_BINS)
-    token_pair_pde = logits_to_score(pde_logits, PDE_BINS)
-    pae_prob = softmax(pae_logits)
-    token_pair_pae = pae_prob @ PAE_BINS.centers()
+    if reduced is not None:
+        atom_plddt, token_pair_pde, token_pair_pae, pae_source = reduced
+    else:
+        if plddt_logits is None or pde_logits is None or pae_logits is None:
+            raise ValueError("summarize_sample requires plddt_logits, pde_logits, and pae_logits when reduced is None")
+        atom_plddt = logits_to_score(plddt_logits, PLDDT_BINS)
+        token_pair_pde = logits_to_score(pde_logits, PDE_BINS)
+        pae_source = softmax(pae_logits)
+        token_pair_pae = pae_source @ PAE_BINS.centers()
 
-    ptm = compute_ptm(pae_prob, has_frame)
-    iptm = compute_iptm(pae_prob, has_frame, raw_asym_id)
+    ptm = compute_ptm(pae_source, has_frame)
+    iptm = compute_iptm(pae_source, has_frame, raw_asym_id)
     has_clash = has_af3_clash(coords, raw_asym_id, atom_to_token_idx, is_ligand)
     disorder = np.float32(0.0)
     ranking = (
@@ -146,7 +153,7 @@ def summarize_sample(
         ptm=float(ptm),
         iptm=float(iptm),
         **chain_gpde_tables(token_pair_pde, contact, asym_id),
-        **chain_ptm_tables(pae_prob, has_frame, asym_id, token_is_ligand),
+        **chain_ptm_tables(pae_source, has_frame, asym_id, token_is_ligand),
         **chain_plddt_tables(atom_plddt, asym_id, atom_to_token_idx),
         **chain_pair_pae(token_pair_pae, asym_id, has_frame),
         has_clash=has_clash,

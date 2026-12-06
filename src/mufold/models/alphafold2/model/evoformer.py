@@ -13,7 +13,7 @@ from mufold.models.alphafold2.model.attention import (
     TriangleAttention,
 )
 from mufold.models.alphafold2.nn import LayerNorm, Linear, chunk_size, chunked, stacked
-from mufold.nn.kernels import FUSED, TriangleKernel, cuda_infer, resolve_trimul_kernel
+from mufold.nn.kernels import TriangleKernel, cuda_infer, resolve_trimul_kernel
 from mufold.nn.precision import cast as cast_projection
 from mufold.nn.scan import scan_stacked
 from mufold.nn.triangle import triangle_multiplicative_update
@@ -238,7 +238,7 @@ class TriangleMultiplication(eqx.Module):
     ) -> Float[Array, "r r c"]:
         c_hidden = self.output_projection.weights.shape[0]
         which = resolve_trimul_kernel(kernel, act, c_hidden=c_hidden, has_bias=True, fast_variance=self.fused)
-        if which in FUSED:
+        if which == "highpairformer":
             return self.shared_update(act, mask, kernel=which)
         if self.fused:
             return self._fused(act, mask)

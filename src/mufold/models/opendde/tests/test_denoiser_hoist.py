@@ -101,8 +101,8 @@ def test_shared_noise_level_matches_per_sample_levels(setup, hoist):
     np.testing.assert_allclose(shared, per_sample, **TOL)
 
 
-def test_token_bias_hoist_respects_the_memory_budget(monkeypatch):
+def test_token_bias_hoist_respects_the_memory_budget():
     assert hoist_token_biases(24, 16, 873)
-    assert not hoist_token_biases(24, 16, 1500)
-    monkeypatch.setenv("MUFOLD_BIAS_HOIST_BYTES", "0")
-    assert not hoist_token_biases(24, 16, 10)
+    assert not hoist_token_biases(24, 16, 1700)
+    assert hoist_token_biases(24, 16, 1700, itemsize=2)
+    assert not hoist_token_biases(24, 16, 10, budget=0)

@@ -460,6 +460,11 @@ wheels = [
 ]
 
 [package.optional-dependencies]
+cuda = [
+    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 mlx = [
     { name = "mlx", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional')" },
 ]
@@ -1142,16 +1147,12 @@ convert = [
     { name = "torch" },
 ]
 cuda13 = [
-    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "highpairformer", extra = ["cuda"], marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-mufold-cuda13') or (platform_machine != 'x86_64' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'linux' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional')" },
     { name = "jax", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "extra == 'extra-6-mufold-cuda13' or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional')" },
-    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 cuda13-fractional = [
-    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "highpairformer", extra = ["cuda"], marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-mufold-cuda13-fractional') or (platform_machine != 'x86_64' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'linux' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional')" },
     { name = "jax", version = "0.10.0", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "(extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (extra != 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (extra != 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional')" },
-    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 mlx = [
     { name = "highpairformer", extra = ["mlx"], marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (platform_machine != 'arm64' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (sys_platform != 'darwin' and extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional')" },
@@ -1170,12 +1171,10 @@ dev = [
 requires-dist = [
     { name = "biotite", specifier = ">=2.0" },
     { name = "chembl-structure-pipeline", specifier = ">=1.2.2" },
-    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'", specifier = ">=0.14.0" },
-    { name = "cuequivariance-jax", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'", specifier = ">=0.14.0" },
-    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'", specifier = ">=0.14.0" },
-    { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'", specifier = ">=0.14.0" },
     { name = "equinox", specifier = ">=0.13.8" },
     { name = "highpairformer", specifier = ">=0.5.0" },
+    { name = "highpairformer", extras = ["cuda"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'" },
+    { name = "highpairformer", extras = ["cuda"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'" },
     { name = "highpairformer", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "jax", specifier = ">=0.10.0" },
@@ -1191,8 +1190,6 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.14" },
     { name = "tensorferry", specifier = ">=0.3.0" },
     { name = "torch", marker = "extra == 'convert'", specifier = ">=2.7.1" },
-    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'", specifier = ">=3.6" },
-    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'", specifier = ">=3.6" },
     { name = "zstandard", specifier = ">=0.25.0" },
 ]
 provides-extras = ["cuda13", "cuda13-fractional", "mlx", "cli", "convert"]

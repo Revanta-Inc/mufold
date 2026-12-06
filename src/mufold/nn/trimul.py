@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn._init import InitName
-from mufold.nn.kernels import FUSED, TriangleKernel, resolve_trimul_kernel
+from mufold.nn.kernels import TriangleKernel, resolve_trimul_kernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.triangle import triangle_multiplicative_update
@@ -95,7 +95,7 @@ class TriangleMultiplicativeUpdate(eqx.Module):
         which = resolve_trimul_kernel(
             kernel, z, c_hidden=self.c_hidden, has_bias=self.use_bias, supported=has_ln and no_prec
         )
-        if which in FUSED:
+        if which == "highpairformer":
             return self._fused(z, mask, which)
 
         z_norm = self.layer_norm_in(z)
