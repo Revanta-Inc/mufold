@@ -197,7 +197,7 @@ def staged_executables(
         static_def,
         tuple(static_leaves),
         jax.tree.structure(flat),
-        tuple((tuple(leaf.shape), leaf.dtype) for leaf in leaves),
+        tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(leaves)),
         tuple(statics.items()),
         tuple(None if o is None else tuple(sorted(o.items())) for o in options),
         mlx_available(),
