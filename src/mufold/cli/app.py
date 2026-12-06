@@ -108,11 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        import pydantic  # noqa: F401
         import yaml  # noqa: F401
         from rich.console import Console
     except ModuleNotFoundError as exc:
         raise SystemExit(
-            "mufold CLI requires optional dependencies; install with `pip install 'mufold[cli]'`."
+            "mufold CLI requires optional dependencies; install with `uv tool install 'mufold[cli]'`."
         ) from exc
     console = Console(stderr=True)
 

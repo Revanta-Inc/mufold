@@ -9,7 +9,6 @@ import jax.numpy as jnp
 import numpy as np
 import tensorferry.jax as tfj
 from jaxtyping import Array, PRNGKeyArray
-from safetensors.numpy import save_file
 from tensorferry import join
 from tensorferry.cache import CacheLike
 
@@ -183,6 +182,8 @@ class EsmcSaeModel(eqx.Module):
         return self.layers[str(layer)](x)
 
     def save_pretrained(self, directory: str | Path) -> None:
+        from safetensors.numpy import save_file
+
         directory = Path(directory)
         replace(self.config, available_layers=tuple(self.loaded_layers())).save_pretrained(directory)
         for key, layer in self.layers.items():

@@ -101,8 +101,8 @@ class Protein(Polymer):
         cls,
         accession: str,
         *,
-        residues: ResiduesLike | None = None,
-        client: httpx.Client | None = None,
+        residues: "ResiduesLike | None" = None,
+        client: "httpx.Client | None" = None,
         **kwargs: Any,
     ) -> Self:
         """Build a `Protein` from a canonical UniProt sequence with optional 1-based slicing."""
@@ -116,8 +116,8 @@ class Protein(Polymer):
         pdb_id: str,
         chain: str | None = None,
         *,
-        residues: ResiduesLike | None = None,
-        client: httpx.Client | None = None,
+        residues: "ResiduesLike | None" = None,
+        client: "httpx.Client | None" = None,
         **kwargs: Any,
     ) -> Self:
         """Build a `Protein` from a canonical RCSB PDB chain sequence with optional 1-based slicing."""
@@ -276,9 +276,9 @@ class Job:
         pdb_id: str,
         *,
         chains: str | Sequence[str] | None = None,
-        residues: ResiduesLike | None = None,
+        residues: "ResiduesLike | None" = None,
         name: str | None = None,
-        client: httpx.Client | None = None,
+        client: "httpx.Client | None" = None,
     ) -> Self:
         """Build a `Job` from canonical protein chains in an RCSB PDB entry."""
         from mufold.sequences import fetch_pdb

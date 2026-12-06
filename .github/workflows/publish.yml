@@ -23,10 +23,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra cli
 
-      - name: Lint and typecheck
+      - name: Lint, typecheck, and test
         run: |
           uv run --no-sync ruff check .
           uv run --no-sync ty check
+          uv run --no-sync pytest src/mufold/tests/test_sequences.py src/mufold/cli/tests/test_cli.py
 
       - name: Build wheel and sdist
         run: uv build
@@ -34,7 +35,8 @@ jobs:
       - name: Smoke-test built wheel
         run: |
           wheel=(dist/*.whl)
-          uv run --isolated --no-project --with "${wheel[0]}" python -c "import mufold"
+          uv run --isolated --no-project --with "${wheel[0]}" python -c "import mufold, pkgutil, importlib; [importlib.import_module(m.name) for m in pkgutil.walk_packages(mufold.__path__, 'mufold.') if '.cli' not in m.name and '.convert' not in m.name]"
+          uv run --isolated --no-project --with "${wheel[0]}[cli]" python -c "import mufold.cli.predict"
           uv run --isolated --no-project --with "${wheel[0]}[cli]" mufold --help
           uv run --isolated --no-project --with "${wheel[0]}[cli]" mufold predict --help
 

@@ -39,12 +39,10 @@ dependencies = [
   "equinox>=0.13.8",
   "highpairformer>=0.4.4",
   "jaxtyping>=0.2.36",
-  "safetensors>=0.4.5",
   "numpy>=2.0",
   "scipy>=1.14",
   "rdkit>=2024.3",
   "biotite>=2.0",
-  "pydantic>=2.9",
   "httpx>=0.28",
   "chembl_structure_pipeline>=1.2.2",
   "tensorferry>=0.2.1",
@@ -75,9 +73,9 @@ cuda13-fractional = [
   "triton>=3.6; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
 mlx = ["highpairformer[mlx]; platform_system == 'Darwin' and platform_machine == 'arm64'"]
-cli = ["rich>=13.9", "pyyaml>=6.0"]
+cli = ["pydantic>=2.9", "rich>=13.9", "pyyaml>=6.0"]
 # Offline torch checkpoint conversion.
-convert = ["torch>=2.7.1"]
+convert = ["torch>=2.7.1", "safetensors>=0.4.5"]
 
 [tool.uv]
 required-version = ">=0.12.5"
@@ -86,7 +84,7 @@ conflicts = [
   [{ extra = "cuda13" }, { extra = "convert" }],
   [{ extra = "cuda13-fractional" }, { extra = "convert" }],
 ]
-# biotraj ships no cp314 wheels
+# biotite's trajectory reader is unused by mufold
 exclude-dependencies = ["biotraj"]
 
 [dependency-groups]
@@ -95,6 +93,7 @@ dev = [
   "ty>=1.0.0",
   "pytest>=9",
   "pytest-xdist>=3.6",
+  "safetensors>=0.4.5",
 ]
 
 [tool.uv.build-backend]
@@ -121,7 +120,7 @@ line-length = 120
 src = ["src"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "N", "C4", "PIE", "PT", "PTH", "ANN"]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "N", "C4", "PIE", "PT", "PTH", "ANN", "TC004"]
 ignore = [
   "F722",    # jaxtyping shape specs (`Float[Array, "n c"]`) are not forward refs
   "UP037",   # ...and their quotes are necessary
@@ -145,7 +144,15 @@ exclude = ["**/tests/**"]
 
 [tool.ty.analysis]
 # These optional backend dependencies may be absent from the type-checking environment.
-allowed-unresolved-imports = ["triton", "triton.**", "cuequivariance_jax.**", "highpairformer.kernels.cuda.**", "mlx.**"]
+allowed-unresolved-imports = [
+  "triton",
+  "triton.**",
+  "cuequivariance_jax.**",
+  "highpairformer.kernels.cuda.**",
+  "mlx.**",
+  "safetensors",
+  "safetensors.**",
+]
 
 [tool.ty.rules]
 invalid-type-form = "ignore"
