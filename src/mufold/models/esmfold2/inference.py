@@ -438,6 +438,10 @@ def precompile(
     _executables(shape, arrays, statics)
 
 
+def _without_esmc(tree: Any) -> Any:
+    return eqx.tree_at(lambda m: m.esmc, tree, None, is_leaf=lambda x: x is None)
+
+
 def _prepare_lm_args(
     job: JobFeatures,
     *,
@@ -472,7 +476,7 @@ def embed(
     esmc: Pending[EsmcModel] | EsmcModel,
     job: Job | JobFeatures,
     *,
-    lm_length: int | None = None,
+    pad_to: PadTo | None = None,
     precision: Precision | None = None,
     soft_inputs: SoftInputs | None = None,
 ) -> Float[Array, "n_token n_layers_plus_1 d_model"]:
@@ -491,7 +495,7 @@ def embed(
     )
     lm_args = _prepare_lm_args(
         resolved_job,
-        lm_length=lm_length,
+        lm_length=None if pad_to is None else pad_to.lm_length,
         soft_inputs=soft_inputs,
         soft_rows=soft_rows,
         soft_probs=soft_probs,
@@ -500,17 +504,21 @@ def embed(
     target = esmc.shape if loading else esmc
     if not isinstance(target, EsmcModel):
         raise TypeError("esmc must be an EsmcModel or a Pending[EsmcModel]")
-    statics = {"precision": resolved_precision}
+
+    def bind_lm(static: EsmcModel, _: Mapping[str, Any]) -> tuple[Callable[..., Any]]:
+        def esmc_stage(params: Any, ids: Any, seq_id: Any, tok_idx: Any, soft: Any) -> Any:
+            return lm_hidden_states(
+                eqx.combine(params, static), ids, seq_id, tok_idx, soft_tokens=soft, precision=resolved_precision
+            )
+
+        return (esmc_stage,)
+
     (lm_fn,) = staged_executables(
         compilation_cache,
         target,
         lm_args,
-        statics,
-        bind=lambda static, _: (
-            lambda params, ids, seq_id, tok_idx, soft: lm_hidden_states(
-                eqx.combine(params, static), ids, seq_id, tok_idx, soft_tokens=soft, precision=resolved_precision
-            ),
-        ),
+        {"precision": resolved_precision},
+        bind=bind_lm,
         options=stage_compiler_options(1, tuned=None),
         plan=lambda params, arrs: (lambda _: (params, *arrs),),
         token_count=resolved_job.n_allocated_token,
@@ -688,7 +696,7 @@ def _forward(
     """ESM-C, trunk, sampler and confidence, as four compiled graphs run in order."""
     lm, lm_given, f, intra, k_trunk, k_sample = arrays
     params, _ = partition_params(model)
-    fold_params = eqx.tree_at(lambda m: m.esmc, params, None, is_leaf=lambda x: x is None)
+    fold_params = _without_esmc(params)
     lm_stage, trunk_stage, sample_stage, confidence_stage = _executables(model, arrays, statics)
     report = None
     if objective is None:
@@ -819,7 +827,7 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
             return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
         return coords_out
 
-    fold_params = eqx.tree_at(lambda m: m.esmc, params, None, is_leaf=lambda x: x is None)
+    fold_params = _without_esmc(params)
     return (
         lambda outs: None if lm is None else (params.esmc, *lm),
         lambda outs: (fold_params, f, jax.eval_shape(lambda x: x, lm_given) if lm is None else outs[0], k_trunk),
@@ -832,7 +840,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
     sampler: SamplerConfig = statics["sampler"]
     kernel = statics["trimul_kernel"]
     trunk_dtype = precision_dtype(statics["precision"])
-    fold_static = eqx.tree_at(lambda m: m.esmc, static, None, is_leaf=lambda x: x is None)
+    fold_static = _without_esmc(static)
 
     def lm(esmc_params: Any, ids: Any, sequence_id: Any, token_index: Any, soft_tokens: Any) -> Any:
         assert static.esmc is not None
