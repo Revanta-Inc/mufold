@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import equinox as eqx
@@ -8,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from .potentials import _desolv, _to_zero, _vdw, connectivity_weight, interpolate, lj_sigma
+from .potentials import _desolv, _vdw, connectivity_weight, lj_radial, lj_sigma, lk_radial
 
 if TYPE_CHECKING:
     from .nonbonded import Nonbonded
@@ -62,6 +63,22 @@ def _derive(types: dict[str, Array], globals_: dict[str, Array]) -> tuple[dict[s
     )
 
 
+LJ_KEYS = ("sigma", "epsilon", "linear", "far", "linear_value", "linear_slope", "far_value", "far_slope")
+LK_KEYS = (
+    "plateau",
+    "close_start",
+    "close_end",
+    "close_value",
+    "close_slope",
+    "far_value",
+    "far_slope",
+    "coefficient",
+    "inv_lambda2",
+    "radius",
+    "heavy",
+)
+
+
 class RadialParameters(eqx.Module):
     atom_types: Array
     lj: dict[str, Array]
@@ -69,7 +86,21 @@ class RadialParameters(eqx.Module):
     cutoff: Array
     n_types: int = eqx.field(static=True)
 
-    def __init__(self, nonbonded: Nonbonded) -> None:
+    def __init__(
+        self,
+        nonbonded: Nonbonded | None = None,
+        *,
+        atom_types: Array | None = None,
+        lj: dict[str, Array] | None = None,
+        lk: dict[str, Array] | None = None,
+        cutoff: Array | None = None,
+        n_types: int | None = None,
+    ) -> None:
+        if nonbonded is None:
+            if atom_types is None or lj is None or lk is None or cutoff is None or n_types is None:
+                raise ValueError("RadialParameters requires either nonbonded or explicit tables")
+            self.atom_types, self.lj, self.lk, self.cutoff, self.n_types = atom_types, lj, lk, cutoff, n_types
+            return
         fields = jax.device_get(nonbonded.type_params)
         keys = sorted(fields)
         matrix = np.stack([fields[k].astype(np.float32) for k in keys], -1)
@@ -81,45 +112,74 @@ class RadialParameters(eqx.Module):
         self.lj, self.lk = _derive(types, nonbonded.lj_globals)
         self.cutoff = nonbonded.lj_globals["max_dis"]
 
-    def _pairs(self, tables: dict[str, Array], i: Array, j: Array) -> dict[str, Array]:
-        index = self.atom_types[i] * self.n_types + self.atom_types[j]
+    def _pairs_by_type(self, tables: dict[str, Array], ti: Array, tj: Array) -> dict[str, Array]:
+        index = ti * self.n_types + tj
         return {k: v[index] for k, v in tables.items()}
 
-    def lj_score(self, r: Array, path: Array, i: Array, j: Array) -> tuple[Array, Array]:
-        p = self._pairs(self.lj, i, j)
-        safe = jnp.maximum(r, p["linear"])
-        value = jnp.where(
-            r > p["far"],
-            _to_zero(r, p["far"], p["far_value"], p["far_slope"], self.cutoff),
-            jnp.where(
-                r > p["linear"],
-                _vdw(safe, p["sigma"], p["epsilon"])[0],
-                p["linear_value"] + p["linear_slope"] * (r - p["linear"]),
-            ),
-        )
+    def lj_score_by_type(self, r: Array, path: Array, ti: Array, tj: Array) -> tuple[Array, Array]:
+        p = self._pairs_by_type(self.lj, ti, tj)
         weight = connectivity_weight(path) * (r < self.cutoff)
-        return weight * jnp.where(r < p["sigma"], -p["epsilon"], value), weight * jnp.where(
-            r < p["sigma"], value + p["epsilon"], 0
+        return lj_radial(
+            r,
+            weight,
+            p["sigma"],
+            p["epsilon"],
+            p["linear"],
+            p["far"],
+            p["linear_value"],
+            p["linear_slope"],
+            p["far_value"],
+            p["far_slope"],
+            self.cutoff,
         )
 
-    def directed(self, r: Array, path: Array, i: Array, j: Array) -> Array:
-        p = self._pairs(self.lk, i, j)
-        safe = jnp.maximum(r, p["close_end"])
-        direct = p["coefficient"] / safe**2 * jnp.exp(-((safe - p["radius"]) ** 2) * p["inv_lambda2"])
-        far = self.cutoff - 1.5
-        value = jnp.where(
-            r > far,
-            _to_zero(r, far, p["far_value"], p["far_slope"], self.cutoff),
-            jnp.where(
-                r > p["close_end"],
-                direct,
-                jnp.where(
-                    r > p["close_start"],
-                    interpolate(
-                        r, p["close_start"], p["plateau"], 0.0, p["close_end"], p["close_value"], p["close_slope"]
-                    ),
-                    p["plateau"],
-                ),
-            ),
+    def directed_by_type(self, r: Array, path: Array, ti: Array, tj: Array) -> Array:
+        p = self._pairs_by_type(self.lk, ti, tj)
+        weight = connectivity_weight(path) * ((r < self.cutoff) & p["heavy"])
+        return lk_radial(
+            r,
+            weight,
+            p["close_start"],
+            p["close_end"],
+            p["plateau"],
+            p["close_value"],
+            p["close_slope"],
+            self.cutoff - 1.5,
+            p["far_value"],
+            p["far_slope"],
+            p["coefficient"],
+            p["inv_lambda2"],
+            p["radius"],
+            self.cutoff,
         )
-        return connectivity_weight(path) * ((r < self.cutoff) & p["heavy"]) * value
+
+    def lj_score(self, r: Array, path: Array, i: Array, j: Array) -> tuple[Array, Array]:
+        return self.lj_score_by_type(r, path, self.atom_types[i], self.atom_types[j])
+
+    def directed(self, r: Array, path: Array, i: Array, j: Array) -> Array:
+        return self.directed_by_type(r, path, self.atom_types[i], self.atom_types[j])
+
+    def packed(self) -> tuple[Array, Array]:
+        """Pack [T*T, 8] LJ and [T*T, 11] LK float32 tables for Pallas/Metal GPU kernels."""
+        lj_pack = jnp.stack([self.lj[k].astype(jnp.float32) for k in LJ_KEYS], axis=-1)
+        lk_pack = jnp.stack([self.lk[k].astype(jnp.float32) for k in LK_KEYS], axis=-1)
+        return lj_pack, lk_pack
+
+
+@cache
+def global_radial_parameters(device: jax.Device) -> RadialParameters:
+    """Global [T, T] radial tables shared across every canonical protein on a device."""
+    from .nonbonded import database
+
+    data = database()
+    with jax.ensure_compile_time_eval(), jax.default_device(device):
+        types = {k: jnp.asarray(v) for k, v in data["type_params"].items()}
+        globals_ = {k: jnp.asarray(v, jnp.float32) for k, v in data["lj_globals"].items()}
+        lj, lk = _derive(types, globals_)
+        return RadialParameters(
+            atom_types=jnp.empty(0, jnp.int32),
+            lj=lj,
+            lk=lk,
+            cutoff=globals_["max_dis"],
+            n_types=len(data["atom_types"]),
+        )
