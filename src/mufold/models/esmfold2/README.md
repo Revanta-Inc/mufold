@@ -58,6 +58,36 @@ Pass a catalog name to `esmfold2.load_model(...)`:
 - `"esmfold2_experimental"`, `"esmfold2_experimental_fast"`
 - `"esmfold2_experimental_cutoff2025"`, `"esmfold2_experimental_fast_cutoff2025"`
 
+### Unloading ESM-C before folding
+
+ESM-C 6B accounts for ~11.8 GiB of ESMFold2's ~12.5 GiB weights, while the folding trunk, diffusion sampler, and confidence head take ~0.7 GiB. Because ESM-C runs only once per sequence to produce hidden states (`(n_token, 81, 2560)` in `bf16`, ~500–650 MB at 1,100–1,500 tokens), keeping it resident during the folding trunk wastes nearly 12 GiB of GPU or unified memory.
+
+To free those weights before folding without changing numerics, embed your jobs inside a `with load_esmc(...) as lm:` block, then load the folding model with `esmc=None` and pass `lm_hidden_states=`:
+
+```python
+import jax.numpy as jnp
+
+from mufold import Job, Protein
+from mufold.models import esmfold2
+from mufold.models.esmc.loading import load_model as load_esmc
+from mufold.weights import path as weights_path
+
+jobs = [Job(name="long", sequences=[Protein("MKLVRQ...", ids="A")])]
+
+# 1. Embed all jobs (11.8 GiB), then release ESM-C on context exit.
+with load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16, stacked=True) as lm:
+    embeddings = [esmfold2.embed(lm, job) for job in jobs]
+
+# 2. Fold with only the 0.7 GiB folding weights loaded.
+with esmfold2.load_model("esmfold2_fast", esmc=None) as model:
+    results = [
+        esmfold2.predict(model, job, lm_hidden_states=states, key=0)
+        for job, states in zip(jobs, embeddings, strict=True)
+    ]
+```
+
+Both `with` blocks return the `Pending` handle so compilation still overlaps with weight streaming, and release the loaded weights (and MLX cache) as soon as the block exits. `mufold predict -m esmfold2` and `-m esmfold2:fast` do this automatically. Keep `esmc` attached via `load_model(..., esmc=esmc)` when you need repeated interactive folds without reloading ESM-C or gradients through ESM-C for sequence design.
+
 ### Pair-state steering
 
 Call `esmfold2.steered_predict(model, job, objective=...)` to steer predicted
