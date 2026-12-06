@@ -3,7 +3,15 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mufold.models.esmfold2.data import features_for_job
-    from mufold.models.esmfold2.inference import PadTo, Prediction, load_model, precompile, predict, steered_predict
+    from mufold.models.esmfold2.inference import (
+        PadTo,
+        Prediction,
+        embed,
+        load_model,
+        precompile,
+        predict,
+        steered_predict,
+    )
 
 __version__ = "0.1.0.dev0"
 
@@ -11,6 +19,7 @@ __all__ = [
     "PadTo",
     "Prediction",
     "__version__",
+    "embed",
     "features_for_job",
     "load_model",
     "precompile",
@@ -21,6 +30,7 @@ __all__ = [
 _EXPORTS = {
     "PadTo": ("mufold.models.esmfold2.inference", "PadTo"),
     "Prediction": ("mufold.models.esmfold2.inference", "Prediction"),
+    "embed": ("mufold.models.esmfold2.inference", "embed"),
     "features_for_job": ("mufold.models.esmfold2.data", "features_for_job"),
     "load_model": ("mufold.models.esmfold2.inference", "load_model"),
     "precompile": ("mufold.models.esmfold2.inference", "precompile"),

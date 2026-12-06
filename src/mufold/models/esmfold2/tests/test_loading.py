@@ -86,10 +86,50 @@ def test_a_loaded_esmc_keeps_explicit_device_placement_in_the_compile_view(check
             assert actual.committed
 
 
-@pytest.mark.parametrize("esmc", [None, "auto", "s3://bucket/esmc", Path("esmc")])
+@pytest.mark.parametrize("esmc", ["auto", "s3://bucket/esmc", Path("esmc")])
 def test_esmc_requires_a_model_or_pending(esmc):
     with pytest.raises(TypeError, match="esmc must be"):
         load_model(esmc=esmc)
+
+
+def test_load_model_without_esmc_and_embed_matches_attached_prediction(checkpoints):
+    import numpy as np
+
+    from mufold import Job, Protein
+    from mufold.models.esmfold2.inference import SamplerConfig, embed, predict
+
+    folds, encoder = checkpoints
+    path, config = folds["experimental"]
+    job = Job("split", [Protein("ACDEFG", ids="A")])
+
+    with Pending(lambda _: encoder, shape=eqx.filter_eval_shape(lambda: encoder)) as lm:
+        states = embed(lm, job, precision="fp32")
+    with pytest.raises(RuntimeError, match="closed"):
+        lm.result()
+
+    with load_model(path, config=config, esmc=None, cache=False) as fold_only:
+        assert fold_only.shape.esmc is None
+        pred_split = predict(
+            fold_only,
+            job,
+            key=0,
+            recycling_steps=1,
+            sampler=SamplerConfig(num_steps=2, num_samples=1),
+            lm_hidden_states=states,
+            precision="fp32",
+        )
+
+    full = load_model(path, config=config, esmc=encoder, cache=False).result(timeout=30)
+    pred_full = predict(
+        full,
+        job,
+        key=0,
+        recycling_steps=1,
+        sampler=SamplerConfig(num_steps=2, num_samples=1),
+        precision="fp32",
+    )
+    np.testing.assert_allclose(np.asarray(pred_split.distogram), np.asarray(pred_full.distogram), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(pred_split.coords), np.asarray(pred_full.coords), atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("pending", [False, True], ids=["loaded", "pending"])

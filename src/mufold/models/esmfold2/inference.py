@@ -37,7 +37,7 @@ from mufold.models.esmfold2.summary import (
     summarize_confidence,
 )
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.scan import prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
@@ -73,6 +73,7 @@ __all__ = [
     "Prediction",
     "SamplerConfig",
     "compilation_cache",
+    "embed",
     "load_model",
     "precompile",
     "predict",
@@ -120,14 +121,11 @@ class ConfidencePredictions:
 def load_model(
     weights: str | Path = DEFAULT_WEIGHTS,
     *,
-    esmc: Pending[EsmcModel] | EsmcModel,
+    esmc: Pending[EsmcModel] | EsmcModel | None = None,
     config: ModelConfig | None = None,
     stacked: bool = True,
     cache: CacheLike = None,
 ) -> Pending[Model]:
-    backbone_shape = esmc.shape if isinstance(esmc, Pending) else esmc
-    if not isinstance(backbone_shape, EsmcModel):
-        raise TypeError("esmc must be an EsmcModel or a Pending[EsmcModel]")
     entry = CATALOG.get(str(weights))
     if entry is not None:
         config = config or entry.config()
@@ -135,14 +133,21 @@ def load_model(
         None if entry is not None else weights, "esmfold2", (entry or CATALOG[DEFAULT_WEIGHTS]).file
     )
     config = config or esmfold2()
-    if backbone_shape.config.hidden_size != config.lm_d_model:
-        raise ValueError("ESM-C hidden_size must match the fold config's lm_d_model")
-    if backbone_shape.config.num_hidden_layers != config.lm_num_layers:
-        raise ValueError("ESM-C num_hidden_layers must match the fold config's lm_num_layers")
+    backbone_shape: EsmcModel | None = None
+    if esmc is not None:
+        backbone_shape = esmc.shape if isinstance(esmc, Pending) else esmc
+        if not isinstance(backbone_shape, EsmcModel):
+            raise TypeError("esmc must be an EsmcModel, Pending[EsmcModel], or None")
+        if backbone_shape.config.hidden_size != config.lm_d_model:
+            raise ValueError("ESM-C hidden_size must match the fold config's lm_d_model")
+        if backbone_shape.config.num_hidden_layers != config.lm_num_layers:
+            raise ValueError("ESM-C num_hidden_layers must match the fold config's lm_num_layers")
 
     cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
     shape = eqx.filter_eval_shape(lambda: cls(config, key=jax.random.key(0)))
     fold = load_weights_async(shape, weights, prepare=prepare if stacked else None, cache=cache)
+    if esmc is None:
+        return fold
 
     def attach(_: Pending[Model]) -> Model:
         encoder = esmc.result() if isinstance(esmc, Pending) else esmc
@@ -433,6 +438,88 @@ def precompile(
     _executables(shape, arrays, statics)
 
 
+def _prepare_lm_args(
+    job: JobFeatures,
+    *,
+    lm_length: int | None = None,
+    pad_tokens: int | None = None,
+    soft_inputs: SoftInputs | None = None,
+    soft_rows: np.ndarray | None = None,
+    soft_probs: np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+    natural = lm_inputs(job.features)
+    size = _lm_bucket(natural.length) if lm_length is None else lm_length
+    padded = lm_inputs(job.features, pad_to=size)  # raises when the job's ESM-C input is longer
+    token_lm_index = padded.token_lm_index
+    if pad_tokens is not None:  # the padded tokens have no ESM-C position
+        token_lm_index = np.concatenate([token_lm_index, np.full(pad_tokens - job.n_allocated_token, -1, np.int64)])
+    lm_ids = np.asarray(padded.lm_input_ids, dtype=np.int32).copy()
+    soft_tokens: jax.Array | None = None
+    if soft_inputs is not None and soft_rows is not None and soft_probs is not None:
+        lm_pos = padded.token_lm_index[soft_rows]
+        if np.any(lm_pos < 0):
+            raise ValueError("every soft sequence position must correspond to an ESM-C residue position")
+        if soft_inputs.lm_input == "soft":
+            weights = np.eye(ESMC_VOCAB, dtype=np.float32)[lm_ids]
+            weights[lm_pos] = np.asarray(amino_acid_probabilities(jnp.asarray(soft_probs)), dtype=np.float32)
+            soft_tokens = jnp.asarray(weights)
+        else:
+            lm_ids[lm_pos] = np.asarray(ESM_IDS, dtype=np.int32)[np.argmax(soft_probs, axis=-1)]
+    return (jnp.asarray(lm_ids), jnp.asarray(padded.lm_sequence_id), jnp.asarray(token_lm_index), soft_tokens)
+
+
+def embed(
+    esmc: Pending[EsmcModel] | EsmcModel,
+    job: Job | JobFeatures,
+    *,
+    lm_length: int | None = None,
+    precision: Precision | None = None,
+    soft_inputs: SoftInputs | None = None,
+) -> Float[Array, "n_token n_layers_plus_1 d_model"]:
+    """Compute ESM-C hidden states for ``job`` so ``esmc`` can be unloaded before folding.
+
+    Accepts a loaded :class:`EsmcModel` or a :class:`Pending` (e.g. ``with esmc.load_model(...) as lm:``),
+    overlapping compilation with weight streaming and returning an array ready for
+    ``predict(model, job, lm_hidden_states=...)``.
+    """
+    resolved_job, _, probs_by_pos = _resolve_job(job, soft_inputs)
+    resolved_precision = resolve_precision(precision)
+    soft_rows, soft_probs = (
+        resolve_soft_rows(resolved_job, probs_by_pos)
+        if soft_inputs is not None and probs_by_pos is not None
+        else (None, None)
+    )
+    lm_args = _prepare_lm_args(
+        resolved_job,
+        lm_length=lm_length,
+        soft_inputs=soft_inputs,
+        soft_rows=soft_rows,
+        soft_probs=soft_probs,
+    )
+    loading = isinstance(esmc, Pending)
+    target = esmc.shape if loading else esmc
+    if not isinstance(target, EsmcModel):
+        raise TypeError("esmc must be an EsmcModel or a Pending[EsmcModel]")
+    statics = {"precision": resolved_precision}
+    (lm_fn,) = staged_executables(
+        compilation_cache,
+        target,
+        lm_args,
+        statics,
+        bind=lambda static, _: (
+            lambda params, ids, seq_id, tok_idx, soft: lm_hidden_states(
+                eqx.combine(params, static), ids, seq_id, tok_idx, soft_tokens=soft, precision=resolved_precision
+            ),
+        ),
+        options=stage_compiler_options(1, tuned=None),
+        plan=lambda params, arrs: (lambda _: (params, *arrs),),
+        token_count=resolved_job.n_allocated_token,
+    )
+    loaded_esmc = esmc.result() if loading else esmc
+    params, _ = partition_params(loaded_esmc)
+    return run_stage("esmc", lm_fn, params, *lm_args)
+
+
 def _prepare(
     model: Model,
     job: JobFeatures,
@@ -471,25 +558,14 @@ def _prepare(
     if lm_given is None:
         if model.esmc is None:
             raise ValueError("this model has no ESM-C: load one (`load_model(esmc=...)`) or pass `lm_hidden_states`")
-        natural = lm_inputs(job.features)
-        size = _lm_bucket(natural.length) if pad_to is None or pad_to.lm_length is None else pad_to.lm_length
-        padded = lm_inputs(job.features, pad_to=size)  # raises when the job's ESM-C input is longer
-        token_lm_index = padded.token_lm_index
-        if pad_to is not None:  # the padded tokens have no ESM-C position
-            token_lm_index = np.concatenate([token_lm_index, np.full(pad_to.tokens - n_token, -1, np.int64)])
-        lm_ids = np.asarray(padded.lm_input_ids, dtype=np.int32).copy()
-        soft_tokens: jax.Array | None = None
-        if soft_inputs is not None and soft_rows is not None and soft_probs is not None:
-            lm_pos = padded.token_lm_index[soft_rows]
-            if np.any(lm_pos < 0):
-                raise ValueError("every soft sequence position must correspond to an ESM-C residue position")
-            if soft_inputs.lm_input == "soft":
-                weights = np.eye(ESMC_VOCAB, dtype=np.float32)[lm_ids]
-                weights[lm_pos] = np.asarray(amino_acid_probabilities(jnp.asarray(soft_probs)), dtype=np.float32)
-                soft_tokens = jnp.asarray(weights)
-            else:
-                lm_ids[lm_pos] = np.asarray(ESM_IDS, dtype=np.int32)[np.argmax(soft_probs, axis=-1)]
-        lm = (jnp.asarray(lm_ids), jnp.asarray(padded.lm_sequence_id), jnp.asarray(token_lm_index), soft_tokens)
+        lm = _prepare_lm_args(
+            job,
+            lm_length=None if pad_to is None else pad_to.lm_length,
+            pad_tokens=None if pad_to is None else pad_to.tokens,
+            soft_inputs=soft_inputs,
+            soft_rows=soft_rows,
+            soft_probs=soft_probs,
+        )
     else:
         lm = None
         lm_given = jnp.asarray(lm_given)
@@ -612,22 +688,24 @@ def _forward(
     """ESM-C, trunk, sampler and confidence, as four compiled graphs run in order."""
     lm, lm_given, f, intra, k_trunk, k_sample = arrays
     params, _ = partition_params(model)
+    fold_params = eqx.tree_at(lambda m: m.esmc, params, None, is_leaf=lambda x: x is None)
     lm_stage, trunk_stage, sample_stage, confidence_stage = _executables(model, arrays, statics)
     report = None
     if objective is None:
 
         def _run_trunk(lm_in: Any, lm_pre: Any, feats_in: Any) -> Any:
-            states = lm_pre if lm_in is None else lm_stage(params, *lm_in)
-            return trunk_stage(params, feats_in, states, k_trunk)
+            states = lm_pre if lm_in is None else lm_stage(params.esmc, *lm_in)
+            return trunk_stage(fold_params, feats_in, states, k_trunk)
 
         x_inputs, token_mask, z, distogram = run_stage(
             "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
         )
     else:
-        from mufold.models.esmfold2.steering import SteeringAdapter, embed, initial_state
+        from mufold.models.esmfold2.steering import SteeringAdapter, initial_state
+        from mufold.models.esmfold2.steering import embed as steer_embed
 
-        states = lm_given if lm is None else lm_stage(params, *lm)
-        inputs = embed(model, f)
+        states = lm_given if lm is None else lm_stage(params.esmc, *lm)
+        inputs = steer_embed(model, f)
         n, bins = inputs.token_mask.shape[0], model.config.structure_head.distogram_bins
         distribution = DistanceDistribution(
             jnp.zeros((n, n, bins)),
@@ -667,7 +745,7 @@ def _forward(
         distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
     coords = run_stage(
         "diffusion",
-        lambda: sample_stage(params, f_post, x_inputs, token_mask, z, k_sample),
+        lambda: sample_stage(fold_params, f_post, x_inputs, token_mask, z, k_sample),
         total=statics["sampler"].num_steps,
         unit="steps",
     )
@@ -676,7 +754,7 @@ def _forward(
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = confidence_stage(params, f_post, x_inputs, token_mask, z, coords[i : i + 1], intra)
+                part = confidence_stage(fold_params, f_post, x_inputs, token_mask, z, coords[i : i + 1], intra)
                 if n_real_token is not None and n_real_atom is not None:
                     part = _cut_confidence(part, n_real_token, n_real_atom)
                 parts.append(jax.device_get(part))
@@ -689,7 +767,7 @@ def _forward(
     else:
         confidence = run_stage(
             "confidence",
-            lambda: confidence_stage(params, f_post, x_inputs, token_mask, z, coords, intra),
+            lambda: confidence_stage(fold_params, f_post, x_inputs, token_mask, z, coords, intra),
             total=n_out,
             unit="samples",
         )
@@ -741,11 +819,12 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
             return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
         return coords_out
 
+    fold_params = eqx.tree_at(lambda m: m.esmc, params, None, is_leaf=lambda x: x is None)
     return (
-        lambda outs: None if lm is None else (params, *lm),
-        lambda outs: (params, f, jax.eval_shape(lambda x: x, lm_given) if lm is None else outs[0], k_trunk),
-        lambda outs: (params, f_post, *trunk_outputs(outs), k_sample),
-        lambda outs: (params, f_post, *trunk_outputs(outs), conf_coords(outs[2]), intra),
+        lambda outs: None if lm is None else (params.esmc, *lm),
+        lambda outs: (fold_params, f, jax.eval_shape(lambda x: x, lm_given) if lm is None else outs[0], k_trunk),
+        lambda outs: (fold_params, f_post, *trunk_outputs(outs), k_sample),
+        lambda outs: (fold_params, f_post, *trunk_outputs(outs), conf_coords(outs[2]), intra),
     )
 
 
@@ -753,16 +832,17 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
     sampler: SamplerConfig = statics["sampler"]
     kernel = statics["trimul_kernel"]
     trunk_dtype = precision_dtype(statics["precision"])
+    fold_static = eqx.tree_at(lambda m: m.esmc, static, None, is_leaf=lambda x: x is None)
 
-    def lm(params: Any, ids: Any, sequence_id: Any, token_index: Any, soft_tokens: Any) -> Any:
-        esmc = eqx.combine(params, static).esmc
-        assert esmc is not None
+    def lm(esmc_params: Any, ids: Any, sequence_id: Any, token_index: Any, soft_tokens: Any) -> Any:
+        assert static.esmc is not None
+        esmc = eqx.combine(esmc_params, static.esmc)
         return lm_hidden_states(
             esmc, ids, sequence_id, token_index, soft_tokens=soft_tokens, precision=statics["precision"]
         )
 
     def trunk(params: Any, f: Any, states: Any, key: Any) -> Any:
-        model = eqx.combine(params, static)
+        model = eqx.combine(params, fold_static)
         inputs = model.embed_inputs(f)
         n_tokens = inputs.token_mask.shape[0]
         msa_valid_rows = (
@@ -792,7 +872,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
         return inputs.x_inputs, inputs.token_mask, z, model.distogram(z)
 
     def sample(params: Any, f: Any, x_inputs: Any, token_mask: Any, z: Any, key: Any) -> Any:
-        model = eqx.combine(params, static)
+        model = eqx.combine(params, fold_static)
         schedule = model.structure_head.schedule(
             sampler.num_steps,
             noise_scale=sampler.noise_scale,
@@ -815,7 +895,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             )
 
     def confidence(params: Any, f: Any, x_inputs: Any, token_mask: Any, z: Any, coords: Any, intra: Any) -> Any:
-        model = eqx.combine(params, static)
+        model = eqx.combine(params, fold_static)
         head = model.confidence_head
         if head is None:
             raise ValueError("this model has no confidence head: it samples structures but cannot score them")
