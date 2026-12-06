@@ -1,5 +1,6 @@
 """Manual registry mapping CLI ``--model`` specs to folding ports and weight tokens."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -77,6 +78,16 @@ class LoadedModel:
         for p in self.all_pendings:
             p.cancel()
 
+    def close(self) -> None:
+        for p in self.all_pendings:
+            p.close()
+
+    def __enter__(self) -> "LoadedModel":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
 
 def resolve_model(name: str) -> ModelSpec:
     key = name.strip().lower()
@@ -127,9 +138,6 @@ def run_predict(
     }
     if loaded.spec.family == "esmfold2" and loaded.aux_pendings:
         esmc_pending = loaded.aux_pendings[0]
-        if unload_esmc:
-            with esmc_pending as lm:
-                overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision)
-        else:
-            overrides["lm_hidden_states"] = module.embed(esmc_pending, job, precision=precision)
+        with esmc_pending if unload_esmc else nullcontext(esmc_pending) as lm:
+            overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision)
     return module.predict(loaded.pending, job, key=key, kernel=kernel, precision=precision, **overrides)

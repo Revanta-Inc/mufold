@@ -1188,7 +1188,7 @@ requires-dist = [
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.9" },
     { name = "safetensors", marker = "extra == 'convert'", specifier = ">=0.4.5" },
     { name = "scipy", specifier = ">=1.14" },
-    { name = "tensorferry", specifier = ">=0.3.0" },
+    { name = "tensorferry", specifier = ">=0.4.0" },
     { name = "torch", marker = "extra == 'convert'", specifier = ">=2.7.1" },
     { name = "zstandard", specifier = ">=0.25.0" },
 ]
@@ -2300,16 +2300,16 @@ wheels = [
 
 [[package]]
 name = "tensorferry"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
     { name = "obstore" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b5/94/0db0a8fa58c7d20783d80f8a69b93a5d5d26be334ddb5e5352626b456022/tensorferry-0.3.0.tar.gz", hash = "sha256:22d3fe59bf8835e5563cad761fd97dc852f66cb49c09f95b683c41e669e283c9", size = 85942, upload-time = "2026-12-06T19:11:23.456Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2a/6f/6088c71fc92f42ccf18338d299cced27525d5b3fb1ac27b90417669e9d89/tensorferry-0.4.0.tar.gz", hash = "sha256:65345acb0006f4ae1c461e3a679ee0476e0a8628cfc688274408b7bb8ab09b81", size = 89026, upload-time = "2026-12-06T23:09:12.305Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7a/b9/ca0cc98c1325b2e63d9f1d98c12e50f9146b2dc484e484bbfa0f5d2aa2f0/tensorferry-0.3.0-py3-none-any.whl", hash = "sha256:b31c994a6f20f8ba78586eaf12fddc43e61691422bd890750a528a0c23c63715", size = 61367, upload-time = "2026-12-06T19:11:22.194Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/63/95b1da77006a37906ac56ae26d9c87e0c25d58fde57073326f32292bfcda/tensorferry-0.4.0-py3-none-any.whl", hash = "sha256:722d8d61d5eb5a05370f4e029bb6c1b12ebfab9d50189e89da1dac9769b86c31", size = 62899, upload-time = "2026-12-06T23:09:11.208Z" },
 ]
 
 [[package]]

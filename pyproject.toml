@@ -45,7 +45,7 @@ dependencies = [
   "biotite>=2.0",
   "httpx>=0.28",
   "chembl_structure_pipeline>=1.2.2",
-  "tensorferry>=0.3.0",
+  "tensorferry>=0.4.0",
   "zstandard>=0.25.0",
 ]
 

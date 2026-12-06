@@ -19,7 +19,7 @@ from tensorferry import track_downloads
 
 from mufold.alphabet import AMINO_ACIDS_WITH_X
 from mufold.cif import write_bcif
-from mufold.cli.models import LoadedModel, resolve_model, run_predict, start_load
+from mufold.cli.models import resolve_model, run_predict, start_load
 from mufold.cli.progress import create_progress
 from mufold.cli.schema import (
     Assembly,
@@ -261,7 +261,6 @@ def run_predict_command(request: PredictRequest, *, console: Console | None = No
     chain_note = f"{len(chains)} chains · " if len(chains) > 1 else ""
     header = f"mufold predict · {spec.spec} · {chain_note}{sum(map(len, chains))} residues · {run_name}"
     started = perf_counter()
-    loaded: LoadedModel | None = None
     opts = run_config.options
 
     with (
@@ -270,45 +269,41 @@ def run_predict_command(request: PredictRequest, *, console: Console | None = No
         track_progress(progress),
     ):
         try:
-            loaded = start_load(spec, weights=request.weights)
-            progress.track_weights(loaded.all_pendings, downloads)
-            if request.msa:
-                msa_cache = resolve_msa_cache(None, default=True)
-                job = fetch_msas(job, host_url=request.msa_server, cache=msa_cache)
-                paths = msa_cache_paths(chains, host_url=request.msa_server, cache=msa_cache)
-                comps = []
-                for c in run_config.assembly.components:
-                    u, p = paths.get(c.sequence, (None, None))
-                    u_str = str(u) if u and u.is_file() else None
-                    p_str = str(p) if p and p.is_file() else None
-                    comps.append(
-                        c.model_copy(
-                            update={"msa": ProteinMsa(unpaired=u_str, paired=p_str) if (u_str or p_str) else None}
+            with start_load(spec, weights=request.weights) as loaded:
+                progress.track_weights(loaded.all_pendings, downloads)
+                if request.msa:
+                    msa_cache = resolve_msa_cache(None, default=True)
+                    job = fetch_msas(job, host_url=request.msa_server, cache=msa_cache)
+                    paths = msa_cache_paths(chains, host_url=request.msa_server, cache=msa_cache)
+                    comps = []
+                    for c in run_config.assembly.components:
+                        u, p = paths.get(c.sequence, (None, None))
+                        u_str = str(u) if u and u.is_file() else None
+                        p_str = str(p) if p and p.is_file() else None
+                        comps.append(
+                            c.model_copy(
+                                update={"msa": ProteinMsa(unpaired=u_str, paired=p_str) if (u_str or p_str) else None}
+                            )
                         )
-                    )
-                run_config.model_copy(update={"assembly": Assembly(components=comps)}).write_yaml(run_yaml)
-            else:
-                progress.on_msa_complete(skipped=True)
-            prediction = run_predict(
-                loaded,
-                job,
-                key=opts.seed,
-                recycling_steps=opts.recycling_steps,
-                sampling_steps=opts.sampling_steps,
-                num_samples=opts.num_samples,
-                kernel=request.kernel,
-                precision=request.precision,
-                unload_esmc=True,
-            )
-            progress.stop_weights()
+                    run_config.model_copy(update={"assembly": Assembly(components=comps)}).write_yaml(run_yaml)
+                else:
+                    progress.on_msa_complete(skipped=True)
+                prediction = run_predict(
+                    loaded,
+                    job,
+                    key=opts.seed,
+                    recycling_steps=opts.recycling_steps,
+                    sampling_steps=opts.sampling_steps,
+                    num_samples=opts.num_samples,
+                    kernel=request.kernel,
+                    precision=request.precision,
+                    unload_esmc=True,
+                )
+                progress.stop_weights()
         except KeyboardInterrupt:
-            if loaded is not None:
-                loaded.cancel()
             save_result("canceled", completed_at=datetime.now(UTC))
             raise
         except Exception as exc:
-            if loaded is not None:
-                loaded.cancel()
             save_result(
                 "failed", completed_at=datetime.now(UTC), error=JobError(code="execution_error", message=str(exc))
             )
