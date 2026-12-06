@@ -355,6 +355,18 @@ Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell*
 | `opendde` (9, 200, 5) | 1.17 s | 3.88 s | 26.41 s |
 | `mol1` (19, 200, 5) | 1.84 s | 5.54 s | 36.92 s |
 
+Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using the `mlx` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
+
+| Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
+| --- | ---: | ---: |
+| `esmfold2_fast` (20, 200, 5) | 8.44 s | 38.16 s |
+| `promera` (3, 200, 5) | 12.00 s | 32.64 s |
+| `boltz2` (3, 200, 5) | 12.27 s | 38.97 s |
+| `esmfold2` (20, 200, 5) | 14.14 s | 63.37 s |
+| `opendde` (9, 200, 5) | 21.21 s | 114.12 s |
+| `opendde2` (9, 200, 5) | 28.40 s | 152.11 s |
+| `mol1` (19, 200, 5) | 36.97 s | 181.51 s |
+
 For differentiable binder design, we compared contact-only NLL against the Mosaic 2:1:5 recipe with MPNN recovery on TrkA (101-aa target + 50-aa binder, 75+50 steps, ~318 s on CUDA excluding compile). The Mosaic recipe reached a native Boltz-2 refold **ipTM of 0.719**, binder mean Cα **pLDDT of 67.5**, and **0 interface clashes (<2 Å)**. On the same budget, contact-only NLL reached ipTM 0.386, pLDDT 35.9, and 3 clashes.
 
 ## Weights, caching & offline use
