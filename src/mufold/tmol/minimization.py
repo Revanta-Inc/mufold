@@ -355,6 +355,48 @@ def _run_lbfgs_armijo(
         ev_phi = jnp.where(ev_fin, ev_e, jnp.asarray(jnp.inf, dtype))
         st = replace(st, evaluations=st.evaluations + jnp.int32(1))
 
+        def advance_direction(
+            base_st: _OptState,
+            g_cur: Array,
+            g_prev: Array,
+            x_cur: Array,
+            ref_in: Array,
+            step_in: Array,
+            update_flag: Array,
+            reset_flag: Array,
+            stalled_flag: Array,
+        ) -> _OptState:
+            ndir, nslope, ndirs, nsteps, ncnt, nstart, nref, nfin, ngram = _history_direction_impl(
+                g_cur,
+                g_prev,
+                x_cur,
+                ref_in,
+                st.directions,
+                st.steps,
+                st.count,
+                st.start,
+                update_flag,
+                reset_flag,
+                stalled_flag,
+                st.gram,
+            )
+            n_alpha0 = jnp.where(~stalled_flag & (nslope < zero), jnp.minimum(step_in / half, one), zero)
+            return replace(
+                base_st,
+                prev_grad=g_prev,
+                reference=nref,
+                directions=ndirs,
+                steps=nsteps,
+                gram=ngram,
+                count=ncnt,
+                start=nstart,
+                direction=ndir,
+                slope=nslope,
+                trial_alpha=n_alpha0,
+                done=~nfin,
+                invalid_slope=~nfin,
+            )
+
         def finish_iter(
             accepted: Array, new_x: Array, new_e: Array, new_g: Array, new_t: Array, next_step: Array, failed: Array
         ) -> _OptState:
@@ -396,39 +438,21 @@ def _run_lbfgs_armijo(
                 new_st = replace(new_st, small_steps=new_small, converged=new_conv)
                 iter_done = new_conv | new_stalled | (next_iter >= max_iter)
 
-            def next_dir() -> _OptState:
-                ndir, nslope, ndirs, nsteps, ncnt, nstart, nref, nfin, ngram = _history_direction_impl(
+            return jax.lax.cond(
+                iter_done,
+                lambda: replace(new_st, trial_alpha=zero, done=jnp.bool_(True)),
+                lambda: advance_direction(
+                    new_st,
                     new_g,
                     st.gradient,
                     new_x,
                     st.reference,
-                    st.directions,
-                    st.steps,
-                    st.count,
-                    st.start,
+                    next_step,
                     jnp.bool_(True),
                     new_needs_reset,
                     new_stalled,
-                    st.gram,
-                )
-                n_alpha0 = jnp.where(~new_stalled & (nslope < zero), jnp.minimum(next_step / half, one), zero)
-                return replace(
-                    new_st,
-                    prev_grad=st.gradient,
-                    reference=nref,
-                    directions=ndirs,
-                    steps=nsteps,
-                    gram=ngram,
-                    count=ncnt,
-                    start=nstart,
-                    direction=ndir,
-                    slope=nslope,
-                    trial_alpha=n_alpha0,
-                    done=~nfin,
-                    invalid_slope=~nfin,
-                )
-
-            return jax.lax.cond(iter_done, lambda: replace(new_st, trial_alpha=zero, done=jnp.bool_(True)), next_dir)
+                ),
+            )
 
         def on_init() -> _OptState:
             base = replace(
@@ -443,40 +467,12 @@ def _run_lbfgs_armijo(
                 mg_hist=st.mg_hist.at[0].set(jnp.max(jnp.abs(ev_g), initial=zero)),
                 t_hist=st.t_hist.at[0].set(st.x) if record_trajectory else st.t_hist,
             )
-
-            def start_first() -> _OptState:
-                ndir, nslope, ndirs, nsteps, ncnt, nstart, nref, nfin, ngram = _history_direction_impl(
-                    ev_g,
-                    ev_g,
-                    st.x,
-                    st.x,
-                    st.directions,
-                    st.steps,
-                    st.count,
-                    st.start,
-                    jnp.bool_(False),
-                    jnp.bool_(False),
-                    jnp.bool_(False),
-                    st.gram,
-                )
-                n_alpha0 = jnp.where(nslope < zero, jnp.minimum(st.step / half, one), zero)
-                return replace(
-                    base,
-                    reference=nref,
-                    directions=ndirs,
-                    steps=nsteps,
-                    gram=ngram,
-                    count=ncnt,
-                    start=nstart,
-                    direction=ndir,
-                    slope=nslope,
-                    trial_alpha=n_alpha0,
-                    done=~nfin,
-                    invalid_slope=~nfin,
-                )
-
             return jax.lax.cond(
-                (~ev_fin) | (jnp.int32(max_iter) == 0), lambda: replace(base, done=jnp.bool_(True)), start_first
+                (~ev_fin) | (jnp.int32(max_iter) == 0),
+                lambda: replace(base, done=jnp.bool_(True)),
+                lambda: advance_direction(
+                    base, ev_g, ev_g, st.x, st.x, st.step, jnp.bool_(False), jnp.bool_(False), jnp.bool_(False)
+                ),
             )
 
         def on_init_trial() -> _OptState:
@@ -736,6 +732,27 @@ _run_cartesian_relax = partial(
 )(_cartesian_relax_impl)
 
 
+def _options_kwargs(
+    options: MinimizationOptions, *, use_x64_gram: bool, include_trajectory: bool = True, **extra: object
+) -> dict[str, object]:
+    kw: dict[str, object] = {
+        "max_iter": options.max_iter,
+        "history_size": options.history_size,
+        "lr": options.lr,
+        "atol": options.atol,
+        "rtol": options.rtol,
+        "gradtol": options.gradtol,
+        "patience": options.patience,
+        "minstep": options.minstep,
+        "fixed_iterations": options.fixed_iterations,
+        "use_x64_gram": use_x64_gram,
+        **extra,
+    }
+    if include_trajectory:
+        kw["record_trajectory"] = options.record_trajectory
+    return kw
+
+
 def relax(
     system: PreparedSystem,
     *,
@@ -807,20 +824,7 @@ def relax(
             and mlx_stage_available()
         )
         use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps" and not use_mlx_stage
-        kw = {
-            "max_iter": options.max_iter,
-            "history_size": options.history_size,
-            "lr": options.lr,
-            "atol": options.atol,
-            "rtol": options.rtol,
-            "gradtol": options.gradtol,
-            "patience": options.patience,
-            "minstep": options.minstep,
-            "fixed_iterations": options.fixed_iterations,
-            "record_trajectory": options.record_trajectory,
-            "use_x64_gram": use_x64,
-            "all_movable": all_movable,
-        }
+        kw = _options_kwargs(options, use_x64_gram=use_x64, all_movable=all_movable)
         if use_mlx_stage:
             final = run_mlx_stage(
                 ("cartesian_relax", tuple(kw.items())),
@@ -945,19 +949,7 @@ def relax_batch(
     use_mlx_stage = isinstance(xyz.device, jax.Device) and xyz.device.platform == "cpu" and mlx_stage_available()
     use_x64 = isinstance(xyz.device, jax.Device) and xyz.device.platform != "mps" and not use_mlx_stage
     rest_fn = _ensure_restraint_fn(restraints)
-    kw = {
-        "homogeneous": stack.homogeneous,
-        "max_iter": options.max_iter,
-        "history_size": options.history_size,
-        "lr": options.lr,
-        "atol": options.atol,
-        "rtol": options.rtol,
-        "gradtol": options.gradtol,
-        "patience": options.patience,
-        "minstep": options.minstep,
-        "fixed_iterations": options.fixed_iterations,
-        "use_x64_gram": use_x64,
-    }
+    kw = _options_kwargs(options, use_x64_gram=use_x64, include_trajectory=False, homogeneous=stack.homogeneous)
     if use_mlx_stage:
         final = run_mlx_stage(
             ("batch_cartesian_relax", tuple(kw.items())),

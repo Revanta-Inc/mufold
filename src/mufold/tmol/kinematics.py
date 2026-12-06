@@ -444,7 +444,7 @@ def kinematic_relax(
     """Minimize a prepared protein in internal torsion space (``phi, psi, omega, chi, jumps``)."""
     from dataclasses import replace
 
-    from .minimization import MinimizationOptions, _maybe_x64, _result_on_device, _unpack_result
+    from .minimization import MinimizationOptions, _maybe_x64, _options_kwargs, _result_on_device, _unpack_result
 
     if execution_device not in ("auto", "input", "cpu"):
         raise ValueError("execution_device must be 'auto', 'input', or 'cpu'")
@@ -480,19 +480,7 @@ def kinematic_relax(
             and mlx_stage_available()
         )
         use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps" and not use_mlx_stage
-        kw = {
-            "max_iter": options.max_iter,
-            "history_size": options.history_size,
-            "lr": options.lr,
-            "atol": options.atol,
-            "rtol": options.rtol,
-            "gradtol": options.gradtol,
-            "patience": options.patience,
-            "minstep": options.minstep,
-            "fixed_iterations": options.fixed_iterations,
-            "record_trajectory": options.record_trajectory,
-            "use_x64_gram": use_x64,
-        }
+        kw = _options_kwargs(options, use_x64_gram=use_x64)
         if use_mlx_stage:
             final_xyz, final_state = run_mlx_stage(
                 ("kinematic_relax", tuple(kw.items())),

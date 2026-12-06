@@ -173,8 +173,8 @@ class _MockTL:
         return np.arange(start, end, dtype=np.int32)
 
     @staticmethod
-    def static_range(n: int):
-        return range(n)
+    def static_range(*args: int):
+        return range(*args)
 
     @staticmethod
     def zeros(shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
