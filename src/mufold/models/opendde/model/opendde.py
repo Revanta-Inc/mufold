@@ -404,13 +404,16 @@ class OpenDDE(eqx.Module):
 
         transformer = diffusion.diffusion_transformer
         n_heads = transformer.n_heads
+        bias_itemsize = jnp.dtype(compute_dtype() or pair_z.dtype).itemsize
         context = diffusion.prepare(
             batch,
             trunk.s,
             pair_z,
             cache,
             extra_attn_bias=extra_attn_bias,
-            hoist_token_biases=hoist_token_biases(transformer.n_blocks, n_heads, pair_z.shape[-2]),
+            hoist_token_biases=hoist_token_biases(
+                transformer.n_blocks, n_heads, pair_z.shape[-2], itemsize=bias_itemsize
+            ),
         )
 
         def denoise(

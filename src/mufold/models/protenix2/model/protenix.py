@@ -333,13 +333,16 @@ class Protenix(eqx.Module):
             z=pair_z,
         )
         transformer = diffusion.diffusion_transformer
+        bias_itemsize = jnp.dtype(compute_dtype() or pair_z.dtype).itemsize
         context = diffusion.prepare(
             batch,
             trunk.s,
             pair_z,
             cache,
             extra_attn_bias=attn_bias,
-            hoist_token_biases=hoist_token_biases(transformer.n_blocks, transformer.n_heads, pair_z.shape[-2]),
+            hoist_token_biases=hoist_token_biases(
+                transformer.n_blocks, transformer.n_heads, pair_z.shape[-2], itemsize=bias_itemsize
+            ),
         )
 
         def denoise(x_noisy: Float[Array, "... n_sample n_atom 3"], noise_level: Float[Array, " n_sample"]) -> Array:

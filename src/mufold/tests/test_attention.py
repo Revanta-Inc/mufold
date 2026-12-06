@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.nn.attention import (
     Attention,
@@ -9,7 +10,7 @@ from mufold.nn.attention import (
     dot_product_attention,
     local_attention,
 )
-from mufold.nn.kernels import cueq_available, highpairformer_available
+from mufold.nn.kernels import highpairformer_available
 from mufold.nn.precision import autocast
 
 INF = 1e10
@@ -112,24 +113,19 @@ def test_biased_half_attention_odd_lengths_and_gradients(monkeypatch, n_q, n_kv,
 
 
 @pytest.mark.skipif(
-    not (highpairformer_available() or cueq_available()),
+    not highpairformer_available(),
     reason="no fused triangle-attention kernel on this device",
 )
-@pytest.mark.parametrize("which", ["highpairformer", "cueq"])
-def test_fp32_core_on_a_fused_kernel_matches_xla(which):
+def test_fp32_core_on_a_fused_kernel_matches_xla():
     if jax.config.jax_default_matmul_precision is not None:
         pytest.skip("fused kernels do not run under an explicit matmul precision")
-    if which == "highpairformer" and not highpairformer_available():
-        pytest.skip("highpairformer not built")
-    if which == "cueq" and not cueq_available():
-        pytest.skip("cuEquivariance unavailable")
     keys = jax.random.split(jax.random.key(3), 4)
-    c_s = 768 if which == "highpairformer" else 384
+    c_s = 768 if hpf_jax.supports_triangle_attention(jnp.float32, 48) else 384
     attn = AttentionPairBias(c_s, 128, 16, initial_norm=False, fp32_core=True, key=keys[0])
     s = jax.random.normal(keys[1], (5, 96, c_s))
     bias = jax.random.normal(keys[2], (16, 96, 96))
     mask = jnp.ones(96).at[-3].set(0.0)
     want = attn(s, bias, mask, kernel="xla")
-    got = attn(s, bias, mask, kernel=which)
+    got = attn(s, bias, mask, kernel="highpairformer")
     scale = float(jnp.abs(want).max())
     np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-4 * scale, rtol=0)

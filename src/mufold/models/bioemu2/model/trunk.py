@@ -13,7 +13,7 @@ from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
 from mufold.nn.recycling import RecyclingState, initial_carry, recycle
-from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.triangle import TriangleMultiplication
 
 
@@ -230,7 +230,9 @@ class PairMixerModule(eqx.Module):
             def apply(layer: PairMixerLayer, z: Array) -> Array:
                 return layer(z, mask, kernel=kernel)
 
-            return scan_blocks(self.layers, z, eqx.filter_checkpoint(apply) if remat else apply)
+            return scan_blocks(
+                Stacked(cast_stacked_bf16(stacked), static), z, eqx.filter_checkpoint(apply) if remat else apply
+            )
         infer = cuda_infer(kernel)
         assert infer is not None
         prepared = _prepare_mixer(stacked, plan, infer)

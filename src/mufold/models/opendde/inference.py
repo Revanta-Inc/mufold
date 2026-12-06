@@ -25,13 +25,14 @@ from mufold.models.opendde.data.pipeline import JobFeatures, features_for_job
 from mufold.models.opendde.model.opendde import OpenDDE, TrunkOutputs
 from mufold.models.opendde.model.structural import present_role_pairs
 from mufold.models.opendde.summary import (
+    CONTACT_THRESHOLD,
     DISTOGRAM_BINS,
     BinSpec,
     SummaryConfidence,
-    contact_probabilities,
     rank_samples,
     summarize_sample,
 )
+from mufold.nn.alphafold3.confidence import prepare_summary_inputs
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.alphafold3.template import fold_template_slots, template_pair_features
@@ -769,22 +770,28 @@ def _summarize(
         raise ValueError("summaries need the pLDDT, PAE and PDE heads")
     f = job.features
     n_tok, n_atom = job.n_token, job.n_atom
-    contact = contact_probabilities(np.asarray(distogram))
-    plddt, pae, pde = (np.asarray(x) for x in (confidence.plddt, confidence.pae, confidence.pde))
+    breaks = np.linspace(DISTOGRAM_BINS.min_bin, DISTOGRAM_BINS.max_bin, DISTOGRAM_BINS.no_bins - 1, dtype=np.float32)
+    contact, coords_host, sample_scores = prepare_summary_inputs(
+        distogram=distogram,
+        plddt=confidence.plddt,
+        pae=confidence.pae,
+        pde=confidence.pde,
+        coords=coords,
+        asym_id=f["asym_id"][:n_tok],
+        contact_mask=np.concatenate([breaks, np.array([np.inf], np.float32)]) <= CONTACT_THRESHOLD,
+    )
     return tuple(
         summarize_sample(
-            plddt_logits=plddt[i],
-            pae_logits=pae[i],
-            pde_logits=pde[i],
+            **sample_scores[i],
             contact_probs=contact,
-            coords=np.asarray(coords[i]),
+            coords=coords_host[i],
             asym_id=f["asym_id"][:n_tok],
             has_frame=f["has_frame"][:n_tok],
             atom_to_token_idx=f["atom_to_token_idx"][:n_atom],
             is_ligand=f["is_ligand"][:n_atom],
             num_recycles=n_cycle,
         )
-        for i in range(coords.shape[0])
+        for i in range(coords_host.shape[0])
     )
 
 

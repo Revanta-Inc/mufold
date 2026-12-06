@@ -14,7 +14,7 @@ import numpy as np
 
 from mufold.benchmark import sweep as sweep_benchmark
 
-KERNELS = ("xla", "cueq", "highpairformer")
+KERNELS = ("xla", "highpairformer")
 OBJECTIVES = ("contact", "confidence")
 # name -> (ESM-C scanned, trunk precision)
 VARIANTS = {"base": (False, "fp32"), "scan": (True, "fp32"), "bf16": (False, "bf16"), "scan+bf16": (True, "bf16")}

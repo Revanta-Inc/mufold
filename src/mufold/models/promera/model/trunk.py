@@ -20,7 +20,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.msa import msa_row_update
 from mufold.nn.precision import compute_dtype, dropout_residual
-from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition
 from mufold.progress import active_recycle, emit_trunk_block
 
@@ -353,12 +353,15 @@ class PairformerModule(eqx.Module):
         track_blocks = active_recycle() is not None
         n_blocks = len(self.layers)
         if plan is None:
+            stacked = cast_stacked_bf16(
+                stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
+            )
 
             def apply(layer: PairformerLayer, carry: tuple[Array, Array]) -> tuple[Array, Array]:
                 return layer(*carry, mask, pair_mask, kernel=kernel)
 
             return scan_blocks(
-                self.layers,
+                Stacked(stacked, static),
                 (s, z),
                 eqx.filter_checkpoint(apply) if remat else apply,
                 what="Pairformer",

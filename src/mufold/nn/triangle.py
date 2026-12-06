@@ -3,13 +3,12 @@ from typing import NamedTuple
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import Attention
 from mufold.nn.kernels import (
-    FUSED,
     TriangleKernel,
-    load_fused,
     mlx_available,
     resolve_triattn_kernel,
     resolve_trimul_kernel,
@@ -132,20 +131,18 @@ def triangle_multiplicative_update(
     )
     has_bias = any(bias is not None for bias in weights[8:])
     which = resolve_trimul_kernel(kernel, z_in, c_hidden=c_hidden, has_bias=has_bias, fast_variance=fast_variance)
-    if which in FUSED:
-        if mask is None and which == "cueq":
-            mask = jnp.ones(z.shape[:-1], z.dtype)
-        return _fused_update(which, z_in, mask, weights, outgoing=outgoing, eps=eps)
+    if which == "highpairformer":
+        return _fused_update(z_in, mask, weights, outgoing=outgoing, eps=eps)
     return _xla_update(z_in, mask, weights, outgoing=outgoing, eps=eps, fast_variance=fast_variance)
 
 
-def _fused_update(which: str, z: Array, mask: Array | None, w: TriangleWeights, *, outgoing: bool, eps: float) -> Array:
+def _fused_update(z: Array, mask: Array | None, w: TriangleWeights, *, outgoing: bool, eps: float) -> Array:
     norm_in_weight, norm_in_bias, norm_out_weight, norm_out_bias = (
         (w.norm_in_weight, w.norm_in_bias, w.norm_out_weight, w.norm_out_bias)
-        if which == "highpairformer" and mlx_available()
+        if mlx_available()
         else cast(w.norm_in_weight, w.norm_in_bias, w.norm_out_weight, w.norm_out_bias)
     )
-    return load_fused(which).triangle_multiplicative_update(
+    return hpf_jax.triangle_multiplicative_update(
         z,
         direction="outgoing" if outgoing else "incoming",
         mask=None if mask is None else mask.astype(z.dtype),
@@ -289,13 +286,12 @@ class TriangleAttention(eqx.Module):
         which = resolve_triattn_kernel(
             kernel, x, head_dim=self.mha.c_hidden, masked=mask is not None, inf=self.inf
         )
-        fused = which in FUSED
+        fused = which == "highpairformer"
         n_rows = x.shape[-2] if transpose else x.shape[-3]
         if fused and x.ndim == 3 and (fused_row_chunk is not None or n_rows > FUSED_ATTENTION_CHUNK_ABOVE):
             return self._fused_chunked(
                 x,
                 mask,
-                which,
                 transpose=transpose,
                 residual=residual,
                 row_chunk=FUSED_ATTENTION_ROW_CHUNK if fused_row_chunk is None else fused_row_chunk,
@@ -308,7 +304,7 @@ class TriangleAttention(eqx.Module):
 
         x = self.layer_norm(x)
         if fused:
-            out = self._fused(x, mask, which)
+            out = self._fused(x, mask)
         else:
             if mask is None:
                 mask = jnp.ones(x.shape[:-1], x.dtype)
@@ -368,52 +364,30 @@ class TriangleAttention(eqx.Module):
         x: Float[Array, "... i j c"],
         mask: Float[Array, "... i j"] | None,
         triangle_bias: Float[Array, "... h s s"],
-        which: str,
     ) -> Array:
-        fused = load_fused(which)
         mha = self.mha
         q, k, v = (mha.split_heads(proj(x)) for proj in (mha.linear_q, mha.linear_k, mha.linear_v))
         n_rows, n_seq, h, d = x.shape[-3], x.shape[-2], mha.num_heads, mha.c_hidden
-        # No mask: highpairformer runs its unmasked variants; cuEquivariance is handed all-true.
-        if mask is None and which == "cueq":
-            mask = jnp.ones(x.shape[:-1], x.dtype)
-        # This port carries [..., N, S, H, D]. cuEquivariance wants [B, N, H, S, D];
-        # highpairformer also reads the projections as they are (layout="BNSHD").
-        native = which == "highpairformer"
-        layout = {"layout": "BNSHD"} if native else {}
-
-        def to_kernel(t: Array) -> Array:
-            if native:
-                return t.reshape(1, -1, n_seq, h, d)
-            return jnp.swapaxes(t, -2, -3).reshape(1, -1, h, n_seq, d)
-
-        out, *_ = fused.triangle_attention(
-            to_kernel(q),
-            to_kernel(k),
-            to_kernel(v),
-            bias=triangle_bias.reshape(1, 1, h, n_seq, n_seq).astype(jnp.float32),
-            mask=None if mask is None else (mask == 1).reshape(1, n_rows, 1, 1, n_seq),
-            scale=d**-0.5,
-            **layout,
+        q_ker, k_ker, v_ker = (t.reshape(1, -1, n_seq, h, d) for t in (q, k, v))
+        bias = triangle_bias.reshape(1, 1, h, n_seq, n_seq).astype(jnp.float32)
+        mask_ker = None if mask is None else (mask == 1).reshape(1, n_rows, 1, 1, n_seq)
+        out, *_ = hpf_jax.triangle_attention(
+            q_ker, k_ker, v_ker, bias=bias, mask=mask_ker, scale=d**-0.5, layout="BNSHD"
         )
-        if native:
-            out = out.reshape(n_rows, n_seq, h, d)
-        else:
-            out = jnp.swapaxes(out.reshape(n_rows, h, n_seq, d), -2, -3)
+        out = out.reshape(n_rows, n_seq, h * d)
         if mha.linear_g is not None:
-            out = out * mha.split_heads(jax.nn.sigmoid(mha.linear_g(x)))
-        return mha.linear_o(out.reshape(*out.shape[:-2], -1))
+            out = out * jax.nn.sigmoid(mha.linear_g(x))
+        return mha.linear_o(out)
 
-    def _fused(self, x: Float[Array, "... i j c"], mask: Float[Array, "... i j"] | None, which: str) -> Array:
+    def _fused(self, x: Float[Array, "... i j c"], mask: Float[Array, "... i j"] | None) -> Array:
         # [..., i, j, h] -> [h, i, j]: the triangle bias is shared across rows, which couples the three edges.
         triangle_bias = jnp.moveaxis(self.linear(x), -1, -3)
-        return self._fused_slab(x, mask, triangle_bias, which)
+        return self._fused_slab(x, mask, triangle_bias)
 
     def _fused_chunked(
         self,
         z: Float[Array, "i j c"],
         mask: Float[Array, "i j"] | None,
-        which: str,
         *,
         transpose: bool,
         residual: bool,
@@ -460,7 +434,7 @@ class TriangleAttention(eqx.Module):
                 m_sl = jnp.swapaxes(jax.lax.dynamic_slice(mask, (0, r0), (n_seq, n_sl)), 0, 1)
             else:
                 m_sl = jax.lax.dynamic_slice(mask, (r0, 0), (n_sl, n_seq))
-            upd = self._fused_slab(self.layer_norm(z_sl), m_sl, bias, which)
+            upd = self._fused_slab(self.layer_norm(z_sl), m_sl, bias)
             val = (z_sl + upd if residual else upd).astype(out_dtype)
             if transpose:
                 return jax.lax.dynamic_update_slice(acc, jnp.swapaxes(val, 0, 1), (0, r0, 0))

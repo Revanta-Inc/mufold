@@ -140,15 +140,15 @@ def test_atom_bias_sample_window_interleave_matches_reference():
 
 @needs_weights
 @pytest.mark.skipif(
-    not __import__("mufold.nn.kernels", fromlist=["cueq_available"]).cueq_available(),
-    reason="cuEquivariance kernels need a CUDA device",
+    not __import__("mufold.nn.kernels", fromlist=["highpairformer_available"]).highpairformer_available(),
+    reason="highpairformer kernels unavailable on this device",
 )
-def test_trunk_with_cueq_kernels_matches_reference(case, model):
+def test_trunk_with_highpairformer_kernels_matches_reference(case, model):
     ref, feats, _ = case
     with jax.default_matmul_precision(None):
-        out = eqx.filter_jit(lambda m, f: m.pairformer_forward(f, 1, key=jax.random.key(0), kernel="cueq"))(
-            model, feats
-        )
+        out = eqx.filter_jit(
+            lambda m, f: m.pairformer_forward(f, 1, key=jax.random.key(0), kernel="highpairformer")
+        )(model, feats)
     for key in ("s", "z", "pdistogram"):
         assert_close(out[key], ref[f"trunk1.{key}"], rel=2e-2)
 

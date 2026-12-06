@@ -23,6 +23,7 @@ from mufold.models.promera.data.msa import Taxonomy
 from mufold.models.promera.metrics import Summary, rank_samples, summarize_sample
 from mufold.models.promera.model import PromeraModel
 from mufold.models.promera.sampler import sample_diffusion
+from mufold.nn.alphafold3.confidence import reduce_pae_tm_on_device
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
@@ -568,33 +569,37 @@ def _predict(
     )
 
     n_tok = built.n_token
-    coords_np, pae, plddt, pae_logits, contact_logits, pred_dist, distogram = jax.device_get(
+    asym_id = built.token_chain_id
+    tm_tables = reduce_pae_tm_on_device(conf_dev["pae_logits"][:, :n_tok, :n_tok], asym_id)
+    coords_np, pae, plddt, contact_logits, pred_dist, distogram = jax.device_get(
         (
             coords[:, : built.n_atom],
             conf_dev["pae"][:, :n_tok, :n_tok],
             conf_dev["plddt"][:, :n_tok],
-            conf_dev["pae_logits"][:, :n_tok, :n_tok],
             contact_dev["contact_logits"][:, :n_tok, :n_tok],
             contact_dev["pred_dist"][:, :n_tok, :n_tok],
             jax.nn.softmax(trunk["pdistogram"][:n_tok, :n_tok], axis=-1),
         )
     )
+    pae_logits = (
+        None if tm_tables is not None else np.asarray(jax.device_get(conf_dev["pae_logits"][:, :n_tok, :n_tok]))
+    )
     coords_np = np.asarray(coords_np)
-    pae, plddt, pae_logits = np.asarray(pae), np.asarray(plddt), np.asarray(pae_logits)
+    pae, plddt = np.asarray(pae), np.asarray(plddt)
     contact_logits, pred_dist, distogram = np.asarray(contact_logits), np.asarray(pred_dist), np.asarray(distogram)
 
-    asym_id = built.token_chain_id
     frame_mask = np.asarray(host["frames_mask"], dtype=bool)[:n_tok]
     summaries = tuple(
         summarize_sample(
             pae=pae[i],
             plddt=plddt[i],
-            pae_logits=pae_logits[i],
+            pae_logits=None if pae_logits is None else pae_logits[i],
             contact_logits=contact_logits[i],
             pred_dist=pred_dist[i],
             asym_id=asym_id,
             frame_mask=frame_mask,
             msa_depth=host["msa_depth"],
+            tm_tables=None if tm_tables is None else tm_tables[i],
         )
         for i in range(cfg.diffusion_samples)
     )

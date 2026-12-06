@@ -24,13 +24,14 @@ from mufold.models.protenix2.data.pipeline import JobFeatures, features_for_job
 from mufold.models.protenix2.inputs import model_inputs
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
 from mufold.models.protenix2.summary import (
+    CONTACT_THRESHOLD,
     DISTOGRAM_BINS,
     BinSpec,
     SummaryConfidence,
-    contact_probabilities,
     rank_samples,
     summarize_sample,
 )
+from mufold.nn.alphafold3.confidence import prepare_summary_inputs
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
@@ -481,24 +482,31 @@ def _summarize(
     job: JobFeatures, coords: Array, confidence: ConfidencePredictions, distogram: Array, n_cycle: int
 ) -> tuple[SummaryConfidence, ...]:
     """Score each sample on the host, where the chain layout is plain data."""
+    if confidence.plddt is None or confidence.pae is None or confidence.pde is None:
+        raise ValueError("summaries need the pLDDT, PAE and PDE heads")
     f = job.features
     n_tok, n_atom = job.n_token, job.n_atom
-    contact = contact_probabilities(np.asarray(distogram))
-    plddt, pae, pde = (np.asarray(x) for x in (confidence.plddt, confidence.pae, confidence.pde))
+    contact, coords_host, sample_scores = prepare_summary_inputs(
+        distogram=distogram,
+        plddt=confidence.plddt,
+        pae=confidence.pae,
+        pde=confidence.pde,
+        coords=coords,
+        asym_id=f["asym_id"][:n_tok],
+        contact_mask=DISTOGRAM_BINS.centers() < CONTACT_THRESHOLD,
+    )
     return tuple(
         summarize_sample(
-            plddt_logits=plddt[i],
-            pae_logits=pae[i],
-            pde_logits=pde[i],
+            **sample_scores[i],
             contact_probs=contact,
-            coords=np.asarray(coords[i]),
+            coords=coords_host[i],
             asym_id=f["asym_id"][:n_tok],
             has_frame=f["has_frame"][:n_tok],
             atom_to_token_idx=f["atom_to_token_idx"][:n_atom],
             is_ligand=f["is_ligand"][:n_atom],
             num_recycles=n_cycle,
         )
-        for i in range(coords.shape[0])
+        for i in range(coords_host.shape[0])
     )
 
 

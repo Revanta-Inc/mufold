@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-KERNELS = ("xla", "auto", "cueq", "highpairformer")
+KERNELS = ("xla", "auto", "highpairformer")
 OBJECTIVES = ("contact", "confidence")
 
 

@@ -7,7 +7,7 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
-from mufold.nn.kernels import FUSED, TriangleKernel, cuda_dt, load_fused, mlx_available, resolve_kernel
+from mufold.nn.kernels import TriangleKernel, cuda_dt, mlx_available, resolve_kernel
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, cast, compute_dtype
@@ -382,20 +382,13 @@ class AttentionPairBias(eqx.Module):
             # The fused kernels take one bias shared by every batch row.
             shared = to_keys is None and all(d == 1 for d in bias.shape[:-3])
             which = resolve_kernel(kernel, supported=shared)
-            if which == "cueq" and not (head_dim <= 32 and head_dim % 4 == 0):
-                # cuEquivariance's float32 kernels take head dims <= 32, divisible by 4.
-                if kernel == "cueq":
-                    raise RuntimeError(f"kernel='cueq' cannot run fp32 head dim {head_dim}")
-                which = "xla"
-            elif which == "highpairformer" and not load_fused("highpairformer").supports_triangle_attention(
-                f32, head_dim
-            ):
+            if which == "highpairformer" and not hpf_jax.supports_triangle_attention(f32, head_dim):
                 if kernel == "highpairformer":
                     raise RuntimeError(f"kernel='highpairformer' cannot run fp32 head dim {head_dim}")
                 which = "xla"
             with autocast(None):
-                if which in FUSED:
-                    o = _fused_core(q.astype(f32), k.astype(f32), v.astype(f32), bias, effective_mask, which)
+                if which == "highpairformer":
+                    o = _fused_core(q.astype(f32), k.astype(f32), v.astype(f32), bias, effective_mask)
                 else:
                     q = q.astype(f32) / math.sqrt(head_dim)
                     attn_bias = bias.astype(f32)
@@ -417,30 +410,20 @@ def _fused_core(
     v: Float[Array, "... n h d"],
     bias: Float[Array, "... h n n"],
     mask: Float[Array, "... n"] | None,
-    which: str,
 ) -> Float[Array, "... n h d"]:
     """Float32 pair-bias self-attention on a fused triangle-attention kernel."""
     *lead, n, h, d = q.shape
-    fused = load_fused(which)
-    native = which == "highpairformer"
-
-    def to_kernel(t: Array) -> Array:
-        t = t.reshape(1, -1, n, h, d)
-        return t if native else jnp.swapaxes(t, -2, -3)
-
     rows = int(np.prod(lead, dtype=np.int64)) if lead else 1
     keep = (
         None if mask is None else jnp.broadcast_to(mask.astype(jnp.float32) != 0, (*lead, n)).reshape(1, rows, 1, 1, n)
     )
-    out, *_ = fused.triangle_attention(
-        to_kernel(q),
-        to_kernel(k),
-        to_kernel(v),
+    out, *_ = hpf_jax.triangle_attention(
+        q.reshape(1, -1, n, h, d),
+        k.reshape(1, -1, n, h, d),
+        v.reshape(1, -1, n, h, d),
         bias=bias.astype(jnp.float32).reshape(1, 1, h, n, n),
         mask=keep,
         scale=d**-0.5,
-        **({"layout": "BNSHD"} if native else {}),
+        layout="BNSHD",
     )
-    if not native:
-        out = jnp.swapaxes(out, -2, -3)
     return out.reshape(*lead, n, h, d)

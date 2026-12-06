@@ -9,7 +9,7 @@ from mufold.nn.attention import AttentionPairBias
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype, dropout_residual
-from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition, Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
 from mufold.progress import active_recycle, emit_trunk_block
@@ -219,6 +219,10 @@ class PairformerModule(eqx.Module):
             infer = cuda_infer(kernel)
             assert infer is not None
             prepared = _prepare_pair_layer(stacked, plan, infer)
+        else:
+            stacked = cast_stacked_bf16(
+                stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
+            )
 
         if active_recycle() is not None:
             n_blocks = len(self.layers)
@@ -320,7 +324,7 @@ class PairformerNoSeqModule(eqx.Module):
                 return layer(carry, pair_mask, kernel=kernel)
 
             return scan_blocks(
-                self.layers,
+                Stacked(cast_stacked_bf16(stacked), static),
                 z32,
                 eqx.filter_checkpoint(apply) if remat else apply,
                 what="PairformerNoSeq",
