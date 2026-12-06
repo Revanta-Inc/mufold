@@ -1,7 +1,9 @@
-from collections.abc import Callable
+"""Unified block-pair interaction graph construction and parallel simulated annealing."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
 
 import equinox as eqx
 import jax
@@ -9,22 +11,21 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from ._execution import model_key, system_on_device
-from ._neighbors import pair_capacity
-from ._packing_compact import CompactScore, compact_score
-from ._packing_coupling import coupled_score
-from ._rotamer_hbonds import RotamerHBondBuilder
-from ._rotamer_radials import RotamerRadialBuilder
-from ._rotamer_tables import RotamerTableBuilder, TableRequest
-from ._rotamer_waters import RotamerWaterBuilder
-from .cartbonded import CartBonded
-from .hbond import HBond
-from .lkball import LKBall
-from .nonbonded import Nonbonded
+from ._metal import metal_anneal, metal_available, metal_score_rotamer_pairs
+from ._pallas import pallas_available, pallas_score_rotamer_pairs
+from .blocks import BlockScorer, BlockTopology, build_block_waters, score_block_pairs
+from .cartbonded import CartBonded, _dihedral
 from .prepare import PreparedSystem
-from .rotamers import RotamerSet, _residue_builder, build_rotamers
-from .scoring import Beta2016, ScoreFunction
-from .statistical import Backbone
+from .rotamers import RotamerSet, build_rotamers
+from .scoring import Beta2016
+from .statistical import (
+    Backbone,
+    Dunbrack,
+    StatisticalScore,
+    backbone_entry_values,
+    dunbrack_entry_values,
+    measure_torsions,
+)
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class PackingOptions:
     inner_iterations_factor: int = 5
     score_batch_size: int = 256
     max_pair_entries: int = 2_000_000
+    n_trajectories: int = 1
 
     def __post_init__(self) -> None:
         for name, minimum in (
@@ -42,6 +44,7 @@ class PackingOptions:
             ("inner_iterations_factor", 1),
             ("score_batch_size", 1),
             ("max_pair_entries", 1),
+            ("n_trajectories", 1),
         ):
             value = getattr(self, name)
             if type(value) is not int or value < minimum:
@@ -51,73 +54,6 @@ class PackingOptions:
 
 
 _DEFAULT_PACKING_OPTIONS = PackingOptions()
-
-
-def _restricted_hbond(h: HBond, a: np.ndarray, b: np.ndarray) -> HBond:
-    donors, acceptors = np.asarray(h.donors)[: h.n_donors], np.asarray(h.acceptors)[: h.n_acceptors]
-    di, ai = np.flatnonzero((a | b)[donors[:, 0]]), np.flatnonzero((a | b)[acceptors[:, 0]])
-    hi, aj = donors[di, 0], acceptors[ai, 0]
-    cross = (a[hi, None] & b[aj]) | (b[hi, None] & a[aj])
-    allowed = np.asarray(h.eligible)[np.ix_(di, ai)] & cross
-    nd, na = len(di), len(ai)
-    tile = min(32, max(1, nd, na))
-    pd, pa = (-nd) % tile, (-na) % tile
-    indices = np.nonzero(allowed)
-    # Reuse the prepared physical database instead of reconstructing all
-    # hydrogen-bond polynomials for every local packing interface.
-    local = eqx.tree_at(
-        lambda s: (s.donors, s.acceptors, s.eligible, s.pair_donor, s.pair_acceptor, s.region_a, s.region_b),
-        h,
-        (
-            jnp.asarray(np.pad(donors[di], ((0, pd), (0, 0)))),
-            jnp.asarray(np.pad(acceptors[ai], ((0, pa), (0, 0)))),
-            jnp.asarray(np.pad(allowed, ((0, pd), (0, pa)))),
-            jnp.asarray(indices[0], jnp.int32),
-            jnp.asarray(indices[1], jnp.int32),
-            jnp.asarray(a),
-            jnp.asarray(b),
-        ),
-    )
-    for name, value in (("n_donors", nd), ("n_acceptors", na), ("tile_size", tile)):
-        object.__setattr__(local, name, value)
-    return local
-
-
-def _compact_cart(cart: CartBonded, minimum: int = 0) -> CartBonded:
-    groups = []
-    for indices, parameters, mask in zip(cart.indices, cart.parameters, cart.active, strict=True):
-        active = np.asarray(mask)
-        count = int(active.sum())
-        capacity = max(minimum, 1 << (count - 1).bit_length()) if count else 0
-        groups.append(
-            (
-                jnp.asarray(np.pad(np.asarray(indices)[active], ((0, capacity - count), (0, 0)))),
-                jnp.asarray(np.pad(np.asarray(parameters)[active], ((0, capacity - count), (0, 0)))),
-                jnp.asarray(np.arange(capacity) < count),
-            )
-        )
-    return eqx.tree_at(
-        lambda s: (s.indices, s.parameters, s.active), cart, tuple(tuple(x[k] for x in groups) for k in range(3))
-    )
-
-
-def _compact_backbone(backbone: Backbone) -> Backbone:
-    keep = np.asarray(backbone.active)
-    return eqx.tree_at(
-        lambda s: (s.indices, s.valid_backbone, s.rama_ids, s.omega_ids, s.owners, s.active),
-        backbone,
-        tuple(
-            jnp.asarray(np.asarray(x)[keep])
-            for x in (
-                backbone.indices,
-                backbone.valid_backbone,
-                backbone.rama_ids,
-                backbone.omega_ids,
-                backbone.owners,
-                backbone.active,
-            )
-        ),
-    )
 
 
 @dataclass(frozen=True)
@@ -140,642 +76,301 @@ class InteractionGraph:
         )
 
 
-class _PairScore(eqx.Module):
-    nonbonded: Nonbonded
-    hbond: HBond
-    lkball: LKBall | None
-    cartbonded: CartBonded
-    backbone: Backbone | None
-    weights: Array
-
-    def __init__(self, scorer: ScoreFunction, a: np.ndarray, b: np.ndarray) -> None:
-        nb = scorer.nonbonded.interface(a, b)
-        ti, tj = np.asarray(nb.tile_i), np.asarray(nb.tile_j)
-        active_tiles = np.asarray(
-            [
-                (
-                    (a[x : x + nb.tile_size].any() and b[y : y + nb.tile_size].any())
-                    or (b[x : x + nb.tile_size].any() and a[y : y + nb.tile_size].any())
-                )
-                for x, y in zip(ti, tj, strict=True)
-            ]
-        )
-        nb = eqx.tree_at(
-            lambda s: (s.tile_i, s.tile_j), nb, (jnp.asarray(ti[active_tiles]), jnp.asarray(tj[active_tiles]))
-        )
-        self.nonbonded = nb
-        self.hbond = _restricted_hbond(scorer.hbond, a, b)
-        self.lkball = (
-            eqx.tree_at(lambda s: s.nonbonded, scorer.lkball.interface(a, b), nb)
-            if isinstance(scorer, Beta2016)
-            else None
-        )
-        self.cartbonded = _compact_cart(scorer.cartbonded.interface(a, b), 16 if nb.n_atoms > 256 else 0)
-        self.backbone = (
-            _compact_backbone(scorer.statistical.backbone.interface(a, b)) if isinstance(scorer, Beta2016) else None
-        )
-        self.weights = scorer.weights
-
-    def __call__(self, coordinates: Array) -> Array:
-        value = jnp.dot(self.weights[:4], self.nonbonded.values(coordinates)) + self.weights[4] * self.hbond(
-            coordinates
-        )
-        if self.lkball is not None:
-            value += jnp.dot(self.weights[10:14], self.lkball.values(coordinates))
-        value += jnp.dot(self.weights[5:10], self.cartbonded.values(coordinates))
-        if self.backbone is not None:
-            value += jnp.dot(self.weights[14:16], self.backbone.values(coordinates))
-        return value
-
-
-def _intra_score(scorer: ScoreFunction, region: np.ndarray) -> ScoreFunction:
-    """Native diagonal block energies, retaining their absolute energy origin."""
-    nb = scorer.nonbonded
-    selected = jnp.asarray(np.pad(region, (0, len(nb.charges) - nb.n_atoms)))
-    i, j = np.asarray(nb.pair_i), np.asarray(nb.pair_j)
-    keep = region[i] & region[j]
-    nb = eqx.tree_at(
-        lambda s: (s.region_a, s.region_b, s.pair_i, s.pair_j),
-        nb,
-        (selected, selected, jnp.asarray(i[keep]), jnp.asarray(j[keep])),
-    )
-    hb = _restricted_hbond(scorer.hbond, region, region)
-    cart = scorer.cartbonded
-    active = tuple(a & jnp.all(jnp.asarray(region)[i], axis=1) for i, a in zip(cart.indices, cart.active, strict=True))
-    cart = eqx.tree_at(lambda s: s.active, cart, active)
-    cart = _compact_cart(cart, 64 if nb.n_atoms > 256 else 0)
-    result = eqx.tree_at(lambda s: (s.nonbonded, s.hbond, s.cartbonded), scorer, (nb, hb, cart))
-    if isinstance(scorer, Beta2016):
-        stat = scorer.statistical
-        stat = eqx.tree_at(
-            lambda s: (s.backbone.active, s.dunbrack.active, s.reference_active),
-            stat,
-            (
-                jnp.zeros_like(stat.backbone.active),
-                stat.dunbrack.active & jnp.asarray(region)[stat.dunbrack.owners],
-                stat.reference_active & jnp.asarray(region)[stat.owners],
-            ),
-        )
-        dun = stat.dunbrack
-        keep = np.asarray(dun.active)
-        dun = eqx.tree_at(
-            lambda s: (s.indices, s.owners, s.metadata, s.active),
-            dun,
-            (
-                jnp.asarray(np.asarray(dun.indices)[keep]),
-                jnp.asarray(np.asarray(dun.owners)[keep]),
-                {k: jnp.asarray(np.asarray(v)[keep]) for k, v in dun.metadata.items()},
-                jnp.asarray(keep[keep]),
-            ),
-        )
-        stat = eqx.tree_at(lambda s: s.dunbrack, stat, dun)
-        stat = eqx.tree_at(lambda s: s.backbone, stat, _compact_backbone(stat.backbone))
-        lk = scorer.lkball
-        i, j = np.asarray(lk.pair_i), np.asarray(lk.pair_j)
-        keep = region[i] & region[j]
-        lk = eqx.tree_at(
-            lambda s: (s.nonbonded, s.pair_i, s.pair_j), lk, (nb, jnp.asarray(i[keep]), jnp.asarray(j[keep]))
-        )
-        result = eqx.tree_at(lambda s: (s.lkball, s.statistical), result, (lk, stat))
-    return result
-
-
-class _OneBodyScore(eqx.Module):
-    intra: ScoreFunction
-    frozen: _PairScore
-    weights: Array
-
-    def __call__(self, coordinates: Array) -> Array:
-        intra = eqx.tree_at(lambda s: s.weights, self.intra, self.weights)
-        frozen = eqx.tree_at(lambda s: s.weights, self.frozen, self.weights)
-        return intra(coordinates) + frozen(coordinates)
-
-
 _scores = jax.jit(lambda scorer, xyz: scorer(xyz[0])[None] if len(xyz) == 1 else jax.vmap(scorer)(xyz))
 
 
-@jax.jit
-def _candidate_scores(
-    scorer: ScoreFunction | _PairScore | _OneBodyScore,
+@partial(jax.jit, static_argnames=("chunk",))
+def _score_pair_jobs(
+    topo: BlockTopology,
     weights: Array,
-    xyz: Array,
-    left: Array,
-    left_map: Array,
-    right: Array,
-    right_map: Array,
-    indices: Array,
-    right_count: Array,
+    rot_xyz: Array,
+    rot_waters: Array | None,
+    k1: Array,
+    k2: Array,
+    r1: Array,
+    r2: Array,
+    valid: Array,
+    *,
+    chunk: int,
 ) -> Array:
-    scorer = eqx.tree_at(lambda s: s.weights, scorer, weights)
-    candidates = jnp.broadcast_to(xyz, (len(indices), *xyz.shape))
-    candidates = candidates.at[:, left_map].set(left[indices // right_count])
-    candidates = candidates.at[:, right_map].set(right[indices % right_count])
-    return jax.vmap(scorer)(candidates)
+    """Evaluate all pairwise rotamer jobs (intra, frozen, two-body) in one compiled loop."""
+    pw = jnp.concatenate((weights[:5], weights[10:14])) if topo.has_beta2016 else weights[:5]
+    n_chunks = len(k1) // chunk
+    output = jnp.zeros((n_chunks, chunk), rot_xyz.dtype)
+
+    def step(c: Array, acc: Array) -> Array:
+        start = c * chunk
+        ck1 = jax.lax.dynamic_slice(k1, (start,), (chunk,))
+        ck2 = jax.lax.dynamic_slice(k2, (start,), (chunk,))
+        cr1 = jax.lax.dynamic_slice(r1, (start,), (chunk,))
+        cr2 = jax.lax.dynamic_slice(r2, (start,), (chunk,))
+        cv = jax.lax.dynamic_slice(valid, (start,), (chunk,))
+        w1 = None if rot_waters is None else rot_waters[ck1]
+        w2 = None if rot_waters is None else rot_waters[ck2]
+        return acc.at[c].set(score_block_pairs(topo, rot_xyz[ck1], rot_xyz[ck2], cr1, cr2, cv, w1=w1, w2=w2) @ pw)
+
+    return jax.lax.fori_loop(0, n_chunks, step, output).reshape(-1)
+
+
+def _cartbonded_energy_host(kind: int, xyz: np.ndarray, params: np.ndarray) -> np.ndarray:
+    """Evaluate Cartesian bonded subgraphs [M, arity, 3] directly in NumPy float32."""
+    if not len(params):
+        return np.empty(0, np.float64)
+    pts, p = np.asarray(xyz, np.float32), np.asarray(params, np.float32)
+    if kind == 0:
+        d = pts[:, 0] - pts[:, 1]
+        delta = np.sqrt(np.sum(d * d, axis=-1)) - p[:, 0]
+        return (0.5 * p[:, 1] * delta * delta).astype(np.float64)
+    if kind == 1:
+        u, v = pts[:, 0] - pts[:, 1], pts[:, 2] - pts[:, 1]
+        cn = np.sqrt(np.sum(np.cross(u, v) ** 2, axis=-1))
+        un, vn = np.sqrt(np.sum(u * u, axis=-1)), np.sqrt(np.sum(v * v, axis=-1))
+        delta = 2.0 * np.arctan2(cn, un * vn + np.sum(u * v, axis=-1)) - p[:, 0]
+        return (0.5 * p[:, 1] * delta * delta).astype(np.float64)
+    f, g, h = pts[:, 0] - pts[:, 1], pts[:, 1] - pts[:, 2], pts[:, 3] - pts[:, 2]
+    na, nb = np.cross(f, g), np.cross(h, g)
+    cos = np.sum(na * nb, axis=-1) / (np.sqrt(np.sum(na * na, axis=-1)) * np.sqrt(np.sum(nb * nb, axis=-1)))
+    sign = np.where(np.sum(g * np.cross(na, nb), axis=-1) >= 0, -1.0, 1.0)
+    tor = (sign * np.arccos(np.clip(cos, -1.0, 1.0))).astype(np.float32)
+    phases = tor[:, None] * np.arange(1, 4, dtype=np.float32) - p[:, 3:]
+    return np.sum(p[:, :3] * (np.cos(phases) + 1.0), axis=1).astype(np.float64)
 
 
 @jax.jit
-def _assembled_scores(
-    scorer: ScoreFunction | _PairScore | _OneBodyScore,
-    weights: Array,
-    xyz: Array,
-    left: Array,
-    left_map: Array,
-    right: Array,
-    right_map: Array,
-    waters: Array | None = None,
-) -> Array:
-    scorer = eqx.tree_at(lambda s: s.weights, scorer, weights)
-    if isinstance(scorer, CompactScore):
-        original = xyz[scorer.atom_indices]
-        local_waters = None if waters is None else waters[scorer.atom_indices]
-        li, ri = scorer.atom_indices[:, None] == left_map, scorer.atom_indices[:, None] == right_map
-        left_index, right_index = jnp.argmax(li, axis=1), jnp.argmax(ri, axis=1)
-        left_valid, right_valid = jnp.any(li, axis=1), jnp.any(ri, axis=1)
+def _eval_dunbrack_entries(dun: Dunbrack, coords: Array, entry_ids: Array, weights: Array) -> Array:
+    valid = jnp.all(dun.indices[entry_ids] >= 0, axis=-1)
+    dummy = jnp.asarray([[0, 1, 0], [0, 0, 0], [1, 0, 0], [1, 1, 1]], coords.dtype)
+    xyz = jnp.where(valid[..., None, None], coords, dummy)
+    default = jnp.asarray([-np.pi / 3, np.pi / 3, 0, 0, 0, 0], coords.dtype)
+    angles = jnp.where(valid, _dihedral(*(xyz[..., i, :] for i in range(4))), default)
+    meta = {k: v[entry_ids] for k, v in dun.metadata.items()}
+    prob, dev, semi = dunbrack_entry_values(dun.tables, meta, angles)
+    return weights[0] * prob + weights[1] * dev + weights[2] * semi
 
-        def local_score(l: Array, r: Array) -> Array:
-            view = _CoordinateView(original, l, r, left_index, right_index, left_valid, right_valid, local_waters)
-            return scorer(cast(Array, view))
 
-        return jax.vmap(local_score)(left, right)
-    components = (scorer.intra, scorer.frozen) if isinstance(scorer, _OneBodyScore) else (scorer,)
-    sparse = all(
-        len(c.nonbonded.pair_i) <= pair_capacity(c.nonbonded.n_atoms, len(c.nonbonded.pair_i), 32)
-        and len(c.hbond.pair_donor) <= pair_capacity(c.hbond.n_atoms, len(c.hbond.pair_donor), 1)
-        and (
-            not isinstance(c, (Beta2016, _PairScore))
-            or c.lkball is None
-            or len(c.lkball.pair_i) <= pair_capacity(c.nonbonded.n_atoms, len(c.lkball.pair_i), 8)
-        )
-        for c in components
+@jax.jit
+def _eval_backbone_entries(bb: Backbone, coords: Array, entry_ids: Array, weights: Array) -> Array:
+    valid = jnp.all(bb.indices[entry_ids] >= 0, axis=-1)
+    dummy = jnp.asarray([[0, 1, 0], [0, 0, 0], [1, 0, 0], [1, 1, 1]], coords.dtype)
+    xyz = jnp.where(valid[..., None, None], coords, dummy)
+    angles = jnp.where(valid, _dihedral(*(xyz[..., i, :] for i in range(4))), jnp.zeros(3, coords.dtype))
+    omega_val, rama_val = backbone_entry_values(
+        bb.tables, angles, bb.valid_backbone[entry_ids], bb.rama_ids[entry_ids], bb.omega_ids[entry_ids]
     )
-    if sparse:
-        li, ri = jnp.arange(len(xyz))[:, None] == left_map, jnp.arange(len(xyz))[:, None] == right_map
-        left_index, right_index = jnp.argmax(li, axis=1), jnp.argmax(ri, axis=1)
-        left_valid, right_valid = jnp.any(li, axis=1), jnp.any(ri, axis=1)
-
-        def score(l: Array, r: Array) -> Array:
-            view = _CoordinateView(xyz, l, r, left_index, right_index, left_valid, right_valid, waters)
-            # Local scorers need only shape, dtype and indexed coordinates.
-            # The view exists during tracing, never as a runtime JAX value.
-            return scorer(cast(Array, view))
-
-        return jax.vmap(score)(left, right)
-    candidates = jnp.broadcast_to(jnp.pad(xyz, ((0, 1), (0, 0))), (len(left), len(xyz) + 1, 3))
-    candidates = candidates.at[:, left_map].set(left[..., :3])
-    candidates = candidates.at[:, right_map].set(right[..., :3])
-    return jax.vmap(scorer)(candidates[:, : len(xyz)])
+    return weights[0] * omega_val + weights[1] * rama_val
 
 
-@dataclass(frozen=True)
-class _CoordinateView:
-    xyz: Array
-    left: Array
-    right: Array
-    left_index: Array
-    right_index: Array
-    left_valid: Array
-    right_valid: Array
-    waters: Array | None = None
+def _add_bonded_and_statistical(
+    cart: CartBonded,
+    stat: StatisticalScore | None,
+    weights_host: np.ndarray,
+    coordinates_host: np.ndarray,
+    conformers_host: list[np.ndarray],
+    atom_maps: tuple[np.ndarray, ...],
+    one_body: list[np.ndarray],
+    pair_tables: dict[tuple[int, int], np.ndarray],
+    molten_mask: np.ndarray,
+    frozen_neighbors: dict[int, set[int]],
+) -> None:
+    """Accumulate CartBonded, Dunbrack, Backbone, and Ref into one_body and pair_tables."""
+    n_atoms = len(coordinates_host)
+    res_of = np.empty(n_atoms, np.int32)
+    local_of = np.empty(n_atoms, np.int32)
+    for r, mapping in enumerate(atom_maps):
+        res_of[mapping], local_of[mapping] = r, np.arange(len(mapping))
 
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return self.xyz.shape
+    for kind in range(5):
+        w = float(weights_host[5 + kind])
+        active_all = np.asarray(cart.active[kind], bool)
+        if w == 0.0 or not active_all.any():
+            continue
+        atoms_all = np.asarray(cart.indices[kind])[active_all]
+        params_all = np.asarray(cart.parameters[kind])[active_all]
+        res_ids = res_of[atoms_all]
+        rmin, rmax = res_ids.min(axis=1), res_ids.max(axis=1)
 
-    @property
-    def dtype(self) -> np.dtype:
-        return self.xyz.dtype
+        # Intra-residue subgraphs
+        intra_mask = (rmin == rmax) & molten_mask[rmin]
+        if intra_mask.any():
+            for r in np.unique(rmin[intra_mask]):
+                sel = intra_mask & (rmin == r)
+                pts = conformers_host[r][:, local_of[atoms_all[sel]]]
+                e = _cartbonded_energy_host(
+                    kind, pts.reshape(-1, pts.shape[2], 3), np.tile(params_all[sel], (pts.shape[0], 1))
+                ).reshape(pts.shape[0], pts.shape[1])
+                one_body[r] += w * e.sum(axis=1)
 
-    def __getitem__(self, index: Any) -> Array:
-        if isinstance(index, tuple):
-            if all(i is None for i in index[1:]):
-                return self[index[0]][(..., *index[1:], slice(None))]
-            return self[jnp.arange(len(self.xyz))][index]
-        original = self.xyz[index]
-        left = jnp.where(self.left_valid[index][..., None], self.left[self.left_index[index], :3], original)
-        return jnp.where(self.right_valid[index][..., None], self.right[self.right_index[index], :3], left)
+        # Inter-residue subgraphs (spanning two residues a < b)
+        inter = rmin < rmax
+        for a, b in set(zip(rmin[inter].tolist(), rmax[inter].tolist(), strict=True)):
+            ma, mb = bool(molten_mask[a]), bool(molten_mask[b])
+            if not (ma or mb):
+                continue
+            sel = inter & (rmin == a) & (rmax == b)
+            a_idx, p_sel = atoms_all[sel], params_all[sel]
+            in_a, in_b, loc = res_of[a_idx] == a, res_of[a_idx] == b, local_of[a_idx]
+            base_pts = coordinates_host[a_idx]
+            if ma != mb:
+                molten_r, frozen_r, in_m = (a, b, in_a) if ma else (b, a, in_b)
+                if frozen_r not in frozen_neighbors[molten_r]:
+                    continue
+                c_m = len(conformers_host[molten_r])
+                pts = np.broadcast_to(base_pts, (c_m, *base_pts.shape)).copy()
+                pts[:, in_m] = conformers_host[molten_r][:, loc[in_m]]
+                e = _cartbonded_energy_host(kind, pts.reshape(-1, a_idx.shape[1], 3), np.tile(p_sel, (c_m, 1))).reshape(
+                    c_m, len(p_sel)
+                )
+                one_body[molten_r] += w * e.sum(axis=1)
+            elif (a, b) in pair_tables:
+                a_const = not in_a.any() or np.all(
+                    conformers_host[a][:, loc[in_a]] == conformers_host[a][-1:, loc[in_a]]
+                )
+                b_const = not in_b.any() or np.all(
+                    conformers_host[b][:, loc[in_b]] == conformers_host[b][-1:, loc[in_b]]
+                )
+                if a_const and b_const:
+                    pair_tables[a, b] += w * float(_cartbonded_energy_host(kind, base_pts, p_sel).sum())
+                else:
+                    ca, cb = len(conformers_host[a]), len(conformers_host[b])
+                    pts = np.broadcast_to(base_pts, (ca, cb, *base_pts.shape)).copy()
+                    pts[:, :, in_a] = conformers_host[a][:, None, loc[in_a]]
+                    pts[:, :, in_b] = conformers_host[b][None, :, loc[in_b]]
+                    e = _cartbonded_energy_host(
+                        kind, pts.reshape(-1, a_idx.shape[1], 3), np.tile(p_sel, (ca * cb, 1))
+                    ).reshape(ca, cb, len(p_sel))
+                    pair_tables[a, b] += w * e.sum(axis=2)
 
-    def water_coordinates(self, slots: int) -> "_WaterView | None":
-        return None if self.waters is None else _WaterView(self, slots)
+    if stat is None:
+        return
 
+    # Reference energies
+    ref_vals, ref_act = np.asarray(stat.reference, np.float64), np.asarray(stat.reference_active, bool)
+    for r in np.flatnonzero(molten_mask & ref_act):
+        one_body[r] += float(weights_host[19]) * ref_vals[r]
 
-@dataclass
-class _WaterView:
-    coordinates: _CoordinateView
-    slots: int
-
-    def __getitem__(self, index: Any) -> Array:
-        if isinstance(index, tuple):
-            return self[index[0]][(..., *index[1:], slice(None), slice(None))]
-        view = self.coordinates
-        assert view.waters is not None
-        original = view.waters[index, : self.slots]
-        left = view.left[view.left_index[index], 3:].reshape(*original.shape[:-2], 4, 3)[..., : self.slots, :]
-        right = view.right[view.right_index[index], 3:].reshape(*original.shape[:-2], 4, 3)[..., : self.slots, :]
-        water = jnp.where(view.left_valid[index][..., None, None], left, original)
-        return jnp.where(view.right_valid[index][..., None, None], right, water)
-
-
-def _bucket_hbond(h: HBond) -> HBond:
-    nd, na = h.n_donors, h.n_acceptors
-    rows_d, rows_a = max(32, 1 << nd.bit_length()), max(32, 1 << na.bit_length())
-    pairs = max(8, 1 << (len(h.pair_donor) - 1).bit_length()) if len(h.pair_donor) else 0
-    local = eqx.tree_at(
-        lambda s: (s.donors, s.acceptors, s.eligible, s.pair_donor, s.pair_acceptor),
-        h,
-        (
-            jnp.asarray(np.pad(np.asarray(h.donors)[:nd], ((0, rows_d - nd), (0, 0)))),
-            jnp.asarray(np.pad(np.asarray(h.acceptors)[:na], ((0, rows_a - na), (0, 0)))),
-            jnp.asarray(np.pad(np.asarray(h.eligible)[:nd, :na], ((0, rows_d - nd), (0, rows_a - na)))),
-            jnp.asarray(np.pad(np.asarray(h.pair_donor), (0, pairs - len(h.pair_donor)), constant_values=rows_d - 1)),
-            jnp.asarray(
-                np.pad(np.asarray(h.pair_acceptor), (0, pairs - len(h.pair_acceptor)), constant_values=rows_a - 1)
+    # Dunbrack energies (batched across all molten residues in one call)
+    dun = stat.dunbrack
+    dun_owners, dun_indices = res_of[np.asarray(dun.owners)], np.asarray(dun.indices)
+    dun_coords, dun_ids, dun_slices = [], [], []
+    for entry_id in np.flatnonzero(np.asarray(dun.active, bool)):
+        r = int(dun_owners[entry_id])
+        if not molten_mask[r]:
+            continue
+        idx = dun_indices[entry_id]
+        safe = np.maximum(idx, 0)
+        c_r = len(conformers_host[r])
+        pts = np.broadcast_to(coordinates_host[safe], (c_r, 6, 4, 3)).copy()
+        in_r = (idx >= 0) & (res_of[safe] == r)
+        pts[:, in_r] = conformers_host[r][:, local_of[safe[in_r]]]
+        dun_coords.append(pts)
+        dun_ids.append(np.full(c_r, entry_id, np.int32))
+        dun_slices.append((r, c_r))
+    if dun_coords:
+        dun_w = jnp.asarray(weights_host[16:19], jnp.float32)
+        dun_e = np.asarray(
+            _eval_dunbrack_entries(
+                dun,
+                jnp.asarray(np.concatenate(dun_coords, axis=0)),
+                jnp.asarray(np.concatenate(dun_ids, axis=0)),
+                dun_w,
             ),
-        ),
-    )
-    # This private copy includes ineligible dummy rows, so these static sizes
-    # describe its padded arrays. The prepared public topology stays unchanged.
-    object.__setattr__(local, "n_donors", rows_d)
-    object.__setattr__(local, "n_acceptors", rows_a)
-    object.__setattr__(local, "tile_size", 32)
-    return local
-
-
-def _bucket_waters(lk: LKBall) -> LKBall:
-    """Build only water frames consumed by this local packing score."""
-    i, j = np.asarray(lk.pair_i), np.asarray(lk.pair_j)
-    used = np.zeros(len(lk.water_valid), bool)
-    used[i[i < j]], used[j[i < j]] = True, True
-    valid = np.asarray(lk.water_valid) & used[:, None]
-    occupied = np.flatnonzero(valid.any(0))
-    valid = valid[:, : int(occupied[-1]) + 1 if len(occupied) else 1]
-    dummy = np.argwhere(~valid)[0]
-    groups = []
-    for slots, arrays in (
-        (lk.donor_slots, (lk.donor_indices,)),
-        (lk.acceptor_slots, (lk.acceptor_indices, lk.acceptor_ring, lk.geometry)),
-    ):
-        slots_host = np.asarray(slots)
-        keep = used[slots_host[:, 0]]
-        count = int(keep.sum())
-        capacity = max(8, 1 << (count - 1).bit_length()) if count else 0
-        values = []
-        for value in arrays:
-            host = np.asarray(value)
-            values.append(jnp.asarray(np.concatenate((host[keep], np.repeat(host[:1], capacity - count, axis=0)))))
-        padded_slots = np.concatenate((slots_host[keep], np.tile(dummy, (capacity - count, 1))))
-        groups.append((jnp.asarray(padded_slots), values))
-    return eqx.tree_at(
-        lambda s: (
-            s.donor_slots,
-            s.donor_indices,
-            s.acceptor_slots,
-            s.acceptor_indices,
-            s.acceptor_ring,
-            s.geometry,
-            s.water_valid,
-        ),
-        lk,
-        (groups[0][0], *groups[0][1], groups[1][0], *groups[1][1], jnp.asarray(valid)),
-    )
-
-
-class _LocalLK(eqx.Module):
-    """Skip water-water exponentials for pairs with an apolar endpoint."""
-
-    base: LKBall
-    bridge_indices: Array
-    bridge_valid: Array
-
-    @property
-    def pair_i(self) -> Array:
-        return self.base.pair_i
-
-    def values(self, coordinates: Array) -> Array:
-        return self.base.sparse_values(coordinates, bridge_indices=(self.bridge_indices, self.bridge_valid))
-
-
-def _local_lk(lk: LKBall) -> LKBall:
-    i, j = np.asarray(lk.pair_i), np.asarray(lk.pair_j)
-    polar = np.asarray(lk.water_valid).any(-1)
-    indices = np.flatnonzero((i < j) & polar[i] & polar[j])
-    capacity = max(8, 1 << (len(indices) - 1).bit_length()) if len(indices) else 0
-    # Only the private packing kernel uses this narrower scoring interface.
-    return cast(
-        LKBall,
-        _LocalLK(
-            lk,
-            jnp.asarray(np.pad(indices, (0, capacity - len(indices)))),
-            jnp.asarray(np.arange(capacity) < len(indices)),
-        ),
-    )
-
-
-def _bucket_scorer(scorer: ScoreFunction | _PairScore | _OneBodyScore) -> ScoreFunction | _PairScore | _OneBodyScore:
-    if isinstance(scorer, _OneBodyScore):
-        return eqx.tree_at(
-            lambda s: (s.intra, s.frozen), scorer, (_bucket_scorer(scorer.intra), _bucket_scorer(scorer.frozen))
+            np.float64,
         )
-    nb = scorer.nonbonded
-    count = max(32, 1 << (len(nb.pair_i) - 1).bit_length()) if len(nb.pair_i) else 0
-    nb = eqx.tree_at(
-        lambda s: (s.pair_i, s.pair_j),
-        nb,
-        tuple(jnp.asarray(np.pad(np.asarray(x), (0, count - len(x)))) for x in (nb.pair_i, nb.pair_j)),
-    )
-    lk = scorer.lkball if isinstance(scorer, (Beta2016, _PairScore)) else None
-    if lk is not None:
-        lk = _bucket_waters(lk)
-        count = max(8, 1 << (len(lk.pair_i) - 1).bit_length()) if len(lk.pair_i) else 0
-        lk = eqx.tree_at(
-            lambda s: (s.pair_i, s.pair_j),
-            lk,
-            tuple(jnp.asarray(np.pad(np.asarray(x), (0, count - len(x)))) for x in (lk.pair_i, lk.pair_j)),
-        )
-    if len(nb.pair_i) <= pair_capacity(nb.n_atoms, len(nb.pair_i), 32) and (
-        lk is None or len(lk.pair_i) <= pair_capacity(nb.n_atoms, len(lk.pair_i), 8)
-    ):
-        # Direct local lists cannot overflow; unused tile metadata should not
-        # create a different JIT signature for otherwise identical residue pairs.
-        nb = eqx.tree_at(lambda s: (s.tile_i, s.tile_j), nb, (jnp.empty(0, jnp.int32), jnp.empty(0, jnp.int32)))
-    result = eqx.tree_at(lambda s: (s.nonbonded, s.hbond), scorer, (nb, _bucket_hbond(scorer.hbond)))
-    if lk is not None:
-        lk = eqx.tree_at(lambda s: s.nonbonded, lk, nb)
-        if len(lk.pair_i) <= pair_capacity(nb.n_atoms, len(lk.pair_i), 8):
-            lk = _local_lk(lk)
-        result = eqx.tree_at(lambda s: s.lkball, result, lk)
-    return result
+        # Match baseline scorer bit-for-bit on the current (-1) conformer even on exact 0-rad bin edges.
+        cur_default = jnp.asarray([-np.pi / 3, np.pi / 3, 0, 0, 0, 0], jnp.float32)
+        cur_angles = measure_torsions(jnp.asarray(coordinates_host, jnp.float32), dun.indices, cur_default)
+        cp, cd, cs = dunbrack_entry_values(dun.tables, dun.metadata, cur_angles)
+        cur_dun = np.asarray(dun_w[0] * cp + dun_w[1] * cd + dun_w[2] * cs, np.float64)
+        cursor = 0
+        for (r, c_r), eid in zip(dun_slices, [int(x[0]) for x in dun_ids], strict=True):
+            seg = dun_e[cursor : cursor + c_r].copy()
+            seg[-1] = cur_dun[eid]
+            one_body[r] += seg
+            cursor += c_r
 
-
-def _cached_water_scorer(
-    scorer: ScoreFunction | _PairScore | _OneBodyScore,
-) -> ScoreFunction | _PairScore | _OneBodyScore:
-    components = (scorer.intra, scorer.frozen) if isinstance(scorer, _OneBodyScore) else (scorer,)
-    for component in components:
-        nb, hb = component.nonbonded, component.hbond
-        lk = component.lkball if isinstance(component, (Beta2016, _PairScore)) else None
-        if (
-            len(nb.pair_i) > pair_capacity(nb.n_atoms, len(nb.pair_i), 32)
-            or len(hb.pair_donor) > pair_capacity(hb.n_atoms, len(hb.pair_donor), 1)
-            or (lk is not None and len(lk.pair_i) > pair_capacity(nb.n_atoms, len(lk.pair_i), 8))
-        ):
-            return scorer
-    if isinstance(scorer, _OneBodyScore):
-        return eqx.tree_at(
-            lambda s: (s.intra, s.frozen),
-            scorer,
-            (_cached_water_scorer(scorer.intra), _cached_water_scorer(scorer.frozen)),
-        )
-    if not isinstance(scorer, (Beta2016, _PairScore)) or scorer.lkball is None:
-        return scorer
-    lk = scorer.lkball
-    base = getattr(lk, "base", lk)
-    # Geometry is consumed by the stage's water builder. It must not split
-    # otherwise compatible scoring jobs into separate executable layouts.
-    base = eqx.tree_at(
-        lambda s: (
-            s.donor_indices,
-            s.donor_slots,
-            s.acceptor_indices,
-            s.acceptor_slots,
-            s.acceptor_ring,
-            s.geometry,
-            s.water_valid,
-        ),
-        base,
-        (
-            jnp.empty((0, 2), jnp.int32),
-            jnp.empty((0, 2), jnp.int32),
-            jnp.empty((0, 3), jnp.int32),
-            jnp.empty((0, 2), jnp.int32),
-            jnp.empty(0, bool),
-            jnp.empty((0, 3), base.geometry.dtype),
-            jnp.pad(base.water_valid, ((0, 0), (0, 4 - base.water_valid.shape[1]))),
-        ),
-    )
-    lk = eqx.tree_at(lambda s: s.base, lk, base) if isinstance(lk, _LocalLK) else base
-    return eqx.tree_at(lambda s: s.lkball, scorer, lk)
-
-
-def _packing_bucket(
-    scorer: ScoreFunction | _PairScore | _OneBodyScore, *, precomputed_waters: bool = False
-) -> eqx.Module:
-    model = _bucket_scorer(scorer)
-    if precomputed_waters:
-        model = _cached_water_scorer(model)
-    return compact_score(model)
-
-
-class _PackingPlan:
-    """Weight-independent scorers reused across FastRelax stages and calls."""
-
-    def __init__(
-        self,
-        scorer: ScoreFunction,
-        maps: tuple[np.ndarray, ...],
-        names: tuple[str, ...],
-        physics_scorer: ScoreFunction | None = None,
-    ) -> None:
-        self.scorer, self.maps = scorer, maps
-        self.physics_scorer = scorer if physics_scorer is None else physics_scorer
-        self.device = scorer.weights.device
-        self.pairs: dict[tuple[int, ...], _PairScore] = {}
-        self.intra: dict[int, ScoreFunction] = {}
-        self.candidate_kernels: dict[int, Callable] = {}
-        self.weighted_kernels: dict[int, Callable] = {}
-        self.one: dict[tuple[int, ...], ScoreFunction | _OneBodyScore] = {}
-        self.coupled: dict[tuple[int, int], _PairScore] = {}
-        self.dependent: dict[tuple[int, int, int], _PairScore] = {}
-        self.variable = []
-        for name, mapping in zip(names, maps, strict=True):
-            builder = _residue_builder(name, scorer.weights.device)
-            mask = np.zeros(scorer.nonbonded.n_atoms, bool)
-            mask[mapping[np.asarray(builder.ids)[~np.asarray(builder.retained)]]] = True
-            self.variable.append(mask)
-        large = scorer.nonbonded.n_atoms > 256
-        precomputed_waters = large and isinstance(scorer, Beta2016)
-        self.tables = RotamerTableBuilder(
-            maps,
-            scorer.nonbonded.n_atoms,
-            partial(_packing_bucket, precomputed_waters=precomputed_waters),
-            _assembled_scores,
-            _candidate_work,
-        )
-        self.tables.generic_device = self.device
-        self.tables.physics_device = self.physics_scorer.weights.device
-        if precomputed_waters:
-            self.tables.water_builder = RotamerWaterBuilder(scorer.lkball, maps)
-        if large:
-            self.tables.hbond_builder = RotamerHBondBuilder(self.physics_scorer.hbond, maps)
-            self.tables.radial_builder = RotamerRadialBuilder(self.physics_scorer, maps, host_reduce=True)
-
-    def one_body(self, r: int, frozen: tuple[int, ...]) -> ScoreFunction | _OneBodyScore:
-        key = (r, *frozen)
-        if key not in self.one:
-            intra = self.diagonal(r)
-            self.one[key] = _OneBodyScore(intra, self.pair(r, frozen), self.scorer.weights) if frozen else intra
-        return self.one[key]
-
-    def candidates(self, scorer: ScoreFunction | _PairScore | _OneBodyScore) -> Callable:
-        key = id(scorer)
-        if key not in self.candidate_kernels:
-            if self.scorer.nonbonded.n_atoms > 256:
-                self.candidate_kernels[key] = partial(_assembled_scores, _bucket_scorer(scorer))
-                return self.candidate_kernels[key]
-            self.candidate_kernels[key] = jax.jit(
-                lambda weights, xyz, left, left_map, right, right_map, indices, count: _candidate_scores(
-                    scorer, weights, xyz, left, left_map, right, right_map, indices, count
-                )
+    # Backbone (omega + rama) energies — batched into ONE JAX call across all entries!
+    bb = stat.backbone
+    bb_owners, bb_indices = np.asarray(bb.owners), np.asarray(bb.indices)
+    bb_w = jnp.asarray(weights_host[14:16], jnp.float32)
+    bb_pts_list: list[np.ndarray] = []
+    bb_ids_list: list[np.ndarray] = []
+    bb_targets: list[tuple[str, int, int, int, int]] = []
+    for entry_id in np.flatnonzero(np.asarray(bb.active, bool)):
+        r1, r2 = int(res_of[bb_owners[entry_id, 0]]), int(res_of[bb_owners[entry_id, 1]])
+        a, b = (r1, r2) if r1 < r2 else (r2, r1)
+        ma, mb = bool(molten_mask[a]), bool(molten_mask[b])
+        if not (ma or mb):
+            continue
+        idx = bb_indices[entry_id]
+        safe = np.maximum(idx, 0)
+        base = coordinates_host[safe]
+        in_a, in_b = (idx >= 0) & (res_of[safe] == a), (idx >= 0) & (res_of[safe] == b)
+        if ma != mb:
+            molten_r, frozen_r, in_m = (a, b, in_a) if ma else (b, a, in_b)
+            if frozen_r not in frozen_neighbors[molten_r]:
+                continue
+            m_const = not in_m.any() or np.all(
+                conformers_host[molten_r][:, local_of[safe[in_m]]]
+                == conformers_host[molten_r][-1:, local_of[safe[in_m]]]
             )
-        return self.candidate_kernels[key]
-
-    def weighted(self, scorer: ScoreFunction | _PairScore) -> Callable:
-        key = id(scorer)
-        if key not in self.weighted_kernels:
-            self.weighted_kernels[key] = jax.jit(lambda weights, xyz: _weighted_scores(scorer, weights, xyz))
-        return self.weighted_kernels[key]
-
-    def pair(self, a: int, others: tuple[int, ...]) -> _PairScore:
-        key = (a, *others)
-        if key not in self.pairs:
-            left, right = np.zeros(self.scorer.nonbonded.n_atoms, bool), np.zeros(self.scorer.nonbonded.n_atoms, bool)
-            left[self.maps[a]] = True
-            for r in others:
-                right[self.maps[r]] = True
-            with jax.default_device(self.device):
-                self.pairs[key] = _PairScore(self.scorer, left, right)
-        return self.pairs[key]
-
-    def diagonal(self, r: int) -> ScoreFunction:
-        if r not in self.intra:
-            region = np.zeros(self.scorer.nonbonded.n_atoms, bool)
-            region[self.maps[r]] = True
-            with jax.default_device(self.device):
-                self.intra[r] = _intra_score(self.scorer, region)
-        return self.intra[r]
-
-    def coupling(self, a: int, b: int) -> _PairScore:
-        if (a, b) not in self.coupled:
-            with jax.default_device(self.device):
-                model = coupled_score(self.pair(a, (b,)), self.variable[a], self.variable[b])
-                model = eqx.tree_at(lambda s: s.cartbonded, model, _compact_cart(model.cartbonded, 16))
-                if model.backbone is not None:
-                    model = eqx.tree_at(lambda s: s.backbone, model, _compact_backbone(model.backbone))
-            self.coupled[a, b] = model
-        return self.coupled[a, b]
-
-    def dependence(self, a: int, b: int, moving: int) -> _PairScore:
-        key = a, b, moving
-        if key not in self.dependent:
-            with jax.default_device(self.device):
-                model = coupled_score(
-                    self.pair(a, (b,)), self.variable[moving], np.ones(self.scorer.nonbonded.n_atoms, bool)
-                )
-                model = eqx.tree_at(lambda s: s.cartbonded, model, _compact_cart(model.cartbonded, 16))
-                if model.backbone is not None:
-                    model = eqx.tree_at(lambda s: s.backbone, model, _compact_backbone(model.backbone))
-            self.dependent[key] = model
-        return self.dependent[key]
-
-
-def _packing_plan(system: PreparedSystem, rotamers: RotamerSet) -> _PackingPlan:
-    # Weight ramps preserve all physical parameter leaves. Include the treedef
-    # and every other leaf identity so a changed topology/mask cannot reuse a
-    # stale scorer. Plans retain those leaves, preventing recycled object IDs.
-    device = system.scorer.weights.device
-    rotamer_device = rotamers.coordinates[0].device
-    hybrid = (
-        isinstance(device, jax.Device)
-        and device.platform == "mps"
-        and isinstance(rotamer_device, jax.Device)
-        and rotamer_device.platform == "cpu"
-        and len(system.coordinates) > 256
-    )
-    key = model_key(system.scorer), hybrid
-    cache = system._packing_cache
-    if key not in cache:
-        if len(cache) >= 4:
-            cache.clear()
-        if hybrid:
-            cpu = jax.devices("cpu")[0]
-            scorer = system_on_device(system, system.coordinates, cpu).scorer
-            with jax.default_device(cpu):
-                cache[key] = _PackingPlan(scorer, rotamers.atom_maps, system.residue_types, system.scorer)
-        else:
-            cache[key] = _PackingPlan(system.scorer, rotamers.atom_maps, system.residue_types)
-    return cache[key]
-
-
-@jax.jit
-def _weighted_scores(scorer: ScoreFunction | _PairScore, weights: Array, xyz: Array) -> Array:
-    return _scores(eqx.tree_at(lambda s: s.weights, scorer, weights), xyz)
-
-
-def _candidate_work(scorer: ScoreFunction | _PairScore | _OneBodyScore) -> int:
-    components = (scorer.intra, scorer.frozen) if isinstance(scorer, _OneBodyScore) else (scorer,)
-    work = 1
-    for component in components:
-        lkball = component.lkball if isinstance(component, (Beta2016, _PairScore)) else None
-        work += max(
-            len(component.nonbonded.pair_i),
-            8 * len(component.hbond.pair_donor),
-            4 * len(lkball.pair_i) if lkball is not None else 0,
+            if m_const:
+                bb_pts_list.append(base[None])
+                bb_ids_list.append(np.asarray([entry_id], np.int32))
+                bb_targets.append(("one_const", molten_r, 0, 1, 0))
+            else:
+                c_m = len(conformers_host[molten_r])
+                pts = np.broadcast_to(base, (c_m, 3, 4, 3)).copy()
+                pts[:, in_m] = conformers_host[molten_r][:, local_of[safe[in_m]]]
+                bb_pts_list.append(pts)
+                bb_ids_list.append(np.full(c_m, entry_id, np.int32))
+                bb_targets.append(("one", molten_r, 0, c_m, 0))
+        elif (a, b) in pair_tables:
+            a_const = not in_a.any() or np.all(
+                conformers_host[a][:, local_of[safe[in_a]]] == conformers_host[a][-1:, local_of[safe[in_a]]]
+            )
+            b_const = not in_b.any() or np.all(
+                conformers_host[b][:, local_of[safe[in_b]]] == conformers_host[b][-1:, local_of[safe[in_b]]]
+            )
+            if a_const and b_const:
+                bb_pts_list.append(base[None])
+                bb_ids_list.append(np.asarray([entry_id], np.int32))
+                bb_targets.append(("pair_const", a, b, 1, 1))
+            else:
+                ca, cb = len(conformers_host[a]), len(conformers_host[b])
+                pts = np.broadcast_to(base, (ca, cb, 3, 4, 3)).copy()
+                pts[:, :, in_a] = conformers_host[a][:, None, local_of[safe[in_a]]]
+                pts[:, :, in_b] = conformers_host[b][None, :, local_of[safe[in_b]]]
+                bb_pts_list.append(pts.reshape(-1, 3, 4, 3))
+                bb_ids_list.append(np.full(ca * cb, entry_id, np.int32))
+                bb_targets.append(("pair", a, b, ca, cb))
+    if bb_pts_list:
+        bb_e = np.asarray(
+            _eval_backbone_entries(
+                bb,
+                jnp.asarray(np.concatenate(bb_pts_list, axis=0)),
+                jnp.asarray(np.concatenate(bb_ids_list, axis=0)),
+                bb_w,
+            ),
+            np.float64,
         )
-    return work
-
-
-def _candidate_table(
-    scorer: ScoreFunction | _PairScore | _OneBodyScore,
-    weights: Array,
-    xyz: Array,
-    left: Array,
-    left_map: np.ndarray,
-    right: Array,
-    right_map: np.ndarray,
-    batch_size: int,
-    kernel: Callable | None = None,
-) -> np.ndarray:
-    # Local pair lists bound the expanded work independently of protein size.
-    components = (scorer.intra, scorer.frozen) if isinstance(scorer, _OneBodyScore) else (scorer,)
-    nb = components[0].nonbonded
-    work = _candidate_work(scorer)
-    capacity = max(1, 262_144 // work)
-    batch_size = min(batch_size, 1 << (capacity.bit_length() - 1))
-    values = []
-    total = len(left) * len(right)
-    if nb.n_atoms > 256 and kernel is not None:
-        # Assemble small host-side chunks instead of specializing on the full
-        # (backbone-dependent) rotamer counts. A dummy atom absorbs padding.
-        left_host, right_host = np.asarray(left), np.asarray(right)
-        width = max(32, 1 << (max(len(left_map), len(right_map), 1) - 1).bit_length())
-        lm = np.pad(left_map, (0, width - len(left_map)), constant_values=nb.n_atoms)
-        rm = np.pad(right_map, (0, width - len(right_map)), constant_values=nb.n_atoms)
-        for start in range(0, total, batch_size):
-            count = min(batch_size, total - start)
-            indices = np.minimum(start + np.arange(batch_size), total - 1)
-            lc = np.pad(left_host[indices // len(right)], ((0, 0), (0, width - len(left_map)), (0, 0)))
-            rc = np.pad(right_host[indices % len(right)], ((0, 0), (0, width - len(right_map)), (0, 0)))
-            part = kernel(weights, xyz, lc, lm, rc, rm)
-            values.append(np.asarray(part)[:count])
-        result = np.concatenate(values).astype(np.float64)
-        if not np.isfinite(result).all():
-            raise ValueError("rotamer scoring produced nonfinite energies")
-        return result.reshape(len(left), len(right))
-    for start in range(0, total, batch_size):
-        count = min(batch_size, total - start)
-        padded = min(batch_size, 1 << (count - 1).bit_length())
-        indices = np.minimum(start + np.arange(padded, dtype=np.int32), total - 1)
-        arguments = weights, xyz, left, left_map, right, right_map, indices, np.int32(len(right))
-        part = _candidate_scores(scorer, *arguments) if kernel is None else kernel(*arguments)
-        values.append(np.asarray(part)[:count])
-    result = np.concatenate(values).astype(np.float64)
-    if not np.isfinite(result).all():
-        raise ValueError("rotamer scoring produced nonfinite energies")
-    return result.reshape(len(left), len(right))
+        cursor = 0
+        for mode, a, b, ca, cb in bb_targets:
+            if mode == "one_const":
+                one_body[a] += float(bb_e[cursor])
+                cursor += 1
+            elif mode == "one":
+                one_body[a] += bb_e[cursor : cursor + ca]
+                cursor += ca
+            elif mode == "pair_const":
+                pair_tables[a, b] += float(bb_e[cursor])
+                cursor += 1
+            else:
+                pair_tables[a, b] += bb_e[cursor : cursor + ca * cb].reshape(ca, cb)
+                cursor += ca * cb
 
 
 def impose_rotamers(coordinates: Array, rotamers: RotamerSet, assignment: np.ndarray) -> Array:
-    xyz = jnp.asarray(coordinates)
-    assignment = np.asarray(assignment)
+    xyz, assignment = jnp.asarray(coordinates), np.asarray(assignment)
     if (
         assignment.shape != rotamers.counts.shape
         or assignment.dtype.kind not in "iu"
@@ -812,9 +407,7 @@ def _interaction_graph(
         or len(rotamers.atom_maps) != len(system.residue_types)
     ):
         raise ValueError("rotamers must match the prepared protein topology")
-    # Bounds and validation share one host copy instead of repeatedly fetching
-    # each conformer array. All physics results stay on device until stage end.
-    conformers_host = jax.device_get(rotamers.coordinates)
+    conformers_host = [np.asarray(c) for c in jax.device_get(rotamers.coordinates)]
     coordinates_host = np.asarray(xyz)
     for mapping, expected, conformers in zip(
         rotamers.atom_maps, system.topology.atom_maps, conformers_host, strict=True
@@ -828,9 +421,17 @@ def _interaction_graph(
             raise ValueError("rotamer atom layout does not match the prepared topology")
         if not np.isfinite(conformers).all() or not np.array_equal(conformers[-1], coordinates_host[mapping]):
             raise ValueError("rotamers must be finite and include current coordinates as their last conformer")
+
     counts = rotamers.counts
-    plan = _packing_plan(system, rotamers)
-    weights = system.scorer.weights
+    n_res = len(counts)
+    blocks = (
+        eqx.tree_at(lambda b: b.weights, system.blocks, system.scorer.weights)
+        if system.blocks is not None and system.blocks.blocks.has_beta2016 == isinstance(system.scorer, Beta2016)
+        else BlockScorer.from_system(system.topology, system.scorer)
+    )
+    topo, weights = blocks.blocks, system.scorer.weights
+    weights_host = np.asarray(weights, np.float64)
+
     low = np.stack([c.min((0, 1)) for c in conformers_host]).astype(np.float64)
     high = np.stack([c.max((0, 1)) for c in conformers_host]).astype(np.float64)
     cutoff = max(
@@ -838,143 +439,282 @@ def _interaction_graph(
         float(system.scorer.nonbonded.elec_globals["max_dis"]),
         float(system.scorer.hbond.globals["threshold_distance"]),
     )
-    connected = np.zeros((len(counts), len(counts)), bool)
+    connected = np.zeros((n_res, n_res), bool)
     for (a, _), (b, _) in system.topology.peers.items():
         connected[a, b] = connected[b, a] = True
-    molten_ids = np.flatnonzero(counts > 1)
-    ai, bi = np.triu_indices(len(molten_ids), 1)
-    a, b = molten_ids[ai], molten_ids[bi]
-    gap = np.maximum(np.maximum(low[a] - high[b], low[b] - high[a]), 0)
+    molten_mask = counts > 1
+    molten_ids, frozen_ids = np.flatnonzero(molten_mask), np.flatnonzero(~molten_mask)
     radius = cutoff * (1 + 8 * np.finfo(np.float32).eps)
-    keep = (np.sum(gap * gap, -1) < radius * radius) | connected[a, b]
-    a, b = a[keep], b[keep]
-    entries = int(np.sum(counts[a].astype(np.int64) * counts[b].astype(np.int64)))
-    if entries > options.max_pair_entries:
-        raise ValueError(f"packing needs {entries} pair entries, exceeding max_pair_entries={options.max_pair_entries}")
-    selected_pairs = tuple(zip(a.tolist(), b.tolist(), strict=True))
-    with jax.default_device(plan.device):
-        baseline_value = (
-            plan.weighted(plan.scorer)(
-                jax.device_put(weights, plan.device), jax.device_put(coordinates_host[None], plan.device)
-            )[0]
-            if current_energy is None
-            else jnp.asarray(current_energy, xyz.dtype)
+
+    ai, bi = np.triu_indices(len(molten_ids), 1)
+    a_idx, b_idx = molten_ids[ai], molten_ids[bi]
+    gap = np.maximum(np.maximum(low[a_idx] - high[b_idx], low[b_idx] - high[a_idx]), 0.0)
+    keep = (np.sum(gap * gap, -1) < radius * radius) | connected[a_idx, b_idx]
+    selected_pairs = tuple(zip(a_idx[keep].tolist(), b_idx[keep].tolist(), strict=True))
+    pair_entries = int(sum(int(counts[a]) * int(counts[b]) for a, b in selected_pairs))
+    if pair_entries > options.max_pair_entries:
+        raise ValueError(
+            f"packing needs {pair_entries} pair entries, exceeding max_pair_entries={options.max_pair_entries}"
         )
-    one_body = []
-    requests = []
-    molten = []
-    frozen = tuple(map(int, np.flatnonzero(counts == 1)))
-    frozen_ids = np.asarray(frozen, np.int32)
-    for r, (mapping, conformers) in enumerate(zip(rotamers.atom_maps, rotamers.coordinates, strict=True)):
-        if len(conformers) == 1:
-            one_body.append(np.zeros(1, np.float64))
-            continue
-        local_frozen = frozen
-        if system.scorer.nonbonded.n_atoms > 256:
-            gap = np.maximum(np.maximum(low[r] - high[frozen_ids], low[frozen_ids] - high[r]), 0)
-            keep = connected[r, frozen_ids] | (np.sum(gap * gap, -1) < radius * radius)
-            local_frozen = tuple(map(int, frozen_ids[keep]))
-        scorer = plan.one_body(r, local_frozen)
-        if system.scorer.nonbonded.n_atoms > 256:
-            requests.append(TableRequest(scorer, r, len(counts)))
-            molten.append(r)
-            one_body.append(np.empty(0))
-            continue
-        energy = _candidate_table(
-            scorer,
-            weights,
-            xyz,
-            conformers,
-            mapping,
-            jnp.empty((1, 0, 3), xyz.dtype),
-            np.empty(0, np.int32),
-            options.score_batch_size,
-            plan.candidates(scorer),
-        )[:, 0]
-        one_body.append(energy)
-    if system.scorer.nonbonded.n_atoms > 256:
-        # Canonical rotamers preserve backbone atoms. Public RotamerSet inputs
-        # may move those atoms, in which case score the complete pair directly.
-        factored = all(
-            np.array_equal(c[:, fixed], np.broadcast_to(c[-1, fixed], c[:, fixed].shape))
-            for r, (mapping, c) in enumerate(zip(rotamers.atom_maps, conformers_host, strict=True))
-            for fixed in (~plan.variable[r][mapping],)
-        )
-        lower, upper = coordinates_host.astype(np.float64), coordinates_host.astype(np.float64)
-        for mapping, conformers in zip(rotamers.atom_maps, conformers_host, strict=True):
-            lower[mapping], upper[mapping] = conformers.min(axis=0), conformers.max(axis=0)
-        for a, b in selected_pairs:
-            scorer = plan.pair(a, (b,))
-            if factored:
-                cross = plan.coupling(a, b)
-                requests.extend(
-                    (
-                        TableRequest(cross, a, b),
-                        TableRequest(plan.dependence(a, b, a), a, b, right_current=True),
-                        TableRequest(plan.dependence(a, b, b), a, b, left_current=True),
-                        TableRequest(scorer, a, b, left_current=True, right_current=True),
-                    )
-                )
-            else:
-                requests.append(TableRequest(scorer, a, b))
-        with jax.default_device(xyz.device):
-            baseline, tables = plan.tables.evaluate(
-                requests,
-                conformers_host,
-                weights,
-                xyz,
-                baseline_value,
-                batch_size=options.score_batch_size,
-                max_pair_entries=options.max_pair_entries * (3 if factored else 1),
-                atom_bounds=(lower, upper),
+
+    baseline = float(_scores(blocks, xyz[None])[0]) if current_energy is None else float(current_energy)
+    if not len(molten_ids):
+        return InteractionGraph(baseline, tuple(np.zeros(1, np.float64) for _ in range(n_res)), (), baseline)
+
+    offsets = np.r_[0, np.cumsum(counts[:-1])].astype(np.int32)
+    current_idx = offsets + counts - 1
+    rot_xyz_host = np.zeros((int(counts.sum()), topo.block_size, 3), np.dtype(xyz.dtype))
+    template_order = np.asarray(topo.template_order)
+    for r, conf in enumerate(conformers_host):
+        rot_xyz_host[offsets[r] : offsets[r] + counts[r], : conf.shape[1]] = conf[:, template_order[r, : conf.shape[1]]]
+    rot_xyz = jnp.asarray(rot_xyz_host)
+    rot_res_id = jnp.asarray(np.repeat(np.arange(n_res, dtype=np.int32), counts))
+    rot_waters = build_block_waters(topo, rot_xyz, rot_res_id) if topo.has_beta2016 else None
+
+    k1_parts, k2_parts, r1_parts, r2_parts = [], [], [], []
+    intra_slices = [(r, int(counts[r])) for r in molten_ids.tolist()]
+    for r, c_r in intra_slices:
+        ks = offsets[r] + np.arange(c_r, dtype=np.int32)
+        k1_parts.append(ks)
+        k2_parts.append(ks)
+        r1_parts.append(np.full(c_r, r, np.int32))
+        r2_parts.append(np.full(c_r, r, np.int32))
+
+    frozen_neighbors: dict[int, set[int]] = {r: set() for r in molten_ids.tolist()}
+    frozen_slices: list[tuple[int, int, int]] = []
+    if len(frozen_ids):
+        for r in molten_ids.tolist():
+            f_gap = np.maximum(np.maximum(low[r] - high[frozen_ids], low[frozen_ids] - high[r]), 0.0)
+            nbrs = frozen_ids[connected[r, frozen_ids] | (np.sum(f_gap * f_gap, -1) < radius * radius)]
+            frozen_neighbors[r] = set(nbrs.tolist())
+            if not len(nbrs):
+                continue
+            ks = np.repeat(offsets[r] + np.arange(counts[r], dtype=np.int32), len(nbrs))
+            fs = np.tile(current_idx[nbrs], counts[r])
+            rs, fn = np.full(len(ks), r, np.int32), np.tile(nbrs.astype(np.int32), counts[r])
+            swap = rs > fn
+            k1_parts.append(np.where(swap, fs, ks))
+            k2_parts.append(np.where(swap, ks, fs))
+            r1_parts.append(np.where(swap, fn, rs))
+            r2_parts.append(np.where(swap, rs, fn))
+            frozen_slices.append((r, int(counts[r]), len(nbrs)))
+
+    def _eval_jobs(
+        target_topo: BlockTopology,
+        target_xyz: Array,
+        target_waters: Array | None,
+        k1_arr: np.ndarray,
+        k2_arr: np.ndarray,
+        r1_arr: np.ndarray,
+        r2_arr: np.ndarray,
+    ) -> np.ndarray:
+        n_j = len(k1_arr)
+        if n_j == 0:
+            return np.zeros((0,), np.float64)
+        if target_xyz.dtype == jnp.float32 and not jax.config.jax_enable_x64 and pallas_available(target_topo.platform):
+            out = np.asarray(
+                pallas_score_rotamer_pairs(
+                    target_topo,
+                    weights,
+                    target_xyz,
+                    target_waters,
+                    jnp.asarray(k1_arr),
+                    jnp.asarray(k2_arr),
+                    jnp.asarray(r1_arr),
+                    jnp.asarray(r2_arr),
+                ),
+                np.float64,
             )
-        for r, table in zip(molten, tables[: len(molten)], strict=True):
-            one_body[r] = table[:, 0]
-        if factored:
-            pairs = []
-            pair_tables = iter(tables[len(molten) :])
-            for a, b in selected_pairs:
-                cross, left, right = next(pair_tables), next(pair_tables), next(pair_tables)
-                current = next(pair_tables)
-                table = (
-                    cross
-                    - cross[:, -1:]
-                    - cross[-1:, :]
-                    + cross[-1, -1]
-                    + left
-                    - left[-1, 0]
-                    + right
-                    - right[0, -1]
-                    + current[0, 0]
-                )
-                pairs.append((a, b, table))
-            pairs = tuple(pairs)
+        elif (
+            target_xyz.dtype == jnp.float32
+            and not jax.config.jax_enable_x64
+            and target_topo.platform == "cpu"
+            and metal_available()
+        ):
+            out = np.asarray(
+                metal_score_rotamer_pairs(
+                    target_topo,
+                    weights,
+                    target_xyz,
+                    target_waters,
+                    jnp.asarray(k1_arr),
+                    jnp.asarray(k2_arr),
+                    jnp.asarray(r1_arr),
+                    jnp.asarray(r2_arr),
+                ),
+                np.float64,
+            )
         else:
-            pairs = tuple((a, b, table) for (a, b), table in zip(selected_pairs, tables[len(molten) :], strict=True))
-        background = baseline - sum(e[-1] for e in one_body) - sum(float(t[-1, -1]) for _, _, t in pairs)
-        return InteractionGraph(background, tuple(one_body), pairs, baseline)
-    pairs = []
-    baseline = float(baseline_value)
-    background = baseline - sum(e[-1] for e in one_body)
-    for a, b in selected_pairs:
-        table = _candidate_table(
-            plan.pair(a, (b,)),
-            weights,
-            xyz,
-            rotamers.coordinates[a],
-            rotamers.atom_maps[a],
-            rotamers.coordinates[b],
-            rotamers.atom_maps[b],
-            options.score_batch_size,
-            plan.candidates(plan.pair(a, (b,))),
-        )
-        background -= float(table[-1, -1])
-        pairs.append((a, b, table))
-    return InteractionGraph(background, tuple(one_body), tuple(pairs), baseline)
+            chunk = min(options.score_batch_size, 1 << max(4, (n_j - 1).bit_length()))
+            padded = ((n_j + chunk - 1) // chunk) * chunk
+            pad = padded - n_j
+            out = np.asarray(
+                _score_pair_jobs(
+                    target_topo,
+                    weights,
+                    target_xyz,
+                    target_waters,
+                    jnp.asarray(np.pad(k1_arr, (0, pad))),
+                    jnp.asarray(np.pad(k2_arr, (0, pad))),
+                    jnp.asarray(np.pad(r1_arr, (0, pad))),
+                    jnp.asarray(np.pad(r2_arr, (0, pad))),
+                    jnp.asarray(np.arange(padded) < n_j),
+                    chunk=chunk,
+                )[:n_j],
+                np.float64,
+            )
+        if not np.isfinite(out).all():
+            raise ValueError("rotamer scoring produced nonfinite energies")
+        return out
+
+    # Exact backbone-sidechain factorization: E(a_i, b_j) = E_non_sc(a_i, b_0) + E_non_sc(a_0, b_j)
+    # - E_non_sc(a_0, b_0) + E_sc(a_i, b_j), with E_sc evaluated only on compacted moving sidechains
+    # whose per-rotamer bounding spheres overlap within cutoff!
+    am_host = np.asarray(topo.atom_mask, bool)
+    moving_mask = np.zeros_like(am_host)
+    for r in molten_ids.tolist():
+        blk_r = rot_xyz_host[offsets[r] : offsets[r] + counts[r]]
+        moving_mask[r] = am_host[r] & np.any(blk_r != blk_r[-1:], axis=(0, 2))
+    if rot_waters is not None:
+        rw_host = np.asarray(rot_waters)
+        for r in molten_ids.tolist():
+            w_r = rw_host[offsets[r] : offsets[r] + counts[r]]
+            moving_mask[r, : topo.polar_size] |= am_host[r, : topo.polar_size] & np.any(w_r != w_r[-1:], axis=(0, 2, 3))
+    use_sc_split = len(selected_pairs) > 0 and pair_entries >= 128 and bool(moving_mask.any())
+
+    pair_slices: list[tuple[int, int, int, int]] = []
+    sc_k1_parts: list[np.ndarray] = []
+    sc_k2_parts: list[np.ndarray] = []
+    sc_r1_parts: list[np.ndarray] = []
+    sc_r2_parts: list[np.ndarray] = []
+    sc_pair_meta: list[tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
+
+    if use_sc_split:
+        topo_sc, gather_slots, water_slots = topo.sidechain_subtopology(moving_mask)
+        # Per-rotamer sidechain bounding spheres over moving atoms + any moving H-bond vertices
+        sc_centers = np.zeros((int(counts.sum()), 3), np.float64)
+        sc_radii = np.zeros((int(counts.sum()),), np.float64)
+        has_sc = np.zeros((n_res,), bool)
+        don_h, dv_sc = np.asarray(topo.donors, np.int32), np.asarray(topo_sc.donor_valid, bool)
+        acc_h, av_sc = np.asarray(topo.acceptors, np.int32), np.asarray(topo_sc.acc_valid, bool)
+        for r in molten_ids.tolist():
+            sph_mask = moving_mask[r].copy()
+            for di in np.flatnonzero(dv_sc[r]):
+                sph_mask[don_h[r, di, 0]] = True
+            for ai in np.flatnonzero(av_sc[r]):
+                sph_mask[acc_h[r, ai, 0]] = True
+            if not sph_mask.any():
+                continue
+            has_sc[r] = True
+            pts = rot_xyz_host[offsets[r] : offsets[r] + counts[r]][:, sph_mask].astype(np.float64)
+            cen = pts.mean(axis=1)
+            rad_r = np.linalg.norm(pts - cen[:, None, :], axis=-1).max(axis=1)
+            sc_centers[offsets[r] : offsets[r] + counts[r]] = cen
+            sc_radii[offsets[r] : offsets[r] + counts[r]] = rad_r
+
+        for a, b in selected_pairs:
+            ca, cb = int(counts[a]), int(counts[b])
+            oa, ob = int(offsets[a]), int(offsets[b])
+            a0, b0 = int(current_idx[a]), int(current_idx[b])
+            # 1D reference jobs on full topology: (a_i, b_0) and (a_0, b_j)
+            k1_parts.append(oa + np.arange(ca, dtype=np.int32))
+            k2_parts.append(np.full(ca, b0, np.int32))
+            r1_parts.append(np.full(ca, a, np.int32))
+            r2_parts.append(np.full(ca, b, np.int32))
+            k1_parts.append(np.full(cb, a0, np.int32))
+            k2_parts.append(ob + np.arange(cb, dtype=np.int32))
+            r1_parts.append(np.full(cb, a, np.int32))
+            r2_parts.append(np.full(cb, b, np.int32))
+            pair_slices.append((a, b, ca, cb))
+
+            if has_sc[a] and has_sc[b]:
+                ca_c, ca_r = sc_centers[oa : oa + ca], sc_radii[oa : oa + ca]
+                cb_c, cb_r = sc_centers[ob : ob + cb], sc_radii[ob : ob + cb]
+                d2 = np.sum((ca_c[:, None, :] - cb_c[None, :, :]) ** 2, axis=-1)
+                reach = ca_r[:, None] + cb_r[None, :] + radius
+                ci, cj = np.nonzero(d2 < reach * reach)
+                ci, cj = ci.astype(np.int32), cj.astype(np.int32)
+                if len(ci):
+                    sc_k1_parts.append(oa + ci)
+                    sc_k2_parts.append(ob + cj)
+                    sc_r1_parts.append(np.full(len(ci), a, np.int32))
+                    sc_r2_parts.append(np.full(len(ci), b, np.int32))
+                sc_pair_meta.append((a, b, ca, cb, ci, cj))
+            else:
+                empty_i = np.zeros((0,), np.int32)
+                sc_pair_meta.append((a, b, ca, cb, empty_i, empty_i))
+    else:
+        for a, b in selected_pairs:
+            ca, cb = int(counts[a]), int(counts[b])
+            k1_parts.append(np.repeat(offsets[a] + np.arange(ca, dtype=np.int32), cb))
+            k2_parts.append(np.tile(offsets[b] + np.arange(cb, dtype=np.int32), ca))
+            r1_parts.append(np.full(ca * cb, a, np.int32))
+            r2_parts.append(np.full(ca * cb, b, np.int32))
+            pair_slices.append((a, b, ca, cb))
+
+    k1, k2, r1, r2 = map(np.concatenate, (k1_parts, k2_parts, r1_parts, r2_parts))
+    energies = _eval_jobs(topo, rot_xyz, rot_waters, k1, k2, r1, r2)
+
+    one_body = [np.zeros(int(counts[r]), np.float64) for r in range(n_res)]
+    cursor = 0
+    for r, c_r in intra_slices:
+        one_body[r] += energies[cursor : cursor + c_r]
+        cursor += c_r
+    for r, c_r, n_f in frozen_slices:
+        one_body[r] += energies[cursor : cursor + c_r * n_f].reshape(c_r, n_f).sum(axis=1)
+        cursor += c_r * n_f
+
+    pair_tables: dict[tuple[int, int], np.ndarray] = {}
+    if use_sc_split:
+        if sc_k1_parts:
+            rot_res_host = np.repeat(np.arange(n_res, dtype=np.int32), counts)
+            rot_idx_all = np.arange(int(counts.sum()), dtype=np.int32)[:, None]
+            rot_xyz_sc = jnp.asarray(rot_xyz_host[rot_idx_all, gather_slots[rot_res_host]])
+            rot_waters_sc = (
+                None
+                if rot_waters is None
+                else rot_waters[jnp.arange(int(counts.sum()))[:, None], jnp.asarray(water_slots[rot_res_host])]
+            )
+            sc_k1, sc_k2, sc_r1, sc_r2 = map(np.concatenate, (sc_k1_parts, sc_k2_parts, sc_r1_parts, sc_r2_parts))
+            sc_energies = _eval_jobs(topo_sc, rot_xyz_sc, rot_waters_sc, sc_k1, sc_k2, sc_r1, sc_r2)
+        else:
+            sc_energies = np.zeros((0,), np.float64)
+        sc_cursor = 0
+        for (a, b, ca, cb), (_, _, _, _, ci, cj) in zip(pair_slices, sc_pair_meta, strict=True):
+            e_row = energies[cursor : cursor + ca]
+            cursor += ca
+            e_col = energies[cursor : cursor + cb]
+            cursor += cb
+            sc_mat = np.zeros((ca, cb), np.float64)
+            if len(ci):
+                sc_mat[ci, cj] = sc_energies[sc_cursor : sc_cursor + len(ci)]
+                sc_cursor += len(ci)
+            row_non_sc = e_row - sc_mat[:, -1]
+            col_non_sc = e_col - sc_mat[-1, :]
+            pair_tables[a, b] = row_non_sc[:, None] + col_non_sc[None, :] - row_non_sc[-1] + sc_mat
+    else:
+        for a, b, ca, cb in pair_slices:
+            pair_tables[a, b] = energies[cursor : cursor + ca * cb].reshape(ca, cb).copy()
+            cursor += ca * cb
+
+    _add_bonded_and_statistical(
+        blocks.cartbonded,
+        blocks.statistical,
+        weights_host,
+        coordinates_host,
+        conformers_host,
+        rotamers.atom_maps,
+        one_body,
+        pair_tables,
+        molten_mask,
+        frozen_neighbors,
+    )
+    pairs = tuple((a, b, pair_tables[a, b]) for a, b in selected_pairs)
+    background = baseline - sum(float(e[-1]) for e in one_body) - sum(float(t[-1, -1]) for _, _, t in pairs)
+    return InteractionGraph(background, tuple(one_body), pairs, baseline)
 
 
 def _metropolis(temperature: Array, uniform: Array, delta: Array, previous: Array, quench: Array) -> Array:
-    # The native CPU accumulates deltas in double, then calls a float API.
     delta, previous, temperature, uniform = (
         jnp.asarray(x, jnp.float32) for x in (delta, previous, temperature, uniform)
     )
@@ -1005,8 +745,6 @@ def _anneal(
 
     best_energy = energy(initial)
 
-    # Native CPU: twenty outer rounds, 5 * n_rotamers proposals per round,
-    # geometric cooling from 100 toward .3 and a final shuffled quench.
     def outer(
         state: tuple[Array, Array, Array, Array, Array], entry: tuple[Array, Array, Array]
     ) -> tuple[tuple[Array, Array, Array, Array, Array], None]:
@@ -1016,7 +754,7 @@ def _anneal(
         current = jnp.where(quench, best, current)
         current_energy = jax.lax.cond(quench, lambda: energy(current), lambda: current_energy)
         temperature = (
-            jnp.asarray(np.float32(100 - 0.3), jnp.float64) * jnp.exp(-iteration.astype(jnp.float64))
+            jnp.asarray(np.float32(100 - 0.3), one.dtype) * jnp.exp(-iteration.astype(one.dtype))
             + jnp.asarray(0.3, jnp.float32)
         ).astype(jnp.float32)
 
@@ -1036,8 +774,6 @@ def _anneal(
             delta = one[offsets[r] + candidate] - one[offsets[r] + previous] + jnp.sum(new_pairs - old_pairs)
             accept = _metropolis(temperature, uniform, delta, prev_e, quench)
             current = current.at[r].set(jnp.where(accept, candidate, previous))
-            # Match native CPU's double-precision delta updates and periodic
-            # full rebase, rather than traversing the entire graph per proposal.
             current_energy += jnp.where(accept, delta, 0)
             naccepts += accept.astype(jnp.int32)
             rebase = naccepts > 1000
@@ -1063,7 +799,7 @@ def _anneal(
     return state[2], energy(state[2])
 
 
-@partial(jax.jit, static_argnames=("outer_iterations", "inner_factor"))
+@partial(jax.jit, static_argnames=("outer_iterations", "inner_factor", "n_trajectories"))
 def _seeded_anneal(
     one: Array,
     pairs: Array,
@@ -1075,35 +811,50 @@ def _seeded_anneal(
     *,
     outer_iterations: int,
     inner_factor: int,
+    n_trajectories: int = 1,
 ) -> Array:
-    key = jax.random.PRNGKey(seed)
-    initial_key, proposal_key, uniform_key, quench_key = jax.random.split(key, 4)
-    initial = jax.random.randint(initial_key, counts.shape, 0, counts, dtype=jnp.int32)
+    offsets = jnp.cumsum(counts) - counts
+    neighbors, pair_offsets, own_stride, other_stride = (layout[:, :, k] for k in (0, 1, 2, 3))
     inner = inner_factor * len(all_local)
-    proposals = jax.random.randint(proposal_key, (outer_iterations, inner), 0, len(all_local), dtype=jnp.int32)
-    quench = jnp.concatenate(
-        [
-            jax.random.permutation(jax.random.fold_in(quench_key, i), jnp.arange(len(all_local), dtype=jnp.int32))
-            for i in range(inner_factor)
-        ]
-    )
-    proposals = proposals.at[-1].set(quench)
-    uniforms = jax.random.uniform(uniform_key, proposals.shape, dtype=jnp.float32)
-    assignment, _ = _anneal(
-        one,
-        pairs,
-        jnp.cumsum(counts) - counts,
-        *(layout[:, :, k] for k in (0, 1, 2, 3)),
-        initial,
-        proposals,
-        uniforms,
-        all_residues,
-        all_local,
-    )
-    return assignment
+
+    def run_one(key: Array) -> tuple[Array, Array]:
+        initial_key, proposal_key, uniform_key, quench_key = jax.random.split(key, 4)
+        initial = jax.random.randint(initial_key, counts.shape, 0, counts, dtype=jnp.int32)
+        proposals = jax.random.randint(proposal_key, (outer_iterations, inner), 0, len(all_local), dtype=jnp.int32)
+        quench = jnp.concatenate(
+            [
+                jax.random.permutation(jax.random.fold_in(quench_key, i), jnp.arange(len(all_local), dtype=jnp.int32))
+                for i in range(inner_factor)
+            ]
+        )
+        proposals = proposals.at[-1].set(quench)
+        uniforms = jax.random.uniform(uniform_key, proposals.shape, dtype=jnp.float32)
+        return _anneal(
+            one,
+            pairs,
+            offsets,
+            neighbors,
+            pair_offsets,
+            own_stride,
+            other_stride,
+            initial,
+            proposals,
+            uniforms,
+            all_residues,
+            all_local,
+        )
+
+    base_key = jax.random.PRNGKey(seed)
+    if n_trajectories == 1:
+        return run_one(base_key)[0]
+    assignments, energies = jax.vmap(run_one)(jax.random.split(base_key, n_trajectories))
+    return assignments[jnp.argmin(energies)]
 
 
-def _anneal_cpu(graph: InteractionGraph, options: PackingOptions) -> np.ndarray:
+def anneal(
+    graph: InteractionGraph, *, options: PackingOptions = _DEFAULT_PACKING_OPTIONS, on_device: bool = False
+) -> np.ndarray:
+    """Run seeded (optionally parallel multi-trajectory) simulated annealing."""
     counts = np.asarray([len(e) for e in graph.one_body], np.int32)
     molten = np.flatnonzero(counts > 1)
     if not len(molten):
@@ -1123,26 +874,56 @@ def _anneal_cpu(graph: InteractionGraph, options: PackingOptions) -> np.ndarray:
     for r, row in enumerate(rows):
         if row:
             layout[r, : len(row)] = row
-    # The native CPU accumulates local deltas in double precision.
-    with jax.enable_x64():
-        assignment = _seeded_anneal(
-            jnp.asarray(np.concatenate(graph.one_body), jnp.float64),
-            jnp.asarray(np.concatenate(tables) if tables else np.zeros(1), jnp.float64),
-            jnp.asarray(counts),
-            jnp.asarray(layout),
-            jnp.asarray(all_residues),
-            jnp.asarray(all_local),
-            np.uint32(options.seed),
+    one_host = np.concatenate(graph.one_body)
+    pairs_host = np.concatenate(tables) if tables else np.zeros(1)
+
+    if not on_device and metal_available():
+        metal_best = metal_anneal(
+            one_host,
+            pairs_host,
+            counts,
+            layout,
+            all_residues,
+            all_local,
+            seed=options.seed,
             outer_iterations=options.outer_iterations,
             inner_factor=options.inner_iterations_factor,
+            n_trajectories=options.n_trajectories,
         )
-    return np.asarray(assignment)
+        if metal_best is not None:
+            return metal_best
 
+    if on_device:
+        return np.asarray(
+            _seeded_anneal(
+                jnp.asarray(one_host, jnp.float32),
+                jnp.asarray(pairs_host, jnp.float32),
+                jnp.asarray(counts),
+                jnp.asarray(layout),
+                jnp.asarray(all_residues),
+                jnp.asarray(all_local),
+                np.uint32(options.seed),
+                outer_iterations=options.outer_iterations,
+                inner_factor=options.inner_iterations_factor,
+                n_trajectories=options.n_trajectories,
+            )
+        )
 
-def anneal(graph: InteractionGraph, *, options: PackingOptions = _DEFAULT_PACKING_OPTIONS) -> np.ndarray:
-    """Run the serial native CPU annealer without Metal's float64 downcast."""
-    with jax.default_device(jax.devices("cpu")[0]):
-        return _anneal_cpu(graph, options)
+    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64():
+        return np.asarray(
+            _seeded_anneal(
+                jnp.asarray(one_host, jnp.float64),
+                jnp.asarray(pairs_host, jnp.float64),
+                jnp.asarray(counts),
+                jnp.asarray(layout),
+                jnp.asarray(all_residues),
+                jnp.asarray(all_local),
+                np.uint32(options.seed),
+                outer_iterations=options.outer_iterations,
+                inner_factor=options.inner_iterations_factor,
+                n_trajectories=options.n_trajectories,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -1154,8 +935,6 @@ class PackingResult:
     rotamer_counts: np.ndarray
     graph_energy: float
     execution_device: str = "unknown"
-    rotamer_execution_device: str = "unknown"
-    residual_execution_device: str = "unknown"
 
 
 def pack_rotamers(
@@ -1166,8 +945,7 @@ def pack_rotamers(
     options: PackingOptions = _DEFAULT_PACKING_OPTIONS,
 ) -> PackingResult:
     xyz = jnp.asarray(system.coordinates if coordinates is None else coordinates)
-    rotamers = build_rotamers(system, coordinates=xyz, packable=packable)
-    return _pack_rotamers(system, xyz, rotamers, options)
+    return _pack_rotamers(system, xyz, build_rotamers(system, coordinates=xyz, packable=packable), options)
 
 
 def _pack_rotamers(
@@ -1179,47 +957,22 @@ def _pack_rotamers(
     current_energy: float | None = None,
 ) -> PackingResult:
     graph = _interaction_graph(system, rotamers, coordinates=xyz, options=options, current_energy=current_energy)
-    plan = _packing_plan(system, rotamers)
     assert graph.current_energy is not None
-    initial_energy = graph.current_energy
+    initial_energy, dev = graph.current_energy, str(xyz.device)
     if not np.any(rotamers.counts > 1):
         return PackingResult(
-            xyz,
-            initial_energy,
-            initial_energy,
-            rotamers.counts - 1,
-            rotamers.counts,
-            initial_energy,
-            str(system.scorer.weights.device),
-            str(rotamers.coordinates[0].device),
-            str(plan.device),
+            xyz, initial_energy, initial_energy, rotamers.counts - 1, rotamers.counts, initial_energy, dev
         )
     assignment = anneal(graph, options=options)
-    packed = (
-        _packing_plan(system, rotamers).tables.impose(xyz, assignment)
-        if system.scorer.nonbonded.n_atoms > 256
-        else impose_rotamers(xyz, rotamers, assignment)
+    packed = impose_rotamers(xyz, rotamers, assignment)
+    blocks = (
+        eqx.tree_at(lambda b: b.weights, system.blocks, system.scorer.weights)
+        if system.blocks is not None and system.blocks.blocks.has_beta2016 == isinstance(system.scorer, Beta2016)
+        else system.scorer
     )
-    with jax.default_device(plan.device):
-        energy = float(
-            plan.weighted(plan.scorer)(
-                jax.device_put(system.scorer.weights, plan.device), jax.device_put(packed, plan.device)[None]
-            )[0]
-        )
+    energy = float(_scores(blocks, packed[None])[0])
     if not np.isfinite(energy):
         raise ValueError("packed coordinates produced a nonfinite energy")
-    # Include-current is a valid complete assignment. Verify the actual scorer
-    # before accepting, since table subtraction introduces float32 roundoff.
     if energy > initial_energy:
         assignment, packed, energy = rotamers.counts - 1, xyz, initial_energy
-    return PackingResult(
-        packed,
-        energy,
-        initial_energy,
-        assignment,
-        rotamers.counts,
-        graph.energy(assignment),
-        str(system.scorer.weights.device),
-        str(rotamers.coordinates[0].device),
-        str(plan.device),
-    )
+    return PackingResult(packed, energy, initial_energy, assignment, rotamers.counts, graph.energy(assignment), dev)

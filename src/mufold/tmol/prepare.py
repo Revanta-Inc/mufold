@@ -1,7 +1,6 @@
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
@@ -9,6 +8,7 @@ from biotite.structure import AtomArray, BondType, get_residue_starts
 from jaxtyping import Array
 
 from ._topology import ProteinTopology
+from .blocks import BlockScorer
 from .cartbonded import prepare_cartbonded
 from .hbond import HBond, hbond_database
 from .lkball import LKBall
@@ -25,9 +25,7 @@ class PreparedSystem:
     coordinates: Array
     residue_types: tuple[str, ...]
     topology: ProteinTopology | None = None
-    _packing_cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
-    _device_cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
-    _minimization_cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
+    blocks: BlockScorer | None = None
 
 
 def _edge(a: int, b: int) -> tuple[int, int]:
@@ -178,9 +176,11 @@ def prepare(
     )
     if score_function == "beta2016":
         scorer = Beta2016(scorer, LKBall(topology, scorer.nonbonded), StatisticalScore(topology, n), weights=weights)
+    blocks = BlockScorer.from_system(topology, scorer, bonds=bonds, coordinates=atoms.coord)
     return PreparedSystem(
         scorer,
         jnp.asarray(atoms.coord.copy()),
         tuple(residue_types),
         topology,
+        blocks,
     )

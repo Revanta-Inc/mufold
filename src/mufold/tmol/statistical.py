@@ -38,6 +38,66 @@ def periodic_difference(value: Array) -> Array:
     return jnp.where((wrapped == -jnp.pi) & (value > 0), jnp.pi, wrapped)
 
 
+def backbone_entry_values(
+    tables: dict[str, Array], angles: Array, valid_backbone: Array, rama_ids: Array, omega_ids: Array
+) -> tuple[Array, Array]:
+    phipsi, omega = angles[:, :2], angles[:, 2]
+    rt = jnp.maximum(rama_ids, 0)
+    rp = tables["rama_table_params"][rt]
+    rama = periodic_spline(tables["rama_tables"], (phipsi - rp[:, :2]) / rp[:, 2:], rt)
+    op = tables["omega_table_params"][omega_ids]
+    point = (phipsi - op[:, :2]) / op[:, 2:]
+    mu = periodic_spline(tables["omega_tables"][:, 0], point, omega_ids)
+    sigma = periodic_spline(tables["omega_tables"][:, 1], point, omega_ids)
+    offset = omega * (180 / jnp.pi) - mu
+    offset = jnp.where(offset < -180, offset + 360, offset)
+    statistical = jnp.log(sigma / 6) + offset**2 / (2 * sigma**2)
+    simple_offset = jnp.where(omega > jnp.pi / 2, omega - jnp.pi, jnp.where(omega < -jnp.pi / 2, omega + jnp.pi, omega))
+    simple = 32.8 * simple_offset**2
+    omega_val = jnp.where(valid_backbone & (jnp.abs(omega) >= jnp.pi / 2), statistical, simple)
+    return omega_val, jnp.where(valid_backbone & (rama_ids >= 0), rama, 0.0)
+
+
+def dunbrack_entry_values(
+    tables: dict[str, Array], metadata: dict[str, Array], angles: Array
+) -> tuple[Array, Array, Array]:
+    m, t = metadata, tables
+    chi = angles[:, 2:]
+    threshold = jnp.asarray(np.float32(2 * np.pi / 3), angles.dtype)
+    bins = jnp.where(chi < -threshold, 1, jnp.where(chi < 0, 2, jnp.where(chi < threshold, 0, 1)))
+    code = jnp.zeros(len(angles), jnp.int32)
+    for k in range(4):
+        code = jnp.where(k < m["n_rotameric_chi"], code * 3 + bins[:, k], code)
+    offset = m["rotamer_index_to_table_index_offset"] + code
+    assignment = t["rotameric_rotind2tableind"][offset]
+    semi_assignment = t["semirotameric_rotind2tableind"][offset]
+    table_set = m["rotamer_table_set"]
+    points = (angles[:, :2] - t["rotameric_bb_start"][table_set]) % t["rotameric_bb_periodicity"][table_set]
+    points /= t["rotameric_bb_step"][table_set]
+    prob_ids = jnp.where(m["rotameric_index"] >= 0, m["probability_table_offset"] + assignment, 0)
+    prob = periodic_spline(t["rotameric_neglnprob_tables"], points, prob_ids)
+    mean_ids = m["mean_table_offset"][:, None] + m["n_chi"][:, None] * assignment[:, None] + jnp.arange(4)
+    valid_chi = jnp.arange(4)[None] < m["n_rotameric_chi"][:, None]
+    mean_ids = jnp.where(valid_chi, mean_ids, 0)
+    repeated_points = jnp.repeat(points, 4, axis=0)
+    mean = periodic_spline(t["rotameric_mean_tables"], repeated_points, mean_ids.reshape(-1)).reshape(-1, 4)
+    sigma = periodic_spline(t["rotameric_sdev_tables"], repeated_points, mean_ids.reshape(-1)).reshape(-1, 4)
+    deviation = jnp.sum(jnp.where(valid_chi, periodic_difference(chi - mean) ** 2 / (2 * sigma**2), 0.0), axis=1)
+    semi_set = jnp.maximum(m["semirotameric_index"], 0)
+    semi_chi = jnp.take_along_axis(angles, (m["n_chi"] + 1)[:, None], axis=1)
+    semi_point = (jnp.concatenate((angles[:, :2], semi_chi), axis=1) - t["semirot_start"][semi_set]) % t[
+        "semirot_periodicity"
+    ][semi_set]
+    semi_point /= t["semirot_step"][semi_set]
+    semi_ids = jnp.where(m["semirotameric_index"] >= 0, m["semirotameric_tableset_offset"] + semi_assignment, 0)
+    semi = periodic_spline(t["semirotameric_tables"], semi_point, semi_ids)
+    return (
+        jnp.where(m["rotameric_index"] >= 0, prob, 0.0),
+        deviation,
+        jnp.where(m["semirotameric_index"] >= 0, semi, 0.0),
+    )
+
+
 class Backbone(eqx.Module):
     indices: Array
     valid_backbone: Array
@@ -93,28 +153,10 @@ class Backbone(eqx.Module):
 
     def values(self, coordinates: Array) -> Array:
         angles = measure_torsions(coordinates, self.indices, jnp.zeros(3, coordinates.dtype))
-        phipsi, omega = angles[:, :2], angles[:, 2]
-        rt = jnp.maximum(self.rama_ids, 0)
-        rp = self.tables["rama_table_params"][rt]
-        rama = periodic_spline(self.tables["rama_tables"], (phipsi - rp[:, :2]) / rp[:, 2:], rt)
-        op = self.tables["omega_table_params"][self.omega_ids]
-        point = (phipsi - op[:, :2]) / op[:, 2:]
-        mu = periodic_spline(self.tables["omega_tables"][:, 0], point, self.omega_ids)
-        sigma = periodic_spline(self.tables["omega_tables"][:, 1], point, self.omega_ids)
-        offset = omega * (180 / jnp.pi) - mu
-        offset = jnp.where(offset < -180, offset + 360, offset)
-        statistical = jnp.log(sigma / 6) + offset**2 / (2 * sigma**2)
-        simple_offset = jnp.where(
-            omega > jnp.pi / 2, omega - jnp.pi, jnp.where(omega < -jnp.pi / 2, omega + jnp.pi, omega)
+        omega_val, rama_val = backbone_entry_values(
+            self.tables, angles, self.valid_backbone, self.rama_ids, self.omega_ids
         )
-        simple = 32.8 * simple_offset**2
-        value = jnp.where(self.valid_backbone & (jnp.abs(omega) >= jnp.pi / 2), statistical, simple)
-        return jnp.stack(
-            (
-                jnp.sum(jnp.where(self.active, value, 0)),
-                jnp.sum(jnp.where(self.active & self.valid_backbone & (self.rama_ids >= 0), rama, 0)),
-            )
-        )
+        return jnp.stack((jnp.sum(jnp.where(self.active, omega_val, 0)), jnp.sum(jnp.where(self.active, rama_val, 0))))
 
 
 class Dunbrack(eqx.Module):
@@ -156,44 +198,14 @@ class Dunbrack(eqx.Module):
         self.active = jnp.ones(len(indices), bool)
 
     def values(self, coordinates: Array) -> Array:
-        m, t = self.metadata, self.tables
         default = jnp.asarray([-np.pi / 3, np.pi / 3, 0, 0, 0, 0], coordinates.dtype)
         angles = measure_torsions(coordinates, self.indices, default)
-        chi = angles[:, 2:]
-        threshold = jnp.asarray(np.float32(2 * np.pi / 3), coordinates.dtype)
-        bins = jnp.where(chi < -threshold, 1, jnp.where(chi < 0, 2, jnp.where(chi < threshold, 0, 1)))
-        code = jnp.zeros(len(angles), jnp.int32)
-        for k in range(4):
-            code = jnp.where(k < m["n_rotameric_chi"], code * 3 + bins[:, k], code)
-        offset = m["rotamer_index_to_table_index_offset"] + code
-        assignment = t["rotameric_rotind2tableind"][offset]
-        semi_assignment = t["semirotameric_rotind2tableind"][offset]
-        table_set = m["rotamer_table_set"]
-        points = (angles[:, :2] - t["rotameric_bb_start"][table_set]) % t["rotameric_bb_periodicity"][table_set]
-        points /= t["rotameric_bb_step"][table_set]
-        prob_ids = jnp.where(m["rotameric_index"] >= 0, m["probability_table_offset"] + assignment, 0)
-        prob = periodic_spline(t["rotameric_neglnprob_tables"], points, prob_ids)
-        mean_ids = m["mean_table_offset"][:, None] + m["n_chi"][:, None] * assignment[:, None] + jnp.arange(4)
-        valid_chi = jnp.arange(4)[None] < m["n_rotameric_chi"][:, None]
-        mean_ids = jnp.where(valid_chi, mean_ids, 0)
-        repeated_points = jnp.repeat(points, 4, axis=0)
-        mean = periodic_spline(t["rotameric_mean_tables"], repeated_points, mean_ids.reshape(-1)).reshape(-1, 4)
-        sigma = periodic_spline(t["rotameric_sdev_tables"], repeated_points, mean_ids.reshape(-1)).reshape(-1, 4)
-        deviation = periodic_difference(chi - mean) ** 2 / (2 * sigma**2)
-        deviation = jnp.sum(jnp.where(valid_chi, deviation, 0), axis=1)
-        semi_set = jnp.maximum(m["semirotameric_index"], 0)
-        semi_chi = jnp.take_along_axis(angles, (m["n_chi"] + 1)[:, None], axis=1)
-        semi_point = (jnp.concatenate((angles[:, :2], semi_chi), axis=1) - t["semirot_start"][semi_set]) % t[
-            "semirot_periodicity"
-        ][semi_set]
-        semi_point /= t["semirot_step"][semi_set]
-        semi_ids = jnp.where(m["semirotameric_index"] >= 0, m["semirotameric_tableset_offset"] + semi_assignment, 0)
-        semi = periodic_spline(t["semirotameric_tables"], semi_point, semi_ids)
+        prob, deviation, semi = dunbrack_entry_values(self.tables, self.metadata, angles)
         return jnp.stack(
             (
-                jnp.sum(jnp.where(self.active & (m["rotameric_index"] >= 0), prob, 0)),
-                jnp.sum(jnp.where(self.active, deviation, 0)),
-                jnp.sum(jnp.where(self.active & (m["semirotameric_index"] >= 0), semi, 0)),
+                jnp.sum(jnp.where(self.active, prob, 0.0)),
+                jnp.sum(jnp.where(self.active, deviation, 0.0)),
+                jnp.sum(jnp.where(self.active, semi, 0.0)),
             )
         )
 

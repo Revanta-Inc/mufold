@@ -1,5 +1,11 @@
+"""Fixed-identity Cartesian FastRelax using unified block-pair packing and on-device L-BFGS."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from math import isfinite
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -7,11 +13,12 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from ._execution import ExecutionDevice, system_on_device
-from ._execution import execution_device as select_execution_device
+from .blocks import BlockScorer
+from .kinematics import KinematicMoveMap, kinematic_relax
 from .minimization import MinimizationOptions, MinimizationResult, relax
 from .packing import PackingOptions, PackingResult, _pack_rotamers, _scores
 from .prepare import PreparedSystem
+from .restraints import RestraintSet, _ensure_restraint_fn
 from .rotamers import _residue_builder, build_rotamers
 from .scoring import Beta2016
 
@@ -64,35 +71,142 @@ class FastRelaxResult:
 _DEFAULT_FAST_RELAX_OPTIONS = FastRelaxOptions()
 
 
-_weight_terms = jax.jit(lambda weights, terms: jnp.dot(weights, terms))
-
-
 def fast_relax(
     system: PreparedSystem,
     *,
     coordinates: Array | None = None,
     movable: np.ndarray | None = None,
     packable: np.ndarray | None = None,
+    restraints: RestraintSet | Callable[[Array], Array] | None = None,
+    coordinate_space: Literal["cartesian", "torsion"] = "cartesian",
+    move_map: KinematicMoveMap | None = None,
     options: FastRelaxOptions = _DEFAULT_FAST_RELAX_OPTIONS,
-    execution_device: ExecutionDevice = "auto",
+    execution_device: Literal["auto", "input", "cpu"] = "auto",
 ) -> FastRelaxResult:
+    """Run fixed-identity Cartesian or torsion-space FastRelax without mutating input arrays."""
+    if execution_device not in ("auto", "input", "cpu"):
+        raise ValueError("execution_device must be 'auto', 'input', or 'cpu'")
+    if coordinate_space not in ("cartesian", "torsion"):
+        raise ValueError("coordinate_space must be 'cartesian' or 'torsion'")
+    if not isinstance(system.scorer, Beta2016) or system.topology is None:
+        raise ValueError("FastRelax requires prepare(..., score_function='beta2016')")
     xyz = jnp.asarray(system.coordinates if coordinates is None else coordinates)
-    device = select_execution_device(xyz, execution_device)
-    with jax.default_device(device):
-        local = (
-            system
-            if system.scorer.nonbonded.charges.device == device and system.scorer.weights.device == device
-            else system_on_device(system, xyz, device)
+    if xyz.shape != system.coordinates.shape or not np.isfinite(xyz).all():
+        raise ValueError("FastRelax coordinates must match the prepared system and be finite")
+    movable_mask = np.ones(len(xyz), bool) if movable is None else np.asarray(movable)
+    if movable_mask.shape != (len(xyz),) or movable_mask.dtype != bool:
+        raise ValueError("movable must be a boolean mask with one entry per atom")
+    topology = system.topology
+    n_residues = len(topology.residue_types)
+    packable_mask = np.ones(n_residues, bool) if packable is None else np.asarray(packable).copy()
+    if packable_mask.shape != (n_residues,) or packable_mask.dtype != bool:
+        raise ValueError("packable must be a boolean mask with one entry per residue")
+
+    input_device = xyz.device
+    target_device = jax.devices("cpu")[0] if execution_device == "cpu" else input_device
+    blocks = system.blocks if system.blocks is not None else BlockScorer.from_system(topology, system.scorer)
+
+    with jax.default_device(target_device):
+        xyz_dev = jax.device_put(xyz, target_device)
+        local = replace(
+            system,
+            scorer=jax.device_put(system.scorer, target_device),
+            coordinates=xyz_dev,
+            blocks=jax.device_put(blocks, target_device),
         )
-        result = _fast_relax(
-            local,
-            coordinates=jax.device_put(xyz, device),
-            movable=movable,
-            packable=packable,
-            options=options,
-            hybrid=execution_device in ("auto", "hybrid") and device.platform == "mps",
+        for r, (name, mapping) in enumerate(zip(topology.residue_types, topology.atom_maps, strict=True)):
+            builder = _residue_builder(name, target_device)
+            variable = np.asarray(builder.ids)[~np.asarray(builder.retained)]
+            packable_mask[r] &= movable_mask[mapping[variable]].all()
+
+        assert local.blocks is not None
+        base_blocks = local.blocks
+        weights = local.scorer.weights
+        weights_host = np.asarray(weights, np.float64)
+        rest_fn = _ensure_restraint_fn(restraints)
+        rest_dev = None if rest_fn is None else jax.device_put(rest_fn, target_device)
+
+        def full_score(coords: Array) -> float:
+            val = float(_scores(base_blocks, coords[None])[0])
+            if rest_dev is not None:
+                val += float(rest_dev(coords))  # type: ignore[operator]
+            return val
+
+        initial_energy = full_score(xyz_dev)
+        if not np.isfinite(initial_energy):
+            raise ValueError("FastRelax initial score is nonfinite")
+        best_coordinates = xyz_dev
+        best_energy = initial_energy
+        best_terms: np.ndarray | None = None
+        history: list[FastRelaxStage] = []
+        accepted: list[bool] = []
+        repeat_energies: list[float] = [initial_energy]
+
+        for repeat in range(options.repeats):
+            cur_xyz = best_coordinates
+            current_terms = best_terms
+            for stage, (pack_fraction, minimize_fraction) in enumerate(options.schedule):
+                pack_weights = weights.at[1].set(weights[1] * pack_fraction)
+                pack_scorer = eqx.tree_at(lambda s: s.weights, local.scorer, pack_weights)
+                pack_system = replace(local, scorer=pack_scorer, coordinates=cur_xyz)
+                seed = (options.packing.seed + repeat * len(options.schedule) + stage) % 2**32
+                packing_options = replace(options.packing, seed=seed)
+                current_energy = (
+                    float(np.dot(np.asarray(pack_weights, np.float64), current_terms))
+                    if current_terms is not None
+                    else None
+                )
+                rotamers = build_rotamers(pack_system, packable=packable_mask)
+                packed = _pack_rotamers(pack_system, cur_xyz, rotamers, packing_options, current_energy=current_energy)
+
+                min_weights = weights.at[1].set(weights[1] * minimize_fraction)
+                min_scorer = eqx.tree_at(lambda s: s.weights, local.scorer, min_weights)
+                min_system = replace(local, scorer=min_scorer, coordinates=packed.coordinates)
+                if coordinate_space == "torsion":
+                    minimized = kinematic_relax(
+                        min_system,
+                        move_map=move_map,
+                        restraints=rest_dev,
+                        options=options.minimization,
+                        execution_device="input",
+                    )
+                else:
+                    minimized = relax(
+                        min_system,
+                        movable=movable_mask,
+                        restraints=rest_dev,
+                        options=options.minimization,
+                        execution_device="input",
+                    )
+                cur_xyz = minimized.coordinates
+                current_terms = minimized.score_terms
+                if rest_dev is not None or current_terms is None or stage == len(options.schedule) - 1:
+                    full_energy = full_score(cur_xyz)
+                else:
+                    full_energy = float(np.dot(weights_host, current_terms))
+                if not np.isfinite(full_energy):
+                    raise ValueError("FastRelax stage produced a nonfinite full score")
+                history.append(
+                    FastRelaxStage(repeat, stage, pack_fraction, minimize_fraction, packed, minimized, full_energy)
+                )
+            improved = full_energy < best_energy
+            accepted.append(improved)
+            if improved:
+                best_coordinates, best_energy = cur_xyz, full_energy
+                best_terms = current_terms
+            repeat_energies.append(best_energy)
+
+        result = FastRelaxResult(
+            best_coordinates,
+            best_energy,
+            initial_energy,
+            tuple(history),
+            np.asarray(repeat_energies),
+            np.asarray(accepted),
+            str(target_device),
         )
-    if device == xyz.device:
+
+    if target_device == input_device:
         return result
     xyz_out, stage_arrays = jax.device_put(
         (
@@ -107,7 +221,7 @@ def fast_relax(
                 for s in result.stages
             ),
         ),
-        xyz.device,
+        input_device,
     )
     stages = tuple(
         replace(
@@ -120,111 +234,3 @@ def fast_relax(
         for stage, arrays in zip(result.stages, stage_arrays, strict=True)
     )
     return replace(result, coordinates=xyz_out, stages=stages)
-
-
-def _fast_relax(
-    system: PreparedSystem,
-    *,
-    coordinates: Array | None = None,
-    movable: np.ndarray | None = None,
-    packable: np.ndarray | None = None,
-    options: FastRelaxOptions = _DEFAULT_FAST_RELAX_OPTIONS,
-    hybrid: bool = False,
-) -> FastRelaxResult:
-    """Run fixed-identity Cartesian FastRelax without changing input arrays."""
-    if not isinstance(system.scorer, Beta2016) or system.topology is None:
-        raise ValueError("FastRelax requires prepare(..., score_function='beta2016')")
-    xyz = jnp.asarray(system.coordinates if coordinates is None else coordinates)
-    if xyz.shape != system.coordinates.shape or not np.isfinite(xyz).all():
-        raise ValueError("FastRelax coordinates must match the prepared system and be finite")
-    movable = np.ones(len(xyz), bool) if movable is None else np.asarray(movable)
-    if movable.shape != (len(xyz),) or movable.dtype != bool:
-        raise ValueError("movable must be a boolean mask with one entry per atom")
-    topology = system.topology
-    n_residues = len(topology.residue_types)
-    packable = np.ones(n_residues, bool) if packable is None else np.asarray(packable).copy()
-    if packable.shape != (n_residues,) or packable.dtype != bool:
-        raise ValueError("packable must be a boolean mask with one entry per residue")
-    reference_device = jax.devices("cpu")[0] if hybrid else xyz.device
-    for r, (name, mapping) in enumerate(zip(topology.residue_types, topology.atom_maps, strict=True)):
-        builder = _residue_builder(name, reference_device)
-        variable = np.asarray(builder.ids)[~np.asarray(builder.retained)]
-        packable[r] &= movable[mapping[variable]].all()
-    best_coordinates = xyz
-    reference_scorer = system_on_device(system, xyz, reference_device).scorer if hybrid else system.scorer
-
-    def full_score(coordinates: Array) -> float:
-        with jax.default_device(reference_device):
-            return float(_scores(reference_scorer, jax.device_put(coordinates, reference_device)[None])[0])
-
-    initial_energy = full_score(xyz)
-    if not np.isfinite(initial_energy):
-        raise ValueError("FastRelax initial score is nonfinite")
-    best_energy = initial_energy
-    best_terms = None
-    history, accepted, repeat_energies = [], [], [initial_energy]
-    weights = system.scorer.weights
-    for repeat in range(options.repeats):
-        xyz = best_coordinates
-        current_terms = best_terms
-        for stage, (pack_fraction, minimize_fraction) in enumerate(options.schedule):
-            pack_scorer = eqx.tree_at(lambda s: s.weights, system.scorer, weights.at[1].set(weights[1] * pack_fraction))
-            pack_system = replace(system, scorer=pack_scorer, coordinates=xyz)
-            seed = (options.packing.seed + repeat * len(options.schedule) + stage) % 2**32
-            packing_options = replace(options.packing, seed=seed)
-            current_energy = None
-            if current_terms is not None:
-                with jax.default_device(reference_device):
-                    current_energy = float(
-                        _weight_terms(jax.device_put(pack_scorer.weights, reference_device), current_terms)
-                    )
-            if hybrid:
-                cpu = jax.devices("cpu")[0]
-                cpu_system = system_on_device(pack_system, xyz, cpu)
-                with jax.default_device(cpu):
-                    rotamers = build_rotamers(cpu_system, packable=packable)
-            else:
-                rotamers = build_rotamers(pack_system, packable=packable)
-            packed = _pack_rotamers(pack_system, xyz, rotamers, packing_options, current_energy=current_energy)
-            min_scorer = eqx.tree_at(
-                lambda s: s.weights, system.scorer, weights.at[1].set(weights[1] * minimize_fraction)
-            )
-            minimized = relax(
-                replace(system, scorer=min_scorer, coordinates=packed.coordinates),
-                movable=movable,
-                options=options.minimization,
-                execution_device="cpu" if hybrid else "input",
-            )
-            xyz = minimized.coordinates
-            current_terms = minimized.score_terms
-            if current_terms is None or stage == len(options.schedule) - 1:
-                full_energy = full_score(xyz)
-            else:
-                with jax.default_device(reference_device):
-                    full_energy = float(_weight_terms(jax.device_put(weights, reference_device), current_terms))
-            if not np.isfinite(full_energy):
-                raise ValueError("FastRelax stage produced a nonfinite full score")
-            history.append(
-                FastRelaxStage(repeat, stage, pack_fraction, minimize_fraction, packed, minimized, full_energy)
-            )
-        improved = full_energy < best_energy
-        accepted.append(improved)
-        if improved:
-            best_coordinates, best_energy = xyz, full_energy
-            best_terms = current_terms
-        repeat_energies.append(best_energy)
-    return FastRelaxResult(
-        best_coordinates,
-        best_energy,
-        initial_energy,
-        tuple(history),
-        np.asarray(repeat_energies),
-        np.asarray(accepted),
-        (
-            f"packing={xyz.device}, residual={history[-1].packing.residual_execution_device}, "
-            f"rotamers={history[-1].packing.rotamer_execution_device}, "
-            f"minimization={history[-1].minimization.execution_device}"
-        )
-        if hybrid
-        else str(xyz.device),
-    )
