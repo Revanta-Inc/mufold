@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -77,9 +78,9 @@ class SummaryConfidence:
 
 def summarize_sample(
     *,
-    plddt_logits: np.ndarray,
-    pae_logits: np.ndarray,
-    pde_logits: np.ndarray,
+    plddt_logits: np.ndarray | None = None,
+    pae_logits: np.ndarray | None = None,
+    pde_logits: np.ndarray | None = None,
     contact_probs: np.ndarray,
     coords: np.ndarray,
     asym_id: np.ndarray,
@@ -87,6 +88,7 @@ def summarize_sample(
     atom_to_token_idx: np.ndarray,
     is_ligand: np.ndarray,
     num_recycles: int,
+    reduced: tuple[np.ndarray, np.ndarray, np.ndarray, Mapping[int, np.ndarray]] | None = None,
 ) -> SummaryConfidence:
     asym_id = contiguous_chain_ids(np.asarray(asym_id))
     has_frame = np.asarray(has_frame).astype(bool)
@@ -98,12 +100,18 @@ def summarize_sample(
     np.add.at(token_is_ligand, atom_to_token_idx, is_ligand)
     token_is_ligand = token_is_ligand > 0
 
-    atom_plddt = logits_to_score(plddt_logits, PLDDT_BINS)
-    token_pair_pde = logits_to_score(pde_logits, PDE_BINS)
-    pae_prob = softmax(pae_logits)
+    if reduced is not None:
+        atom_plddt, token_pair_pde, pae_mat, pae_source = reduced
+    else:
+        if plddt_logits is None or pde_logits is None or pae_logits is None:
+            raise ValueError("summarize_sample requires plddt_logits, pde_logits, and pae_logits when reduced is None")
+        atom_plddt = logits_to_score(plddt_logits, PLDDT_BINS)
+        token_pair_pde = logits_to_score(pde_logits, PDE_BINS)
+        pae_source = softmax(pae_logits)
+        pae_mat = pae_source @ PAE_BINS.centers()
 
-    ptm = compute_ptm(pae_prob, has_frame)
-    iptm = compute_iptm(pae_prob, has_frame, asym_id)
+    ptm = compute_ptm(pae_source, has_frame)
+    iptm = compute_iptm(pae_source, has_frame, asym_id)
     has_clash = has_af3_clash(coords, asym_id, atom_to_token_idx, is_ligand)
     disorder = 0.0
     ranking = np.float32(0.8) * np.float32(iptm) + np.float32(0.2) * np.float32(ptm)
@@ -115,14 +123,14 @@ def summarize_sample(
         ptm=ptm,
         iptm=iptm,
         **chain_gpde_tables(token_pair_pde, contact, asym_id),
-        **chain_ptm_tables(pae_prob, has_frame, asym_id, token_is_ligand),
+        **chain_ptm_tables(pae_source, has_frame, asym_id, token_is_ligand),
         **chain_plddt_tables(atom_plddt, asym_id, atom_to_token_idx),
         has_clash=has_clash,
         disorder=disorder,
         ranking_score=float(ranking),
         num_recycles=num_recycles,
         plddt_per_atom=atom_plddt,
-        pae=pae_prob @ PAE_BINS.centers(),
+        pae=pae_mat,
         pde=token_pair_pde,
     )
 

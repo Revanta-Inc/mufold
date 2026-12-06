@@ -1,5 +1,9 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 __all__ = [
@@ -16,7 +20,10 @@ __all__ = [
     "contiguous_chain_ids",
     "has_af3_clash",
     "logits_to_score",
+    "prepare_summary_inputs",
+    "reduce_pae_tm_on_device",
     "softmax",
+    "tm_weight",
 ]
 
 
@@ -56,45 +63,55 @@ def contiguous_chain_ids(asym_id: np.ndarray) -> np.ndarray:
     return np.unique(asym_id, return_inverse=True)[1].reshape(-1).astype(np.int64)
 
 
-def _token_pair_tm(pae_prob: np.ndarray, n: int) -> np.ndarray:
+def tm_weight(n: int) -> np.ndarray:
     d0 = 1.24 * (max(n, 19) - 15) ** (1 / 3) - 1.8
-    weight = (1 / (1 + (PAE_BINS.centers() / d0) ** 2)).astype(np.float32)
-    return (pae_prob * weight).sum(axis=-1)
+    return (1 / (1 + (PAE_BINS.centers() / d0) ** 2)).astype(np.float32)
 
 
-def compute_ptm(pae_prob: np.ndarray, has_frame: np.ndarray, mask: np.ndarray | None = None) -> float:
+def _token_pair_tm(
+    pae_prob: np.ndarray | Mapping[int, np.ndarray], n: int, mask: np.ndarray | None = None
+) -> np.ndarray:
+    if isinstance(pae_prob, Mapping):
+        per_pair = pae_prob[n]
+        return per_pair if mask is None else per_pair[mask][:, mask]
+    sub = pae_prob if mask is None else pae_prob[mask][:, mask]
+    return sub @ tm_weight(n)
+
+
+def compute_ptm(
+    pae_prob: np.ndarray | Mapping[int, np.ndarray], has_frame: np.ndarray, mask: np.ndarray | None = None
+) -> float:
     """pTM aligned on each framed token in turn; the best alignment wins."""
-    if mask is not None:
-        pae_prob = pae_prob[mask][:, mask]
-        has_frame = has_frame[mask]
-    if not has_frame.any():
+    hf = has_frame if mask is None else has_frame[mask]
+    if not hf.any():
         return 0.0
-    per_pair = _token_pair_tm(pae_prob, len(has_frame))
-    return float(per_pair.mean(axis=-1)[has_frame].max())
+    per_pair = _token_pair_tm(pae_prob, len(hf), mask)
+    return float(per_pair.mean(axis=-1)[hf].max())
 
 
 def compute_iptm(
-    pae_prob: np.ndarray,
+    pae_prob: np.ndarray | Mapping[int, np.ndarray],
     has_frame: np.ndarray,
     asym_id: np.ndarray,
     mask: np.ndarray | None = None,
     eps: float = 1e-8,
 ) -> float:
     """Interface pTM over other-chain columns, aligned only on framed tokens."""
-    if mask is not None:
-        pae_prob = pae_prob[mask][:, mask]
-        has_frame = has_frame[mask]
-        asym_id = asym_id[mask]
-    if not has_frame.any():
+    hf = has_frame if mask is None else has_frame[mask]
+    if not hf.any():
         return 0.0
-    per_pair = _token_pair_tm(pae_prob, len(has_frame))
-    other_chain = asym_id[None, :] != asym_id[:, None]
+    aid = asym_id if mask is None else asym_id[mask]
+    per_pair = _token_pair_tm(pae_prob, len(hf), mask)
+    other_chain = aid[None, :] != aid[:, None]
     per_row = (per_pair * other_chain).sum(axis=-1) / (eps + other_chain.sum(axis=-1))
-    return float(per_row[has_frame].max())
+    return float(per_row[hf].max())
 
 
 def chain_ptm_tables(
-    pae_prob: np.ndarray, has_frame: np.ndarray, asym_id: np.ndarray, token_is_ligand: np.ndarray
+    pae_prob: np.ndarray | Mapping[int, np.ndarray],
+    has_frame: np.ndarray,
+    asym_id: np.ndarray,
+    token_is_ligand: np.ndarray,
 ) -> dict[str, np.ndarray]:
     n_chain = int(asym_id.max()) + 1
     chains = [asym_id == c for c in range(n_chain)]
@@ -183,11 +200,25 @@ def chain_plddt_tables(
 
 
 def _pairwise_count_below(first: np.ndarray, second: np.ndarray, threshold: float, pairs: int = 1 << 22) -> int:
+    if len(first) == 0 or len(second) == 0:
+        return 0
+    # Axis-aligned bounding-box prefilter eliminates distant atoms exactly before O(N*M) comparison.
+    lo_b, hi_b = second.min(axis=0) - threshold, second.max(axis=0) + threshold
+    if np.isfinite(lo_b).all() and np.isfinite(hi_b).all():
+        first = first[np.all((first >= lo_b) & (first <= hi_b), axis=-1)]
+        if len(first) == 0:
+            return 0
+        lo_a, hi_a = first.min(axis=0) - threshold, first.max(axis=0) + threshold
+        if np.isfinite(lo_a).all() and np.isfinite(hi_a).all():
+            second = second[np.all((second >= lo_a) & (second <= hi_a), axis=-1)]
+            if len(second) == 0:
+                return 0
+    thresh2 = threshold * threshold
     chunk = max(1, pairs // max(1, len(second)))
     total = 0
     for start in range(0, len(first), chunk):
         difference = first[start : start + chunk, None, :] - second[None, :, :]
-        total += int((np.sqrt((difference * difference).sum(-1)) < threshold).sum())
+        total += int(((difference * difference).sum(-1) < thresh2).sum())
     return total
 
 
@@ -221,3 +252,103 @@ def has_af3_clash(
             if total > 100 or total / min(len(first), len(second)) > 0.5:
                 return True
     return False
+
+
+_MAX_DEVICE_TM_SIZES = 16
+
+
+def _on_gpu(arr: Any) -> bool:
+    return (
+        jax.default_backend() == "gpu"
+        and isinstance(arr, jax.Array)
+        and next(iter(arr.devices())).platform == "gpu"
+    )
+
+
+def _tm_projection_columns(
+    asym_id: np.ndarray, *, include_pae: bool
+) -> tuple[set[int], dict[int, int], np.ndarray] | None:
+    counts = np.bincount(contiguous_chain_ids(np.asarray(asym_id))).tolist()
+    all_sizes = {
+        sum(counts),
+        *counts,
+        *(counts[a] + counts[b] for a in range(len(counts)) for b in range(a + 1, len(counts))),
+    }
+    unique_keys = sorted({max(sz, 19) for sz in all_sizes})
+    if len(unique_keys) > _MAX_DEVICE_TM_SIZES:
+        return None
+    offset = int(include_pae)
+    cols = np.zeros((PAE_BINS.no_bins, offset + _MAX_DEVICE_TM_SIZES), np.float32)
+    if include_pae:
+        cols[:, 0] = PAE_BINS.centers()
+    for idx, key in enumerate(unique_keys):
+        cols[:, idx + offset] = tm_weight(key)
+    return all_sizes, {key: idx + offset for idx, key in enumerate(unique_keys)}, cols
+
+
+@jax.jit
+def _softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
+    return jnp.matmul(jax.nn.softmax(logits.astype(jnp.float32), axis=-1), proj, precision=jax.lax.Precision.HIGHEST)
+
+
+@jax.jit
+def _map_softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
+    return jax.lax.map(lambda x: _softmax_proj(x, proj), logits)
+
+
+def prepare_summary_inputs(
+    *,
+    distogram: Any,
+    plddt: Any,
+    pae: Any,
+    pde: Any,
+    coords: Any,
+    asym_id: np.ndarray,
+    contact_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Return ``(contact, coords_host, per_sample_kwargs)``, reducing 50/64-bin logits on GPU when available."""
+    mask_f32 = np.asarray(contact_mask, np.float32)
+    if _on_gpu(pae) and (proj := _tm_projection_columns(asym_id, include_pae=True)) is not None:
+        all_sizes, key_to_col, pae_cols = proj
+        contact, atom_plddts, pdes, pae_reds, coords_host = jax.device_get((
+            _softmax_proj(distogram, jnp.asarray(mask_f32)),
+            _map_softmax_proj(plddt, jnp.asarray(PLDDT_BINS.centers())),
+            _map_softmax_proj(pde, jnp.asarray(PDE_BINS.centers())),
+            _map_softmax_proj(pae, jnp.asarray(pae_cols)),
+            coords,
+        ))
+        return (
+            contact,
+            coords_host,
+            [
+                {
+                    "reduced": (
+                        atom_plddts[i],
+                        pdes[i],
+                        pae_reds[i, ..., 0],
+                        {sz: pae_reds[i, ..., key_to_col[max(sz, 19)]] for sz in all_sizes},
+                    )
+                }
+                for i in range(coords_host.shape[0])
+            ],
+        )
+    contact = softmax(np.asarray(distogram)) @ mask_f32
+    coords_host = np.asarray(coords)
+    plddt_np, pae_np, pde_np = (np.asarray(x) for x in (plddt, pae, pde))
+    return (
+        contact,
+        coords_host,
+        [
+            {"plddt_logits": plddt_np[i], "pae_logits": pae_np[i], "pde_logits": pde_np[i]}
+            for i in range(coords_host.shape[0])
+        ],
+    )
+
+
+def reduce_pae_tm_on_device(pae_logits: Any, asym_id: np.ndarray) -> list[dict[int, np.ndarray]] | None:
+    """Reduce ``[S, N, N, 64]`` PAE logits to per-size TM matrices on GPU."""
+    if not _on_gpu(pae_logits) or (proj := _tm_projection_columns(asym_id, include_pae=False)) is None:
+        return None
+    all_sizes, key_to_col, tm_cols = proj
+    reduced = np.asarray(jax.device_get(_map_softmax_proj(pae_logits, jnp.asarray(tm_cols))))
+    return [{sz: reduced[i, ..., key_to_col[max(sz, 19)]] for sz in all_sizes} for i in range(reduced.shape[0])]

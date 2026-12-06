@@ -4,7 +4,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Bool, Float, PRNGKeyArray
+from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from mufold.models.protenix2.config import ModelConfig
 from mufold.nn.alphafold3.diffusion import DiffusionModule, hoist_token_biases
@@ -42,6 +42,8 @@ class TrunkDraws(eqx.Module):
     mc_dropout: Bool[Array, ""]
     dropout_key: PRNGKeyArray | None = None
     dropout_mask: Bool[Array, "n_cycle n n c_z"] | None = None
+    msa_order: Int[Array, "n_cycle n_msa"] | None = None
+    msa_depth: Int[Array, " n_cycle"] | None = None
 
 
 def draw_trunk(
@@ -59,26 +61,35 @@ def draw_trunk(
     else:
         apply = jnp.asarray(mc_dropout)
     if msa_sampling:
-        rows = jax.vmap(lambda k: sample_msa_rows(k, msa_row_mask, config.msa_min_rows, config.msa_max_rows))(
-            jax.random.split(key_rows, n_cycle)
-        )
+        rows, order, depth = jax.vmap(
+            lambda k: _sample_msa_plan(k, msa_row_mask, config.msa_min_rows, config.msa_max_rows)
+        )(jax.random.split(key_rows, n_cycle))
     else:
         rows = jnp.broadcast_to(msa_row_mask, (n_cycle, msa_row_mask.shape[0]))
+        order, depth = None, None
     # Dropout off for certain (mc_dropout=False): no masks to draw.
     dropout_key = None if mc_dropout is False else jax.random.split(key_dropout, n_cycle)
-    return TrunkDraws(rows, apply, dropout_key)
+    return TrunkDraws(rows, apply, dropout_key, msa_order=order, msa_depth=depth)
+
+
+def _sample_msa_plan(
+    key: PRNGKeyArray, valid: Bool[Array, " n_msa"], min_rows: int = 1, max_rows: int = 16384
+) -> tuple[Bool[Array, " n_msa"], Int[Array, " n_msa"], Int[Array, ""]]:
+    """Randomly permute valid rows into a prefix of length `depth`, returning `(row_mask, order, depth)`."""
+    key_perm, key_depth = jax.random.split(key)
+    n = valid.sum()
+    order = jnp.argsort(jnp.where(valid, jax.random.uniform(key_perm, valid.shape), 2.0)).astype(jnp.int32)
+    rank = jnp.zeros(valid.shape, jnp.int32).at[order].set(jnp.arange(valid.shape[0], dtype=jnp.int32))
+    depth = jnp.minimum(jax.random.randint(key_depth, (), jnp.minimum(min_rows, n), n + 1), max_rows).astype(jnp.int32)
+    return valid & (rank < depth), order, depth
 
 
 def sample_msa_rows(
     key: PRNGKeyArray, valid: Bool[Array, " n_msa"], min_rows: int = 1, max_rows: int = 16384
 ) -> Bool[Array, " n_msa"]:
     """`sample_msa_feature_dict_random_without_replacement`, as a mask over the real rows."""
-    key_perm, key_depth = jax.random.split(key)
-    n = valid.sum()
-    order = jnp.argsort(jnp.where(valid, jax.random.uniform(key_perm, valid.shape), 2.0))
-    rank = jnp.zeros(valid.shape, jnp.int32).at[order].set(jnp.arange(valid.shape[0], dtype=jnp.int32))
-    depth = jax.random.randint(key_depth, (), jnp.minimum(min_rows, n), n + 1)
-    return valid & (rank < jnp.minimum(depth, max_rows))
+    rows, _, _ = _sample_msa_plan(key, valid, min_rows, max_rows)
+    return rows
 
 
 def key_mask_bias(token_mask: Bool[Array, " n"]) -> Float[Array, "n n"]:
@@ -255,7 +266,7 @@ class Protenix(eqx.Module):
 
         def cycle(carry: tuple[Array, Array], drawn: tuple) -> tuple[Array, Array]:
             s, z = carry
-            rows, dropout_key, dropout_mask = drawn
+            rows, order, depth, dropout_key, dropout_mask = drawn
             update = self.linear_no_bias_z_cycle(self.layernorm_z_cycle(z))
             if dropout_mask is None and dropout_key is not None:
                 dropout_mask = jax.random.bernoulli(dropout_key, 1 - rate, update.shape)
@@ -275,21 +286,36 @@ class Protenix(eqx.Module):
                     remat=remat,
                 )
 
+            if order is not None and depth is not None:
+                msa_c = msa_in[order]
+                has_del_c = batch["has_deletion"][order][..., None]
+                del_val_c = batch["deletion_value"][order][..., None]
+                row_mask = jnp.arange(rows.shape[0], dtype=jnp.int32) < depth
+                active_seqs = depth
+            else:
+                msa_c = msa_in
+                has_del_c = batch["has_deletion"][..., None]
+                del_val_c = batch["deletion_value"][..., None]
+                row_mask = rows
+                active_seqs = None
+
             # Embed the alignment per recycle rather than holding [S, N, c_m] across all recycles and Pairformer.
             with autocast(None if fp32_residuals else compute_dtype()):
                 embedded_msa = self.msa_module.embed_msa(
-                    msa_in,
-                    batch["has_deletion"][..., None],
-                    batch["deletion_value"][..., None],
+                    msa_c,
+                    has_del_c,
+                    del_val_c,
                     s_inputs,
+                    active_seqs=active_seqs,
                 )
-            msa_mask = (rows[:, None] & token_mask[None, :]).astype(z.dtype)
+            msa_mask = (row_mask[:, None] & token_mask[None, :]).astype(z.dtype)
             z = self.msa_module(
                 embedded_msa,
                 z,
                 pairs,
                 msa_mask=msa_mask,
                 token_mask=token_mask if padded else None,
+                active_seqs=active_seqs,
                 trimul_kernel=trimul_kernel,
                 triatt_kernel=triatt_kernel,
                 remat=remat,
@@ -308,7 +334,7 @@ class Protenix(eqx.Module):
             assert s_next is not None  # the trunk stack is built with c_s > 0
             return s_next, z
 
-        xs = (draws.msa_rows, draws.dropout_key, draws.dropout_mask)
+        xs = (draws.msa_rows, draws.msa_order, draws.msa_depth, draws.dropout_key, draws.dropout_mask)
         s, z = recycle(cycle, (s, z), n_cycle, xs, stop_gradient=stop_recycling_gradient)
         return TrunkOutputs(s_inputs=s_inputs, s=s, z=z)
 
@@ -333,13 +359,16 @@ class Protenix(eqx.Module):
             z=pair_z,
         )
         transformer = diffusion.diffusion_transformer
+        bias_itemsize = jnp.dtype(compute_dtype() or pair_z.dtype).itemsize
         context = diffusion.prepare(
             batch,
             trunk.s,
             pair_z,
             cache,
             extra_attn_bias=attn_bias,
-            hoist_token_biases=hoist_token_biases(transformer.n_blocks, transformer.n_heads, pair_z.shape[-2]),
+            hoist_token_biases=hoist_token_biases(
+                transformer.n_blocks, transformer.n_heads, pair_z.shape[-2], itemsize=bias_itemsize
+            ),
         )
 
         def denoise(x_noisy: Float[Array, "... n_sample n_atom 3"], noise_level: Float[Array, " n_sample"]) -> Array:

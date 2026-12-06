@@ -33,11 +33,14 @@ def _swiglu_chunked(
     w12: Array,
     fc3: Linear,
     chunk_size: int | None,
+    *,
+    residual: bool = False,
 ) -> Array:
     if chunk_size is not None and chunk_size < 0:
         raise ValueError("chunk_size must be non-negative")
     if chunk_size == 0:
-        return _swiglu_apply(x, norm, w12, fc3)
+        out = _swiglu_apply(x, norm, w12, fc3)
+        return x + out if residual else out
     rows = x.size // x.shape[-1]
     if chunk_size is None:
         hidden = w12.shape[-2] // 2
@@ -45,11 +48,15 @@ def _swiglu_chunked(
         limit = max(1, INTERMEDIATE_BUDGET // (2 * hidden * jnp.dtype(dtype).itemsize))
         chunk_size = 1 << (limit.bit_length() - 1)
     if rows <= chunk_size:
-        return _swiglu_apply(x, norm, w12, fc3)
+        out = _swiglu_apply(x, norm, w12, fc3)
+        return x + out if residual else out
     flat = x.reshape(rows, x.shape[-1])
     full_rows = (rows // chunk_size) * chunk_size
     chunks = flat[:full_rows].reshape(-1, chunk_size, x.shape[-1])
-    body = jax.checkpoint(lambda a: _swiglu_apply(a, norm, w12, fc3), prevent_cse=False)
+    body = jax.checkpoint(
+        (lambda a: a + _swiglu_apply(a, norm, w12, fc3)) if residual else (lambda a: _swiglu_apply(a, norm, w12, fc3)),
+        prevent_cse=False,
+    )
     out = jax.lax.map(body, chunks).reshape(full_rows, -1)
     if full_rows != rows:
         out = jnp.concatenate((out, body(flat[full_rows:])), axis=0)
@@ -161,8 +168,7 @@ class Transition(eqx.Module):
         # fc1 and fc2 read the same input, so run them as one GEMM; row-chunk
         # large inputs (e.g. deep MSA streams) so the expanded projection stays
         # within INTERMEDIATE_BUDGET.
-        out = _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size)
-        return x + out if residual else out
+        return _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size, residual=residual)
 
 
 class PackedTransition(eqx.Module):
@@ -193,8 +199,7 @@ class PackedTransition(eqx.Module):
                 return fused
         if update is not None:
             x = x + update
-        out = _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size)
-        return x + out if residual else out
+        return _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size, residual=residual)
 
 
 def pack_transitions(tree: Any) -> Any:

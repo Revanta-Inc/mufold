@@ -6,7 +6,36 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-__all__ = ["Grouped", "Stacked", "group_blocks", "prestack", "scan_blocks", "scan_stacked", "stack_blocks"]
+from mufold.nn.kernels import _is_differentiating
+from mufold.nn.precision import compute_dtype
+
+__all__ = [
+    "Grouped",
+    "Stacked",
+    "cast_stacked_bf16",
+    "group_blocks",
+    "prestack",
+    "scan_blocks",
+    "scan_stacked",
+    "stack_blocks",
+]
+
+
+def cast_stacked_bf16[B: eqx.Module](stacked: B, *attrs: str) -> B:
+    """Cast 2D+ stacked linear weights (``ndim >= 3`` with block axis) to bf16 once ahead of a scan."""
+    if compute_dtype() != jnp.bfloat16 or _is_differentiating():
+        return stacked
+
+    def _to_bf16(x: Any) -> Any:
+        return x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) and x.ndim >= 3 else x
+
+    if not attrs:
+        return jax.tree.map(_to_bf16, stacked)
+    return eqx.tree_at(
+        lambda b: tuple(getattr(b, name) for name in attrs),
+        stacked,
+        tuple(jax.tree.map(_to_bf16, getattr(stacked, name)) for name in attrs),
+    )
 
 
 class Stacked(eqx.Module):

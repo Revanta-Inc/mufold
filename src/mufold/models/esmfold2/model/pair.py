@@ -9,7 +9,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
-from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.swiglu import fused_swiglu_supported, swiglu_transition
 from mufold.nn.transition import _swiglu_chunked
 from mufold.nn.triangle import triangle_multiplicative_update
@@ -142,8 +142,7 @@ class Transition(eqx.Module):
             )
         if added is not None:
             x = x + added
-        update = _swiglu_chunked(x, self.norm, w12, self.ffn.w3, None)
-        return x + update if self.residual else update
+        return _swiglu_chunked(x, self.norm, w12, self.ffn.w3, None, residual=self.residual)
 
 
 class TriangleMultiplicativeBlock(eqx.Module):
@@ -305,7 +304,7 @@ class FoldingTrunk(eqx.Module):
                     return block(carry, pair_mask, kernel=kernel)
 
                 return scan_blocks(
-                    self.blocks,
+                    Stacked(cast_stacked_bf16(stacked), static),
                     pair,
                     eqx.filter_checkpoint(apply) if remat else apply,
                     what="FoldingTrunk",

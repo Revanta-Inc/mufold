@@ -33,7 +33,7 @@ uv add "mufold[mlx]"
 Pick the extra for your architecture (use `uv tool install "mufold[<extra>,cli]"` for the CLI, or `uv add "mufold[<extra>]"` for the Python library):
 
 - **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs staged folding, ensembles, steering, and design on Metal (`bf16` default; `precision="fp16"` or `"fp32"` supported; stages compile lazily on first call). On 16 GB Macs, start with Boltz-2 (~1.4 GB) rather than ESMFold2 (~13 GB with ESM-C 6B). `mufold.tmol`, `mpnn`, `proton_potts`, `esm2`, and `esmc` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere.
-- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles current JAX with cuEquivariance fused triangle kernels and Triton (CUDA 13 / PTX 9.x required; CUDA 12 is unsupported by `cueq`, and ARM64 NVIDIA hosts fall back to XLA).
+- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles current JAX with `highpairformer[cuda]` (cuEquivariance fused triangle kernels and Triton; CUDA 13 / PTX 9.x required, and ARM64 NVIDIA hosts fall back to XLA).
 - **CPU only**: `uv tool install "mufold[cli]"` (or `uv add mufold` for the Python library).
 
 ## Quick start
@@ -117,7 +117,7 @@ Shared prediction options across diffusion folding ports:
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
 - `precision`: `"bf16"` (GPU/MLX only), `"fp16"` (MLX only), `"fp32"`, or `None` for the backend/model default.
-- `kernel`: `"auto"`, `"cueq"` (CUDA 13), `"highpairformer"` (Apple Silicon MLX on PyPI), or `"xla"`.
+- `kernel`: `"auto"`, `"highpairformer"` (CUDA/cuEquivariance on Linux `x86_64`, MLX on Apple Silicon), or `"xla"`. Set `HIGHPAIRFORMER_CUDA=0` or `HIGHPAIRFORMER_CUEQ=0` to disable individual GPU backends.
 - `pad_to=PadTo(...)`: pad inputs to fixed bucket sizes to reuse compiled executables across sweeps.
 
 ## Models & deep dives
@@ -354,6 +354,18 @@ Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell*
 | `alphafold2` (3, –, 1) | 0.76 s | 3.17 s | – |
 | `opendde` (9, 200, 5) | 1.17 s | 3.88 s | 26.41 s |
 | `mol1` (19, 200, 5) | 1.84 s | 5.54 s | 36.92 s |
+
+Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using the `mlx` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
+
+| Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
+| --- | ---: | ---: |
+| `esmfold2_fast` (20, 200, 5) | 8.44 s | 38.16 s |
+| `promera` (3, 200, 5) | 12.00 s | 32.64 s |
+| `boltz2` (3, 200, 5) | 12.27 s | 38.97 s |
+| `esmfold2` (20, 200, 5) | 14.14 s | 63.37 s |
+| `opendde` (9, 200, 5) | 21.21 s | 114.12 s |
+| `opendde2` (9, 200, 5) | 28.40 s | 152.11 s |
+| `mol1` (19, 200, 5) | 36.97 s | 181.51 s |
 
 For differentiable binder design, we compared contact-only NLL against the Mosaic 2:1:5 recipe with MPNN recovery on TrkA (101-aa target + 50-aa binder, 75+50 steps, ~318 s on CUDA excluding compile). The Mosaic recipe reached a native Boltz-2 refold **ipTM of 0.719**, binder mean Cα **pLDDT of 67.5**, and **0 interface clashes (<2 Å)**. On the same budget, contact-only NLL reached ipTM 0.386, pLDDT 35.9, and 3 clashes.
 

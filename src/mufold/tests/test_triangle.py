@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.nn.kernels import FUSED, resolve_kernel
+from mufold.nn.kernels import resolve_kernel
 from mufold.nn.precision import autocast
 from mufold.nn.triangle import TriangleAttention, TriangleWeights, _xla_update, layer_norm
 
@@ -44,7 +44,7 @@ def test_channel_leading_path_is_the_channels_last_definition() -> None:
 
 def test_fused_triangle_attention_chunked_matches_unchunked() -> None:
     which = resolve_kernel("auto", supported=True)
-    if which not in FUSED:
+    if which != "highpairformer":
         pytest.skip("fused triangle attention kernel unavailable on this backend")
     n, c, h, d = 18, 64, 2, 32
     keys = jax.random.split(jax.random.key(7), 4)

@@ -41,7 +41,14 @@ def _pow2_chunk(n: int, per_unit_bytes: int, chunk_size: int | None, *, budget: 
     return 1 << (limit.bit_length() - 1)
 
 
-def _map_seq_chunks(fn: Callable[..., Array], m: Array, extra: tuple[Array, ...], chunk: int) -> Array:
+def _map_seq_chunks(
+    fn: Callable[..., Array],
+    m: Array,
+    extra: tuple[Array, ...],
+    chunk: int,
+    *,
+    active_seqs: Array | None = None,
+) -> Array:
     """Apply `fn(m_c, *extra_c)` over chunks along axis -3 (`n_seq`)."""
     n_seq = m.shape[-3]
     if n_seq <= chunk:
@@ -65,11 +72,26 @@ def _map_seq_chunks(fn: Callable[..., Array], m: Array, extra: tuple[Array, ...]
         )
     else:
         body = jax.checkpoint(lambda xs: fn(*xs), prevent_cse=False)
-    out = jax.lax.map(body, slabs)
-    out = out.reshape(full, *out.shape[2:])
-    if full != n_seq:
-        tail = body((m0[full:], *(x[full:] for x in e0)))
-        out = jnp.concatenate((out, tail), axis=0)
+    if active_seqs is not None:
+        out_dtype = jax.eval_shape(body, jax.tree.map(lambda a: a[0], slabs)).dtype
+        starts = jnp.arange(full // chunk, dtype=jnp.int32) * chunk
+
+        def cond_body(item: tuple[Array, tuple[Array, ...]]) -> Array:
+            start, xs = item
+            return jax.lax.cond(start < active_seqs, body, lambda x: x[0].astype(out_dtype), xs)
+
+        out = jax.lax.map(cond_body, (starts, slabs))
+        out = out.reshape(full, *out.shape[2:])
+        if full != n_seq:
+            tail_xs = (m0[full:], *(x[full:] for x in e0))
+            tail = jax.lax.cond(full < active_seqs, body, lambda x: x[0].astype(out_dtype), tail_xs)
+            out = jnp.concatenate((out, tail), axis=0)
+    else:
+        out = jax.lax.map(body, slabs)
+        out = out.reshape(full, *out.shape[2:])
+        if full != n_seq:
+            tail = body((m0[full:], *(x[full:] for x in e0)))
+            out = jnp.concatenate((out, tail), axis=0)
     return jnp.moveaxis(out, 0, -3) if move else out
 
 
@@ -94,6 +116,7 @@ class OuterProductMean(eqx.Module):
         mask: Float[Array, "... n_seq n_token"] | None = None,
         *,
         chunk_size: int | None = None,
+        active_seqs: Array | None = None,
     ) -> Float[Array, "... n_token n_token c_z"]:
         if mask is None:
             mask = jnp.ones(m.shape[:-1], m.dtype)
@@ -149,6 +172,9 @@ class OuterProductMean(eqx.Module):
 
         per_seq = math.prod(lead) * n_tok * (c_m + 2 * c_hidden) * m.dtype.itemsize
         s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size, budget=_OPM_SEQ_BUDGET)
+        if active_seqs is not None and chunk_size is None and n_seq >= 2048:
+            # Cap chunk size to ~1/16 of n_seq (min 256) so inactive prefix-packed tails can be skipped.
+            s_chunk = min(s_chunk, max(256, 1 << ((n_seq // 16).bit_length() - 1)))
         if n_seq <= s_chunk:
             return slab_for_seq(m, mask, normalize=True)
 
@@ -171,13 +197,35 @@ class OuterProductMean(eqx.Module):
         )
         out_dtype = jnp.result_type(proj_dtype, norm.dtype)
 
-        def accum(acc: Array, xs: tuple[Array, Array]) -> tuple[Array, None]:
-            return acc + chunk_fn(*xs).astype(jnp.float32), None
-
         z_acc = jnp.zeros((*lead, n_tok, n_tok, self.linear_out.out_features), jnp.float32)
-        z_acc, _ = jax.lax.scan(accum, z_acc, (m_slabs, mask_slabs))
-        if full_s != n_seq:
-            z_acc = z_acc + chunk_fn(m0[full_s:], mask0[full_s:]).astype(jnp.float32)
+        if active_seqs is not None:
+            starts = jnp.arange(m_slabs.shape[0], dtype=jnp.int32) * s_chunk
+
+            def accum_active(acc: Array, xs: tuple[Array, Array, Array]) -> tuple[Array, None]:
+                start, ms, mks = xs
+                return jax.lax.cond(
+                    start < active_seqs,
+                    lambda a: a + chunk_fn(ms, mks).astype(jnp.float32),
+                    lambda a: a,
+                    acc,
+                ), None
+
+            z_acc, _ = jax.lax.scan(accum_active, z_acc, (starts, m_slabs, mask_slabs))
+            if full_s != n_seq:
+                z_acc = jax.lax.cond(
+                    full_s < active_seqs,
+                    lambda a: a + chunk_fn(m0[full_s:], mask0[full_s:]).astype(jnp.float32),
+                    lambda a: a,
+                    z_acc,
+                )
+        else:
+
+            def accum(acc: Array, xs: tuple[Array, Array]) -> tuple[Array, None]:
+                return acc + chunk_fn(*xs).astype(jnp.float32), None
+
+            z_acc, _ = jax.lax.scan(accum, z_acc, (m_slabs, mask_slabs))
+            if full_s != n_seq:
+                z_acc = z_acc + chunk_fn(m0[full_s:], mask0[full_s:]).astype(jnp.float32)
         if self.linear_out.bias is not None:
             z_acc = z_acc + self.linear_out.bias.astype(jnp.float32)
         return (z_acc / (norm.astype(jnp.float32) + self.eps)).astype(out_dtype)
@@ -293,6 +341,7 @@ class MSAStack(eqx.Module):
         token_mask: Bool[Array, " n_token"] | None = None,
         *,
         chunk_size: int | None = None,
+        active_seqs: Array | None = None,
     ) -> Float[Array, "... n_seq n_token c_m"]:
         # Walk the sequence axis in chunks across both ops together so neither
         # residual copy nor the expanded intermediates are materialized for all rows.
@@ -314,7 +363,7 @@ class MSAStack(eqx.Module):
             * (max(3 * inner, 2 * hidden) * jnp.dtype(v_dtype).itemsize + 2 * c_m * m.dtype.itemsize)
         )
         s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size)
-        return _map_seq_chunks(update_chunk, m, (), s_chunk)
+        return _map_seq_chunks(update_chunk, m, (), s_chunk, active_seqs=active_seqs)
 
 
 class MSABlock(eqx.Module):
@@ -354,6 +403,7 @@ class MSABlock(eqx.Module):
         *,
         msa_mask: Float[Array, "... n_seq n_token"] | None = None,
         token_mask: Bool[Array, " n_token"] | None = None,
+        active_seqs: Array | None = None,
         trimul_kernel: TriangleKernel = "auto",
         triatt_kernel: TriangleKernel = "auto",
         pair_plan: Any = None,
@@ -363,13 +413,13 @@ class MSABlock(eqx.Module):
         tokens out of the pair-weighted averages.
         """
         if self.opm_first:
-            z = z + self.outer_product_mean_msa(m, msa_mask)
+            z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
             if self.msa_stack is not None:
-                m = self.msa_stack(m, z, token_mask)
+                m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs)
         else:
             assert self.msa_stack is not None
-            m = self.msa_stack(m, z, token_mask)
-            z = z + self.outer_product_mean_msa(m, msa_mask)
+            m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs)
+            z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
         _, z = self.pair_stack(
             None,
             z,
@@ -423,17 +473,56 @@ class MSAModule(eqx.Module):
         has_deletion: Float[Array, "... n_seq n_token 1"],
         deletion_value: Float[Array, "... n_seq n_token 1"],
         s_inputs: Float[Array, "... n_token c_s_inputs"],
+        *,
+        active_seqs: Array | None = None,
     ) -> Float[Array, "... n_seq n_token c_m"]:
         if jnp.issubdtype(msa.dtype, jnp.integer):
             lin = self.linear_no_bias_m
             w = lin.weight.T  # [34, c_m]
             dtype = lin.precision or compute_dtype() or jnp.result_type(s_inputs.dtype, w.dtype)
             table = w.astype(dtype).astype(jnp.float32)
-            m = table[:32][msa]
-            m = m + has_deletion.astype(dtype).astype(jnp.float32) * table[32]
-            m = m + deletion_value.astype(dtype).astype(jnp.float32) * table[33]
-            m = m.astype(s_inputs.dtype if lin.precision is not None else dtype)
-            return m + self.linear_no_bias_s(s_inputs)
+            s_proj = self.linear_no_bias_s(s_inputs)
+            m_dtype = s_inputs.dtype if lin.precision is not None else dtype
+
+            def _embed_rows(msa_c: Array, hd_c: Array, dv_c: Array) -> Array:
+                m = table[:32][msa_c]
+                m = m + hd_c.astype(dtype).astype(jnp.float32) * table[32]
+                m = m + dv_c.astype(dtype).astype(jnp.float32) * table[33]
+                return m.astype(m_dtype) + s_proj
+
+            if active_seqs is not None and msa.ndim == 2 and msa.shape[0] >= 2048:
+                n_seq, n_tok = msa.shape
+                c_m = w.shape[1]
+                s_chunk = max(256, 1 << ((n_seq // 16).bit_length() - 1))
+                out_dtype = jnp.result_type(m_dtype, s_proj.dtype)
+                full = (n_seq // s_chunk) * s_chunk
+                starts = jnp.arange(full // s_chunk, dtype=jnp.int32) * s_chunk
+                slabs = (
+                    msa[:full].reshape(-1, s_chunk, n_tok),
+                    has_deletion[:full].reshape(-1, s_chunk, n_tok, 1),
+                    deletion_value[:full].reshape(-1, s_chunk, n_tok, 1),
+                )
+
+                def _chunk(item: tuple[Array, tuple[Array, Array, Array]]) -> Array:
+                    start, (ms, hd, dv) = item
+                    return jax.lax.cond(
+                        start < active_seqs,
+                        lambda xs: _embed_rows(*xs),
+                        lambda xs: jnp.zeros((xs[0].shape[0], n_tok, c_m), out_dtype),
+                        (ms, hd, dv),
+                    )
+
+                out = jax.lax.map(_chunk, (starts, slabs)).reshape(full, n_tok, c_m)
+                if full != n_seq:
+                    tail = jax.lax.cond(
+                        full < active_seqs,
+                        lambda xs: _embed_rows(*xs),
+                        lambda xs: jnp.zeros((xs[0].shape[0], n_tok, c_m), out_dtype),
+                        (msa[full:], has_deletion[full:], deletion_value[full:]),
+                    )
+                    out = jnp.concatenate((out, tail), axis=0)
+                return out
+            return _embed_rows(msa, has_deletion, deletion_value)
         features = jnp.concatenate([msa, has_deletion, deletion_value], axis=-1)
         return self.linear_no_bias_m(features) + self.linear_no_bias_s(s_inputs)
 
@@ -445,6 +534,7 @@ class MSAModule(eqx.Module):
         *,
         msa_mask: Float[Array, "... n_seq n_token"] | None = None,
         token_mask: Bool[Array, " n_token"] | None = None,
+        active_seqs: Array | None = None,
         trimul_kernel: TriangleKernel = "auto",
         triatt_kernel: TriangleKernel = "auto",
         remat: bool = False,
@@ -467,6 +557,7 @@ class MSAModule(eqx.Module):
                 pair_mask,
                 msa_mask=msa_mask,
                 token_mask=token_mask,
+                active_seqs=active_seqs,
                 trimul_kernel=trimul_kernel,
                 triatt_kernel=triatt_kernel,
                 pair_plan=pair_plan,

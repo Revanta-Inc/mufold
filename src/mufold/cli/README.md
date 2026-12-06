@@ -52,7 +52,7 @@ mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
 | `--num-samples N` | `1` | Number of structure samples to generate (ranked best-first). |
 | `--seed INT` | `0` | Integer random seed passed as `key` to `predict`. |
 | `--precision MODE` | `auto` | Projection precision: `auto`, `bf16`, `fp16`, or `fp32`. |
-| `--kernel BACKEND` | `auto` | Triangle kernel backend: `auto`, `highpairformer`, `cueq`, or `xla`. |
+| `--kernel BACKEND` | `auto` | Triangle kernel backend: `auto`, `highpairformer`, or `xla`. |
 | `--no-progress` | off | Disable interactive progress bars (also disabled automatically when `stderr` is not a TTY). |
 | `-q, --quiet` | off | Suppress progress bars and summary tables; emit errors only. |
 

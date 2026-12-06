@@ -166,3 +166,38 @@ def test_summary_json_keeps_nan_and_plain_types():
     assert isinstance(values["chain_pair_pae_mean"], list)
     assert np.isnan(values["chain_pair_pae_mean"][1][1])
     assert not np.isnan(values["chain_pair_pae_mean"][0][0])
+
+
+def test_device_reduced_summary_matches_host(monkeypatch):
+    import jax.numpy as jnp
+
+    from mufold.nn.alphafold3 import confidence as af3_conf
+
+    rng = np.random.default_rng(7)
+    n_tok = 25
+    asym_id = np.array([10] * 12 + [20] * 10 + [30] * 3)
+    common = {
+        "asym_id": asym_id,
+        "has_frame": np.array([1] * 22 + [0] * 3),
+        "atom_to_token_idx": np.arange(n_tok),
+        "is_ligand": np.array([0] * 22 + [1] * 3),
+        "num_recycles": 4,
+    }
+    inputs = {
+        "distogram": jnp.asarray(rng.normal(size=(n_tok, n_tok, 64)).astype(np.float32)),
+        "plddt": jnp.asarray(rng.normal(size=(2, n_tok, 50)).astype(np.float32)),
+        "pae": jnp.asarray(rng.normal(size=(2, n_tok, n_tok, 64)).astype(np.float32)),
+        "pde": jnp.asarray(rng.normal(size=(2, n_tok, n_tok, 64)).astype(np.float32)),
+        "coords": jnp.asarray(rng.normal(size=(2, n_tok, 3)).astype(np.float32) * 10),
+        "asym_id": asym_id,
+        "contact_mask": DISTOGRAM_BINS.centers() < 8.0,
+    }
+    monkeypatch.setattr(af3_conf, "_on_gpu", lambda _: True)
+    c_gpu, x_gpu, s_gpu = af3_conf.prepare_summary_inputs(**inputs)
+    monkeypatch.setattr(af3_conf, "_on_gpu", lambda _: False)
+    c_cpu, x_cpu, s_cpu = af3_conf.prepare_summary_inputs(**inputs)
+    for i in range(2):
+        got = summarize_sample(**s_gpu[i], contact_probs=c_gpu, coords=x_gpu[i], **common)
+        want = summarize_sample(**s_cpu[i], contact_probs=c_cpu, coords=x_cpu[i], **common)
+        for field in ("plddt", "gpde", "ptm", "iptm", "ranking_score", "chain_ptm", "chain_pair_iptm", "pae", "pde"):
+            np.testing.assert_allclose(getattr(got, field), getattr(want, field), rtol=1e-5, atol=1e-5)

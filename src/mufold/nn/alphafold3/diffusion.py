@@ -23,7 +23,7 @@ __all__ = [
 ]
 
 # Cached pair biases cost one [heads, tokens, tokens] array per block. Recompute each step above the budget.
-DEFAULT_BIAS_HOIST_BYTES = 2 << 30
+DEFAULT_BIAS_HOIST_BYTES = 4 << 30
 
 
 def hoist_token_biases(

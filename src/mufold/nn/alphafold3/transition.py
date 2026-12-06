@@ -53,8 +53,10 @@ class Transition(eqx.Module):
         fused = self._fused(x, residual) if kernel != "xla" else None
         if fused is not None:
             return fused
-        update = self._apply(x) if chunk_size == 0 else self._chunked(x, chunk_size)
-        return x + update if residual else update
+        if chunk_size == 0:
+            update = self._apply(x)
+            return x + update if residual else update
+        return self._chunked(x, chunk_size, residual=residual)
 
     def _weights(self) -> tuple[Array, Array] | None:
         """``(w12, w3)`` as the fused kernel takes them, or None when a projection keeps its own precision."""
@@ -87,19 +89,28 @@ class Transition(eqx.Module):
                 return self.linear_no_bias(jax.nn.silu(a_out) * b_out)
         return self.linear_no_bias(jax.nn.silu(self.linear_no_bias_a(y)) * self.linear_no_bias_b(y))
 
-    def _chunked(self, x: Float[Array, "... c"], chunk_size: int | None) -> Float[Array, "... c"]:
+    def _chunked(
+        self, x: Float[Array, "... c"], chunk_size: int | None, *, residual: bool = False
+    ) -> Float[Array, "... c"]:
         rows = x.size // x.shape[-1]
         if chunk_size is None:
             hidden = self.linear_no_bias_a.out_features
-            dtype = jnp.result_type(x.dtype, self.linear_no_bias_a.weight.dtype, self.linear_no_bias_b.weight.dtype)
+            dtype = jnp.dtype(
+                compute_dtype()
+                or jnp.result_type(x.dtype, self.linear_no_bias_a.weight.dtype, self.linear_no_bias_b.weight.dtype)
+            )
             limit = max(1, INTERMEDIATE_BUDGET // (2 * hidden * dtype.itemsize))
             chunk_size = 1 << (limit.bit_length() - 1)
         if rows <= chunk_size:
-            return self._apply(x)
+            update = self._apply(x)
+            return x + update if residual else update
         flat = x.reshape(rows, x.shape[-1])
         full_rows = rows // chunk_size * chunk_size
         chunks = flat[:full_rows].reshape(-1, chunk_size, x.shape[-1])
-        body = jax.checkpoint(lambda a: self._apply(a), prevent_cse=False)
+        body = jax.checkpoint(
+            (lambda a: a + self._apply(a)) if residual else (lambda a: self._apply(a)),
+            prevent_cse=False,
+        )
         out = jax.lax.map(body, chunks).reshape(full_rows, x.shape[-1])
         if full_rows != rows:
             out = jnp.concatenate((out, body(flat[full_rows:])), axis=0)

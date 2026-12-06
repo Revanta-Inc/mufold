@@ -11,7 +11,7 @@ import numpy as np
 
 from mufold.benchmark import sweep as sweep_benchmark
 
-KERNELS = ("xla", "cueq", "highpairformer")
+KERNELS = ("xla", "highpairformer")
 OBJECTIVES = ("contact", "confidence")
 VARIANTS = {"fp32": "fp32", "bf16": "bf16"}  # name -> trunk precision
 

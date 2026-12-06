@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Projection precision."
     )
     predict.add_argument(
-        "--kernel", choices=("auto", "highpairformer", "cueq", "xla"), default="auto", help="Triangle kernel backend."
+        "--kernel", choices=("auto", "highpairformer", "xla"), default="auto", help="Triangle kernel backend."
     )
     predict.add_argument("--no-progress", action="store_true", help="Disable interactive progress bars.")
     predict.add_argument("-q", "--quiet", action="store_true", help="Suppress progress bars and summary output.")
