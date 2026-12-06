@@ -12,7 +12,7 @@ import numpy as np
 from jaxtyping import Array
 
 from ._metal import metal_anneal, metal_available, metal_score_rotamer_pairs
-from ._pallas import pallas_available, pallas_score_rotamer_pairs
+from ._triton import triton_available, triton_score_rotamer_pairs
 from .blocks import BlockScorer, BlockTopology, build_block_waters, score_block_pairs
 from .cartbonded import CartBonded, _dihedral
 from .prepare import PreparedSystem
@@ -511,9 +511,9 @@ def _interaction_graph(
         n_j = len(k1_arr)
         if n_j == 0:
             return np.zeros((0,), np.float64)
-        if target_xyz.dtype == jnp.float32 and not jax.config.jax_enable_x64 and pallas_available(target_topo.platform):
+        if target_xyz.dtype == jnp.float32 and not jax.config.jax_enable_x64 and triton_available(target_topo.platform):
             out = np.asarray(
-                pallas_score_rotamer_pairs(
+                triton_score_rotamer_pairs(
                     target_topo,
                     weights,
                     target_xyz,

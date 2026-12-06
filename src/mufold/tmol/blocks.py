@@ -14,8 +14,8 @@ from jaxtyping import Array
 
 from ._metal import metal_available, metal_score_block_pairs
 from ._neighbors import compact_indices
-from ._pallas import pallas_available, pallas_score_block_pairs
 from ._radial_parameters import RadialParameters, global_radial_parameters
+from ._triton import triton_available, triton_score_block_pairs
 from .cartbonded import CartBonded
 from .completion import build_coordinate
 from .hbond import _norm, hbond_database, hbond_score
@@ -781,10 +781,10 @@ def score_block_pairs(
     w2: Array | None = None,
     compact_hbond: bool = True,
 ) -> Array:
-    """Unified pairwise energy kernel dispatching to Pallas (CUDA), Metal (MLX), or pure JAX."""
+    """Unified pairwise energy kernel dispatching to Triton (CUDA), Metal (MLX), or pure JAX."""
     if xyz1.dtype == jnp.float32 and not jax.config.jax_enable_x64:
-        if pallas_available(topo.platform):
-            return pallas_score_block_pairs(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2)
+        if triton_available(topo.platform):
+            return triton_score_block_pairs(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2)
         if topo.platform == "cpu" and metal_available():
             return metal_score_block_pairs(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2)
     return _score_block_pairs_jax(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2, compact_hbond=compact_hbond)

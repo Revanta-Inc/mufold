@@ -160,7 +160,7 @@ class RadialParameters(eqx.Module):
         return self.directed_by_type(r, path, self.atom_types[i], self.atom_types[j])
 
     def packed(self) -> tuple[Array, Array]:
-        """Pack [T*T, 8] LJ and [T*T, 11] LK float32 tables for Pallas/Metal GPU kernels."""
+        """Pack [T*T, 8] LJ and [T*T, 11] LK float32 tables for Triton/Metal GPU kernels."""
         lj_pack = jnp.stack([self.lj[k].astype(jnp.float32) for k in LJ_KEYS], axis=-1)
         lk_pack = jnp.stack([self.lk[k].astype(jnp.float32) for k in LK_KEYS], axis=-1)
         return lj_pack, lk_pack

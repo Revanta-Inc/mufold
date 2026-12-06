@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from ._pallas import packed_kernel_tables
+from ._triton import packed_kernel_tables
 
 if TYPE_CHECKING:
     from .blocks import BlockTopology
