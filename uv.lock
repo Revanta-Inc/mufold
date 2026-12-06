@@ -448,15 +448,15 @@ wheels = [
 
 [[package]]
 name = "highpairformer"
-version = "0.4.4"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "zstandard", marker = "python_full_version < '3.14' or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/03/be/0e3ebd81f56e2b2d4d0f4ebe6aa1afa24e28f77f166a351e80381919073e/highpairformer-0.4.4.tar.gz", hash = "sha256:140383b4ed089f5d0868fee40d3e6ca4e41fb7ff13424d169c1e6d3ef47dc551", size = 167934, upload-time = "2026-12-05T17:27:00.804Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/1b/5ef83e63b6e4b097ec70934790037dfa081f7c42e206684d34fe68ebad23/highpairformer-0.5.0.tar.gz", hash = "sha256:371476d3b46d5348397ca608d3b21e9ebd524b77db21356bbbe9a20d10817c46", size = 176562, upload-time = "2026-12-06T19:12:27.404Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/a6/992a1f054b0b84aa770b41aa2fcc68c9ea9b563e03e451b27e9811449c49/highpairformer-0.4.4-py3-none-any.whl", hash = "sha256:d7f428d54e362490094af2a514eba256b8723ade05480b1b14e37e0404c0601f", size = 100691, upload-time = "2026-12-05T17:26:59.136Z" },
+    { url = "https://files.pythonhosted.org/packages/46/6d/e01d493169dce97a4b64ce11b7acea5979c819b7fbc9442ca32740752d31/highpairformer-0.5.0-py3-none-any.whl", hash = "sha256:29e1c2479a10531fdcbf93adf1adf3550bf96fa7b08663fb73df353381193568", size = 105443, upload-time = "2026-12-06T19:12:26.113Z" },
 ]
 
 [package.optional-dependencies]
@@ -1175,7 +1175,7 @@ requires-dist = [
     { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'", specifier = ">=0.14.0" },
     { name = "cuequivariance-ops-jax-cu13", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'", specifier = ">=0.14.0" },
     { name = "equinox", specifier = ">=0.13.8" },
-    { name = "highpairformer", specifier = ">=0.4.4" },
+    { name = "highpairformer", specifier = ">=0.5.0" },
     { name = "highpairformer", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "jax", specifier = ">=0.10.0" },
@@ -1189,7 +1189,7 @@ requires-dist = [
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.9" },
     { name = "safetensors", marker = "extra == 'convert'", specifier = ">=0.4.5" },
     { name = "scipy", specifier = ">=1.14" },
-    { name = "tensorferry", specifier = ">=0.2.1" },
+    { name = "tensorferry", specifier = ">=0.3.0" },
     { name = "torch", marker = "extra == 'convert'", specifier = ">=2.7.1" },
     { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'", specifier = ">=3.6" },
     { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'", specifier = ">=3.6" },
@@ -2303,16 +2303,16 @@ wheels = [
 
 [[package]]
 name = "tensorferry"
-version = "0.2.1"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ml-dtypes" },
     { name = "numpy" },
     { name = "obstore" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/e7/e47fb3272be641dd367bdb1b52e36190e5d47e3d236ae8b6bc65c0322308/tensorferry-0.2.1.tar.gz", hash = "sha256:57e17083426bceb3b9d9a92aee65f961be53388f1ca5405036303691fb259018", size = 79879, upload-time = "2026-12-04T22:15:37.584Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/94/0db0a8fa58c7d20783d80f8a69b93a5d5d26be334ddb5e5352626b456022/tensorferry-0.3.0.tar.gz", hash = "sha256:22d3fe59bf8835e5563cad761fd97dc852f66cb49c09f95b683c41e669e283c9", size = 85942, upload-time = "2026-12-06T19:11:23.456Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/65/d00e51854824a07d65f1247103f2370592247d363a8201bfce10e1561ae9/tensorferry-0.2.1-py3-none-any.whl", hash = "sha256:f17b0e8b5a1347132fd7cc2d42cbcdf1c01f52c06847f865771f33c29650b84b", size = 57245, upload-time = "2026-12-04T22:15:36.316Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/b9/ca0cc98c1325b2e63d9f1d98c12e50f9146b2dc484e484bbfa0f5d2aa2f0/tensorferry-0.3.0-py3-none-any.whl", hash = "sha256:b31c994a6f20f8ba78586eaf12fddc43e61691422bd890750a528a0c23c63715", size = 61367, upload-time = "2026-12-06T19:11:22.194Z" },
 ]
 
 [[package]]
