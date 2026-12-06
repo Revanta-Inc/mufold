@@ -1,7 +1,5 @@
 import math
-from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 import equinox as eqx
 import jax
@@ -455,5 +453,4 @@ def embed_soft_sequence(
 
 
 def parameter_count(model: eqx.Module) -> int:
-    leaves: Sequence[Any] = jax.tree.leaves(eqx.filter(model, is_parameter))
-    return sum(int(leaf.size) for leaf in leaves)
+    return sum(int(leaf.size) for leaf in jax.tree.leaves(eqx.filter(model, is_parameter)))

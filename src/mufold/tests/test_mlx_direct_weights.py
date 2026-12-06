@@ -52,22 +52,29 @@ def test_direct_mlx_weight_loading_single_copy_and_grad(tmp_path) -> None:
     np.testing.assert_array_equal(to_numpy(model.w1), w_np.astype(ml_dtypes.bfloat16))
     np.testing.assert_array_equal(to_numpy(model.b1), b_np)
 
-    # Staged execution compiles cleanly with mx.array params and does not duplicate weights in _ARRAY_CACHE.
+    # Staged execution shares one compiled executable between pending.shape and loaded mx.array weights,
+    # and does not duplicate weights in _ARRAY_CACHE.
     _mlx._ARRAY_CACHE.clear()
     cache = StageCache()
     x_jax = jnp.asarray(x_np)
     params, _ = partition_params(model)
     assert isinstance(params.w1, mx.array)
 
-    (stage,) = staged_executables(
-        cache,
-        model,
-        (x_jax,),
-        {},
-        bind=lambda static, _: (lambda p, inp: eqx.combine(p, static)(inp),),
-        options=(None,),
-        plan=lambda p, arrs: (lambda _: (p, arrs[0]),),
-    )
+    def get_stage(target):
+        return staged_executables(
+            cache,
+            target,
+            (x_jax,),
+            {},
+            bind=lambda static, _: (lambda p, inp: eqx.combine(p, static)(inp),),
+            options=(None,),
+            plan=lambda p, arrs: (lambda _: (p, arrs[0]),),
+        )[0]
+
+    stage_from_shape = get_stage(pending.shape)
+    stage = get_stage(model)
+    assert stage is stage_from_shape
+    assert len(cache) == 1
     out_mx = stage(params, x_jax)
     assert id(model.w1) not in _mlx._ARRAY_CACHE
     assert id(model.b1) not in _mlx._ARRAY_CACHE
