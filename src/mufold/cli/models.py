@@ -98,7 +98,7 @@ def start_load(spec: ModelSpec, *, weights: str | Path | None = None, cache: "Ca
         esmc_name = CATALOG[token].esmc if token in CATALOG else DEFAULT_ESMC
         esmc = load_esmc(weights_path("esmc", esmc_name), dtype=jnp.bfloat16, stacked=True, cache=cache)
         return LoadedModel(
-            spec, module.load_model(token if weights is None else weights, esmc=esmc, cache=cache), (esmc,)
+            spec, module.load_model(token if weights is None else weights, esmc=None, cache=cache), (esmc,)
         )
     return LoadedModel(spec, module.load_model(spec.weight_name if weights is None else weights, cache=cache))
 
@@ -113,9 +113,10 @@ def run_predict(
     num_samples: int | None = None,
     kernel: "TriangleKernel" = "auto",
     precision: "Precision | None" = None,
+    unload_esmc: bool = False,
 ) -> "StructurePrediction":
     module = import_module(f"mufold.models.{loaded.spec.family}")
-    overrides = {
+    overrides: dict[str, Any] = {
         k: v
         for k, v in (
             ("recycling_steps", recycling_steps),
@@ -124,4 +125,11 @@ def run_predict(
         )
         if v is not None
     }
+    if loaded.spec.family == "esmfold2" and loaded.aux_pendings:
+        esmc_pending = loaded.aux_pendings[0]
+        if unload_esmc:
+            with esmc_pending as lm:
+                overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision)
+        else:
+            overrides["lm_hidden_states"] = module.embed(esmc_pending, job, precision=precision)
     return module.predict(loaded.pending, job, key=key, kernel=kernel, precision=precision, **overrides)

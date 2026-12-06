@@ -298,6 +298,7 @@ def run_predict_command(request: PredictRequest, *, console: Console | None = No
                 num_samples=opts.num_samples,
                 kernel=request.kernel,
                 precision=request.precision,
+                unload_esmc=True,
             )
             progress.stop_weights()
         except KeyboardInterrupt:
