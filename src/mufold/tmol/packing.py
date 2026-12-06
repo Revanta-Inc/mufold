@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 
@@ -136,13 +137,17 @@ def _cartbonded_energy_host(kind: int, xyz: np.ndarray, params: np.ndarray) -> n
     return np.sum(p[:, :3] * (np.cos(phases) + 1.0), axis=1).astype(np.float64)
 
 
-@jax.jit
-def _eval_dunbrack_entries(dun: Dunbrack, coords: Array, entry_ids: Array, weights: Array) -> Array:
-    valid = jnp.all(dun.indices[entry_ids] >= 0, axis=-1)
+def _measure_entry_torsions(coords: Array, indices: Array, defaults: Array) -> Array:
+    valid = jnp.all(indices >= 0, axis=-1)
     dummy = jnp.asarray([[0, 1, 0], [0, 0, 0], [1, 0, 0], [1, 1, 1]], coords.dtype)
     xyz = jnp.where(valid[..., None, None], coords, dummy)
+    return jnp.where(valid, _dihedral(*(xyz[..., i, :] for i in range(4))), defaults)
+
+
+@jax.jit
+def _eval_dunbrack_entries(dun: Dunbrack, coords: Array, entry_ids: Array, weights: Array) -> Array:
     default = jnp.asarray([-np.pi / 3, np.pi / 3, 0, 0, 0, 0], coords.dtype)
-    angles = jnp.where(valid, _dihedral(*(xyz[..., i, :] for i in range(4))), default)
+    angles = _measure_entry_torsions(coords, dun.indices[entry_ids], default)
     meta = {k: v[entry_ids] for k, v in dun.metadata.items()}
     prob, dev, semi = dunbrack_entry_values(dun.tables, meta, angles)
     return weights[0] * prob + weights[1] * dev + weights[2] * semi
@@ -150,14 +155,15 @@ def _eval_dunbrack_entries(dun: Dunbrack, coords: Array, entry_ids: Array, weigh
 
 @jax.jit
 def _eval_backbone_entries(bb: Backbone, coords: Array, entry_ids: Array, weights: Array) -> Array:
-    valid = jnp.all(bb.indices[entry_ids] >= 0, axis=-1)
-    dummy = jnp.asarray([[0, 1, 0], [0, 0, 0], [1, 0, 0], [1, 1, 1]], coords.dtype)
-    xyz = jnp.where(valid[..., None, None], coords, dummy)
-    angles = jnp.where(valid, _dihedral(*(xyz[..., i, :] for i in range(4))), jnp.zeros(3, coords.dtype))
+    angles = _measure_entry_torsions(coords, bb.indices[entry_ids], jnp.zeros(3, coords.dtype))
     omega_val, rama_val = backbone_entry_values(
         bb.tables, angles, bb.valid_backbone[entry_ids], bb.rama_ids[entry_ids], bb.omega_ids[entry_ids]
     )
     return weights[0] * omega_val + weights[1] * rama_val
+
+
+def _is_const_conf(conformers: np.ndarray, mask: np.ndarray, local_ids: np.ndarray) -> bool:
+    return not mask.any() or bool(np.all(conformers[:, local_ids[mask]] == conformers[-1:, local_ids[mask]]))
 
 
 def _add_bonded_and_statistical(
@@ -222,13 +228,7 @@ def _add_bonded_and_statistical(
                 )
                 one_body[molten_r] += w * e.sum(axis=1)
             elif (a, b) in pair_tables:
-                a_const = not in_a.any() or np.all(
-                    conformers_host[a][:, loc[in_a]] == conformers_host[a][-1:, loc[in_a]]
-                )
-                b_const = not in_b.any() or np.all(
-                    conformers_host[b][:, loc[in_b]] == conformers_host[b][-1:, loc[in_b]]
-                )
-                if a_const and b_const:
+                if _is_const_conf(conformers_host[a], in_a, loc) and _is_const_conf(conformers_host[b], in_b, loc):
                     pair_tables[a, b] += w * float(_cartbonded_energy_host(kind, base_pts, p_sel).sum())
                 else:
                     ca, cb = len(conformers_host[a]), len(conformers_host[b])
@@ -309,11 +309,7 @@ def _add_bonded_and_statistical(
             molten_r, frozen_r, in_m = (a, b, in_a) if ma else (b, a, in_b)
             if frozen_r not in frozen_neighbors[molten_r]:
                 continue
-            m_const = not in_m.any() or np.all(
-                conformers_host[molten_r][:, local_of[safe[in_m]]]
-                == conformers_host[molten_r][-1:, local_of[safe[in_m]]]
-            )
-            if m_const:
+            if _is_const_conf(conformers_host[molten_r], in_m, local_of[safe]):
                 bb_pts_list.append(base[None])
                 bb_ids_list.append(np.asarray([entry_id], np.int32))
                 bb_targets.append(("one_const", molten_r, 0, 1, 0))
@@ -325,13 +321,10 @@ def _add_bonded_and_statistical(
                 bb_ids_list.append(np.full(c_m, entry_id, np.int32))
                 bb_targets.append(("one", molten_r, 0, c_m, 0))
         elif (a, b) in pair_tables:
-            a_const = not in_a.any() or np.all(
-                conformers_host[a][:, local_of[safe[in_a]]] == conformers_host[a][-1:, local_of[safe[in_a]]]
-            )
-            b_const = not in_b.any() or np.all(
-                conformers_host[b][:, local_of[safe[in_b]]] == conformers_host[b][-1:, local_of[safe[in_b]]]
-            )
-            if a_const and b_const:
+            loc_safe = local_of[safe]
+            if _is_const_conf(conformers_host[a], in_a, loc_safe) and _is_const_conf(
+                conformers_host[b], in_b, loc_safe
+            ):
                 bb_pts_list.append(base[None])
                 bb_ids_list.append(np.asarray([entry_id], np.int32))
                 bb_targets.append(("pair_const", a, b, 1, 1))
@@ -893,27 +886,15 @@ def anneal(
         if metal_best is not None:
             return metal_best
 
-    if on_device:
+    with ExitStack() as stack:
+        if not on_device:
+            stack.enter_context(jax.default_device(jax.devices("cpu")[0]))
+            stack.enter_context(jax.enable_x64())
+        dtype = jnp.float32 if on_device else jnp.float64
         return np.asarray(
             _seeded_anneal(
-                jnp.asarray(one_host, jnp.float32),
-                jnp.asarray(pairs_host, jnp.float32),
-                jnp.asarray(counts),
-                jnp.asarray(layout),
-                jnp.asarray(all_residues),
-                jnp.asarray(all_local),
-                np.uint32(options.seed),
-                outer_iterations=options.outer_iterations,
-                inner_factor=options.inner_iterations_factor,
-                n_trajectories=options.n_trajectories,
-            )
-        )
-
-    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64():
-        return np.asarray(
-            _seeded_anneal(
-                jnp.asarray(one_host, jnp.float64),
-                jnp.asarray(pairs_host, jnp.float64),
+                jnp.asarray(one_host, dtype),
+                jnp.asarray(pairs_host, dtype),
                 jnp.asarray(counts),
                 jnp.asarray(layout),
                 jnp.asarray(all_residues),

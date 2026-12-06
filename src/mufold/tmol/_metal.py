@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
-from ._triton import packed_kernel_tables
+from ._triton import pack_gpu_topo_buffers
 
 if TYPE_CHECKING:
     from .blocks import BlockTopology
@@ -348,6 +348,98 @@ inline float3 load3_m(const device float* buf, int idx) {
     return float3(buf[o], buf[o + 1], buf[o + 2]);
 }
 
+inline void add3_tg_m(threadgroup float* buf, int idx, float3 v) {
+    int o = idx * 3;
+    buf[o] += v.x; buf[o + 1] += v.y; buf[o + 2] += v.z;
+}
+
+inline void add3_dev_m(device float* buf, int idx, float3 v) {
+    int o = idx * 3;
+    buf[o] += v.x; buf[o + 1] += v.y; buf[o + 2] += v.z;
+}
+
+inline bool has_water_m(const device uint8_t* wv, int atom_slot, int p_max, int res) {
+    if (atom_slot >= p_max) return false;
+    int base = (res * p_max + atom_slot) * 4;
+    return (wv[base] | wv[base + 1] | wv[base + 2] | wv[base + 3]) != 0;
+}
+
+inline float eval_lk_dir_fwd_m(float r, int path, const device float* lk_row, float max_dis,
+                               const device uint8_t* wv, const device float* w_buf,
+                               int wv_base, int w_base, float3 x_other, float rad_other,
+                               thread float& iso_out) {
+    const float exp_m3709 = 0.024502059f;
+    float d_unused;
+    eval_lk_m(r, path, lk_row, max_dis, iso_out, d_unused);
+    float low = max((1.4f + rad_other) * (1.4f + rad_other) - 3.709f, 0.0f);
+    float esum = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        if (wv[wv_base + s]) {
+            float3 dw = load3_m(w_buf, w_base + s) - x_other;
+            esum += exp(min(low - dot(dw, dw), 0.0f));
+        }
+    }
+    float q = -log(clamp(esum, exp_m3709, 1.0f)) / 3.709f;
+    return iso_out * (1.0f - q * q) * (1.0f - q * q);
+}
+
+inline float eval_lk_dir_bwd_m(float r, int path, const device float* lk_row, float max_dis,
+                               const device uint8_t* wv, const device float* w_buf,
+                               device float* gw_buf, threadgroup float* tg_other, int other_slot,
+                               int wv_base, int w_base, float3 x_other, float rad_other,
+                               float c5, float c6, thread float& iso_out, thread float& d_out) {
+    const float exp_m3709 = 0.024502059f;
+    eval_lk_m(r, path, lk_row, max_dis, iso_out, d_out);
+    float low = max((1.4f + rad_other) * (1.4f + rad_other) - 3.709f, 0.0f);
+    float esum = 0.0f, ev[4], tv[4];
+    float3 dwv[4];
+    for (int s = 0; s < 4; ++s) {
+        if (wv[wv_base + s]) {
+            dwv[s] = load3_m(w_buf, w_base + s) - x_other;
+            ev[s] = low - dot(dwv[s], dwv[s]);
+            tv[s] = exp(min(ev[s], 0.0f));
+            esum += tv[s];
+        } else { ev[s] = 1.0f; tv[s] = 0.0f; dwv[s] = float3(0); }
+    }
+    float cl = clamp(esum, exp_m3709, 1.0f);
+    float q = -log(cl) / 3.709f;
+    float fr = (1.0f - q * q) * (1.0f - q * q);
+    if (esum > exp_m3709 && esum < 1.0f && c6 != 0.0f) {
+        float slp = c6 * iso_out * (4.0f * q * (1.0f - q * q) / (3.709f * cl));
+        for (int s = 0; s < 4; ++s) {
+            if (wv[wv_base + s] && ev[s] < 0.0f) {
+                float3 fw = (-2.0f * slp * tv[s]) * dwv[s];
+                add3_dev_m(gw_buf, w_base + s, fw);
+                add3_tg_m(tg_other, other_slot, -fw);
+            }
+        }
+    }
+    return (c5 + c6 * fr) * d_out;
+}
+
+template <int H_MAX, int N_TYPES>
+inline float3 eval_nb_force_m(float3 x1, float3 x2, int a1, int a2, int t1, int t2,
+                              float qq, int path, int epath, float max_dis,
+                              float c0, float c1, float c2, float c3,
+                              const device float* lj_pack, const device float* lk_pack,
+                              const device float* globals_f) {
+    float3 d = x1 - x2;
+    float r2 = dot(d, d);
+    if (r2 >= max_dis * max_dis || r2 == 0.0f) return float3(0.0f);
+    float r = sqrt(r2);
+    float atr, rep, da, dr, el, de;
+    eval_lj_m(r, path, lj_pack + (t1 * N_TYPES + t2) * 8, max_dis, atr, rep, da, dr);
+    eval_elec_m(r, qq, epath, globals_f, el, de);
+    float f_r = c0 * da + c1 * dr + c3 * de;
+    if (a1 < H_MAX && a2 < H_MAX && path >= 4) {
+        float s12, s21, ds12, ds21;
+        eval_lk_m(r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, s12, ds12);
+        eval_lk_m(r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, s21, ds21);
+        f_r += c2 * (ds12 + ds21);
+    }
+    return (f_r / r) * d;
+}
+
 template <int B_MAX, int H_MAX, int P_MAX, int N_TYPES, int N_RES, bool HAS_BETA>
 inline void score_pair_fwd_m(
     const device float* xyz1, const device float* xyz2,
@@ -443,15 +535,14 @@ inline void score_pair_fwd_m(
 
     float e_lk_iso = 0.0f, e_lk_ball = 0.0f, e_lk_br = 0.0f, e_lk_bru = 0.0f;
     if (HAS_BETA && lane < H_MAX) {
-        const float exp_m3709 = 0.024502059f, exp_m26 = 0.074273578f;
+        const float exp_m26 = 0.074273578f;
         int a1 = lane;
         uint8_t f1 = atom_flags[res1 * B_MAX + a1];
         if (f1 & 1u) {
             float3 x1 = load3_m(xyz1, p1 * B_MAX + a1);
             int t1 = atom_types[res1 * B_MAX + a1];
             float rad1 = atom_props[(res1 * B_MAX + a1) * 2];
-            bool hw1 = false;
-            if (a1 < P_MAX) for (int s = 0; s < 4; ++s) hw1 = hw1 || (water_valid[(res1 * P_MAX + a1) * 4 + s] != 0);
+            bool hw1 = has_water_m(water_valid, a1, P_MAX, res1);
             int j_start = is_self ? (a1 + 1) : 0;
             for (int a2 = j_start; a2 < H_MAX; ++a2) {
                 uint8_t f2 = atom_flags[res2 * B_MAX + a2];
@@ -459,10 +550,7 @@ inline void score_pair_fwd_m(
                 if (!(((f1 & 2u) && (f2 & 4u)) || ((f1 & 4u) && (f2 & 2u)))) continue;
                 int path = (pid > 0) ? bonded_paths_both[((pid * B_MAX + a1) * B_MAX + a2) * 2] : 5;
                 if (path <= 3) continue;
-                bool hw2 = false;
-                if (a2 < P_MAX) {
-                    for (int s = 0; s < 4; ++s) hw2 = hw2 || (water_valid[(res2 * P_MAX + a2) * 4 + s] != 0);
-                }
+                bool hw2 = has_water_m(water_valid, a2, P_MAX, res2);
                 if (!hw1 && !hw2) continue;
                 float3 x2 = load3_m(xyz2, p2 * B_MAX + a2);
                 float3 d = x1 - x2;
@@ -470,35 +558,20 @@ inline void score_pair_fwd_m(
                 if (r2 >= max_dis * max_dis) continue;
                 float r = sqrt(r2);
                 int t2 = atom_types[res2 * B_MAX + a2];
-                float iso1 = 0.0f, iso2 = 0.0f, d1, d2;
+                float iso1 = 0.0f, iso2 = 0.0f;
                 if (hw1) {
-                    eval_lk_m(r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, iso1, d1);
-                    float rad2 = atom_props[(res2 * B_MAX + a2) * 2];
-                    float low = max((1.4f + rad2) * (1.4f + rad2) - 3.709f, 0.0f);
-                    float esum = 0.0f;
-                    for (int s = 0; s < 4; ++s) {
-                        if (water_valid[(res1 * P_MAX + a1) * 4 + s]) {
-                            float3 dw = load3_m(w1, (p1 * P_MAX + a1) * 4 + s) - x2;
-                            esum += exp(min(low - dot(dw, dw), 0.0f));
-                        }
-                    }
-                    float q = -log(clamp(esum, exp_m3709, 1.0f)) / 3.709f;
+                    e_lk_ball += eval_lk_dir_fwd_m(
+                        r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis,
+                        water_valid, w1, (res1 * P_MAX + a1) * 4, (p1 * P_MAX + a1) * 4,
+                        x2, atom_props[(res2 * B_MAX + a2) * 2], iso1);
                     e_lk_iso += iso1;
-                    e_lk_ball += iso1 * (1.0f - q * q) * (1.0f - q * q);
                 }
                 if (hw2) {
-                    eval_lk_m(r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, iso2, d2);
-                    float low = max((1.4f + rad1) * (1.4f + rad1) - 3.709f, 0.0f);
-                    float esum = 0.0f;
-                    for (int s = 0; s < 4; ++s) {
-                        if (water_valid[(res2 * P_MAX + a2) * 4 + s]) {
-                            float3 dw = load3_m(w2, (p2 * P_MAX + a2) * 4 + s) - x1;
-                            esum += exp(min(low - dot(dw, dw), 0.0f));
-                        }
-                    }
-                    float q = -log(clamp(esum, exp_m3709, 1.0f)) / 3.709f;
+                    e_lk_ball += eval_lk_dir_fwd_m(
+                        r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis,
+                        water_valid, w2, (res2 * P_MAX + a2) * 4, (p2 * P_MAX + a2) * 4,
+                        x1, rad1, iso2);
                     e_lk_iso += iso2;
-                    e_lk_ball += iso2 * (1.0f - q * q) * (1.0f - q * q);
                 }
                 if (hw1 && hw2) {
                     float u = clamp((r2 - (8.0f / 3.0f) * water_dist * water_dist) / 7.28f, -1.0f, 1.0f);
@@ -601,78 +674,42 @@ float c8 = HAS_BETA ? cot[p * n_out + 8] : 0.0f;
 // Nonbonded gradients: lane a1 computes g1[a1], and lane a2 computes g2[a2] — zero atomics!
 if (lane < B_MAX) {
     float3 g1 = float3(0.0f), g2 = float3(0.0f);
-    // Accumulate g1[lane] over all a2
     uint8_t f1 = atom_flags[res1 * B_MAX + lane];
     if (f1 & 1u) {
         int a1 = lane;
-        float3 x1 = float3(xyz1[(p * B_MAX + a1)*3], xyz1[(p * B_MAX + a1)*3+1], xyz1[(p * B_MAX + a1)*3+2]);
+        float3 x1 = load3_m(xyz1, p * B_MAX + a1);
         int t1 = atom_types[res1 * B_MAX + a1];
-        float q1 = atom_props[(res1 * B_MAX + a1)*2 + 1];
-        int j_start = is_self ? (a1 + 1) : 0;
-        for (int a2 = j_start; a2 < B_MAX; ++a2) {
+        float q1 = atom_props[(res1 * B_MAX + a1) * 2 + 1];
+        for (int a2 = is_self ? (a1 + 1) : 0; a2 < B_MAX; ++a2) {
             uint8_t f2 = atom_flags[res2 * B_MAX + a2];
-            if (!(f2 & 1u)) continue;
-            if (!(((f1 & 2u) && (f2 & 4u)) || ((f1 & 4u) && (f2 & 2u)))) continue;
-            int path = 5, epath = 5;
-            if (pid > 0) {
-                int off = ((pid * B_MAX + a1) * B_MAX + a2) * 2;
-                path = bonded_paths_both[off]; epath = bonded_paths_both[off + 1];
-            }
+            if (!(f2 & 1u) || !(((f1 & 2u) && (f2 & 4u)) || ((f1 & 4u) && (f2 & 2u)))) continue;
+            int off = ((pid * B_MAX + a1) * B_MAX + a2) * 2;
+            int path = (pid > 0) ? bonded_paths_both[off] : 5;
+            int epath = (pid > 0) ? bonded_paths_both[off + 1] : 5;
             if (path < 4 && epath < 4) continue;
-            float3 x2 = float3(xyz2[(p * B_MAX + a2)*3], xyz2[(p * B_MAX + a2)*3+1], xyz2[(p * B_MAX + a2)*3+2]);
-            float3 d = x1 - x2;
-            float r2 = dot(d, d);
-            if (r2 >= max_dis * max_dis || r2 == 0.0f) continue;
-            float r = sqrt(r2);
-            int t2 = atom_types[res2 * B_MAX + a2];
-            float atr, rep, da, dr, el, de;
-            eval_lj_m(r, path, lj_pack + (t1 * N_TYPES + t2) * 8, max_dis, atr, rep, da, dr);
-            eval_elec_m(r, q1 * atom_props[(res2 * B_MAX + a2)*2 + 1], epath, globals_f, el, de);
-            float f_r = c0 * da + c1 * dr + c3 * de;
-            if (a1 < H_MAX && a2 < H_MAX && path >= 4) {
-                float s12, s21, ds12, ds21;
-                eval_lk_m(r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, s12, ds12);
-                eval_lk_m(r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, s21, ds21);
-                f_r += c2 * (ds12 + ds21);
-            }
-            g1 += (f_r / r) * d;
+            g1 += eval_nb_force_m<H_MAX, N_TYPES>(
+                x1, load3_m(xyz2, p * B_MAX + a2), a1, a2, t1, atom_types[res2 * B_MAX + a2],
+                q1 * atom_props[(res2 * B_MAX + a2) * 2 + 1], path, epath, max_dis,
+                c0, c1, c2, c3, lj_pack, lk_pack, globals_f);
         }
     }
-    // Accumulate g2[lane] over all a1
     uint8_t f2 = atom_flags[res2 * B_MAX + lane];
     if (f2 & 1u) {
         int a2 = lane;
-        float3 x2 = float3(xyz2[(p * B_MAX + a2)*3], xyz2[(p * B_MAX + a2)*3+1], xyz2[(p * B_MAX + a2)*3+2]);
+        float3 x2 = load3_m(xyz2, p * B_MAX + a2);
         int t2 = atom_types[res2 * B_MAX + a2];
-        float q2 = atom_props[(res2 * B_MAX + a2)*2 + 1];
-        int i_end = is_self ? a2 : B_MAX;
-        for (int a1 = 0; a1 < i_end; ++a1) {
+        float q2 = atom_props[(res2 * B_MAX + a2) * 2 + 1];
+        for (int a1 = 0, i_end = is_self ? a2 : B_MAX; a1 < i_end; ++a1) {
             uint8_t f1_ = atom_flags[res1 * B_MAX + a1];
-            if (!(f1_ & 1u)) continue;
-            if (!(((f1_ & 2u) && (f2 & 4u)) || ((f1_ & 4u) && (f2 & 2u)))) continue;
-            int path = 5, epath = 5;
-            if (pid > 0) {
-                int off = ((pid * B_MAX + a1) * B_MAX + a2) * 2;
-                path = bonded_paths_both[off]; epath = bonded_paths_both[off + 1];
-            }
+            if (!(f1_ & 1u) || !(((f1_ & 2u) && (f2 & 4u)) || ((f1_ & 4u) && (f2 & 2u)))) continue;
+            int off = ((pid * B_MAX + a1) * B_MAX + a2) * 2;
+            int path = (pid > 0) ? bonded_paths_both[off] : 5;
+            int epath = (pid > 0) ? bonded_paths_both[off + 1] : 5;
             if (path < 4 && epath < 4) continue;
-            float3 x1 = float3(xyz1[(p * B_MAX + a1)*3], xyz1[(p * B_MAX + a1)*3+1], xyz1[(p * B_MAX + a1)*3+2]);
-            float3 d = x1 - x2;
-            float r2 = dot(d, d);
-            if (r2 >= max_dis * max_dis || r2 == 0.0f) continue;
-            float r = sqrt(r2);
-            int t1 = atom_types[res1 * B_MAX + a1];
-            float atr, rep, da, dr, el, de;
-            eval_lj_m(r, path, lj_pack + (t1 * N_TYPES + t2) * 8, max_dis, atr, rep, da, dr);
-            eval_elec_m(r, atom_props[(res1 * B_MAX + a1)*2 + 1] * q2, epath, globals_f, el, de);
-            float f_r = c0 * da + c1 * dr + c3 * de;
-            if (a1 < H_MAX && a2 < H_MAX && path >= 4) {
-                float s12, s21, ds12, ds21;
-                eval_lk_m(r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, s12, ds12);
-                eval_lk_m(r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, s21, ds21);
-                f_r += c2 * (ds12 + ds21);
-            }
-            g2 -= (f_r / r) * d;
+            g2 -= eval_nb_force_m<H_MAX, N_TYPES>(
+                load3_m(xyz1, p * B_MAX + a1), x2, a1, a2, atom_types[res1 * B_MAX + a1], t2,
+                atom_props[(res1 * B_MAX + a1) * 2 + 1] * q2, path, epath, max_dis,
+                c0, c1, c2, c3, lj_pack, lk_pack, globals_f);
         }
     }
     tg_g1[lane * 3 + 0] = g1.x; tg_g1[lane * 3 + 1] = g1.y; tg_g1[lane * 3 + 2] = g1.z;
@@ -685,8 +722,7 @@ if (lane == 0) {
     float max_ha2 = globals_f[11] * globals_f[11];
     if (c4 != 0.0f) {
         for (int dir = 0; dir < (is_self ? 1 : 2); ++dir) {
-            int rd = (dir == 0) ? res1 : res2;
-            int ra = (dir == 0) ? res2 : res1;
+            int rd = (dir == 0) ? res1 : res2, ra = (dir == 0) ? res2 : res1;
             const device float* xd = (dir == 0) ? xyz1 : xyz2;
             const device float* xa = (dir == 0) ? xyz2 : xyz1;
             threadgroup float* gd_buf = (dir == 0) ? tg_g1 : tg_g2;
@@ -694,124 +730,67 @@ if (lane == 0) {
             for (int di = 0; di < 8; ++di) {
                 int doff = (rd * 8 + di) * 4;
                 if (donors[doff + 3] == 0) continue;
-                int dh = donors[doff], dd = donors[doff+1], dt = donors[doff+2];
+                int dh = donors[doff], dd = donors[doff + 1], dt = donors[doff + 2];
                 uint8_t fh = atom_flags[rd * B_MAX + dh];
-                float3 H = float3(xd[(p * B_MAX + dh)*3], xd[(p * B_MAX + dh)*3+1], xd[(p * B_MAX + dh)*3+2]);
-                float3 D = float3(xd[(p * B_MAX + dd)*3], xd[(p * B_MAX + dd)*3+1], xd[(p * B_MAX + dd)*3+2]);
+                float3 H = load3_m(xd, p * B_MAX + dh), D = load3_m(xd, p * B_MAX + dd);
                 for (int ai = 0; ai < 4; ++ai) {
                     int aoff = (ra * 4 + ai) * 5;
-                    if (acceptors[aoff + 4] == 0) continue;
-                    if (bonded_hb_both[((pid * 8 + di) * 4 + ai) * 2 + dir] == 0) continue;
-                    int aa = acceptors[aoff], ab = acceptors[aoff+1], ab0 = acceptors[aoff+2], at = acceptors[aoff+3];
+                    if (acceptors[aoff + 4] == 0 || bonded_hb_both[((pid * 8 + di) * 4 + ai) * 2 + dir] == 0) continue;
+                    int aa = acceptors[aoff], ab = acceptors[aoff + 1];
+                    int ab0 = acceptors[aoff + 2], at = acceptors[aoff + 3];
                     uint8_t fa = atom_flags[ra * B_MAX + aa];
                     if (!(((fh & 2u) && (fa & 4u)) || ((fh & 4u) && (fa & 2u)))) continue;
-                    float3 A = float3(xa[(p * B_MAX + aa)*3], xa[(p * B_MAX + aa)*3+1], xa[(p * B_MAX + aa)*3+2]);
+                    float3 A = load3_m(xa, p * B_MAX + aa);
                     float3 diff = H - A;
                     if (dot(diff, diff) >= max_ha2) continue;
-                    float3 B = float3(xa[(p * B_MAX + ab)*3], xa[(p * B_MAX + ab)*3+1], xa[(p * B_MAX + ab)*3+2]);
-                    float3 B0 = float3(xa[(p * B_MAX + ab0)*3], xa[(p * B_MAX + ab0)*3+1], xa[(p * B_MAX + ab0)*3+2]);
                     float3 gD, gH, gA, gB, gB0;
                     eval_one_hbond_m(
-                        D, H, A, B, B0, dt * 14 + at, hb_pair, hb_polys, globals_f + 11, gD, gH, gA, gB, gB0, true);
-                    gd_buf[dd*3] += c4*gD.x; gd_buf[dd*3+1] += c4*gD.y; gd_buf[dd*3+2] += c4*gD.z;
-                    gd_buf[dh*3] += c4*gH.x; gd_buf[dh*3+1] += c4*gH.y; gd_buf[dh*3+2] += c4*gH.z;
-                    ga_buf[aa*3] += c4*gA.x; ga_buf[aa*3+1] += c4*gA.y; ga_buf[aa*3+2] += c4*gA.z;
-                    ga_buf[ab*3] += c4*gB.x; ga_buf[ab*3+1] += c4*gB.y; ga_buf[ab*3+2] += c4*gB.z;
-                    ga_buf[ab0*3] += c4*gB0.x; ga_buf[ab0*3+1] += c4*gB0.y; ga_buf[ab0*3+2] += c4*gB0.z;
+                        D, H, A, load3_m(xa, p * B_MAX + ab), load3_m(xa, p * B_MAX + ab0),
+                        dt * 14 + at, hb_pair, hb_polys, globals_f + 11, gD, gH, gA, gB, gB0, true);
+                    add3_tg_m(gd_buf, dd, c4 * gD);
+                    add3_tg_m(gd_buf, dh, c4 * gH);
+                    add3_tg_m(ga_buf, aa, c4 * gA);
+                    add3_tg_m(ga_buf, ab, c4 * gB);
+                    add3_tg_m(ga_buf, ab0, c4 * gB0);
                 }
             }
         }
     }
 
     if (HAS_BETA && (c5 != 0.0f || c6 != 0.0f || c7 != 0.0f || c8 != 0.0f)) {
-        const float exp_m3709 = 0.024502059f;
         const float exp_m26 = 0.074273578f;
         for (int a1 = 0; a1 < H_MAX; ++a1) {
             uint8_t f1 = atom_flags[res1 * B_MAX + a1];
             if (!(f1 & 1u)) continue;
-            bool hw1 = false;
-            if (a1 < P_MAX) for (int s = 0; s < 4; ++s) hw1 = hw1 || (water_valid[(res1 * P_MAX + a1)*4 + s] != 0);
-            float3 x1 = float3(xyz1[(p * B_MAX + a1)*3], xyz1[(p * B_MAX + a1)*3+1], xyz1[(p * B_MAX + a1)*3+2]);
+            bool hw1 = has_water_m(water_valid, a1, P_MAX, res1);
+            float3 x1 = load3_m(xyz1, p * B_MAX + a1);
             int t1 = atom_types[res1 * B_MAX + a1];
-            float rad1 = atom_props[(res1 * B_MAX + a1)*2];
-            int j_start = is_self ? (a1 + 1) : 0;
-            for (int a2 = j_start; a2 < H_MAX; ++a2) {
+            float rad1 = atom_props[(res1 * B_MAX + a1) * 2];
+            for (int a2 = is_self ? (a1 + 1) : 0; a2 < H_MAX; ++a2) {
                 uint8_t f2 = atom_flags[res2 * B_MAX + a2];
-                if (!(f2 & 1u)) continue;
-                if (!(((f1 & 2u) && (f2 & 4u)) || ((f1 & 4u) && (f2 & 2u)))) continue;
+                if (!(f2 & 1u) || !(((f1 & 2u) && (f2 & 4u)) || ((f1 & 4u) && (f2 & 2u)))) continue;
                 int path = (pid > 0) ? bonded_paths_both[((pid * B_MAX + a1) * B_MAX + a2) * 2] : 5;
                 if (path <= 3) continue;
-                bool hw2 = false;
-                if (a2 < P_MAX) for (int s = 0; s < 4; ++s) hw2 = hw2 || (water_valid[(res2 * P_MAX + a2)*4 + s] != 0);
+                bool hw2 = has_water_m(water_valid, a2, P_MAX, res2);
                 if (!hw1 && !hw2) continue;
-                float3 x2 = float3(xyz2[(p * B_MAX + a2)*3], xyz2[(p * B_MAX + a2)*3+1], xyz2[(p * B_MAX + a2)*3+2]);
+                float3 x2 = load3_m(xyz2, p * B_MAX + a2);
                 float3 d = x1 - x2;
                 float r2 = dot(d, d);
                 if (r2 >= max_dis * max_dis || r2 == 0.0f) continue;
                 float r = sqrt(r2);
                 int t2 = atom_types[res2 * B_MAX + a2];
-                float iso1 = 0.0f, d1 = 0.0f, iso2 = 0.0f, d2 = 0.0f;
-                float f_r = 0.0f;
+                float iso1 = 0.0f, d1 = 0.0f, iso2 = 0.0f, d2 = 0.0f, f_r = 0.0f;
                 if (hw1) {
-                    eval_lk_m(r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, iso1, d1);
-                    float rad2 = atom_props[(res2 * B_MAX + a2)*2];
-                    float low = max((1.4f + rad2) * (1.4f + rad2) - 3.709f, 0.0f);
-                    float esum = 0.0f, ev[4], tv[4];
-                    float3 dwv[4];
-                    for (int s = 0; s < 4; ++s) {
-                        if (water_valid[(res1 * P_MAX + a1)*4 + s]) {
-                            int wo = ((p * P_MAX + a1)*4 + s)*3;
-                            dwv[s] = float3(w1[wo], w1[wo+1], w1[wo+2]) - x2;
-                            ev[s] = low - dot(dwv[s], dwv[s]);
-                            tv[s] = exp(min(ev[s], 0.0f));
-                            esum += tv[s];
-                        } else { ev[s] = 1.0f; tv[s] = 0.0f; dwv[s] = float3(0); }
-                    }
-                    float cl = clamp(esum, exp_m3709, 1.0f);
-                    float q = -log(cl) / 3.709f;
-                    float fr = (1.0f - q * q) * (1.0f - q * q);
-                    f_r += (c5 + c6 * fr) * d1;
-                    if (esum > exp_m3709 && esum < 1.0f && c6 != 0.0f) {
-                        float slp = c6 * iso1 * (4.0f * q * (1.0f - q * q) / (3.709f * cl));
-                        for (int s = 0; s < 4; ++s) {
-                            if (water_valid[(res1 * P_MAX + a1)*4 + s] && ev[s] < 0.0f) {
-                                float3 fw = (-2.0f * slp * tv[s]) * dwv[s];
-                                int wo = ((p * P_MAX + a1)*4 + s)*3;
-                                gw1[wo] += fw.x; gw1[wo+1] += fw.y; gw1[wo+2] += fw.z;
-                                tg_g2[a2*3] -= fw.x; tg_g2[a2*3+1] -= fw.y; tg_g2[a2*3+2] -= fw.z;
-                            }
-                        }
-                    }
+                    f_r += eval_lk_dir_bwd_m(
+                        r, path, lk_pack + (t1 * N_TYPES + t2) * 11, max_dis, water_valid, w1, gw1, tg_g2, a2,
+                        (res1 * P_MAX + a1) * 4, (p * P_MAX + a1) * 4, x2, atom_props[(res2 * B_MAX + a2) * 2],
+                        c5, c6, iso1, d1);
                 }
                 if (hw2) {
-                    eval_lk_m(r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, iso2, d2);
-                    float low = max((1.4f + rad1) * (1.4f + rad1) - 3.709f, 0.0f);
-                    float esum = 0.0f, ev[4], tv[4];
-                    float3 dwv[4];
-                    for (int s = 0; s < 4; ++s) {
-                        if (water_valid[(res2 * P_MAX + a2)*4 + s]) {
-                            int wo = ((p * P_MAX + a2)*4 + s)*3;
-                            dwv[s] = float3(w2[wo], w2[wo+1], w2[wo+2]) - x1;
-                            ev[s] = low - dot(dwv[s], dwv[s]);
-                            tv[s] = exp(min(ev[s], 0.0f));
-                            esum += tv[s];
-                        } else { ev[s] = 1.0f; tv[s] = 0.0f; dwv[s] = float3(0); }
-                    }
-                    float cl = clamp(esum, exp_m3709, 1.0f);
-                    float q = -log(cl) / 3.709f;
-                    float fr = (1.0f - q * q) * (1.0f - q * q);
-                    f_r += (c5 + c6 * fr) * d2;
-                    if (esum > exp_m3709 && esum < 1.0f && c6 != 0.0f) {
-                        float slp = c6 * iso2 * (4.0f * q * (1.0f - q * q) / (3.709f * cl));
-                        for (int s = 0; s < 4; ++s) {
-                            if (water_valid[(res2 * P_MAX + a2)*4 + s] && ev[s] < 0.0f) {
-                                float3 fw = (-2.0f * slp * tv[s]) * dwv[s];
-                                int wo = ((p * P_MAX + a2)*4 + s)*3;
-                                gw2[wo] += fw.x; gw2[wo+1] += fw.y; gw2[wo+2] += fw.z;
-                                tg_g1[a1*3] -= fw.x; tg_g1[a1*3+1] -= fw.y; tg_g1[a1*3+2] -= fw.z;
-                            }
-                        }
-                    }
+                    f_r += eval_lk_dir_bwd_m(
+                        r, path, lk_pack + (t2 * N_TYPES + t1) * 11, max_dis, water_valid, w2, gw2, tg_g1, a1,
+                        (res2 * P_MAX + a2) * 4, (p * P_MAX + a2) * 4, x1, rad1,
+                        c5, c6, iso2, d2);
                 }
                 if (hw1 && hw2 && (c7 != 0.0f || c8 != 0.0f)) {
                     float ur = (r2 - (8.0f / 3.0f) * water_dist * water_dist) / 7.28f;
@@ -820,13 +799,11 @@ if (lane == 0) {
                     if (geom > 0.0f) {
                         float esum = 0.0f;
                         for (int s1 = 0; s1 < 4; ++s1) {
-                            if (!water_valid[(res1 * P_MAX + a1)*4 + s1]) continue;
-                            int wo1 = ((p * P_MAX + a1)*4 + s1)*3;
-                            float3 wa = float3(w1[wo1], w1[wo1+1], w1[wo1+2]);
+                            if (!water_valid[(res1 * P_MAX + a1) * 4 + s1]) continue;
+                            float3 wa = load3_m(w1, (p * P_MAX + a1) * 4 + s1);
                             for (int s2 = 0; s2 < 4; ++s2) {
-                                if (!water_valid[(res2 * P_MAX + a2)*4 + s2]) continue;
-                                int wo2 = ((p * P_MAX + a2)*4 + s2)*3;
-                                float3 dw = wa - float3(w2[wo2], w2[wo2+1], w2[wo2+2]);
+                                if (!water_valid[(res2 * P_MAX + a2) * 4 + s2]) continue;
+                                float3 dw = wa - load3_m(w2, (p * P_MAX + a2) * 4 + s2);
                                 esum += exp(min(0.5f - dot(dw, dw), 0.0f));
                             }
                         }
@@ -840,18 +817,18 @@ if (lane == 0) {
                         if (esum > exp_m26 && esum < 1.0f) {
                             float slp = w_bt * geom * (4.0f * qb * (1.0f - qb * qb) / (2.6f * cl));
                             for (int s1 = 0; s1 < 4; ++s1) {
-                                if (!water_valid[(res1 * P_MAX + a1)*4 + s1]) continue;
-                                int wo1 = ((p * P_MAX + a1)*4 + s1)*3;
-                                float3 wa = float3(w1[wo1], w1[wo1+1], w1[wo1+2]);
+                                if (!water_valid[(res1 * P_MAX + a1) * 4 + s1]) continue;
+                                int i1 = (p * P_MAX + a1) * 4 + s1;
+                                float3 wa = load3_m(w1, i1);
                                 for (int s2 = 0; s2 < 4; ++s2) {
-                                    if (!water_valid[(res2 * P_MAX + a2)*4 + s2]) continue;
-                                    int wo2 = ((p * P_MAX + a2)*4 + s2)*3;
-                                    float3 dw = wa - float3(w2[wo2], w2[wo2+1], w2[wo2+2]);
+                                    if (!water_valid[(res2 * P_MAX + a2) * 4 + s2]) continue;
+                                    int i2 = (p * P_MAX + a2) * 4 + s2;
+                                    float3 dw = wa - load3_m(w2, i2);
                                     float eb = 0.5f - dot(dw, dw);
                                     if (eb < 0.0f) {
                                         float3 fw = (-2.0f * slp * exp(eb)) * dw;
-                                        gw1[wo1] += fw.x; gw1[wo1+1] += fw.y; gw1[wo1+2] += fw.z;
-                                        gw2[wo2] -= fw.x; gw2[wo2+1] -= fw.y; gw2[wo2+2] -= fw.z;
+                                        add3_dev_m(gw1, i1, fw);
+                                        add3_dev_m(gw2, i2, -fw);
                                     }
                                 }
                             }
@@ -859,8 +836,8 @@ if (lane == 0) {
                     }
                 }
                 float3 fc = (f_r / r) * d;
-                tg_g1[a1*3] += fc.x; tg_g1[a1*3+1] += fc.y; tg_g1[a1*3+2] += fc.z;
-                tg_g2[a2*3] -= fc.x; tg_g2[a2*3+1] -= fc.y; tg_g2[a2*3+2] -= fc.z;
+                add3_tg_m(tg_g1, a1, fc);
+                add3_tg_m(tg_g2, a2, -fc);
             }
         }
     }
@@ -1109,39 +1086,7 @@ def _compiled_metal_kernels() -> tuple[Any, Any, Any]:
     return fwd, bwd, rot
 
 
-def _pack_metal_topo_buffers(topo: BlockTopology) -> tuple[Array, ...]:
-    """Pack topology + global tables into 14 buffers (keeps total Metal args <= 26 < 31)."""
-    lj_pack, lk_pack, elec_g, hb_pair, hb_polys, hb_g = packed_kernel_tables(topo.platform)
-    atom_flags = (
-        topo.atom_mask.astype(jnp.uint8)
-        | (topo.region_a.astype(jnp.uint8) << 1)
-        | (topo.region_b.astype(jnp.uint8) << 2)
-    )
-    atom_props = jnp.stack((topo.lj_radius.astype(jnp.float32), topo.charges.astype(jnp.float32)), axis=-1)
-    water_valid = topo.water_valid.astype(jnp.uint8)
-    donors = jnp.concatenate((topo.donors, topo.donor_valid.astype(jnp.int32)[..., None]), axis=-1)
-    acceptors = jnp.concatenate((topo.acceptors, topo.acc_valid.astype(jnp.int32)[..., None]), axis=-1)
-    bonded_paths_both = jnp.stack((topo.bonded_paths, topo.bonded_elec_paths), axis=-1)
-    bonded_hb_both = jnp.stack((topo.bonded_hb_fwd.astype(jnp.uint8), topo.bonded_hb_rev.astype(jnp.uint8)), axis=-1)
-    globals_f = jnp.concatenate(
-        (elec_g, hb_g, jnp.asarray([topo.cutoff, topo.water_distance_val], jnp.float32)), axis=0
-    )
-    return (
-        atom_flags,
-        topo.atom_types.astype(jnp.int32),
-        atom_props,
-        water_valid,
-        donors.astype(jnp.int32),
-        acceptors.astype(jnp.int32),
-        topo.pair_path_id.astype(jnp.int32),
-        bonded_paths_both.astype(jnp.int32),
-        bonded_hb_both,
-        lj_pack,
-        lk_pack,
-        hb_pair,
-        hb_polys,
-        globals_f,
-    )
+_pack_metal_topo_buffers = pack_gpu_topo_buffers
 
 
 def _to_mx(*arrays: Any) -> list[Any]:
