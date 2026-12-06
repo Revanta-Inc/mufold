@@ -8,12 +8,11 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 import tensorferry.jax as tfj
 from tensorferry import Index, Part, Pending, Stack, exists, index, join, resolve
 from tensorferry.cache import CacheLike, resolve_cache
 
-from mufold.convert.load import stacked_keys, tree_keys
+from mufold.convert.load import default_backend, stacked_keys, to_numpy, tree_keys
 
 
 def read_config(location: str | Path, *, cache: CacheLike = None) -> dict[str, Any]:
@@ -147,6 +146,7 @@ def load_model(
         prefix=f"{prefix}." if prefix else "",
         ignore=lambda name: name.endswith("_extra_state"),
         dtype=dtype,
+        backend=default_backend(),
         cache=cache,
     )
 
@@ -164,7 +164,7 @@ def save_pretrained(model: Any, directory: str | Path) -> None:
         (directory / "config.json").write_text(json.dumps(raw, indent=2) + "\n")
     # Written beside the destination and renamed: a reader never sees half a file.
     partial = directory / "model.safetensors.partial"
-    save_file({name: np.asarray(value) for name, value in tree_keys(model)}, str(partial))
+    save_file({name: to_numpy(value) for name, value in tree_keys(model)}, str(partial))
     partial.replace(directory / "model.safetensors")
     # A shard index takes precedence over model.safetensors (see load_model), so one left by an earlier
     # sharded save would reload its old shards. The shards themselves are left in place.

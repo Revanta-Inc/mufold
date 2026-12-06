@@ -17,6 +17,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.cif import cif_file
+from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job, resolved_chain_ids
 from mufold.models.alphafold2.common import residue_constants
@@ -42,6 +43,7 @@ from mufold.msa_server import fetch_msas as fetch_job_msas
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, with_precision
 from mufold.nn.recycling import resolve_recycling_steps
+from mufold.nn.stages import partition_params
 from mufold.options import RandomKey, random_seed
 from mufold.padding import PadTo
 from mufold.prediction import RankedPrediction, Sample, make_sample
@@ -126,7 +128,12 @@ def load_model(
     cls = AlphaFoldMultimer if is_multimer(name) else AlphaFold
     shaped = eqx.filter_eval_shape(lambda k: cls(cfg.model, key=k), jax.random.key(0))
     return tfj.load(
-        Model(name, cfg, shaped), weights, keys=lambda p, _: haiku_key(tuple(p[1:])), prefix="alphafold", cache=cache
+        Model(name, cfg, shaped),
+        weights,
+        keys=lambda p, _: haiku_key(tuple(p[1:])),
+        prefix="alphafold",
+        backend=default_backend(),
+        cache=cache,
     )
 
 
@@ -624,7 +631,7 @@ def _executable(network: Any, kind: str, kernel: TriangleKernel, *, num_recycle:
         if steps != int(network.num_recycle):
             target = copy.copy(network)
             object.__setattr__(target, "num_recycle", steps)
-        params, static = eqx.partition(target, eqx.is_array)
+        params, static = partition_params(target)
         multimer = kind == "multimer"
 
         def run(params: Any, batch: dict, rng: jax.Array) -> dict:

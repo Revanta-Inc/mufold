@@ -5,6 +5,7 @@ from typing import Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, PRNGKeyArray
 from tensorferry import Pending
 
@@ -107,7 +108,7 @@ class EsmcDesigner(eqx.Module):
         self.model = resolve_model(model)
         self.layer = layer
 
-    @eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+    @hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
     def loss_and_grad(
         self,
         design: Array,

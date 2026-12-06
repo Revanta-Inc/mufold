@@ -1,10 +1,10 @@
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from .losses import BatchLoss
 from .optimizers import batch_value_and_grad
@@ -112,7 +112,7 @@ def check_directional_derivatives(
     return checks
 
 
-@eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
 def _value_and_grad(forward: Callable, x: jax.Array) -> tuple:
     return jax.value_and_grad(forward)(x)
 

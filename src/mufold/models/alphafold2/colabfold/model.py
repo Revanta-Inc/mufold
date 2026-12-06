@@ -13,6 +13,7 @@ import tensorferry.jax as tfj
 from tensorferry import Concat, Pending
 from tensorferry.cache import CacheLike
 
+from mufold.convert.load import default_backend
 from mufold.job import Job
 from mufold.models.alphafold2.colabfold import config as cf_config
 from mufold.models.alphafold2.colabfold import features as cf_features
@@ -283,6 +284,7 @@ def load_model(
         path,
         keys=keys,
         ignore=lambda _: True,
+        backend=default_backend(),
         cache=cache,
     )
 

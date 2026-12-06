@@ -3,7 +3,9 @@ from typing import Any
 
 import equinox as eqx
 import jax
+import numpy as np
 import tensorferry.jax as tfj
+from highpairformer import jax as hpf_jax
 from jax.tree_util import GetAttrKey, SequenceKey
 from jaxtyping import PyTree
 from tensorferry import CheckpointMismatchError, Pending, Source
@@ -11,20 +13,46 @@ from tensorferry.cache import CacheLike
 from tensorferry.jax import state_dict_key
 from tensorferry.plan import Ignore
 
+from mufold.nn.kernels import mlx_available
+
 __all__ = [
     "CheckpointMismatchError",
     "KeyFn",
+    "default_backend",
     "is_parameter",
     "load_weights",
     "load_weights_async",
     "stacked_keys",
     "state_dict_key",
+    "to_numpy",
     "tree_keys",
 ]
 
 
 def is_parameter(leaf: Any) -> bool:
-    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct)
+    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_mlx_array(leaf)
+
+
+def default_backend(*, as_numpy: bool = False) -> Any | None:
+    """Return ``tensorferry.mlx.MlxBackend()`` when MLX is active so weights load directly without a JAX copy."""
+    if as_numpy or not mlx_available():
+        return None
+    try:
+        from tensorferry.mlx import MlxBackend
+    except ImportError:
+        return None
+    return MlxBackend()
+
+
+def to_numpy(value: Any) -> np.ndarray:
+    """Convert a JAX, MLX (including bfloat16), or NumPy array leaf to a host NumPy array."""
+    if hpf_jax.is_mlx_array(value):
+        import ml_dtypes
+        import mlx.core as mx
+
+        if value.dtype == mx.bfloat16:
+            return np.asarray(value.view(mx.uint16)).view(ml_dtypes.bfloat16).reshape(tuple(value.shape))
+    return np.asarray(value)
 
 
 type KeyFn = Callable[[tuple[Any, ...]], str]
@@ -131,5 +159,6 @@ def load_weights_async(
         dtype=dtype,
         device="host" if as_numpy else None,
         is_slot=is_parameter,
+        backend=default_backend(as_numpy=as_numpy),
         cache=cache,
     )
