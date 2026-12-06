@@ -63,6 +63,6 @@ def initial_state(adapter: SteeringAdapter, key: jax.Array, passes: int) -> Trun
     return adapter.run(None, key, passes)
 
 
-@eqx.filter_jit
+@_mlx.filter_jit
 def embed(model: ESMFold2Common, features: dict) -> Any:
     return model.embed_inputs(features)

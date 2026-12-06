@@ -3,6 +3,7 @@ from typing import Any
 
 import equinox as eqx
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import PRNGKeyArray
 
 from mufold.models.rfd4.model import RFD4
@@ -79,7 +80,7 @@ def _executables(
     )
 
 
-@eqx.filter_jit
+@hpf_jax.filter_jit
 def _sample(run: RFD4Trajectory, initial: PRNGKeyArray, steps: PRNGKeyArray, precision: Precision) -> RFD4Sample:
     with autocast(precision_dtype(precision)):
         return run.output(run.advance(run.init(key=initial), jnp.int32(0), jnp.int32(run.num_steps), key=steps))

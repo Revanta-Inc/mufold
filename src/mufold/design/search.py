@@ -3,10 +3,10 @@ from itertools import pairwise
 from operator import index as integer_index
 from typing import Any, Literal, NamedTuple, Protocol, cast
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from .losses import BatchLoss
@@ -375,30 +375,30 @@ def _chunks(fn: Callable, inputs: tuple, batch_size: int | None) -> Any:
     return jax.tree.map(lambda leaf: leaf.reshape(count * width, *leaf.shape[2:])[:size], mapped)
 
 
-@eqx.filter_jit
+@hpf_jax.filter_jit
 def _init(trajectory: Trajectory, keys: Array) -> Any:
     return jax.vmap(lambda k: trajectory.init(key=k))(keys)
 
 
 # Each model-bearing search boundary compiles separately from reward scoring.
-@eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
 def _advance(
     trajectory: Trajectory, states: Any, start: Array, stop: Array, keys: Array, batch_size: int | None
 ) -> Any:
     return _map(lambda state, k: trajectory.advance(state, start, stop, key=k), (states, keys), batch_size)
 
 
-@eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
 def _denoised(trajectory: Trajectory, states: Any, step: Array, batch_size: int | None) -> Any:
     return _map(lambda state: trajectory.denoised(state, step), (states,), batch_size)
 
 
-@eqx.filter_jit
+@hpf_jax.filter_jit
 def _output(trajectory: Trajectory, states: Any, batch_size: int | None) -> Any:
     return _map(trajectory.output, (states,), batch_size)
 
 
-@eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
 def _lookahead(
     trajectory: LookaheadTrajectory, states: Any, step: Array, keys: Array, num_steps: int, batch_size: int | None
 ) -> Any:
@@ -409,7 +409,7 @@ def _lookahead(
 
 # This top-level executable includes the reward's model forwards, so disable
 # costly Triton GEMM autotuning here as in design optimization.
-@eqx.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})  # ty: ignore[no-matching-overload]
+@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
 def _score(reward: Callable[..., tuple], samples: Any, keys: Array, batch_size: int | None) -> tuple:
     def evaluate(x: Any, key: Array) -> tuple:
         count = key.shape[0]

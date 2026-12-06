@@ -86,7 +86,10 @@ class StageCache:
 
 
 def partition_params(model: Any) -> tuple[Any, Any]:
-    return eqx.partition(model, lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct))
+    return eqx.partition(
+        model,
+        lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_mlx_array(leaf),
+    )
 
 
 def stage_compiler_options(
@@ -128,7 +131,7 @@ def compile_stages(
             obs.on_compile_stage_start(index, stage_names[index])
             started = perf_counter()
             executable = hpf_jax.jit(stage)
-            outs_mlx.append(jax.eval_shape(stage, *stage_args))
+            outs_mlx.append(jax.eval_shape(stage, *hpf_jax.to_abstract(stage_args)))
             elapsed = perf_counter() - started
             results.append((executable, elapsed))
             obs.on_compile_stage_done(index, stage_names[index], elapsed)
@@ -194,7 +197,7 @@ def staged_executables(
         static_def,
         tuple(static_leaves),
         jax.tree.structure(flat),
-        tuple((leaf.shape, leaf.dtype) for leaf in leaves),
+        tuple((tuple(leaf.shape), leaf.dtype) for leaf in leaves),
         tuple(statics.items()),
         tuple(None if o is None else tuple(sorted(o.items())) for o in options),
         mlx_available(),

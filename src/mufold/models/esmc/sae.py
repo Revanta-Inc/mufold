@@ -6,13 +6,12 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 import tensorferry.jax as tfj
 from jaxtyping import Array, PRNGKeyArray
 from tensorferry import join
 from tensorferry.cache import CacheLike
 
-from mufold.convert.load import tree_keys
+from mufold.convert.load import default_backend, to_numpy, tree_keys
 from mufold.nn.precision import Precision, cast, precision_jit
 
 from .loading import read_config
@@ -160,7 +159,11 @@ class EsmcSaeModel(eqx.Module):
             )
             shape = eqx.filter_eval_shape(EsmcSaeLayer, params, key=jax.random.key(0))
             loaded[str(index)] = tfj.load(
-                shape, join(self._location, f"layer_{index}.safetensors"), dtype=self._dtype, cache=self._cache
+                shape,
+                join(self._location, f"layer_{index}.safetensors"),
+                dtype=self._dtype,
+                backend=default_backend(),
+                cache=self._cache,
             ).result()
         return eqx.tree_at(lambda m: m.layers, self, loaded)
 
@@ -188,7 +191,7 @@ class EsmcSaeModel(eqx.Module):
         replace(self.config, available_layers=tuple(self.loaded_layers())).save_pretrained(directory)
         for key, layer in self.layers.items():
             save_file(
-                {name: np.asarray(value) for name, value in tree_keys(layer)},
+                {name: to_numpy(value) for name, value in tree_keys(layer)},
                 str(directory / f"layer_{key}.safetensors"),
             )
 

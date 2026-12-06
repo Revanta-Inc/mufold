@@ -544,7 +544,7 @@ def _predict(
         broadcast_window_bias=pad_to is not None or not bool(built.token_mask.all()),
     )
     network = model.result() if loading else model
-    params = eqx.filter(network, eqx.is_array)
+    params, _ = partition_params(network)
     trunk = run_stage(
         "trunk", lambda: trunk_fn(params, feats, k_trunk), total=cfg.recycling_steps + 1, unit="passes"
     )

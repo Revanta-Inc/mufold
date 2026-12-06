@@ -1,6 +1,7 @@
 import math
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -10,6 +11,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.convert import load_weights
+from mufold.convert.load import is_parameter
 from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -453,5 +455,5 @@ def embed_soft_sequence(
 
 
 def parameter_count(model: eqx.Module) -> int:
-    leaves: Sequence[Array] = jax.tree.leaves(eqx.filter(model, eqx.is_inexact_array))
+    leaves: Sequence[Any] = jax.tree.leaves(eqx.filter(model, is_parameter))
     return sum(int(leaf.size) for leaf in leaves)

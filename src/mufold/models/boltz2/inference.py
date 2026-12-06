@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending, join
 from tensorferry.cache import CacheLike
 
@@ -147,7 +148,7 @@ def _widen(tree: Any) -> Any:
     return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
 
 
-@eqx.filter_jit
+@hpf_jax.filter_jit
 def _bfactor(model: Boltz2, trunk: TrunkOutput, precision: Precision) -> jax.Array | None:
     with autocast(precision_dtype(precision)):
         return _widen(model.bfactor(trunk))
