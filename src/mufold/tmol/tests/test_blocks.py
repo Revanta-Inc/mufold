@@ -5,7 +5,7 @@ import pytest
 
 from mufold.tmol import MinimizationOptions, PackingOptions, PoseStack, prepare, relax, relax_batch
 from mufold.tmol._metal import _pack_metal_topo_buffers, metal_available
-from mufold.tmol._pallas import pallas_available, pallas_score_block_pairs, pallas_score_rotamer_pairs
+from mufold.tmol._triton import triton_available, triton_score_block_pairs, triton_score_rotamer_pairs
 from mufold.tmol.blocks import BlockScorer, _score_block_pairs_jax, block_neighbor_pairs, build_block_waters
 from mufold.tmol.nonbonded import database
 from mufold.tmol.packing import InteractionGraph, anneal
@@ -144,10 +144,139 @@ def test_block_scorer_dense_overflow_fallback():
     np.testing.assert_allclose(actual_g, ref_g, atol=5e-2, rtol=5e-5)
 
 
-def test_pallas_block_pair_and_rotamer_kernels_match_jax_in_interpret_mode():
+class _MockPtr:
+    """Flat 1D buffer pointer supporting Triton-style ``ptr + offset`` arithmetic."""
+
+    def __init__(self, buf: np.ndarray, offset: int | np.ndarray = 0) -> None:
+        self.buf = buf
+        self.offset = offset
+
+    def __add__(self, delta: int | np.ndarray) -> "_MockPtr":
+        return _MockPtr(self.buf, self.offset + delta)
+
+
+class _MockTL:
+    """Minimal NumPy interpreter for Triton ``tl.*`` ops used in CPU kernel parity tests."""
+
+    constexpr = object
+    float32 = np.float32
+    int32 = np.int32
+    _pid = 0
+
+    @classmethod
+    def program_id(cls, axis: int) -> np.int32:
+        assert axis == 0
+        return np.int32(cls._pid)
+
+    @staticmethod
+    def arange(start: int, end: int) -> np.ndarray:
+        return np.arange(start, end, dtype=np.int32)
+
+    @staticmethod
+    def static_range(n: int):
+        return range(n)
+
+    @staticmethod
+    def zeros(shape: tuple[int, ...], dtype=np.float32) -> np.ndarray:
+        return np.zeros(shape, dtype=dtype)
+
+    @staticmethod
+    def load(ptr: _MockPtr, mask: np.ndarray | None = None, other: float | int = 0.0):
+        idx = ptr.offset
+        if mask is None:
+            return ptr.buf[idx]
+        m = np.asarray(mask, dtype=bool)
+        idx_arr, m_arr = np.broadcast_arrays(np.asarray(idx, dtype=np.int64), m)
+        safe = np.where(m_arr, idx_arr, 0)
+        return np.where(m_arr, ptr.buf[safe], np.asarray(other, dtype=ptr.buf.dtype))
+
+    @staticmethod
+    def store(ptr: _MockPtr, value, mask: np.ndarray | None = None) -> None:
+        idx = ptr.offset
+        val = np.asarray(value, dtype=ptr.buf.dtype)
+        if mask is None:
+            ptr.buf[idx] = val
+            return
+        m = np.asarray(mask, dtype=bool)
+        idx_arr, val_arr, m_arr = np.broadcast_arrays(np.asarray(idx, dtype=np.int64), val, m)
+        ptr.buf[idx_arr[m_arr]] = val_arr[m_arr]
+
+    @staticmethod
+    def where(cond, a, b):
+        out = np.where(cond, a, b)
+        if out.dtype == np.float64:
+            return out.astype(np.float32)
+        return out
+
+    @staticmethod
+    def sum(x, axis: int | None = None):
+        return np.sum(x, axis=axis)
+
+    @staticmethod
+    def sqrt(x):
+        return np.sqrt(np.asarray(x, dtype=np.float32))
+
+    @staticmethod
+    def exp(x):
+        return np.exp(np.asarray(x, dtype=np.float32))
+
+    @staticmethod
+    def log(x):
+        return np.log(np.asarray(x, dtype=np.float32))
+
+    @staticmethod
+    def sin(x):
+        return np.sin(np.asarray(x, dtype=np.float32))
+
+    @staticmethod
+    def cos(x):
+        return np.cos(np.asarray(x, dtype=np.float32))
+
+    @staticmethod
+    def maximum(a, b):
+        return np.maximum(a, b).astype(np.float32)
+
+    @staticmethod
+    def minimum(a, b):
+        return np.minimum(a, b).astype(np.float32)
+
+
+class _MockLibdevice:
+    @staticmethod
+    def atan2(y, x):
+        return np.arctan2(np.asarray(y, dtype=np.float32), np.asarray(x, dtype=np.float32))
+
+
+class _MockJaxTriton:
+    @staticmethod
+    def triton_call(*args, kernel, out_shape, grid, num_warps=4, **meta):
+        del num_warps
+        multi = isinstance(out_shape, tuple)
+        specs = out_shape if multi else (out_shape,)
+
+        def _host(*host_args):
+            in_ptrs = [_MockPtr(np.ascontiguousarray(np.asarray(a)).reshape(-1)) for a in host_args]
+            out_bufs = [np.zeros(s.shape, dtype=np.dtype(s.dtype)) for s in specs]
+            out_ptrs = [_MockPtr(b.reshape(-1)) for b in out_bufs]
+            for pid in range(grid[0]):
+                _MockTL._pid = pid
+                kernel(*in_ptrs, *out_ptrs, **meta)
+            return tuple(out_bufs) if multi else out_bufs[0]
+
+        return jax.pure_callback(_host, out_shape, *args)
+
+
+def test_triton_block_pair_and_rotamer_kernels_match_jax_via_cpu_simulator(monkeypatch: pytest.MonkeyPatch):
+    import mufold.tmol._triton as triton_mod
+
+    monkeypatch.setattr(triton_mod, "tl", _MockTL)
+    monkeypatch.setattr(triton_mod, "libdevice", _MockLibdevice)
+    monkeypatch.setattr(triton_mod, "_jt_mod", _MockJaxTriton)
+    triton_mod._cached_triton_block_fn.cache_clear()
+
     w_vec = jnp.asarray([1.0, 0.55, 1.0, 1.0, 1.0, 0.92, -0.38, -0.33, -0.33], jnp.float32)
 
-    # 1. Forward + analytic custom_vjp backward + vmap + rotamer pairs on beta2016
+    # 1. Forward + analytic custom_vjp backward + custom_vmap + rotamer pairs on beta2016
     sys = prepare(structure(load_fixture("fast_relax", "beta2016")), score_function="beta2016")
     sc = BlockScorer.from_system(sys.topology, sys.scorer)
     topo = sc.blocks
@@ -161,21 +290,19 @@ def test_pallas_block_pair_and_rotamer_kernels_match_jax_in_interpret_mode():
         w = build_block_waters(topo, b)
         return jnp.sum(_score_block_pairs_jax(topo, b[r1], b[r2], r1, r2, valid, w1=w[r1], w2=w[r2]), axis=0)
 
-    def eval_pal(c):
+    def eval_tri(c):
         b = topo.gather(c)
         w = build_block_waters(topo, b)
-        return jnp.sum(
-            pallas_score_block_pairs(topo, b[r1], b[r2], r1, r2, valid, w1=w[r1], w2=w[r2], interpret=True), axis=0
-        )
+        return jnp.sum(triton_score_block_pairs(topo, b[r1], b[r2], r1, r2, valid, w1=w[r1], w2=w[r2]), axis=0)
 
-    np.testing.assert_allclose(jax.jit(eval_pal)(coords), jax.jit(eval_jax)(coords), atol=1e-4, rtol=2e-5)
+    np.testing.assert_allclose(jax.jit(eval_tri)(coords), jax.jit(eval_jax)(coords), atol=1e-4, rtol=2e-5)
     c_batch = jnp.stack([coords, coords + 0.05], axis=0)
     ref_e, ref_g = jax.jit(jax.vmap(jax.value_and_grad(lambda c: eval_jax(c) @ w_vec)))(c_batch)
-    pal_e, pal_g = jax.jit(jax.vmap(jax.value_and_grad(lambda c: eval_pal(c) @ w_vec)))(c_batch)
-    np.testing.assert_allclose(pal_e, ref_e, atol=2e-4, rtol=2e-5)
-    np.testing.assert_allclose(pal_g, ref_g, atol=2e-4, rtol=2e-5)
+    tri_e, tri_g = jax.jit(jax.vmap(jax.value_and_grad(lambda c: eval_tri(c) @ w_vec)))(c_batch)
+    np.testing.assert_allclose(tri_e, ref_e, atol=2e-4, rtol=2e-5)
+    np.testing.assert_allclose(tri_g, ref_g, atol=2e-4, rtol=2e-5)
 
-    # 2. Fused rotamer-pair scoring
+    # 2. Fused zero-gather rotamer-pair scoring
     r1v, r2v = r1[valid], r2[valid]
     rot_xyz = jnp.concatenate([b0, b0 + 0.1], axis=0)
     rot_w = jnp.concatenate([w0, w0 + 0.1], axis=0)
@@ -187,8 +314,8 @@ def test_pallas_block_pair_and_rotamer_kernels_match_jax_in_interpret_mode():
         )
         @ pw
     )
-    pal_rot = pallas_score_rotamer_pairs(topo, sc.weights, rot_xyz, rot_w, k1, k2, r1v, r2v, interpret=True)
-    np.testing.assert_allclose(pal_rot, ref_rot, atol=2e-4, rtol=2e-5)
+    tri_rot = triton_score_rotamer_pairs(topo, sc.weights, rot_xyz, rot_w, k1, k2, r1v, r2v)
+    np.testing.assert_allclose(tri_rot, ref_rot, atol=2e-4, rtol=2e-5)
 
     # 3. Non-zero lk_ball_bridge & lk_ball_bridge_uncpl + H-bond sp2 backward parity
     r_pair1, r_pair2, p_val = jnp.array([0], jnp.int32), jnp.array([2], jnp.int32), jnp.array([True])
@@ -198,18 +325,16 @@ def test_pallas_block_pair_and_rotamer_kernels_match_jax_in_interpret_mode():
     def bridge_jax(a, b, c, d):
         return jnp.sum(_score_block_pairs_jax(topo, a, b, r_pair1, r_pair2, p_val, w1=c, w2=d), axis=0)
 
-    def bridge_pal(a, b, c, d):
-        return jnp.sum(
-            pallas_score_block_pairs(topo, a, b, r_pair1, r_pair2, p_val, w1=c, w2=d, interpret=True), axis=0
-        )
+    def bridge_tri(a, b, c, d):
+        return jnp.sum(triton_score_block_pairs(topo, a, b, r_pair1, r_pair2, p_val, w1=c, w2=d), axis=0)
 
-    bj, bp = jax.jit(bridge_jax)(x1, x2, wa, wb), jax.jit(bridge_pal)(x1, x2, wa, wb)
+    bj, bt = jax.jit(bridge_jax)(x1, x2, wa, wb), jax.jit(bridge_tri)(x1, x2, wa, wb)
     assert float(bj[7]) > 0.05
     assert float(bj[8]) > 0.1
-    np.testing.assert_allclose(bp, bj, atol=1e-5, rtol=2e-5)
+    np.testing.assert_allclose(bt, bj, atol=1e-5, rtol=2e-5)
     gb_j = jax.jit(jax.grad(lambda a, b, c, d: bridge_jax(a, b, c, d) @ w_vec, argnums=(0, 1, 2, 3)))(x1, x2, wa, wb)
-    gb_p = jax.jit(jax.grad(lambda a, b, c, d: bridge_pal(a, b, c, d) @ w_vec, argnums=(0, 1, 2, 3)))(x1, x2, wa, wb)
-    for g_actual, g_expected in zip(gb_p, gb_j, strict=True):
+    gb_t = jax.jit(jax.grad(lambda a, b, c, d: bridge_tri(a, b, c, d) @ w_vec, argnums=(0, 1, 2, 3)))(x1, x2, wa, wb)
+    for g_actual, g_expected in zip(gb_t, gb_j, strict=True):
         np.testing.assert_allclose(g_actual, g_expected, atol=5e-5, rtol=2e-5)
 
     # 4. 5-term subset mode (has_beta2016=False) forward + backward parity
@@ -223,19 +348,29 @@ def test_pallas_block_pair_and_rotamer_kernels_match_jax_in_interpret_mode():
             lambda c: jnp.sum(_score_block_pairs_jax(sub_topo, c[sr1], c[sr2], sr1, sr2, svalid), axis=0) @ w_sub
         )
     )(sub_b0)
-    se_p, sg_p = jax.jit(
+    se_t, sg_t = jax.jit(
         jax.value_and_grad(
-            lambda c: (
-                jnp.sum(pallas_score_block_pairs(sub_topo, c[sr1], c[sr2], sr1, sr2, svalid, interpret=True), axis=0)
-                @ w_sub
-            )
+            lambda c: jnp.sum(triton_score_block_pairs(sub_topo, c[sr1], c[sr2], sr1, sr2, svalid), axis=0) @ w_sub
         )
     )(sub_b0)
-    np.testing.assert_allclose(se_p, se_j, atol=1e-4, rtol=2e-5)
-    np.testing.assert_allclose(sg_p, sg_j, atol=2e-4, rtol=2e-5)
+    np.testing.assert_allclose(se_t, se_j, atol=1e-4, rtol=2e-5)
+    np.testing.assert_allclose(sg_t, sg_j, atol=2e-4, rtol=2e-5)
+
+    # 5. Heterogeneous PoseStack vmap (batched topology + coordinates)
+    import mufold.tmol.blocks as blocks_mod
+
+    het_stack = PoseStack.from_systems([sys, sys])
+    het_ref_e, het_ref_g = jax.jit(lambda c: het_stack.value_and_grad(c))(het_stack.coordinates)
+    monkeypatch.setattr(blocks_mod, "triton_available", lambda _p: True)
+    het_tri_e, het_tri_g = jax.jit(lambda c: het_stack.value_and_grad(c))(het_stack.coordinates)
+    np.testing.assert_allclose(het_tri_e, het_ref_e, atol=2e-4, rtol=2e-5)
+    np.testing.assert_allclose(het_tri_g, het_ref_g, atol=2e-4, rtol=2e-5)
+    triton_mod._cached_triton_block_fn.cache_clear()
 
 
 def test_gpu_kernel_dispatch_guards_and_metal_buffer_budget(monkeypatch: pytest.MonkeyPatch):
+    import mufold.tmol._triton as triton_mod
+
     sys = prepare(structure(load_fixture("fast_relax", "beta2016")), score_function="beta2016")
     topo = BlockScorer.from_system(sys.topology, sys.scorer).blocks
     # Metal backward uses 8 per-pair + len(packed_topo) + 4 outputs <= 31 Metal buffer slots.
@@ -243,8 +378,10 @@ def test_gpu_kernel_dispatch_guards_and_metal_buffer_budget(monkeypatch: pytest.
     assert len(packed) == 14
     assert 8 + len(packed) + 4 <= 31
 
-    assert pallas_available("gpu") is True
-    assert pallas_available("cpu") is False
+    monkeypatch.setattr(triton_mod, "_triton_mod", object())
+    monkeypatch.setattr(triton_mod, "_jt_mod", object())
+    assert triton_available("gpu") is True
+    assert triton_available("cpu") is False
     monkeypatch.setenv("MUFOLD_TMOL_KERNELS", "0")
-    assert pallas_available("gpu") is False
+    assert triton_available("gpu") is False
     assert metal_available() is False
