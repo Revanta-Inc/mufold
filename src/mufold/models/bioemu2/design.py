@@ -5,6 +5,7 @@ import numpy as np
 from jaxtyping import Array
 from tensorferry import Pending
 
+from mufold.convert import check_weight_precision
 from mufold.design.confidence import StructureAtomLayout
 from mufold.design.evaluation import (
     EvaluationOptions,
@@ -70,6 +71,8 @@ class BioEmu2DesignLoss(StructureDesignLoss):
             sampler_precision, default=self.trunk_precision if mlx_available() else "fp32"
         )
         resolved = resolve_model(model)
+        check_weight_precision(resolved.sequence_embedder, self.trunk_precision)
+        check_weight_precision(resolved.structure_module, self.sampler_precision)
         if features.window_size != resolved.config.atoms_per_window_queries:
             raise ValueError("design atom windows must match the model")
         self.evaluation = evaluation_options(

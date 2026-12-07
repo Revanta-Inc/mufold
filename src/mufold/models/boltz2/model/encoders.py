@@ -1,6 +1,6 @@
 from collections.abc import Callable, Mapping
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 import equinox as eqx
 import jax
@@ -118,6 +118,7 @@ class AtomEncoding(NamedTuple):
 
 
 class AtomEncoder(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     embed_atom_features: Linear
     embed_atompair_ref_pos: Linear
     embed_atompair_ref_dist: Linear
@@ -249,6 +250,7 @@ class AtomAttentionEncoder(eqx.Module):
             dim_single_cond=atom_s,
             depth=atom_encoder_depth,
             heads=atom_encoder_heads,
+            fp32_conditions=structure_prediction,
             key=k2,
         )
         out = 2 * token_s if structure_prediction else token_s
@@ -305,12 +307,16 @@ class AtomAttentionDecoder(eqx.Module):
             dim_single_cond=atom_s,
             depth=atom_decoder_depth,
             heads=atom_decoder_heads,
+            fp32_conditions=True,
             key=k2,
         )
         self.atom_feat_to_atom_pos_update = [
             LayerNorm(atom_s),
             linear(atom_s, 3, k3, init="final"),
         ]
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.a_to_q_trans, self.atom_feat_to_atom_pos_update)
 
     def __call__(
         self,

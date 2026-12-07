@@ -11,7 +11,7 @@ from jaxtyping import Array, Float
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
@@ -40,7 +40,6 @@ from mufold.models.esmfold2.summary import (
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
 from mufold.options import PredictionOptions, RandomKey, random_key, sampling_config
 from mufold.padding import PadTo
@@ -125,6 +124,7 @@ def load_model(
     esmc: Pending[EsmcModel] | EsmcModel | None = None,
     config: ModelConfig | None = None,
     stacked: bool = True,
+    precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Model]:
     entry = CATALOG.get(str(weights))
@@ -146,7 +146,8 @@ def load_model(
 
     cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
     shape = eqx.filter_eval_shape(lambda: cls(config, key=jax.random.key(0)))
-    fold = load_weights_async(shape, weights, prepare=prepare if stacked else None, cache=cache)
+    prep = load_prepare(prepare, stacked=stacked, precision=precision)
+    fold = load_weights_async(shape, weights, prepare=prep, cache=cache)
     if esmc is None:
         return fold
 
@@ -157,7 +158,7 @@ def load_model(
     return Pending(attach, shape=eqx.tree_at(lambda m: m.esmc, fold.shape, backbone_shape, is_leaf=lambda x: x is None))
 
 
-def prepare(model: Model) -> Model:
+def prepare(model: Model, *, dtype: Any = None) -> Model:
     """Hold each block list as one stacked runtime view, so the scans do not re-stack the weights."""
     if model.esmc is not None:
         model = eqx.tree_at(lambda m: m.esmc, model, model.esmc.prestacked(), is_leaf=lambda x: x is None)
@@ -182,7 +183,7 @@ def prepare(model: Model) -> Model:
             lists.append(m.msa_encoder.blocks)
         return tuple(lists)
 
-    return prestack(model, blocks)
+    return prepare_model(model, blocks, dtype=dtype)
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,13 +813,14 @@ compilation_cache = StageCache()
 
 def _executables(model: Model, arrays: tuple[Any, ...], statics: dict[str, Any]) -> tuple[Any, ...]:
     """The four stages (ESM-C, trunk, sampler, confidence) for these inputs, compiled once per signature."""
+    check_weight_precision(model.folding_trunk, statics["precision"])
     return staged_executables(
         compilation_cache,
         model,
         arrays,
         statics,
         bind=_bind_stages,
-        options=stage_compiler_options(4, tuned=2, autotune_all=statics["autotune_gemms"]),
+        options=stage_compiler_options(4, autotune_all=statics["autotune_gemms"]),
         plan=_stage_args,
         token_count=arrays[2]["token_index"].shape[0],
     )

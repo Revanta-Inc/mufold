@@ -6,7 +6,7 @@ import jax
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
-from mufold.convert.load import load_weights_async
+from mufold.convert import load_prepare, load_weights_async
 from mufold.design.structure import OutputLoss
 from mufold.job import Job
 from mufold.models.mol1.catalog import CATALOG, DEFAULT_WEIGHTS
@@ -20,6 +20,7 @@ from mufold.models.protenix2.inference import SamplerConfig as SamplerConfig
 from mufold.models.protenix2.inference import _run_precompile, _run_predict, _run_steered_predict
 from mufold.models.protenix2.inference import compilation_cache as compilation_cache
 from mufold.models.protenix2.inference import prepare as prepare
+from mufold.nn.precision import Precision
 from mufold.options import RandomKey
 from mufold.padding import PadTo as PadTo
 from mufold.steering import DEFAULT_STEERING_CONFIG, SteeringConfig, SteeringReport
@@ -44,6 +45,7 @@ def load_model(
     *,
     config: ModelConfig | None = None,
     stacked: bool = True,
+    precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Mol]:
     entry = CATALOG.get(str(weights))
@@ -51,7 +53,8 @@ def load_model(
         config = config or entry.config()
     source = checkpoint_path(None if entry is not None else weights, "mol1", (entry or CATALOG[DEFAULT_WEIGHTS]).file)
     shape = eqx.filter_eval_shape(Mol, config or mol1_base(), key=jax.random.key(0))
-    return load_weights_async(shape, source, prepare=prepare if stacked else None, cache=cache)
+    prep = load_prepare(prepare, stacked=stacked, precision=precision)
+    return load_weights_async(shape, source, prepare=prep, cache=cache)
 
 
 def predict(

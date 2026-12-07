@@ -8,6 +8,7 @@ import numpy as np
 from tensorferry import Pending
 
 from mufold.alphabet import AMINO_ACIDS
+from mufold.convert import check_weight_precision
 from mufold.design.bias import ResidueProximityBias as ResidueProximityBias
 from mufold.design.evaluation import (
     EvaluationOptions,
@@ -150,6 +151,7 @@ class BoltzDesignLoss(StructureDesignLoss):
         self.ligand_atomic_numbers = jnp.asarray(numbers, jnp.int32)
         features = features | confidence_features(features, num_chains=len(np.unique(features["asym_id"][real])))
         self.model = resolve_model(model)
+        check_weight_precision(self.model, self.trunk_precision)
         self.templates = has_templates(features)
         self.padded = not real.all()
         self.features = {k: jnp.asarray(v) for k, v in features.items() if isinstance(v, (np.ndarray, jax.Array))}

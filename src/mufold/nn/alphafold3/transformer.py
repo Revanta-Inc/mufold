@@ -488,8 +488,7 @@ class DiffusionTransformer(eqx.Module):
                 condition=None if this is None else this[1],
             ), None
 
-        unroll = len(self.blocks) if len(self.blocks) <= 4 and compute_dtype() == jnp.bfloat16 else 1
-        a, _ = jax.lax.scan(step, a, (stacked, scan_prepared), unroll=unroll)
+        a, _ = jax.lax.scan(step, a, (stacked, scan_prepared))
         return a
 
     def _call_dt_cuda(self, a: Array, s: Array, biases: Array, bundle: DtWeights, dt: Any) -> Float[Array, "... n c_a"]:

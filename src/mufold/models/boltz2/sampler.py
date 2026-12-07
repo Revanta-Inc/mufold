@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float, PRNGKeyArray, PyTree
 
-from mufold.geometry import augment_coordinates, rotations_from_normals, weighted_rigid_align
+from mufold.geometry import augment_coordinates, weighted_rigid_align
 from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.model.diffusion import AtomDiffusion, ScoreContext
 from mufold.nn.precision import autocast
@@ -15,6 +15,7 @@ from mufold.sampling import (
     StepDraws,
     StepInfo,
     edm_schedule,
+    hoisted_draws,
     integrate,
     karras_schedule,
 )
@@ -74,21 +75,7 @@ def sample(
     schedule = step_schedule(cfg, num_steps)
     atom_mask = jnp.broadcast_to(ctx.index.atom_pad_mask, (num_samples, num_atoms))
     if draws is None:
-        n_step_keys = 2 if steering is not None else 1
-        all_keys = jax.random.split(key, 2 + num_steps * n_step_keys)
-        init_noise = jax.random.normal(all_keys[0], shape)
-        rot_tr = jax.random.normal(all_keys[1], (num_steps, num_samples, 7))
-        rotations = rotations_from_normals(rot_tr[..., :4])
-        translations = rot_tr[..., 4:]
-        step_keys = all_keys[2:].reshape((num_steps, n_step_keys, *all_keys.shape[1:]))
-
-        def draw(inputs: tuple) -> StepDraws:
-            s_keys, rot, tr = inputs
-            k_eps = s_keys[0]
-            k_hook = s_keys[1] if steering is not None else None
-            return StepDraws(jax.random.normal(k_eps, shape), rot, tr, k_hook)
-
-        loop_inputs: Any = (step_keys, rotations, translations)
+        init_noise, loop_inputs, draw = hoisted_draws(key, num_steps, shape, with_step_key=steering is not None)
     else:
         _, loop_key = jax.random.split(key)
         init_noise = draws.init_noise

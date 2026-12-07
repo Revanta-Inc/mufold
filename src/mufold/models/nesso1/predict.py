@@ -12,7 +12,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.distributions import DistanceDistribution
 from mufold.models.esm2 import embed_sequence, embed_soft_sequence, load_esm2_async
 from mufold.models.nesso1.config import NessoConfig, nesso1
@@ -23,7 +23,6 @@ from mufold.models.nesso1.model.crop import refine_crop_size
 from mufold.models.nesso1.model.nesso1 import Nesso1
 from mufold.nn.kernels import TriangleKernel, check_kernel, mlx_available
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision, with_precision
-from mufold.nn.scan import prestack
 from mufold.nn.stages import (
     CompilationRecord,
     StageArgs,
@@ -32,7 +31,6 @@ from mufold.nn.stages import (
     stage_compiler_options,
     staged_executables,
 )
-from mufold.nn.transition import pack_transitions
 from mufold.options import RandomKey, random_seed
 from mufold.progress import run_stage
 from mufold.weights import checkpoint_path, resolve_model
@@ -63,17 +61,17 @@ class Model:
     config: NessoConfig
 
 
-def prepare(network: Nesso1) -> Nesso1:
+def prepare(network: Nesso1, *, dtype: Any = None) -> Nesso1:
     """Stack pairformer block lists and pack SwiGLU transition weights once for runtime scans."""
-    return pack_transitions(
-        prestack(
-            network,
-            lambda m: (
-                m.pairformer_module.layers,
-                m.affinity_module.pairformer_stack.layers,
-                m.affinity_module2.pairformer_stack.layers,
-            ),
-        )
+    return prepare_model(
+        network,
+        lambda m: (
+            m.pairformer_module.layers,
+            m.affinity_module.pairformer_stack.layers,
+            m.affinity_module2.pairformer_stack.layers,
+        ),
+        pack=True,
+        dtype=dtype,
     )
 
 
@@ -83,14 +81,17 @@ def load_model(
     config: NessoConfig | None = None,
     esm: Any = None,
     stacked: bool = True,
+    precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Model]:
     config = config or nesso1()
     shaped = eqx.filter_eval_shape(lambda k: Nesso1(config, key=k), jax.random.key(0))
+    default_prec: Precision | None = None if mlx_available() else "fp32"
+    prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec)
     network = load_weights_async(
         shaped,
         checkpoint_path(weights, "nesso", "nesso1.safetensors"),
-        prepare=prepare if stacked else None,
+        prepare=prep,
         cache=cache,
     )
     esm = load_esm2_async(cache=cache) if esm is None else esm
@@ -146,7 +147,7 @@ def compilation_history() -> tuple[CompilationRecord, ...]:
 
 
 def compiler_options() -> dict[str, Any] | None:
-    return stage_compiler_options(1, tuned=None)[0]
+    return stage_compiler_options(1)[0]
 
 
 def crop_size(config: NessoConfig, feats: dict[str, Any]) -> int | None:
@@ -186,6 +187,7 @@ def _compiled(
     precision: Precision = "fp32",
     size: int | None = None,
 ) -> tuple[Any, Any, Any, CompilationRecord | None]:
+    check_weight_precision(network, precision)
     if size is None:
         size = crop_size(network.config, feats)
     stages = staged_executables(
@@ -271,6 +273,7 @@ def predict(
         if resolved.network.config.affinity_prediction:
             out = {**out, **run_stage("affinity", affinity, params, (s_inputs, masked_feats, out))}
     else:
+        check_weight_precision(resolved.network, precision)
         out = run_stage(
             "trunk",
             _run,
@@ -331,6 +334,7 @@ def affinity_of_sequence(
     atom geometry stays fixed.
     """
     resolved = resolve_model(model)
+    check_weight_precision(resolved.network, resolve_precision(precision, default=None if mlx_available() else "fp32"))
     built = feats if feats is not None else featurize(resolved, job)
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
 

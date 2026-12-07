@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -11,7 +11,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
@@ -27,9 +27,7 @@ from mufold.nn.alphafold3.confidence import reduce_pae_tm_on_device
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.nn.transition import pack_transitions
 from mufold.options import RandomKey, random_key, sampling_config
 from mufold.padding import PadTo
 from mufold.prediction import RankedPrediction, Sample, make_sample
@@ -123,30 +121,44 @@ class Prediction(RankedPrediction):
 
 
 def load_model(
-    weights: str | Path | None = None, *, stacked: bool = True, cache: CacheLike = None
+    weights: str | Path | None = None,
+    *,
+    stacked: bool = True,
+    precision: Precision | None = None,
+    sampler_precision: Precision | None = None,
+    cache: CacheLike = None,
 ) -> Pending[PromeraModel]:
     weights = checkpoint_path(weights, "promera", "promera.safetensors.index.json")
     shape = eqx.filter_eval_shape(PromeraModel, promera_2606(), key=jax.random.key(0))
-    return load_weights_async(shape, weights, prepare=prepare if stacked else None, cache=cache)
+    sampler_fp32 = sampler_precision is not None and resolve_precision(sampler_precision) != "bf16"
+    skip = (lambda node: isinstance(node, type(shape.structure_module))) if sampler_fp32 else None
+    prep = load_prepare(prepare, stacked=stacked, precision=precision, skip=skip)
+    return load_weights_async(shape, weights, prepare=prep, cache=cache)
 
 
-def prepare(model: PromeraModel) -> PromeraModel:
+def prepare(
+    model: PromeraModel,
+    *,
+    dtype: Any = None,
+    skip: Callable[[Any], bool] | None = None,
+) -> PromeraModel:
     """The runtime form: every scanned block list held as one stacked view."""
-    return pack_transitions(
-        prestack(
-            model,
-            lambda m: (
-                m.pairformer_module.layers,
-                m.msa_module.layers,
-                m.structure_module.score_model.token_transformer.layers,
-                m.structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers,
-                m.structure_module.score_model.atom_attention_decoder.atom_decoder.diffusion_transformer.layers,
-                m.sm_confidence_module.pairformer_stack.layers,
-                m.contact_module.pairformer_stack.layers,
-                m.inp_confidence_module.pairformer_stack.layers,
-                m.trunk_confidence_module.pairformer_stack.layers,
-            ),
-        )
+    return prepare_model(
+        model,
+        lambda m: (
+            m.pairformer_module.layers,
+            m.msa_module.layers,
+            m.structure_module.score_model.token_transformer.layers,
+            m.structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers,
+            m.structure_module.score_model.atom_attention_decoder.atom_decoder.diffusion_transformer.layers,
+            m.sm_confidence_module.pairformer_stack.layers,
+            m.contact_module.pairformer_stack.layers,
+            m.inp_confidence_module.pairformer_stack.layers,
+            m.trunk_confidence_module.pairformer_stack.layers,
+        ),
+        pack=True,
+        dtype=dtype,
+        skip=skip,
     )
 
 
@@ -222,11 +234,14 @@ def _compiled(
     masked_centering: bool = False,
     broadcast_window_bias: bool = False,
 ) -> tuple[Any, tuple]:
+    effective_sampler = sampler_precision or precision
+    check_weight_precision(model.pairformer_module, precision)
+    check_weight_precision(model.structure_module, effective_sampler)
     statics = {
         "cfg": cfg,
         "kernel": kernel,
         "precision": precision,
-        "sampler_precision": sampler_precision or precision,
+        "sampler_precision": effective_sampler,
         "masked_centering": masked_centering,
         "broadcast_window_bias": broadcast_window_bias,
     }
@@ -236,7 +251,7 @@ def _compiled(
         (feats, key),
         statics,
         bind=_stages,
-        options=stage_compiler_options(3, tuned=1),
+        options=stage_compiler_options(3),
         plan=_stage_args,
         token_count=feats["token_pad_mask"].shape[0],
     )

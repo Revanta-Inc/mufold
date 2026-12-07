@@ -1,4 +1,5 @@
 from collections.abc import Collection
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -26,6 +27,7 @@ def bin_one_hot(
 class DistogramHead(eqx.Module):
     """Symmetric per-pair distance logits over `no_bins` bins."""
 
+    fp32_weights: ClassVar[bool] = True
     linear: Linear
 
     def __init__(self, *, key: PRNGKeyArray, c_z: int = 128, no_bins: int = 64) -> None:
@@ -191,6 +193,9 @@ class ConfidenceHead(eqx.Module):
         # All four heads read float32 inputs, including under bfloat16 autocast.
         with autocast(None):
             return self._project(s_single, z_pair, atom_to_token_idx, atom_to_tokatom_idx, wanted)
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.linear_no_bias_pae, self.linear_no_bias_pde)
 
     def _project(
         self,

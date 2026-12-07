@@ -171,6 +171,17 @@ class ESMFold2Common(eqx.Module):
             jnp.asarray(f["token_index"]),
         )
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (
+            self.esmc,
+            self.inputs_embedder,
+            self.z_init_1,
+            self.z_init_2,
+            self.rel_pos,
+            self.token_bonds,
+            self.distogram_head,
+        )
+
     def token_bonds_encoding(self, f: Mapping[str, Any]) -> Float[Array, "n n c"]:
         return self.token_bonds(jnp.asarray(f["token_bonds"], jnp.float32))
 

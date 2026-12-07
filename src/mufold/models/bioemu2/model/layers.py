@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -35,6 +35,7 @@ def ada_ln(x: Array, alpha: Array, beta: Array) -> Array:
 
 
 class FourierEmbedding(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     proj: Linear
 
     def __init__(self, dim: int, *, key: Array) -> None:

@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from tensorferry import Pending
 
+from mufold.convert import check_weight_precision
 from mufold.design.bias import ResidueProximityBias as ResidueProximityBias
 from mufold.design.confidence import StructureAtomLayout
 from mufold.design.evaluation import (
@@ -125,6 +126,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         if resolved.config.lm_d_model != resolved.esmc.config.hidden_size:
             raise ValueError("the fold model's lm_d_model does not match its ESM-C's hidden size")
         self.model, self.features, self.output_loss = resolved, features, output_loss
+        check_weight_precision(resolved.folding_trunk, self.trunk_precision)
         self.target_rows = jnp.asarray(rows, jnp.int32)
         kind, n_bins = resolved.config.type, resolved.config.structure_head.distogram_bins
         self.distogram_bins = jnp.asarray(distogram_bin_centers(kind, n_bins))

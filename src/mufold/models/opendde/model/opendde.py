@@ -227,6 +227,19 @@ class OpenDDE(eqx.Module):
         self.layernorm_s = LayerNorm(c.c_s)
         self.config = config
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (
+            self.input_embedder,
+            self.linear_no_bias_sinit,
+            self.linear_no_bias_zinit1,
+            self.linear_no_bias_zinit2,
+            self.relative_position_encoding,
+            self.linear_no_bias_token_bond,
+            self.constraint_embedder,
+            self.msa_module.linear_no_bias_m,
+            self.msa_module.linear_no_bias_s,
+        )
+
     def embed_inputs(
         self, batch: dict[str, Any], n_token: int
     ) -> tuple[Float[Array, "... n c_s_inputs"], Float[Array, "... n c_s"]]:

@@ -204,7 +204,7 @@ class PackedTransition(eqx.Module):
 
 def pack_transitions(tree: Any) -> Any:
     def convert(node: Any) -> Any:
-        if isinstance(node, Transition):
+        if isinstance(node, Transition) and node.fc1.precision is None and node.fc2.precision is None:
             return PackedTransition(node)
         if isinstance(node, Stacked):
             return node.transform(pack_transitions)

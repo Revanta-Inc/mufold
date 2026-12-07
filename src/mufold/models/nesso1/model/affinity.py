@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -84,6 +86,7 @@ class AffinityHeadsTransformer(eqx.Module):
 
 
 class AffinityModule(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     distogram_proj: Linear
     esm_proj: list  # LayerNorm, Linear, ReLU, Linear -- second Linear at index 3
     z_norm: LayerNorm

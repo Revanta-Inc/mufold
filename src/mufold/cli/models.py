@@ -115,14 +115,14 @@ def start_load(
         esmc_name = CATALOG[token].esmc if token in CATALOG else DEFAULT_ESMC
         esmc = load_esmc(weights_path("esmc", esmc_name), dtype=jnp.bfloat16, stacked=True, cache=cache)
         return LoadedModel(
-            spec, module.load_model(token if weights is None else weights, esmc=None, cache=cache), (esmc,)
-        )
-    if spec.family == "boltz2":
-        return LoadedModel(
             spec,
-            module.load_model(spec.weight_name if weights is None else weights, precision=precision, cache=cache),
+            module.load_model(token if weights is None else weights, esmc=None, precision=precision, cache=cache),
+            (esmc,),
         )
-    return LoadedModel(spec, module.load_model(spec.weight_name if weights is None else weights, cache=cache))
+    return LoadedModel(
+        spec,
+        module.load_model(spec.weight_name if weights is None else weights, precision=precision, cache=cache),
+    )
 
 
 def run_predict(

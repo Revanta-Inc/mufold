@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.convert.load import cast_projections, load_weights_async, tree_keys
+from mufold.convert import cast_projections, check_weight_precision, load_weights_async, tree_keys
 from mufold.models.boltz2.config import (
     AffinityConfig,
     Boltz2Config,
@@ -17,7 +17,7 @@ from mufold.models.boltz2.config import (
     ScoreModelConfig,
     TemplateConfig,
 )
-from mufold.models.boltz2.inference import _cast_boltz2_projections, _check_weight_precision, prepare
+from mufold.models.boltz2.inference import prepare
 from mufold.models.boltz2.model.boltz2 import Boltz2
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.conditioning import FourierEmbedding
@@ -207,7 +207,7 @@ def test_prepare_bf16_casts_only_autocast_projections_and_loads_via_tensorferry(
         assert arr.dtype == jnp.float32, name
 
     # Unstacked casting path (stacked=False) matches the same pair/single and hoisted-atom split.
-    unstacked = _cast_boltz2_projections(toy, jnp.bfloat16)
+    unstacked = cast_projections(toy, jnp.bfloat16)
     assert isinstance(unstacked.pairformer_module.layers, list)
     assert unstacked.pairformer_module.layers[0].tri_mul_out.p_in.weight.dtype == jnp.bfloat16
     assert unstacked.pairformer_module.layers[0].attention.proj_q.weight.dtype == jnp.float32
@@ -227,11 +227,11 @@ def test_prepare_bf16_casts_only_autocast_projections_and_loads_via_tensorferry(
     assert aff_layers.params.tri_mul_out.p_in.weight.dtype == jnp.float32
 
     # Requesting fp32 or fp16 against bf16-loaded weights raises a clear error.
-    _check_weight_precision(loaded, "bf16")
+    check_weight_precision(loaded, "bf16")
     with pytest.raises(ValueError, match="loaded in bfloat16"):
-        _check_weight_precision(loaded, "fp32")
+        check_weight_precision(loaded, "fp32")
     with pytest.raises(ValueError, match="loaded in bfloat16"):
-        _check_weight_precision(loaded, "fp16")
+        check_weight_precision(loaded, "fp16")
 
 
 def test_prepare_bf16_matches_fp32_under_bf16_autocast(on_cpu) -> None:

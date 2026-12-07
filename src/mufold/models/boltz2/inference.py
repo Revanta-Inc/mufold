@@ -1,6 +1,5 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +12,7 @@ from tensorferry import Pending, join
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert.load import cast_projections, load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
@@ -28,20 +27,15 @@ from mufold.models.boltz2.data.constraints import Affinity, Constraint
 from mufold.models.boltz2.data.features import JobFeatures, affinity_features, features_for_job, pad_features
 from mufold.models.boltz2.data.templates import Template as BoltzTemplate
 from mufold.models.boltz2.metrics import confidence_features, confidence_score, confidence_summary, rank_samples
-from mufold.models.boltz2.model.affinity import AffinityModule
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput, block_lists
-from mufold.models.boltz2.model.encoders import AtomEncoder, token_atom_features
-from mufold.models.boltz2.model.pairformer import PairformerModule
+from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.potentials.steering import build_steering
 from mufold.models.boltz2.sampler import sample
-from mufold.nn.conditioning import SingleConditioning
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import Grouped, Stacked, prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.nn.transition import pack_transitions
 from mufold.options import RandomKey, random_key, random_seed, sampling_config
 from mufold.padding import PadTo
 from mufold.prediction import RankedPrediction, Sample, make_sample
@@ -137,14 +131,7 @@ def load_model(
     if affinity:
         source = [source, join(weights, "boltz2_affinity.safetensors")]
         ignore = _unused_by_affinity
-    weight_dtype = jnp.bfloat16 if resolve_precision(precision) == "bf16" else None
-    prep: Callable[[Boltz2], Boltz2] | None
-    if stacked:
-        prep = partial(prepare, dtype=weight_dtype)
-    elif weight_dtype is not None:
-        prep = partial(_cast_boltz2_projections, dtype=weight_dtype)
-    else:
-        prep = None
+    prep = load_prepare(prepare, stacked=stacked, precision=precision)
     return load_weights_async(shape, source, prepare=prep, ignore=ignore, cache=cache)
 
 
@@ -152,81 +139,9 @@ def _unused_by_affinity(key: str) -> bool:
     return key.startswith(("template_module.", "bfactor_module."))
 
 
-def _transform_layers(layers: Any, fn: Callable[[Any], Any]) -> Any:
-    if isinstance(layers, Stacked):
-        return layers.transform(fn)
-    if isinstance(layers, Grouped):
-        return Grouped(tuple(group.transform(fn) for group in layers.groups))
-    return [fn(layer) for layer in layers]
-
-
-def _cast_boltz2_projections(model: Boltz2, dtype: Any) -> Boltz2:
-    """Pre-cast every Boltz-2 projection weight executed under `autocast(dtype)` while keeping fp32 paths exact."""
-    if dtype is None:
-        return model
-
-    sm = model.structure_module.score_model
-    # Subtrees that run under `autocast(None)` (or outside `autocast`, e.g. affinity's `input_embedder`
-    # and steering's `distogram_module`) stay in float32; Pairformer pair tracks and hoisted AtomTransformer
-    # attention/FFN projections are cast separately below.
-    skip_ids = {
-        id(model.distogram_module),
-        id(sm.atom_attention_encoder.atom_encoder),
-        id(sm.atom_attention_decoder),
-    }
-    if model.template_module is not None:
-        skip_ids.add(id(model.template_module.a_proj))
-    if model.affinity_module1 is not None:
-        skip_ids.add(id(model.input_embedder))
-
-    def _skip(node: Any) -> bool:
-        return isinstance(node, (AtomEncoder, SingleConditioning, AffinityModule, PairformerModule)) or (
-            id(node) in skip_ids
-        )
-
-    model = cast_projections(model, dtype, skip=_skip)
-
-    def _cast_pair_track(layer: Any) -> Any:
-        return eqx.tree_at(
-            lambda m: (m.tri_mul_out, m.tri_mul_in, m.tri_att_start, m.tri_att_end, m.transition_z),
-            layer,
-            replace_fn=lambda x: cast_projections(x, dtype),
-        )
-
-    def _cast_atom_layer(layer: Any) -> Any:
-        return eqx.tree_at(
-            lambda m: (m.pair_bias_attn, m.transition.swish_gate, m.transition.a_to_b, m.transition.b_to_a),
-            layer,
-            replace_fn=lambda x: cast_projections(x, dtype),
-        )
-
-    return eqx.tree_at(
-        lambda m: (
-            m.pairformer_module.layers,
-            m.confidence_module.pairformer_stack.layers,
-            m.structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers,
-            m.structure_module.score_model.atom_attention_decoder.atom_decoder.diffusion_transformer.layers,
-        ),
-        model,
-        (
-            _transform_layers(model.pairformer_module.layers, _cast_pair_track),
-            _transform_layers(model.confidence_module.pairformer_stack.layers, _cast_pair_track),
-            _transform_layers(
-                model.structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers,
-                _cast_atom_layer,
-            ),
-            _transform_layers(
-                model.structure_module.score_model.atom_attention_decoder.atom_decoder.diffusion_transformer.layers,
-                _cast_atom_layer,
-            ),
-        ),
-    )
-
-
 def prepare(model: Boltz2, *, dtype: Any = None) -> Boltz2:
     """Every scanned block list held as one stacked view, optionally pre-casting bf16 projections."""
-    model = pack_transitions(prestack(model, block_lists))
-    return _cast_boltz2_projections(model, dtype)
+    return prepare_model(model, block_lists, pack=True, dtype=dtype)
 
 
 def _widen(tree: Any) -> Any:
@@ -587,13 +502,6 @@ def _prepare_job(
     return built, feats_np, rounded
 
 
-def _check_weight_precision(shape: Boltz2, precision: Precision) -> None:
-    if precision in ("fp32", "fp16") and str(shape.s_init.weight.dtype).endswith("bfloat16"):
-        raise ValueError(
-            f"model weights were loaded in bfloat16; pass precision={precision!r} to load_model() to run in {precision}"
-        )
-
-
 def _pass_inputs(
     shape: Boltz2,
     feats_np: dict[str, np.ndarray],
@@ -608,7 +516,7 @@ def _pass_inputs(
     token_atom_width: int | None = None,
     abstract: bool = False,
 ) -> tuple[dict[str, Any], Any, _Plan]:
-    _check_weight_precision(shape, precision)
+    check_weight_precision(shape, precision)
     merged = (
         feats_np
         | confidence_features(feats_np, num_chains=num_chains)

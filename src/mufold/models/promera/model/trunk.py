@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -400,6 +400,7 @@ class PairformerModule(eqx.Module):
 
 
 class DistogramModule(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     distogram: Linear
 
     def __init__(self, token_z: int, num_bins: int, *, key: PRNGKeyArray) -> None:

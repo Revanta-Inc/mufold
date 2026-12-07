@@ -1,5 +1,5 @@
 import abc
-from typing import Literal
+from typing import Any, Literal
 
 import equinox as eqx
 import jax
@@ -141,6 +141,17 @@ class _ConfidenceHeadBase(eqx.Module):
         self.plddt_ln = LayerNorm(d_single)
         self.plddt_weight = jnp.zeros((MAX_ATOMS_PER_TOKEN, d_single, num_plddt_bins), jnp.float32)
         self.pae_head = Linear(d_pair, num_pae_bins, key=k_pae, use_bias=False)
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (
+            self.s_to_z,
+            self.s_to_z_transpose,
+            self.s_to_z_prod_in1,
+            self.s_to_z_prod_in2,
+            self.s_to_z_prod_out,
+            self.row_attention_pooling,
+            self.pae_head,
+        )
 
     def initial_pair(
         self,
@@ -338,6 +349,9 @@ class ConfidenceHead(_ConfidenceHeadBase):
         self.pde_head = Linear(d_pair, num_pde_bins, key=k_pde, use_bias=False)
         self.resolved_ln = LayerNorm(d_single)
         self.resolved_weight = jnp.zeros((MAX_ATOMS_PER_TOKEN, d_single, 2), jnp.float32)
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (*super()._fp32_subtrees(), self.pde_head)
 
     def _other_outputs(self, pair: Array, single_at_atoms: Array, intra_token_idx: Array) -> dict[str, Array]:
         pae_logits = self.pae_head(self.pae_ln(pair))

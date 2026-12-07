@@ -178,6 +178,9 @@ class PairformerLayer(eqx.Module):
             s = s + self.transition_s(s)
         return s, z
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.attention, self.transition_s)
+
 
 class PairformerModule(eqx.Module):
     layers: list[PairformerLayer] | Stacked
