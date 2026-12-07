@@ -1,5 +1,6 @@
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple, Protocol
 
@@ -307,14 +308,20 @@ class _RoundLoss(eqx.Module):
         return loss, satisfied
 
     def __call__(
-        self, adapter: SteeringAdapter, anchor: RecyclingState, offset: jax.Array, keys: tuple[jax.Array, ...]
+        self,
+        adapter: SteeringAdapter,
+        anchor: RecyclingState,
+        offset: jax.Array,
+        keys: tuple[jax.Array, ...],
+        *,
+        advance: Callable[[SteeringAdapter, RecyclingState, jax.Array], TrunkState] = _advance_body,
     ) -> _RoundEvaluation:
         masked = offset * self.pair_mask
-        first = _advance_body(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
+        first = advance(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
         task_loss, satisfied = self.task(first, keys[0])
         last = first
         for key in keys[1:]:
-            last = _advance_body(adapter, last.carry, key)
+            last = advance(adapter, last.carry, key)
         if len(keys) > 1:
             last_loss, last_satisfied = self.task(last, keys[-1])
             task_loss = self.pass1_weight * task_loss + (1 - self.pass1_weight) * last_loss
@@ -451,7 +458,7 @@ def steer(
                 at_tolerance = config.tolerance is not None and task_f <= config.tolerance
                 reached_margin = bool(satisfied)
                 if reached_margin or at_tolerance:
-                    probe = loss(adapter, cur_anchor, offset, fixed_keys)
+                    probe = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
                     stopped_early = (
                         at_tolerance and config.tolerance is not None and float(probe.task) <= config.tolerance
                     )
@@ -482,10 +489,10 @@ def steer(
                 best_is_last = False
 
             if fixed_eval is None:
-                fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys)
+                fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
             chosen_off = offset
             if not best_is_last:
-                candidate = loss(adapter, cur_anchor, best_offset, fixed_keys)
+                candidate = loss(adapter, cur_anchor, best_offset, fixed_keys, advance=_advance)
                 if float(candidate.total) < float(fixed_eval.total):
                     fixed_eval = candidate
                     chosen_off = best_offset
