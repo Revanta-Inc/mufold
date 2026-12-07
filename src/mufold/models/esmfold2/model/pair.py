@@ -272,6 +272,8 @@ class FoldingTrunk(eqx.Module):
         kernel: TriangleKernel = "auto",
         remat: bool = False,
         prepared: tuple[Any, Any] | None = None,
+        progress_offset: int = 0,
+        progress_total: int | None = None,
     ) -> Float[Array, "... n n c"]:
         n = pair.shape[-2]
         padded = -(-n // TOKEN_MULTIPLE) * TOKEN_MULTIPLE
@@ -285,6 +287,8 @@ class FoldingTrunk(eqx.Module):
                 kernel=kernel,
                 remat=remat,
                 prepared=prepared,
+                progress_offset=progress_offset,
+                progress_total=progress_total,
             )
             return out[..., :n, :n, :]
 
@@ -293,6 +297,7 @@ class FoldingTrunk(eqx.Module):
         stacked, static = stack_blocks(self.blocks, "FoldingTrunk")
         track_blocks = active_recycle() is not None
         n_blocks = len(self.blocks)
+        total_blocks = n_blocks if progress_total is None else progress_total
         if prepared is not None:
             plan, q_stacked = prepared
         else:
@@ -308,7 +313,11 @@ class FoldingTrunk(eqx.Module):
                     pair,
                     eqx.filter_checkpoint(apply) if remat else apply,
                     what="FoldingTrunk",
-                    on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if track_blocks else None,
+                    on_step=(
+                        (lambda idx, out_: emit_trunk_block(idx, total_blocks, out_, offset=progress_offset))
+                        if track_blocks
+                        else None
+                    ),
                 )
             infer = cuda_infer(kernel)
             assert infer is not None
@@ -321,7 +330,7 @@ class FoldingTrunk(eqx.Module):
                 out_ = eqx.combine(params, static)(
                     carry, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params
                 )
-                emit_trunk_block(idx, n_blocks, out_)
+                emit_trunk_block(idx, total_blocks, out_, offset=progress_offset)
                 return out_, None
 
             out, _ = jax.lax.scan(

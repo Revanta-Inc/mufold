@@ -219,11 +219,26 @@ class DiffusionStructureHead(eqx.Module):
 
         n_tokens = token_mask.shape[0]
         n_samples = jax.tree.leaves(draws)[0].shape[0]
-        if batch_size is None and n_samples > 1:
-            if n_tokens > 1536:
-                batch_size = 1
-            elif n_tokens > 768 or n_samples > 8:
-                batch_size = min(4, n_samples)
-        if batch_size is None:
+        resolved = resolve_sample_batch_size(n_tokens, n_samples, batch_size)
+        if resolved is None:
             return jax.vmap(one)(draws)
-        return jax.lax.map(one, draws, batch_size=batch_size)
+        n_batches = -(-n_samples // resolved)
+        if n_batches <= 1:
+            return jax.lax.map(one, draws, batch_size=resolved)
+        total_steps = n_batches * schedule.num_steps
+        offsets = (jnp.arange(n_samples, dtype=jnp.int32) // resolved) * schedule.num_steps
+        return jax.lax.map(
+            lambda item: sample(step, schedule, item[0], atom_mask, step_offset=item[1], total_steps=total_steps),
+            (draws, offsets),
+            batch_size=resolved,
+        )
+
+
+def resolve_sample_batch_size(n_tokens: int, n_samples: int, batch_size: int | None) -> int | None:
+    """Resolve the effective ``lax.map`` microbatch size for structure sampling."""
+    if batch_size is None and n_samples > 1:
+        if n_tokens > 1536:
+            return 1
+        if n_tokens > 768 or n_samples > 8:
+            return min(4, n_samples)
+    return batch_size

@@ -117,6 +117,29 @@ class RichProgress(ProgressObserver):
             with self._lock:
                 self._console.print(f"[{tag}] {message}", highlight=False, markup=False)
 
+    def _update_bar(
+        self,
+        task_id: TaskID,
+        *,
+        completed: int | float | None = None,
+        total: int | float | None = None,
+        cap: float = 1.0,
+        detail: str,
+        detail_style: str = "cyan",
+    ) -> None:
+        """Update a bar monotonically using the Rich task's own ``completed / total`` state."""
+        task = self._progress.tasks[task_id]
+        prev_frac = min(task.completed / task.total, 1.0) if task.total else 0.0
+        if total is not None and total > 0:
+            raw = 0.0 if completed is None else min(max(completed, 0.0) / total, cap)
+            self._progress.update(
+                task_id, total=total, completed=max(prev_frac, raw) * total, detail=detail, detail_style=detail_style
+            )
+        elif prev_frac > 0.0:
+            self._progress.update(task_id, detail=detail, detail_style=detail_style)
+        else:
+            self._progress.update(task_id, total=None, detail=detail, detail_style=detail_style)
+
     def track_weights(self, pendings: Sequence[Pending[Any]], downloads: DownloadProgress) -> None:
         if self._quiet:
             return
@@ -151,51 +174,42 @@ class RichProgress(ProgressObserver):
         totals = [p.progress[1] for p in pendings]
         local_done = sum(p.progress[0] for p in pendings)
         local_total = sum(t for t in totals if t is not None) if all(t is not None for t in totals) else 0
-        fields: dict[str, Any] | None = None
-        if done:
-            if received > 0:
-                total = max(received, remote_total or received)
-                fields = {
-                    "total": total,
-                    "completed": total,
-                    "detail": f"{format_bytes(received)} loaded",
-                    "detail_style": "green",
-                }
+        with self._lock:
+            if done:
+                if received > 0:
+                    total = max(received, remote_total or received)
+                    detail = f"{format_bytes(received)} loaded"
+                elif local_total > 0:
+                    total = max(local_total, local_done)
+                    detail = f"cached ({format_bytes(total)})"
+                else:
+                    total, detail = 1, "cached"
+                self._progress.update(
+                    self._weights_id, total=total, completed=total, detail=detail, detail_style="green"
+                )
+                self._progress.stop_task(self._weights_id)
+            elif remote_total:
+                shown_total = max(remote_total, received)
+                rate = f"{format_bytes(int(received / elapsed))}/s"
+                self._update_bar(
+                    self._weights_id,
+                    completed=received,
+                    total=shown_total,
+                    cap=0.99,
+                    detail=f"{format_bytes(received)} / {format_bytes(shown_total)}  {rate}",
+                )
+            elif received > 0:
+                rate = f"{format_bytes(int(received / elapsed))}/s"
+                self._update_bar(self._weights_id, detail=f"{format_bytes(received)}  {rate}")
             elif local_total > 0:
-                fields = {
-                    "total": local_total,
-                    "completed": local_total,
-                    "detail": f"cached ({format_bytes(local_total)})",
-                    "detail_style": "green",
-                }
-            else:
-                fields = {"total": 1, "completed": 1, "detail": "cached", "detail_style": "green"}
-        elif remote_total:
-            rate = f"{format_bytes(int(received / elapsed))}/s"
-            fields = {
-                "total": remote_total,
-                "completed": min(received, remote_total),
-                "detail": f"{format_bytes(received)} / {format_bytes(remote_total)}  {rate}",
-                "detail_style": "cyan",
-            }
-        elif received > 0:
-            fields = {
-                "total": None,
-                "detail": f"{format_bytes(received)}  {format_bytes(int(received / elapsed))}/s",
-                "detail_style": "cyan",
-            }
-        elif local_total > 0:
-            fields = {
-                "total": local_total,
-                "completed": min(local_done, local_total),
-                "detail": f"{format_bytes(local_done)} / {format_bytes(local_total)} (local)",
-                "detail_style": "cyan",
-            }
-        if fields is not None:
-            with self._lock:
-                self._progress.update(self._weights_id, **fields)
-                if done:
-                    self._progress.stop_task(self._weights_id)
+                shown_total = max(local_total, local_done)
+                self._update_bar(
+                    self._weights_id,
+                    completed=local_done,
+                    total=shown_total,
+                    cap=0.99,
+                    detail=f"{format_bytes(local_done)} / {format_bytes(shown_total)} (local)",
+                )
 
     def stop_weights(self) -> None:
         self._stop.set()
@@ -208,25 +222,20 @@ class RichProgress(ProgressObserver):
         self._log("msa", text)
         if self._live:
             with self._lock:
-                self._progress.update(self._msa_id, total=None, detail=text, detail_style="cyan")
+                self._update_bar(self._msa_id, detail=text)
 
     def on_msa_download(self, received: int, total: int | None) -> None:
         if not self._live:
             return
         has_total = total is not None and total > 0
+        shown_total = max(total, received) if has_total and total else None
         detail = (
-            f"downloading {format_bytes(received)} / {format_bytes(total)}"
-            if has_total and total
+            f"downloading {format_bytes(received)} / {format_bytes(shown_total)}"
+            if shown_total
             else f"downloading {format_bytes(received)}"
         )
         with self._lock:
-            self._progress.update(
-                self._msa_id,
-                total=total if has_total else None,
-                completed=min(received, total) if has_total and total else 0,
-                detail=detail,
-                detail_style="cyan",
-            )
+            self._update_bar(self._msa_id, completed=received, total=shown_total, detail=detail)
 
     def on_msa_complete(self, num_sequences: int | None = None, *, cached: bool = False, skipped: bool = False) -> None:
         if skipped:
@@ -268,27 +277,27 @@ class RichProgress(ProgressObserver):
         with self._lock:
             self._compile_active += 1
             if self._live:
-                total = max(self._compile_active, self._compile_done)
+                prev_total = int(self._progress.tasks[self._compile_id].total or 1)
+                total = max(prev_total, self._compile_active, self._compile_done, 1)
                 verb = "preparing" if self._compile_lazy else "compiling"
-                self._progress.update(
+                self._update_bar(
                     self._compile_id,
-                    total=total,
                     completed=self._compile_done,
+                    total=total,
                     detail=f"{self._compile_done}/{total} · {verb} {name}",
-                    detail_style="cyan",
                 )
 
     def on_compile_stage_done(self, index: int, name: str, seconds: float) -> None:
         with self._lock:
             self._compile_done += 1
             if self._live:
-                total = max(self._compile_active, self._compile_done)
-                self._progress.update(
+                prev_total = int(self._progress.tasks[self._compile_id].total or 1)
+                total = max(prev_total, self._compile_active, self._compile_done, 1)
+                self._update_bar(
                     self._compile_id,
-                    total=total,
                     completed=self._compile_done,
+                    total=total,
                     detail=f"{self._compile_done}/{total} stages",
-                    detail_style="cyan",
                 )
 
     def on_compile_done(self, *, cached: bool = False) -> None:
@@ -296,7 +305,8 @@ class RichProgress(ProgressObserver):
             return
         with self._lock:
             self._compile_finished = True
-            total = max(self._compile_active, self._compile_done, 1)
+            prev_total = int(self._progress.tasks[self._compile_id].total or 1)
+            total = max(prev_total, self._compile_active, self._compile_done, 1)
             if self._live:
                 detail = f"{total}/{total} prepared" if self._compile_lazy else f"{total}/{total} stages"
                 self._progress.update(
@@ -342,13 +352,18 @@ class RichProgress(ProgressObserver):
         with self._lock:
             if (task_id := self._stage_ids.get(stage)) is None:
                 return
+            task = self._progress.tasks[task_id]
+            safe_total = max(total, 1)
+            clamped: int | float = min(max(completed, 0), safe_total)
+            prev_frac = min(task.completed / task.total, 1.0) if task.total else 0.0
+            if clamped / safe_total < prev_frac:
+                return
             unit = self._stage_units.get(stage, "")
-            clamped: int | float = min(max(completed, 0), max(total, 1))
             self._progress.update(
                 task_id,
-                total=max(total, 1),
+                total=safe_total,
                 completed=clamped,
-                detail=f"{int(clamped)}/{total} {unit}".strip(),
+                detail=f"{int(clamped)}/{safe_total} {unit}".strip(),
                 detail_style="cyan",
             )
 

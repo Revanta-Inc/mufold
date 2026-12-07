@@ -29,6 +29,7 @@ from mufold.models.esmfold2.model.heads import PAE_RANGE, distogram_bin_centers,
 from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.esmfold2.model.release import ESMFold2
 from mufold.models.esmfold2.model.sampler import draw_sampler_noise
+from mufold.models.esmfold2.model.structure_head import resolve_sample_batch_size
 from mufold.models.esmfold2.summary import (
     EPS_EXPERIMENTAL,
     EPS_RELEASE,
@@ -751,10 +752,19 @@ def _forward(
         if n_real_token is not None and disto_host.shape[0] != n_real_token:
             disto_host = disto_host[:n_real_token, :n_real_token]
         distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
+    sampler = statics["sampler"]
+    eff_steps = model.structure_head.schedule(
+        sampler.num_steps,
+        noise_scale=sampler.noise_scale,
+        step_scale=sampler.step_scale,
+        max_inference_sigma=sampler.max_inference_sigma,
+    ).num_steps
+    batch_size = resolve_sample_batch_size(n_tokens, sampler.num_samples, sampler.batch_size)
+    n_batches = 1 if batch_size is None else -(-sampler.num_samples // batch_size)
     coords = run_stage(
         "diffusion",
         lambda: sample_stage(fold_params, f_post, x_inputs, token_mask, z, k_sample),
-        total=statics["sampler"].num_steps,
+        total=eff_steps * n_batches,
         unit="steps",
     )
     n_out = int(coords.shape[0])

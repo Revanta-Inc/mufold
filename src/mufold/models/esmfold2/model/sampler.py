@@ -48,7 +48,14 @@ def draw_sampler_noise(
 
 
 def _run(
-    denoiser: Denoiser, schedule: SamplerSchedule, draws: SamplerDraws, atom_mask: Array, *, trajectory: bool
+    denoiser: Denoiser,
+    schedule: SamplerSchedule,
+    draws: SamplerDraws,
+    atom_mask: Array,
+    *,
+    trajectory: bool,
+    step_offset: int | Array = 0,
+    total_steps: int | None = None,
 ) -> tuple[Array, SamplerTrajectory | None]:
     atom_mask = jnp.asarray(atom_mask, jnp.float32)
 
@@ -74,12 +81,30 @@ def _run(
             precision=jax.lax.Precision.HIGHEST,
         ),
         trajectory=trajectory,
+        step_offset=step_offset,
+        total_steps=total_steps,
     )
     return x, record
 
 
-def sample(denoiser: Denoiser, schedule: SamplerSchedule, draws: SamplerDraws, atom_mask: Array) -> Array:
-    return _run(denoiser, schedule, draws, atom_mask, trajectory=False)[0]
+def sample(
+    denoiser: Denoiser,
+    schedule: SamplerSchedule,
+    draws: SamplerDraws,
+    atom_mask: Array,
+    *,
+    step_offset: int | Array = 0,
+    total_steps: int | None = None,
+) -> Array:
+    return _run(
+        denoiser,
+        schedule,
+        draws,
+        atom_mask,
+        trajectory=False,
+        step_offset=step_offset,
+        total_steps=total_steps,
+    )[0]
 
 
 def sample_with_trajectory(
