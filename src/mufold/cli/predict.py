@@ -5,6 +5,7 @@ import os
 import platform
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +40,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold.output import write_confidence
 from mufold.prediction import Sample, StructurePrediction
-from mufold.progress import track_progress
+from mufold.progress import Aborted, AbortSignal, active_signal, track_progress
 from mufold.sequences import resolve_sequence
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
@@ -211,7 +212,12 @@ def _warn_without_mlx(console: Console) -> None:
         )
 
 
-def run_predict_command(request: PredictRequest, *, console: Console | None = None) -> list[WrittenSample]:
+def run_predict_command(
+    request: PredictRequest,
+    *,
+    console: Console | None = None,
+    signal: AbortSignal | None = None,
+) -> list[WrittenSample]:
     """Execute ``mufold predict`` end to end and return the written sample paths."""
     resolved_inputs = resolve_chains(request.sequences)
     chains = tuple(seq for seq, _ in resolved_inputs)
@@ -266,10 +272,13 @@ def run_predict_command(request: PredictRequest, *, console: Console | None = No
     with (
         track_downloads() as downloads,
         create_progress(out_console, header=header, quiet=request.quiet, no_progress=request.no_progress) as progress,
-        track_progress(progress),
+        track_progress(progress, signal=signal),
     ):
         try:
-            with start_load(spec, weights=request.weights) as loaded:
+            with start_load(spec, weights=request.weights) as loaded, ExitStack() as cleanup:
+                if sig := active_signal():
+                    for pending in loaded.all_pendings:
+                        cleanup.callback(sig.on_abort(lambda _r, p=pending: p.cancel()))
                 progress.track_weights(loaded.all_pendings, downloads)
                 if request.msa:
                     msa_cache = resolve_msa_cache(None, default=True)
@@ -300,7 +309,7 @@ def run_predict_command(request: PredictRequest, *, console: Console | None = No
                     unload_esmc=True,
                 )
                 progress.stop_weights()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, Aborted):
             save_result("canceled", completed_at=datetime.now(UTC))
             raise
         except Exception as exc:
