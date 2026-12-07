@@ -428,8 +428,7 @@ class DiffusionTransformer(eqx.Module):
 
         # The carry keeps one dtype: widen up front, as every layer would.
         a0 = a.astype(jnp.float32) if self.fp32_residual else a
-        unroll = len(self.layers) if len(self.layers) <= 4 and compute_dtype() == jnp.bfloat16 else 1
-        a, _ = jax.lax.scan(step, a0, (stacked, biases, conditions, projections), unroll=unroll)
+        a, _ = jax.lax.scan(step, a0, (stacked, biases, conditions, projections))
         return a
 
     def _call_dt_cuda(

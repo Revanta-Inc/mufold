@@ -93,7 +93,7 @@ def partition_params(model: Any) -> tuple[Any, Any]:
 
 
 def stage_compiler_options(
-    n_stages: int, *, tuned: int | None, autotune_all: bool = False
+    n_stages: int, *, tuned: int | None = None, autotune_all: bool = False
 ) -> tuple[dict[str, Any] | None, ...]:
     """XLA options for each stage: None off CUDA; on CUDA, Triton GEMM autotuning off, and the rest only for `tuned`."""
     if jax.default_backend() != "gpu":

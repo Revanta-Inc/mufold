@@ -114,7 +114,10 @@ def cast[*Ts](*arrays: *Ts) -> tuple[*Ts]:
     values = type_cast(tuple[Array | None, ...], arrays)
     return type_cast(
         tuple[*Ts],
-        tuple(a.astype(dtype) if a is not None and jnp.issubdtype(a.dtype, jnp.floating) else a for a in values),
+        tuple(
+            a.astype(dtype) if a is not None and a.dtype != dtype and jnp.issubdtype(a.dtype, jnp.floating) else a
+            for a in values
+        ),
     )
 
 

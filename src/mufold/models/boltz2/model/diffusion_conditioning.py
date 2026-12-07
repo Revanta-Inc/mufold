@@ -1,4 +1,4 @@
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -10,6 +10,7 @@ from mufold.models.boltz2.model.encoders import AtomEncoder
 from mufold.nn.conditioning import PairwiseConditioning
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.scan import Stacked, stack_blocks
 
 __all__ = ["DiffusionConditioning", "DiffusionConditioningOutput"]
 
@@ -29,33 +30,30 @@ def _heads(c_in: int, n_heads: int, depth: int, key: PRNGKeyArray) -> list[list]
     return [[LayerNorm(c_in), linear(c_in, n_heads, k)] for k in jax.random.split(key, depth)]
 
 
-def _project(heads: list[list], x: Array) -> Array:
+def _project(heads: list[list] | Stacked, x: Array) -> Array:
     if not heads:
         return jnp.zeros((*x.shape[:-1], 0), x.dtype)
+    params, static = stack_blocks(heads, "diffusion_conditioning")
     if len(heads) == 1:
-        norm, proj = heads[0]
+        norm, proj = eqx.combine(jax.tree.map(lambda a: a[0], params), static)
         return proj(norm(x))
+
     # Map sequentially over stacked (LayerNorm, Linear) heads so XLA never materializes
     # all 24 [M, M, 128] LayerNorm copies simultaneously (up to 75 GiB at M=2560).
-    norms, projs = zip(*heads, strict=True)
-    _, norm_static = eqx.partition(norms[0], eqx.is_array)
-    _, proj_static = eqx.partition(projs[0], eqx.is_array)
-    stacked_norms = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *(eqx.filter(n, eqx.is_array) for n in norms))
-    stacked_projs = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *(eqx.filter(p, eqx.is_array) for p in projs))
-    body = jax.checkpoint(
-        lambda pair: eqx.combine(pair[1], proj_static)(eqx.combine(pair[0], norm_static)(x)),
-        prevent_cse=False,
-    )
-    out = jax.lax.map(body, (stacked_norms, stacked_projs))
+    def _apply(pair: Any) -> Array:
+        norm, proj = eqx.combine(pair, static)
+        return proj(norm(x))
+
+    out = jax.lax.map(jax.checkpoint(_apply, prevent_cse=False), params)
     return jnp.moveaxis(out, 0, -2).reshape(*x.shape[:-1], -1)
 
 
 class DiffusionConditioning(eqx.Module):
     pairwise_conditioner: PairwiseConditioning
     atom_encoder: AtomEncoder
-    atom_enc_proj_z: list[list]
-    atom_dec_proj_z: list[list]
-    token_trans_proj_z: list[list]
+    atom_enc_proj_z: list[list] | Stacked
+    atom_dec_proj_z: list[list] | Stacked
+    token_trans_proj_z: list[list] | Stacked
 
     def __init__(self, dims: Dims, cfg: ScoreModelConfig, *, key: PRNGKeyArray) -> None:
         keys = jax.random.split(key, 5)

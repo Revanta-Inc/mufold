@@ -2,6 +2,8 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
+from mufold.nn.kernels import mlx_available
+
 __all__ = [
     "augment_coordinates",
     "center_coordinates",
@@ -78,39 +80,11 @@ def _svd_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
     return jnp.einsum("...ij,...jk,...lk->...il", u, f, v, precision=jax.lax.Precision.HIGHEST)
 
 
-def _horn_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
-    """Proper rotation maximizing `tr(R^T cov)` via Horn's 4x4 quaternion eigensystem (5 Jacobi sweeps)."""
-    # Pre-scale cov into [-1, 1] so the Davenport matrix sums cannot overflow float32 for huge inputs.
-    cov_scale = jnp.max(jnp.abs(cov), axis=(-2, -1))
-    cov_degenerate = cov_scale < 1e-30
-    inv_cov_scale = jnp.where(cov_degenerate, 0.0, 1.0 / jnp.where(cov_degenerate, 1.0, cov_scale))
-    cov_s = cov * inv_cov_scale[..., None, None]
-    c00, c01, c02 = cov_s[..., 0, 0], cov_s[..., 0, 1], cov_s[..., 0, 2]
-    c10, c11, c12 = cov_s[..., 1, 0], cov_s[..., 1, 1], cov_s[..., 1, 2]
-    c20, c21, c22 = cov_s[..., 2, 0], cov_s[..., 2, 1], cov_s[..., 2, 2]
-
-    # Symmetric 4x4 Davenport/Horn matrix.
-    k01, k02, k03 = c21 - c12, c02 - c20, c10 - c01
-    k12, k13, k23 = c01 + c10, c02 + c20, c12 + c21
-    a: list[list[Array]] = [
-        [c00 + c11 + c22, k01, k02, k03],
-        [k01, c00 - c11 - c22, k12, k13],
-        [k02, k12, -c00 + c11 - c22, k23],
-        [k03, k13, k23, -c00 - c11 + c22],
-    ]
-
-    scale = jnp.zeros_like(c00)
-    for i in range(4):
-        for j in range(i, 4):
-            scale = jnp.maximum(scale, jnp.abs(a[i][j]))
-    degenerate = scale < 1e-30
-    inv_scale = jnp.where(degenerate, 0.0, 1.0 / jnp.where(degenerate, 1.0, scale))
-    a = [[a[i][j] * inv_scale for j in range(4)] for i in range(4)]
-
-    zeros = jnp.zeros_like(c00)
-    ones = jnp.ones_like(c00)
+def _jacobi_largest_eigvec(a: list[list[Array]]) -> tuple[Array, Array, Array, Array]:
+    """Leading eigenvector of a pre-scaled symmetric 4x4 matrix via 5 cyclic Jacobi sweeps (pure JAX, MLX-safe)."""
+    zeros = jnp.zeros_like(a[0][0])
+    ones = jnp.ones_like(a[0][0])
     v = [[ones if i == j else zeros for j in range(4)] for i in range(4)]
-
     pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
 
     def sweep(a: list[list[Array]], v: list[list[Array]]) -> tuple[list[list[Array]], list[list[Array]]]:
@@ -144,17 +118,52 @@ def _horn_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
 
     a, v = jax.lax.fori_loop(0, 5, lambda _, state: sweep(*state), (a, v))
 
-    # Select eigenvector for the largest eigenvalue.
-    d0, d1, d2, d3 = a[0][0], a[1][1], a[2][2], a[3][3]
-    best = d0
+    best = a[0][0]
     q0, q1, q2, q3 = v[0][0], v[1][0], v[2][0], v[3][0]
-    for col, dc in ((1, d1), (2, d2), (3, d3)):
+    for col in (1, 2, 3):
+        dc = a[col][col]
         take = dc > best
         best = jnp.where(take, dc, best)
         q0 = jnp.where(take, v[0][col], q0)
         q1 = jnp.where(take, v[1][col], q1)
         q2 = jnp.where(take, v[2][col], q2)
         q3 = jnp.where(take, v[3][col], q3)
+    return q0, q1, q2, q3
+
+
+def _horn_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
+    """Proper rotation maximizing `tr(R^T cov)` via Horn's 4x4 eigensystem (`eigh` off MLX, 5-sweep Jacobi on MLX)."""
+    # Pre-scale cov into [-1, 1] by division (avoiding subnormal 1/1e38 underflow under FTZ)
+    # so the Davenport matrix entries stay bounded in [-3, 3] and never overflow float32.
+    cov_scale = jnp.max(jnp.abs(cov), axis=(-2, -1))
+    degenerate = cov_scale < 1e-30
+    safe_scale = jnp.where(degenerate, 1.0, cov_scale)
+    cov_s = jnp.where(degenerate[..., None, None], 0.0, cov / safe_scale[..., None, None])
+    c00, c01, c02 = cov_s[..., 0, 0], cov_s[..., 0, 1], cov_s[..., 0, 2]
+    c10, c11, c12 = cov_s[..., 1, 0], cov_s[..., 1, 1], cov_s[..., 1, 2]
+    c20, c21, c22 = cov_s[..., 2, 0], cov_s[..., 2, 1], cov_s[..., 2, 2]
+
+    # Symmetric 4x4 Davenport/Horn matrix.
+    k01, k02, k03 = c21 - c12, c02 - c20, c10 - c01
+    k12, k13, k23 = c01 + c10, c02 + c20, c12 + c21
+    m00, m11, m22, m33 = c00 + c11 + c22, c00 - c11 - c22, -c00 + c11 - c22, -c00 - c11 + c22
+    rows: list[list[Array]] = [
+        [m00, k01, k02, k03],
+        [k01, m11, k12, k13],
+        [k02, k12, m22, k23],
+        [k03, k13, k23, m33],
+    ]
+
+    if not mlx_available():
+        # On CUDA/CPU, `jnp.linalg.eigh` solves the 4x4 symmetric eigensystem in a single
+        # cuSOLVER/LAPACK op rather than unrolling 32 scalar arrays through a 5-sweep Jacobi loop.
+        mat = jnp.stack([jnp.stack(row, axis=-1) for row in rows], axis=-2)
+        eye4 = jnp.broadcast_to(jnp.eye(4, dtype=jnp.float32), mat.shape)
+        _, vecs = jnp.linalg.eigh(jnp.where(degenerate[..., None, None], eye4, mat))
+        q = vecs[..., :, -1]
+        q0, q1, q2, q3 = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    else:
+        q0, q1, q2, q3 = _jacobi_largest_eigvec(rows)
 
     inv_n = jax.lax.rsqrt(jnp.maximum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3, 1e-30))
     w, x, y, z = q0 * inv_n, q1 * inv_n, q2 * inv_n, q3 * inv_n

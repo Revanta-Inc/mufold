@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from mufold.geometry import random_rotations, rotations_from_normals, weighted_rigid_align
 
@@ -84,8 +85,12 @@ def test_align_never_reflects():
     assert float(jnp.abs(aligned - mirrored).max()) > 0.5
 
 
-def test_horn_rotation_matches_svd_on_edge_cases():
+@pytest.mark.parametrize("use_mlx", [False, True])
+def test_horn_rotation_matches_svd_on_edge_cases(monkeypatch, use_mlx):
+    import mufold.geometry as geom
     from mufold.geometry import _horn_rotation, _svd_rotation
+
+    monkeypatch.setattr(geom, "mlx_available", lambda: use_mlx)
 
     eye = jnp.eye(3, dtype=jnp.float32)
     rot_180 = jnp.diag(jnp.array([-1.0, -1.0, 1.0], dtype=jnp.float32))

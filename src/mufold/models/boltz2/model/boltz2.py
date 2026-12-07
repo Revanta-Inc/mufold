@@ -224,8 +224,12 @@ class Boltz2(eqx.Module):
 def block_lists(model: Boltz2) -> tuple:
     """Every scanned block list, for :func:`mufold.nn.scan.prestack` after loading."""
     lists = [
+        model.input_embedder.atom_attention_encoder.atom_encoder.diffusion_transformer.layers,
         model.pairformer_module.layers,
         model.msa_module.layers,
+        model.diffusion_conditioning.atom_enc_proj_z,
+        model.diffusion_conditioning.atom_dec_proj_z,
+        model.diffusion_conditioning.token_trans_proj_z,
         *score_model_blocks(model.structure_module),
         model.confidence_module.pairformer_stack.layers,
     ]
