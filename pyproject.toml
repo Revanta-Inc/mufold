@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "mufold"
-version = "0.2.0"
+version = "0.2.1"
 description = "Biomolecular structure prediction, co-folding, protein design, affinity scoring, and biophysical relaxation."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,7 +37,7 @@ dependencies = [
   # Keep the base floor compatible with cuda13-fractional.
   "jax>=0.10.0",
   "equinox>=0.13.8",
-  "highpairformer>=0.5.1",
+  "highpairformer>=0.5.2",
   "jaxtyping>=0.2.36",
   "numpy>=2.0",
   "scipy>=1.14",
