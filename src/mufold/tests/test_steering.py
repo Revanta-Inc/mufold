@@ -1,6 +1,6 @@
 import dataclasses
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import equinox as eqx
 import jax
@@ -484,3 +484,162 @@ def test_chain_pairs_and_sampled_intervals_use_native_atoms_across_padding(rep_k
     np.testing.assert_array_equal(
         sampled_report(pred, bypass_report(contact, d)).sampled_pair_satisfied, [[True, True, False]]
     )
+
+
+def test_pair_distance_range_margin_and_validation():
+    _, initial = fixture()
+    for probability in (0.0, 1.1, np.nan, True, False):
+        with pytest.raises(ValueError, match="target_probability"):
+            PairDistanceRange([[0, 1]], max_distance=5.0, target_probability=probability)
+        with pytest.raises(ValueError, match="target_probability"):
+            PairContacts([[0, 1]], cutoff=5.0, target_probability=probability)
+
+    objective = PairDistanceRange([[0, 1], [1, 2]], min_distance=0.0, max_distance=5.0, target_probability=0.9)
+    logits = jnp.zeros((3, 3, 2)).at[0, 1].set(jnp.array([3.0, -3.0]))
+
+    def loss(values):
+        output = _output(dataclasses.replace(initial.distribution, values=values), jnp.arange(3))
+        return objective(jnp.zeros((3, 20)), output, key=jax.random.key(0))
+
+    (value, metrics), grad = jax.value_and_grad(loss, has_aux=True)(logits)
+    assert float(value) == pytest.approx(-np.log([0.9, 0.5]).mean())
+    assert metrics["pair_probability"][0] > 0.95
+    np.testing.assert_array_equal(grad[0, 1], 0)
+    assert jnp.linalg.norm(grad[1, 2]) > 0
+    assert not bool(objective.margin_satisfied(metrics))
+
+    both_high = logits.at[1, 2].set(jnp.array([3.0, -3.0]))
+    _, both_metrics = loss(both_high)
+    assert bool(objective.margin_satisfied(both_metrics))
+    assert PairDistanceRange([[0, 1]], max_distance=5.0, target_probability=1.0).margin_satisfied(both_metrics) is None
+
+
+def test_composable_margin_early_stopping():
+    adapter, initial = fixture(gain=0.5)
+    initial = adapter.state(RecyclingState(initial.carry.s, jnp.full_like(initial.carry.z, 4.0)))
+    config = SteeringConfig(steps=8, rounds=2, lookahead=1)
+
+    # PairDistanceRange, weighted PairContacts, and combined pair restraints all early-stop on margin.
+    range_obj = PairDistanceRange([[0, 1]], min_distance=0.0, max_distance=5.0, target_probability=0.97)
+    weighted_obj = 2.0 * PairContacts([[0, 1]], cutoff=5.0, target_probability=0.97)
+    combined_obj = PairContacts([[0, 1]], cutoff=5.0, target_probability=0.97) + PairDistanceRange(
+        [[0, 2]], min_distance=0.0, max_distance=5.0, target_probability=0.97
+    )
+    for obj in (range_obj, weighted_obj, combined_obj):
+        _, report = steer(adapter, initial, obj, key=jax.random.key(0), config=config)
+        assert 0 < report.steps <= 4
+        assert len(report.loss_curve) <= 5
+
+    # Mixed margined + unbounded objective and negatively weighted objectives must not early-stop on margin.
+    mixed = PairContacts([[0, 1]], cutoff=5.0, target_probability=0.5) + DistogramCE(jnp.array([0.9, 0.1]))
+    output = _output(initial.distribution, jnp.arange(3))
+    _, mixed_metrics = mixed(jnp.zeros((3, 20)), output, key=jax.random.key(0))
+    assert mixed.margin_satisfied(mixed_metrics) is None
+
+    neg = -1.0 * PairContacts([[0, 1]], cutoff=5.0, target_probability=0.5)
+    _, neg_metrics = neg(jnp.zeros((3, 20)), output, key=jax.random.key(0))
+    assert not bool(neg.margin_satisfied(neg_metrics))
+
+
+def test_deterministic_adapter_skips_redundant_best_offset_probe(monkeypatch):
+    import mufold.steering as steering_mod
+
+    class DetAdapter(ToyAdapter):
+        @property
+        def deterministic(self) -> bool:
+            return True
+
+    adapter_nd, initial = fixture(gain=1.0)
+    adapter_det = DetAdapter(adapter_nd.mask, adapter_nd.gain)
+    objective = PairContacts([[0, 2]], cutoff=5.0, target_probability=1.0)
+    config = SteeringConfig(steps=6, lr=0.05, rounds=2, lookahead=2, jsd_weight=0.0, reg_weight=0.0)
+
+    calls = 0
+    real_advance = steering_mod._advance
+
+    def counting_advance(adapter, carry, key):
+        nonlocal calls
+        calls += 1
+        return real_advance(adapter, carry, key)
+
+    monkeypatch.setattr(steering_mod, "_advance", counting_advance)
+
+    out_nd, rep_nd = steer(adapter_nd, initial, objective, key=jax.random.key(0), config=config)
+    calls_nd = calls
+    calls = 0
+    out_det, rep_det = steer(adapter_det, initial, objective, key=jax.random.key(0), config=config)
+    calls_det = calls
+
+    np.testing.assert_allclose(out_det.carry.z, out_nd.carry.z, atol=1e-6)
+    np.testing.assert_allclose(rep_det.loss_curve, rep_nd.loss_curve, atol=1e-6)
+    # Skipping redundant best_offset re-evaluation saves lookahead passes on every improving round.
+    assert calls_det == calls_nd - config.rounds * config.lookahead
+
+    # When the final step overshoots (large lr), deterministic adapter still selects best_offset accurately.
+    overshoot = SteeringConfig(steps=4, lr=2.0, rounds=1, lookahead=1, jsd_weight=0.0, reg_weight=0.5)
+    out_nd2, _ = steer(adapter_nd, initial, objective, key=jax.random.key(1), config=overshoot)
+    out_det2, _ = steer(adapter_det, initial, objective, key=jax.random.key(1), config=overshoot)
+    np.testing.assert_allclose(out_det2.carry.z, out_nd2.carry.z, atol=1e-6)
+
+
+def test_opendde_steering_adapter_forwards_msa_options_and_determinism():
+    from mufold.models.opendde.model.opendde import TrunkOutputs
+    from mufold.models.opendde.steering import SteeringAdapter
+
+    recorded: list[dict] = []
+
+    class FakeModel(eqx.Module):
+        config: Any = eqx.field(static=True)
+
+        def embed_trunk(self, batch, *, initial_state, msa_key, msa_depth, **kwargs):
+            recorded.append({"msa_key": msa_key, "msa_depth": msa_depth})
+            return TrunkOutputs(s_inputs=initial_state.s, s=initial_state.s, z=initial_state.z)
+
+        def distogram_head(self, z):
+            return jnp.zeros((*z.shape[:2], 4), jnp.float32)
+
+    msa = {"msa": jnp.zeros((10, 3), jnp.int8)}
+    dist = DistanceDistribution(jnp.zeros((3, 3, 4), jnp.float32), representation="logits")
+    carry = RecyclingState(jnp.zeros((3, 4), jnp.float32), jnp.zeros((3, 3, 4), jnp.float32))
+    model = FakeModel(SimpleNamespace(msa_depth=8))
+    key = jax.random.key(7)
+
+    def make(msa_val=msa, **kw):
+        return SteeringAdapter(model, {}, msa_val, None, dist, "xla", "xla", "fp32", **kw)
+
+    stoch = make(msa_sampling=True, msa_depth=4)
+    assert not stoch.deterministic
+    stoch.advance(carry, key=key)
+    assert recorded[-1]["msa_depth"] == 4
+    np.testing.assert_array_equal(
+        jax.random.key_data(recorded[-1]["msa_key"]), jax.random.key_data(jax.random.fold_in(key, 1))
+    )
+
+    det_off = make(msa_sampling=False, msa_depth=4)
+    assert det_off.deterministic
+    det_off.advance(carry, key=key)
+    assert recorded[-1] == {"msa_key": None, "msa_depth": 4}
+
+    assert make(msa_val=None, msa_sampling=True).deterministic
+    assert make(msa_sampling=True, msa_depth=10).deterministic
+
+
+def test_model_steering_adapters_report_determinism():
+    from mufold.models.boltz2.steering import SteeringAdapter as Boltz2Adapter
+    from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
+    from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
+
+    dist = DistanceDistribution(jnp.zeros((3, 3, 2), jnp.float32), representation="logits")
+    assert Boltz2Adapter(cast(Any, None), {}, dist, "xla", False, "fp32", False).deterministic
+
+    promera_model = SimpleNamespace(msas_per_trunk_iter=4)
+    assert PromeraAdapter(
+        cast(Any, promera_model), {"msa": jnp.zeros((4, 3), jnp.int8)}, dist, "xla", "fp32", False
+    ).deterministic
+    assert not PromeraAdapter(
+        cast(Any, promera_model), {"msa": jnp.zeros((5, 3), jnp.int8)}, dist, "xla", "fp32", False
+    ).deterministic
+
+    assert Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", False, False, "fp32", False).deterministic
+    assert not Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", False, True, "fp32", False).deterministic
+    assert not Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", None, False, "fp32", False).deterministic

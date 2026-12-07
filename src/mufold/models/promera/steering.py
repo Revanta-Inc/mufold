@@ -19,6 +19,10 @@ class SteeringAdapter(eqx.Module):
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
 
+    @property
+    def deterministic(self) -> bool:
+        return self.features["msa"].shape[0] <= self.model.msas_per_trunk_iter
+
     def state(self, output: dict[str, Any]) -> TrunkState:
         return TrunkState(
             output,

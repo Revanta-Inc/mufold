@@ -20,6 +20,10 @@ class SteeringAdapter(eqx.Module):
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
 
+    @property
+    def deterministic(self) -> bool:
+        return self.mc_dropout is False and not self.msa_sampling
+
     def state(self, output: TrunkOutputs, logits: jax.Array) -> TrunkState:
         return TrunkState(
             output,

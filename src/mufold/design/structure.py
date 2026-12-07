@@ -240,6 +240,10 @@ class OutputLoss(eqx.Module):
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         raise NotImplementedError
 
+    def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
+        """Boolean JAX scalar if this objective defines a stopping margin, or None if unbounded."""
+        return None
+
     def __add__(self, other: Any) -> "OutputCombination":
         if not isinstance(other, OutputLoss):
             return NotImplemented
@@ -311,6 +315,15 @@ class OutputCombination(OutputLoss):
             # Advance the key once per term, in a flat order.
             key = jax.random.fold_in(key, 1)
         return total, aux
+
+    def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
+        checks: list[jax.Array] = []
+        for i, (term, weight) in enumerate(zip(self.terms, self.weights, strict=True)):
+            flag = term.margin_satisfied(metrics[str(i)])
+            if flag is None:
+                return None
+            checks.append((weight > 0) & flag)
+        return jnp.all(jnp.stack(checks)) if checks else None
 
 
 def largest(x: jax.Array, k: int) -> jax.Array:
@@ -457,8 +470,9 @@ class WithinBinderContact(_DistogramLoss):
 
 class _PairRestraint(_DistogramLoss):
     pairs: jax.Array
+    target_probability: float = eqx.field(static=True)
 
-    def __init__(self, pairs: Any) -> None:
+    def __init__(self, pairs: Any, *, target_probability: float = 0.95) -> None:
         pairs = np.asarray(pairs)
         if pairs.ndim != 2 or pairs.shape[1] != 2 or not pairs.shape[0]:
             raise ValueError("pairs must be a nonempty [P,2] array of token indices")
@@ -469,7 +483,14 @@ class _PairRestraint(_DistogramLoss):
         canonical = np.sort(pairs, axis=1)
         if len(np.unique(canonical, axis=0)) != len(pairs):
             raise ValueError("pairs must be unique, including reversed pairs")
+        if (
+            isinstance(target_probability, bool)
+            or not np.isfinite(target_probability)
+            or not 0 < target_probability <= 1
+        ):
+            raise ValueError("target_probability must be finite and in (0, 1]")
         self.pairs = jnp.asarray(pairs, jnp.int32)
+        self.target_probability = float(target_probability)
 
     def _log_probabilities(self, output: StructureOutput) -> tuple[jax.Array, jax.Array]:
         logits, boundaries = output.distogram_logits, output.distogram_boundaries
@@ -480,26 +501,31 @@ class _PairRestraint(_DistogramLoss):
         block = logits[pairs[:, 0], pairs[:, 1]].astype(jnp.float32)
         return jax.nn.log_softmax(block, axis=-1), boundaries
 
+    def _hinged_loss(self, log_event: jax.Array) -> jax.Array:
+        log_target = jnp.log(self.target_probability)
+        return -jnp.where(log_event >= log_target, log_target, log_event).mean()
+
+    def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
+        if self.target_probability < 1:
+            return jnp.all(metrics["pair_probability"] >= self.target_probability)
+        return None
+
 
 class PairContacts(_PairRestraint):
     """Require or forbid contacts on explicit zero-based native token pairs."""
 
     contact: jax.Array
     cutoff: float
-    target_probability: float = eqx.field(static=True)
 
     def __init__(self, pairs: Any, *, cutoff: float, contact: Any = True, target_probability: float = 0.95) -> None:
-        super().__init__(pairs)
+        super().__init__(pairs, target_probability=target_probability)
         desired = np.asarray(contact)
         if desired.dtype != bool or desired.shape not in ((), (len(self.pairs),)):
             raise ValueError("contact must be boolean or a boolean vector [P]")
         if not np.isfinite(cutoff) or cutoff <= 0:
             raise ValueError("cutoff must be finite and positive")
-        if not np.isfinite(target_probability) or not 0 < target_probability <= 1:
-            raise ValueError("target_probability must be finite and in (0, 1]")
         self.contact = jnp.broadcast_to(jnp.asarray(desired), (len(self.pairs),))
         self.cutoff = float(cutoff)
-        self.target_probability = float(target_probability)
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         logp, boundaries = self._log_probabilities(output)
@@ -507,8 +533,7 @@ class PairContacts(_PairRestraint):
         near = jnp.arange(logp.shape[-1]) <= boundary
         allowed = jnp.where(self.contact[:, None], near, ~near)
         log_event = jax.nn.logsumexp(jnp.where(allowed, logp, -jnp.inf), axis=-1)
-        log_target = jnp.log(self.target_probability)
-        loss = -jnp.where(log_event >= log_target, log_target, log_event).mean()
+        loss = self._hinged_loss(log_event)
         return loss, {
             "pair_contacts": loss,
             "pair_probability": jnp.exp(log_event),
@@ -525,8 +550,15 @@ class PairDistanceRange(_PairRestraint):
     min_distance: jax.Array
     max_distance: jax.Array
 
-    def __init__(self, pairs: Any, *, min_distance: Any = 0.0, max_distance: Any) -> None:
-        super().__init__(pairs)
+    def __init__(
+        self,
+        pairs: Any,
+        *,
+        min_distance: Any = 0.0,
+        max_distance: Any,
+        target_probability: float = 0.95,
+    ) -> None:
+        super().__init__(pairs, target_probability=target_probability)
         shape = (len(self.pairs),)
         lower, upper = (np.asarray(v, dtype=np.float32) for v in (min_distance, max_distance))
         if lower.shape not in ((), shape) or upper.shape not in ((), shape):
@@ -545,7 +577,7 @@ class PairDistanceRange(_PairRestraint):
         bins = jnp.arange(logp.shape[-1])
         allowed = (lower[:, None] <= bins) & (bins < upper[:, None])
         log_event = jax.nn.logsumexp(jnp.where(allowed, logp, -jnp.inf), axis=-1)
-        loss = -log_event.mean()
+        loss = self._hinged_loss(log_event)
         return loss, {
             "pair_distance_range": loss,
             "pairs": self.pairs,
