@@ -179,6 +179,10 @@ class ESMFold2(ESMFold2Common):
         if not dropout and lm_z is not None and self.lm_encoder is not None:
             pre_lm = self.lm_encoder(lm_z.astype(z_init.dtype), pair_mask, kernel=kernel, remat=remat, prepared=q_lm)
 
+        lm_in_loop = pre_lm is None and lm_z is not None and self.lm_encoder is not None
+        n_lm = len(self.lm_encoder.blocks) if lm_in_loop and self.lm_encoder is not None else 0
+        total_blocks = n_lm + len(self.folding_trunk.blocks)
+
         def step(z: Array, xs: Any) -> tuple[Array, None]:
             rows, drop = xs
             lm_z_i = lm_z
@@ -189,7 +193,13 @@ class ESMFold2(ESMFold2Common):
             refined = pre_lm
             if refined is None and lm_z_i is not None and self.lm_encoder is not None:
                 refined = self.lm_encoder(
-                    lm_z_i.astype(z_init.dtype), pair_mask, kernel=kernel, remat=remat, prepared=q_lm
+                    lm_z_i.astype(z_init.dtype),
+                    pair_mask,
+                    kernel=kernel,
+                    remat=remat,
+                    prepared=q_lm,
+                    progress_offset=0,
+                    progress_total=total_blocks,
                 )
             inject = z_init
             if lm_z_i is not None and self.lm_encoder is None:
@@ -201,7 +211,15 @@ class ESMFold2(ESMFold2Common):
                 inject = inject + refined.astype(inject.dtype)
             injected = self.parcae_input_norm(inject)
             z = a.astype(z.dtype) * z + injected.astype(z.dtype) @ b_mat.astype(z.dtype).T
-            return self.folding_trunk(z, pair_mask, kernel=kernel, remat=remat, prepared=q_folding), None
+            return self.folding_trunk(
+                z,
+                pair_mask,
+                kernel=kernel,
+                remat=remat,
+                prepared=q_folding,
+                progress_offset=n_lm,
+                progress_total=total_blocks,
+            ), None
 
         start = starting_pair(initial_state, z_init, stop_gradient=stop_recycling_gradient)
         if start is None:

@@ -230,9 +230,12 @@ def sample_structures(
 
     tracked = step_callbacks_enabled()
     step_indices = jnp.arange(sampling_steps) if tracked else None
+    batch_size = min(sampler.sample_batch_size, num_samples)
+    n_batches = -(-num_samples // max(batch_size, 1))
+    total_steps = n_batches * sampling_steps
 
     def one(inputs: tuple) -> Array:
-        draw, condition = inputs
+        draw, condition, step_offset = inputs
 
         def step(carry: tuple[Array, Array], inputs: tuple) -> tuple[tuple[Array, Array], None]:
             x, cond = carry
@@ -250,7 +253,7 @@ def sample_structures(
             direction = (noisy - denoised) / sigma
             x = noisy + step_coef * direction
             if tracked:
-                emit_step("diffusion", step_idx, sampling_steps, x)
+                emit_step("diffusion", step_offset + step_idx, total_steps, x)
             return (x, cond), None
 
         xs = (*scalars, draw.rotation_normals, draw.translations, draw.noise, c_schedule, modulations, step_indices)
@@ -258,5 +261,5 @@ def sample_structures(
         (coords, _), _ = jax.lax.scan(body, (draw.init_noise * schedule[0], condition), xs)
         return coords
 
-    batch_size = min(sampler.sample_batch_size, num_samples)
-    return jax.lax.map(one, (draws, conditions), batch_size=None if batch_size == 1 else batch_size)
+    offsets = (jnp.arange(num_samples, dtype=jnp.int32) // max(batch_size, 1)) * sampling_steps
+    return jax.lax.map(one, (draws, conditions, offsets), batch_size=None if batch_size == 1 else batch_size)

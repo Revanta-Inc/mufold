@@ -132,9 +132,12 @@ def integrate(
     noise_first: bool = False,
     remat: bool = False,
     trajectory: bool = False,
+    step_offset: Any = 0,
+    total_steps: int | None = None,
 ) -> tuple[tuple[Array, Any], SamplerTrajectory | None]:
     if trajectory and predictor is not None:
         raise ValueError("a custom predictor does not expose a denoising trajectory")
+    progress_total = schedule.num_steps if total_steps is None else total_steps
 
     def step(carry: tuple, xs: tuple) -> tuple:
         coords, state = carry
@@ -150,7 +153,7 @@ def integrate(
         info = StepInfo(index, schedule.num_steps, sched, eps, draws.key)
         if predictor is not None:
             predicted = predictor(noisy, info)
-            emit_step("diffusion", index, schedule.num_steps, predicted)
+            emit_step("diffusion", step_offset + index, progress_total, predicted)
             return (predicted, state), None
 
         denoised = denoise(noisy, sched.t_hat)
@@ -159,7 +162,7 @@ def integrate(
         aligned = noisy if align is None else align(noisy, denoised)
         coords = aligned + sched.step_coef * ((aligned - denoised) / sched.t_hat)
         record = SamplerTrajectory(incoming, noisy, denoised, aligned) if trajectory else None
-        emit_step("diffusion", index, schedule.num_steps, coords)
+        emit_step("diffusion", step_offset + index, progress_total, coords)
         return (coords, state), record
 
     xs = (schedule, jnp.arange(schedule.num_steps), inputs)

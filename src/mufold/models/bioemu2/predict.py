@@ -422,8 +422,18 @@ def predict(
     loaded = model.result() if isinstance(model, Pending) else model
     params, _ = partition_params(_model_bundle(loaded, settings))
     trunk = run_stage("trunk", trunk_stage, params, feats, total=settings["recycling_steps"] + 1, unit="recycles")
+    sampler_cfg: SamplerConfig = settings["sampler"]
+    batch_size = min(sampler_cfg.sample_batch_size, settings["num_samples"])
+    n_batches = 1 if sampler_cfg.algorithm != "edm" else -(-settings["num_samples"] // max(batch_size, 1))
     coords = run_stage(
-        "diffusion", sample_stage, params, feats, trunk, key, total=settings["sampling_steps"], unit="steps"
+        "diffusion",
+        sample_stage,
+        params,
+        feats,
+        trunk,
+        key,
+        total=settings["sampling_steps"] * n_batches,
+        unit="steps",
     )
     coords = coords[:, : unpadded.n_allocated_atom]
     distogram = trunk.distogram[: unpadded.n_token, : unpadded.n_token]
