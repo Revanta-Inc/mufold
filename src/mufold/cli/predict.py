@@ -275,7 +275,10 @@ def run_predict_command(
         track_progress(progress, signal=signal),
     ):
         try:
-            with start_load(spec, weights=request.weights) as loaded, ExitStack() as cleanup:
+            with (
+                start_load(spec, weights=request.weights, precision=request.precision) as loaded,
+                ExitStack() as cleanup,
+            ):
                 if sig := active_signal():
                     for pending in loaded.all_pendings:
                         cleanup.callback(sig.on_abort(lambda _r, p=pending: p.cancel()))

@@ -13,7 +13,7 @@ from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import Stacked
 from mufold.nn.swiglu import fused_swiglu_supported, swiglu_transition
 
-__all__ = ["INTERMEDIATE_BUDGET", "PairTransition", "Transition", "pack_transitions"]
+__all__ = ["INTERMEDIATE_BUDGET", "PackedTransition", "PairTransition", "Transition", "pack_transitions"]
 
 # Target size of the two expanded SwiGLU projections per row chunk.
 INTERMEDIATE_BUDGET: int = 64 << 20
@@ -207,9 +207,7 @@ def pack_transitions(tree: Any) -> Any:
         if isinstance(node, Transition):
             return PackedTransition(node)
         if isinstance(node, Stacked):
-            combined = pack_transitions(eqx.combine(node.params, node.static))
-            params, static = eqx.partition(combined, eqx.is_array)
-            return Stacked(params, static, node.checkpoint_indices)
+            return node.transform(pack_transitions)
         return node
 
     return jax.tree.map(convert, tree, is_leaf=lambda x: isinstance(x, (Transition, Stacked)))

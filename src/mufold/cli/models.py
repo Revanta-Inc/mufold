@@ -96,7 +96,13 @@ def resolve_model(name: str) -> ModelSpec:
     raise ValueError(f"unknown model {name!r}; expected one of: {', '.join(MODELS)}")
 
 
-def start_load(spec: ModelSpec, *, weights: str | Path | None = None, cache: "CacheLike" = None) -> LoadedModel:
+def start_load(
+    spec: ModelSpec,
+    *,
+    weights: str | Path | None = None,
+    cache: "CacheLike" = None,
+    precision: "Precision | None" = None,
+) -> LoadedModel:
     module = import_module(f"mufold.models.{spec.family}")
     if spec.family == "esmfold2":
         import jax.numpy as jnp
@@ -110,6 +116,11 @@ def start_load(spec: ModelSpec, *, weights: str | Path | None = None, cache: "Ca
         esmc = load_esmc(weights_path("esmc", esmc_name), dtype=jnp.bfloat16, stacked=True, cache=cache)
         return LoadedModel(
             spec, module.load_model(token if weights is None else weights, esmc=None, cache=cache), (esmc,)
+        )
+    if spec.family == "boltz2":
+        return LoadedModel(
+            spec,
+            module.load_model(spec.weight_name if weights is None else weights, precision=precision, cache=cache),
         )
     return LoadedModel(spec, module.load_model(spec.weight_name if weights is None else weights, cache=cache))
 

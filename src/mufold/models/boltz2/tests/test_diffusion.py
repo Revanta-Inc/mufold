@@ -128,3 +128,33 @@ def test_prestacked_score_model_matches() -> None:
     a = eqx.filter_jit(model.denoise)(ctx, inp["noisy1"], sigma)
     b = eqx.filter_jit(stacked.denoise)(stacked_ctx, inp["noisy1"], sigma)
     np.testing.assert_allclose(np.asarray(b), np.asarray(a), atol=1e-6, rtol=1e-6)
+
+
+def test_prestacked_diffusion_conditioning_matches() -> None:
+    fx = fx_.load_fixture(AREA, "diffusion_conditioning")
+    inp = fx_.inputs(fx)
+    module = load(DiffusionConditioning(DIMS, SCORE, key=KEY), fx)
+    stacked = prestack(
+        module,
+        lambda m: (m.atom_enc_proj_z, m.atom_dec_proj_z, m.token_trans_proj_z),
+    )
+    assert isinstance(stacked.atom_enc_proj_z, Stacked)
+    assert isinstance(stacked.atom_dec_proj_z, Stacked)
+    assert isinstance(stacked.token_trans_proj_z, Stacked)
+    ref = eqx.filter_jit(module)(inp["s_trunk"], inp["z_trunk"], inp["relpos"], feats_of(fx))
+    got = eqx.filter_jit(stacked)(inp["s_trunk"], inp["z_trunk"], inp["relpos"], feats_of(fx))
+    for field in DiffusionConditioningOutput._fields:
+        np.testing.assert_allclose(
+            np.asarray(getattr(got, field)), np.asarray(getattr(ref, field)), atol=1e-6, rtol=1e-6
+        )
+
+    from mufold.models.boltz2.model.diffusion_conditioning import _heads, _project
+
+    x = inp["z_trunk"]
+    assert _project([], x).shape == (*x.shape[:-1], 0)
+    one = _heads(x.shape[-1], 2, 1, KEY)
+    one_stacked = prestack(one, lambda h: (h,))
+    np.testing.assert_allclose(np.asarray(_project(one_stacked, x)), np.asarray(_project(one, x)), atol=1e-6)
+    g_ref = jax.grad(lambda z: jnp.sum(_project(module.token_trans_proj_z, z)))(x)
+    g_got = jax.grad(lambda z: jnp.sum(_project(stacked.token_trans_proj_z, z)))(x)
+    np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), atol=1e-5, rtol=1e-5)

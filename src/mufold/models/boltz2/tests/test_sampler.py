@@ -80,8 +80,10 @@ def test_keyed_sampling_is_deterministic_and_finite(on_cpu) -> None:
     a = run(model, ctx, jax.random.key(1))
     b = run(model, ctx, jax.random.key(1))
     c = run(model, ctx, jax.random.key(2))
+    legacy = run(model, ctx, jax.random.PRNGKey(1))
     assert a.shape == (3, ctx.n_atoms, 3)
     assert np.isfinite(a).all()
+    assert np.isfinite(legacy).all()
     np.testing.assert_array_equal(a, b)
     assert not np.allclose(a, c)
 

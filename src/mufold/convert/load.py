@@ -18,6 +18,7 @@ from mufold.nn.kernels import mlx_available
 __all__ = [
     "CheckpointMismatchError",
     "KeyFn",
+    "cast_projections",
     "default_backend",
     "is_parameter",
     "load_weights",
@@ -120,6 +121,79 @@ def tree_keys(tree: PyTree, *, key_fn: KeyFn = state_dict_key) -> Iterator[tuple
     params = eqx.filter(tree, is_parameter)
     for path, leaf in jax.tree_util.tree_leaves_with_path(params):
         yield key_fn(path), leaf
+
+
+def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | None = None) -> T:
+    """Cast projection weights (`Linear` with `precision is None` and `PackedTransition`) to `dtype`.
+
+    Recurses through `Stacked` views while leaving `LayerNorm`, `Embedding`, `FourierEmbedding(fp32_phase=True)`,
+    explicit-precision `Linear`, and any subtree matched by `skip` untouched. Used in load-time `prepare` so
+    TensorFerry casts and caches converted arrays once instead of emitting runtime `fp32 -> bf16` fusions in XLA.
+    """
+    if dtype is None:
+        return tree
+    import jax.numpy as jnp
+
+    from mufold.nn.conditioning import FourierEmbedding
+    from mufold.nn.linear import Linear
+    from mufold.nn.scan import Stacked
+    from mufold.nn.transition import PackedTransition
+
+    target = jnp.dtype(dtype)
+
+    def _cast_leaf(x: Any) -> Any:
+        if x is None:
+            return None
+        if isinstance(x, jax.ShapeDtypeStruct):
+            if x.dtype != target and jnp.issubdtype(x.dtype, jnp.floating):
+                return jax.ShapeDtypeStruct(x.shape, target, sharding=x.sharding)
+            return x
+        if hpf_jax.is_mlx_array(x):
+            import mlx.core as mx
+
+            mx_target = {jnp.dtype(jnp.bfloat16): mx.bfloat16, jnp.dtype(jnp.float16): mx.float16}.get(
+                target, mx.float32
+            )
+            if x.dtype != mx_target and mx.issubdtype(x.dtype, mx.floating):
+                return x.astype(mx_target)
+            return x
+        if eqx.is_inexact_array(x) and x.dtype != target:
+            return x.astype(target)
+        return x
+
+    def _is_leaf(node: Any) -> bool:
+        return (skip is not None and skip(node)) or isinstance(
+            node, (FourierEmbedding, Linear, PackedTransition, Stacked)
+        )
+
+    def _walk(node: Any) -> Any:
+        if skip is not None and skip(node):
+            return node
+        if isinstance(node, FourierEmbedding):
+            return node if node.fp32_phase else eqx.tree_at(lambda m: m.proj, node, _walk(node.proj))
+        if isinstance(node, Linear):
+            if node.precision is not None:
+                return node
+            return eqx.tree_at(
+                lambda m: (m.weight, m.bias),
+                node,
+                (_cast_leaf(node.weight), _cast_leaf(node.bias)),
+                is_leaf=lambda x: x is None,
+            )
+        if isinstance(node, PackedTransition):
+            return eqx.tree_at(
+                lambda m: (m.fc12_weight, m.fc3),
+                node,
+                (_cast_leaf(node.fc12_weight), _walk(node.fc3)),
+            )
+        if isinstance(node, Stacked):
+            return node.transform(_apply)
+        return node
+
+    def _apply(sub: Any) -> Any:
+        return jax.tree.map(_walk, sub, is_leaf=_is_leaf)
+
+    return _apply(tree)
 
 
 def load_weights(model: PyTree, source: Source | Sequence[Source], **options: Any) -> PyTree:

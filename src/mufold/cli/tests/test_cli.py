@@ -243,7 +243,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     import mufold.cli.predict as predict_mod
     from mufold.progress import active_progress
 
-    def fake_start_load(spec, *, weights=None, cache=None):
+    def fake_start_load(spec, *, weights=None, precision=None, cache=None):
         pending: Pending[object] = Pending(lambda _: object(), shape=object())
         return LoadedModel(spec=spec, pending=pending)
 
@@ -480,7 +480,7 @@ def test_predict_command_abort_cancels_pending_and_writes_canceled_result(
     monkeypatch.setattr(
         predict_mod,
         "start_load",
-        lambda spec, *, weights=None, cache=None: LoadedModel(spec=spec, pending=pending),  # type: ignore[arg-type]
+        lambda spec, *, weights=None, precision=None, cache=None: LoadedModel(spec=spec, pending=pending),  # type: ignore[arg-type]
     )
     monkeypatch.setattr(predict_mod, "run_predict", fake_run_predict)
 

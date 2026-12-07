@@ -5,6 +5,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.nn.kernels import _is_differentiating
 from mufold.nn.precision import compute_dtype
@@ -27,7 +28,7 @@ def cast_stacked_bf16[B: eqx.Module](stacked: B, *attrs: str) -> B:
         return stacked
 
     def _to_bf16(x: Any) -> Any:
-        return x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) and x.ndim >= 3 else x
+        return x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) and x.ndim >= 3 and x.dtype != jnp.bfloat16 else x
 
     if not attrs:
         return jax.tree.map(_to_bf16, stacked)
@@ -51,6 +52,15 @@ class Stacked(eqx.Module):
     def map(self, fn: Callable[[Any], Any]) -> Any:
         """`jnp.stack([fn(block) for block in blocks])`, one block at a time."""
         return jax.lax.map(lambda p: fn(eqx.combine(p, self.static)), self.params)
+
+    def transform(self, fn: Callable[[Any], Any]) -> "Stacked":
+        """Apply a structural/dtype transform to the combined block view, preserving `checkpoint_indices`."""
+        combined = fn(eqx.combine(self.params, self.static))
+        params, static = eqx.partition(
+            combined,
+            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_mlx_array(leaf),
+        )
+        return Stacked(params, static, self.checkpoint_indices)
 
 
 class Grouped(eqx.Module):
@@ -96,7 +106,7 @@ def prestack(tree: Any, where: Callable[[Any], Sequence[Any]]) -> Any:
     )
 
 
-def stack_blocks[B: eqx.Module](blocks: Sequence[B] | Stacked, what: str) -> tuple[B, B]:
+def stack_blocks[B](blocks: Sequence[B] | Stacked, what: str) -> tuple[B, B]:
     """A stacked parameter view of identical blocks, and their shared static part (a `Stacked`'s own)."""
     if isinstance(blocks, Stacked):
         return blocks.params, blocks.static
