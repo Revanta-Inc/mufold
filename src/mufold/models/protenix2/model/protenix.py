@@ -195,6 +195,19 @@ class Protenix(eqx.Module):
         self.layernorm_s = LayerNorm(c.c_s)
         self.config = config
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        subtrees: tuple[Any, ...] = (
+            self.input_embedder,
+            self.linear_no_bias_sinit,
+            self.linear_no_bias_zinit1,
+            self.linear_no_bias_zinit2,
+            self.relative_position_encoding,
+            self.linear_no_bias_token_bond,
+            self.msa_module.linear_no_bias_m,
+            self.msa_module.linear_no_bias_s,
+        )
+        return (*subtrees, self.linear_no_bias_s) if self.config.fp32_single else subtrees
+
     # ----------------------------------------------------------------------------------------- trunk
 
     def embed_inputs(self, batch: dict[str, Any]) -> tuple[Float[Array, "n c_s_inputs"], Float[Array, "n c_s"]]:

@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from tensorferry import Pending
 
+from mufold.convert import check_weight_precision
 from mufold.design import (
     EvaluationOptions,
     GradientPolicy,
@@ -63,6 +64,7 @@ class PromeraDesignLoss(StructureDesignLoss):
         self.capabilities.validate(output_loss.requirements)
         rows = design_target_rows(len(features.counts), features.binder_rows, target_rows)
         resolved = resolve_model(model)
+        check_weight_precision(resolved.pairformer_module, self.trunk_precision)
         check_windows(
             (features.query_window,), (resolved.input_embedder.atom_attention_encoder.atoms_per_window_queries,)
         )

@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict, Unpack
@@ -11,7 +11,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.distributions import DistanceDistribution
 from mufold.geometry import weighted_rigid_align
 from mufold.job import Job as MuFoldJob
@@ -25,9 +25,7 @@ from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures, samp
 from mufold.nn.kernels import TriangleKernel, check_kernel, mlx_available
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import prestack
 from mufold.nn.stages import StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.nn.transition import pack_transitions
 from mufold.padding import PadTo
 from mufold.prediction import RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage
@@ -99,6 +97,8 @@ def _stage_args(params: Any, arrays: tuple) -> tuple:
 
 
 def _executables(model: BioEmu2, features: dict, key: Any, options: dict[str, Any]) -> tuple:
+    check_weight_precision(model.sequence_embedder, options.get("precision", "fp32"))
+    check_weight_precision(model.structure_module, options.get("sampler_precision", "fp32"))
     return staged_executables(
         compilation_cache,
         _model_bundle(model, options),
@@ -106,7 +106,7 @@ def _executables(model: BioEmu2, features: dict, key: Any, options: dict[str, An
         {name: value for name, value in options.items() if name != "potentials"},
         bind=_bind_stages,
         plan=_stage_args,
-        options=stage_compiler_options(2, tuned=1),
+        options=stage_compiler_options(2),
         token_count=len(features["token_pad_mask"]),
     )
 
@@ -117,6 +117,7 @@ def _model_bundle(model: BioEmu2, options: Mapping[str, Any]) -> Any:
 
 
 def _sample_executable(model: BioEmu2, features: dict, embeddings: TrunkEmbeddings, key: Any, options: dict) -> Any:
+    check_weight_precision(model.structure_module, options.get("sampler_precision", "fp32"))
     return staged_executables(
         compilation_cache,
         _model_bundle(model, options),
@@ -124,7 +125,7 @@ def _sample_executable(model: BioEmu2, features: dict, embeddings: TrunkEmbeddin
         {name: value for name, value in options.items() if name != "potentials"},
         bind=lambda static, settings: (_bind_stages(static, settings)[1],),
         plan=lambda params, arrays: (lambda outs: (params, *arrays),),
-        options=stage_compiler_options(1, tuned=0),
+        options=stage_compiler_options(1),
         token_count=len(features["token_pad_mask"]),
     )[0]
 
@@ -167,6 +168,7 @@ def embed(
         soft_inputs=soft_inputs,
     )
     statics = {name: settings[name] for name in ("recycling_steps", "kernel", "precision")}
+    check_weight_precision(shape.sequence_embedder, settings["precision"])
     executable = staged_executables(
         compilation_cache,
         shape,
@@ -174,7 +176,7 @@ def embed(
         statics,
         bind=lambda static, options: (_bind_stages(static, options)[0],),
         plan=lambda params, arrays: (lambda outs: (params, *arrays),),
-        options=stage_compiler_options(1, tuned=None),
+        options=stage_compiler_options(1),
         token_count=len(features["token_pad_mask"]),
     )[0]
     loaded = model.result() if isinstance(model, Pending) else model
@@ -183,9 +185,14 @@ def embed(
     return EmbeddedSystem(prepared, features, trunk, mode, shape.config, padded=padded)
 
 
-def prepare(model: BioEmu2) -> BioEmu2:
-    return prestack(
-        pack_transitions(model),
+def prepare(
+    model: BioEmu2,
+    *,
+    dtype: Any = None,
+    skip: Callable[[Any], bool] | None = None,
+) -> BioEmu2:
+    return prepare_model(
+        model,
         lambda m: (
             m.input_embedder.atom_attention_encoder.atom_encoder_layers,
             m.sequence_embedder.msa_module.layers,
@@ -194,6 +201,9 @@ def prepare(model: BioEmu2) -> BioEmu2:
             m.structure_module.pairwise_conditioner.transitions,
             m.structure_module.layers,
         ),
+        pack=True,
+        dtype=dtype,
+        skip=skip,
     )
 
 
@@ -202,14 +212,20 @@ def load_model(
     *,
     config: BioEmu2Config = PREVIEW_CONFIG,
     stacked: bool = True,
+    precision: Precision | None = None,
+    sampler_precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[BioEmu2]:
     """Return TensorFerry Pending[BioEmu2], as the other folding ports do."""
     shape = eqx.filter_eval_shape(BioEmu2, config, key=jax.random.key(0))
+    default_prec: Precision | None = None if mlx_available() else "fp32"
+    sampler_prec = resolve_precision(sampler_precision, default=default_prec)
+    skip = (lambda node: isinstance(node, type(shape.structure_module))) if sampler_prec != "bf16" else None
+    prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec, skip=skip)
     return load_weights_async(
         shape,
         checkpoint_path(weights, "bioemu2", "bioemu2-preview.safetensors.index.json"),
-        prepare=prepare if stacked else None,
+        prepare=prep,
         cache=cache,
     )
 

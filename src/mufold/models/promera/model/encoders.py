@@ -1,3 +1,5 @@
+from typing import Any
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -276,6 +278,9 @@ class AtomAttentionEncoder(eqx.Module):
         a = mean_over_atoms(q_to_a, feats["atom_to_token"], feats["atom_pad_mask"], n_tokens)
         return a, q
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.r_to_q_trans,)
+
 
 class AtomAttentionDecoder(eqx.Module):
     a_to_q_trans: Linear
@@ -321,3 +326,6 @@ class AtomAttentionDecoder(eqx.Module):
         q = self.atom_decoder(q, ctx.c[None], biases, feats["atom_pad_mask"], ctx.matrix, conditions)
         with autocast(None):
             return _run(self.atom_feat_to_atom_pos_update, q.astype(jnp.float32))
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.atom_feat_to_atom_pos_update,)

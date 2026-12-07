@@ -279,6 +279,9 @@ class PairformerBlock(eqx.Module):
                 s = s + self.single_transition(s)
         return s, z
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.attention_pair_bias, self.single_transition) if self.fp32_single else ()
+
     def with_stacked_weights(self) -> "PairformerBlock":
         """This block with its layers' weights concatenated once, ahead of a scan over a stack of blocks."""
         return eqx.tree_at(

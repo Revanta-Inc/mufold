@@ -1,4 +1,5 @@
 import math
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -122,6 +123,9 @@ class DiffusionModule(eqx.Module):
             cfg.atom_decoder_heads,
             key=keys[4],
         )
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.single_conditioner,)
 
     def context(
         self,

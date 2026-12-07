@@ -167,6 +167,7 @@ class DiffusionTransformerLayer(eqx.Module):
     output_projection: list
     transition: ConditionedTransitionBlock
     fp32_residual: bool = eqx.field(static=True)
+    fp32_conditions: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -178,6 +179,7 @@ class DiffusionTransformerLayer(eqx.Module):
         compute_pair_bias: bool = True,
         fp32_attention: bool = False,
         fp32_residual: bool = True,
+        fp32_conditions: bool = False,
         key: PRNGKeyArray,
     ) -> None:
         keys = jax.random.split(key, 4)
@@ -195,6 +197,18 @@ class DiffusionTransformerLayer(eqx.Module):
         self.output_projection = [self.output_projection_linear, eqx.nn.Lambda(jax.nn.sigmoid)]
         self.transition = ConditionedTransitionBlock(dim, dim_single_cond, key=keys[3])
         self.fp32_residual = fp32_residual
+        self.fp32_conditions = fp32_conditions
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        if not self.fp32_conditions:
+            return ()
+        return (
+            self.adaln,
+            self.output_projection_linear,
+            self.output_projection,
+            self.transition.adaln,
+            self.transition.output_projection,
+        )
 
     def _widen(self, x: Array) -> Array:
         return x.astype(jnp.float32) if self.fp32_residual else x
@@ -256,6 +270,7 @@ class DiffusionTransformer(eqx.Module):
         compute_pair_bias: bool = True,
         fp32_attention: bool = False,
         fp32_residual: bool = True,
+        fp32_conditions: bool = False,
         key: PRNGKeyArray,
     ) -> None:
         keys = jax.random.split(key, max(depth, 1))
@@ -268,6 +283,7 @@ class DiffusionTransformer(eqx.Module):
                 compute_pair_bias=compute_pair_bias,
                 fp32_attention=fp32_attention,
                 fp32_residual=fp32_residual,
+                fp32_conditions=fp32_conditions,
                 key=k,
             )
             for k in keys[:depth]

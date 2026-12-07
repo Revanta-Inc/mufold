@@ -1,7 +1,6 @@
 from collections.abc import Callable
 from typing import Any
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float, PRNGKeyArray
@@ -9,7 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.geometry import augment_coordinates, random_rotations, weighted_rigid_align
 from mufold.models.promera.config import DiffusionConfig
 from mufold.models.promera.model.diffusion import AtomDiffusion, ScoreContext
-from mufold.sampling import SamplerDraws, StepDraws, StepInfo, edm_schedule, integrate
+from mufold.sampling import SamplerDraws, StepDraws, StepInfo, edm_schedule, hoisted_draws, integrate
 
 __all__ = [
     "noise_schedule",
@@ -57,17 +56,8 @@ def sample_diffusion(
     shape = (num_samples, num_atoms, 3)
     atom_mask = jnp.broadcast_to(feats["atom_pad_mask"].astype(jnp.float32), shape[:-1])
     if draws is None:
-        init_key, loop_key = jax.random.split(key)
-        coords = jnp.float32(schedule.sigma_init) * jax.random.normal(init_key, shape)
-        step_inputs: Array = jax.random.split(loop_key, num_steps)
-
-        def draw(step_key: PRNGKeyArray) -> StepDraws:
-            k_noise, k_rot, k_tr = jax.random.split(step_key, 3)
-            return StepDraws(
-                jax.random.normal(k_noise, shape),
-                random_rotations(k_rot, num_samples),
-                jax.random.normal(k_tr, (num_samples, 1, 3)).squeeze(-2),
-            )
+        init_noise, step_inputs, draw = hoisted_draws(key, num_steps, shape, with_step_key=guide is not None)
+        coords = jnp.float32(schedule.sigma_init) * init_noise
     else:
         coords = jnp.float32(schedule.sigma_init) * draws.init_noise
         step_inputs = jnp.arange(num_steps)

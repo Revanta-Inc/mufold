@@ -7,7 +7,7 @@ from jaxtyping import Array, PRNGKeyArray
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
-from mufold.convert import load_weights_async
+from mufold.convert import load_prepare, load_weights_async
 from mufold.models.rfd4.config import NetworkConfig, RFD4Config, rfd4_release
 from mufold.models.rfd4.constants import ALLOWED_RESIDUES, ATOM_MASK, C_CRDGRP, C_SEQ
 from mufold.models.rfd4.features import Batch, FeatureFactory
@@ -21,6 +21,7 @@ from mufold.models.rfd4.nn import (
 )
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import Precision
 from mufold.nn.scan import Stacked
 from mufold.weights import checkpoint_path
 
@@ -326,18 +327,17 @@ def load_model(
     *,
     cfg: RFD4Config | None = None,
     scan: bool = False,
+    precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[RFD4]:
     """Start loading the released bundle through TensorFerry, allocating parameters once."""
-    prepare = None
-    if scan:
-        from mufold.models.rfd4.inference import prepare as _prepare
+    from mufold.models.rfd4.inference import prepare as _prepare
 
-        prepare = _prepare
+    prep = load_prepare(_prepare, stacked=scan, precision=precision)
     shape = eqx.filter_eval_shape(RFD4, cfg, key=jax.random.key(0))
     return load_weights_async(
         shape,
         checkpoint_path(source, "rfd4", "model.safetensors.index.json"),
-        prepare=prepare,
+        prepare=prep,
         cache=cache,
     )

@@ -6,6 +6,7 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import PRNGKeyArray
 
+from mufold.convert import cast_projections, check_weight_precision
 from mufold.models.rfd4.model import RFD4
 from mufold.models.rfd4.search import RFD4Sample, RFD4Trajectory
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
@@ -16,10 +17,10 @@ __all__ = ["prepare", "sample"]
 _CACHE = StageCache()
 
 
-def prepare(model: RFD4, *, scan: bool = True) -> RFD4:
+def prepare(model: RFD4, *, scan: bool = True, dtype: Any = None) -> RFD4:
     """Build a scanned runtime view after loading the checkpoint, without mutation."""
     if not scan:
-        return model
+        return cast_projections(model, dtype)
 
     def stack(blocks: Any) -> Any:
         if isinstance(blocks, Stacked):
@@ -28,7 +29,7 @@ def prepare(model: RFD4, *, scan: bool = True) -> RFD4:
         selected = [blocks[i] for i in indices]
         return Stacked(*stack_blocks(selected, "RFD4"), checkpoint_indices=indices) if selected else []
 
-    return eqx.tree_at(
+    stacked = eqx.tree_at(
         lambda m: (
             m.nn.transformer_layers,
             m.nn.pair_update_layers,
@@ -40,6 +41,7 @@ def prepare(model: RFD4, *, scan: bool = True) -> RFD4:
         model,
         replace_fn=stack,
     )
+    return cast_projections(stacked, dtype)
 
 
 def _bind(static: Any, options: Mapping[str, Any]) -> tuple:
@@ -64,13 +66,14 @@ def _bind(static: Any, options: Mapping[str, Any]) -> tuple:
 def _executables(
     run: RFD4Trajectory, initial: PRNGKeyArray, steps: PRNGKeyArray, *, precision: Precision, autotune_all: bool = False
 ) -> tuple:
+    check_weight_precision(run.model, precision)
     return staged_executables(
         _CACHE,
         run,
         (initial, steps),
         {"precision": precision},
         bind=_bind,
-        options=stage_compiler_options(3, tuned=1, autotune_all=autotune_all),
+        options=stage_compiler_options(3, autotune_all=autotune_all),
         plan=lambda params, arrays: (
             lambda outs: (params, arrays[0]),
             lambda outs: (params, outs[0], arrays[1]),
@@ -96,6 +99,7 @@ def sample(
 ) -> RFD4Sample:
     """Generate using separate compiled stages by default."""
     precision = resolve_precision(precision)
+    check_weight_precision(run.model, precision)
     if not staged:
         return _sample(run, initial, steps, precision)
     initial_fn, advance_fn, decode_fn = _executables(run, initial, steps, precision=precision)

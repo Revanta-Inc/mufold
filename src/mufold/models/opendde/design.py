@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from tensorferry import Pending
 
+from mufold.convert import check_weight_precision
 from mufold.design.bias import ResidueProximityBias as ResidueProximityBias
 from mufold.design.evaluation import (
     EvaluationOptions,
@@ -97,6 +98,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         self.capabilities.validate(output_loss.requirements)
         rows = design_target_rows(len(features.counts), features.binder_rows, target_rows)
         resolved = resolve_model(model)
+        check_weight_precision(resolved, self.trunk_precision)
         check_windows((features.n_queries, features.n_keys), (resolved.config.n_queries, resolved.config.n_keys))
         if plddt_atom not in ("ca", "contact"):
             raise ValueError("invalid plddt_atom")

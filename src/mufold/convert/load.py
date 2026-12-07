@@ -19,10 +19,15 @@ __all__ = [
     "CheckpointMismatchError",
     "KeyFn",
     "cast_projections",
+    "check_weight_precision",
     "default_backend",
+    "has_bf16_weights",
     "is_parameter",
+    "load_prepare",
     "load_weights",
     "load_weights_async",
+    "prepare_model",
+    "projection_dtype",
     "stacked_keys",
     "state_dict_key",
     "to_numpy",
@@ -127,8 +132,11 @@ def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | No
     """Cast projection weights (`Linear` with `precision is None` and `PackedTransition`) to `dtype`.
 
     Recurses through `Stacked` views while leaving `LayerNorm`, `Embedding`, `FourierEmbedding(fp32_phase=True)`,
-    explicit-precision `Linear`, and any subtree matched by `skip` untouched. Used in load-time `prepare` so
-    TensorFerry casts and caches converted arrays once instead of emitting runtime `fp32 -> bf16` fusions in XLA.
+    explicit-precision `Linear`, modules declaring `fp32_weights = True` or `_fp32_subtrees()`, and any subtree
+    matched by `skip` untouched. `_fp32_subtrees()` skips by object identity, so it must return direct/unstacked
+    descendants or be declared on the stacked block class itself (since `Stacked.transform` recreates combined
+    block instances). Used in load-time `prepare` so TensorFerry casts and caches converted arrays once instead
+    of emitting runtime `fp32 -> bf16` fusions in XLA.
     """
     if dtype is None:
         return tree
@@ -161,39 +169,117 @@ def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | No
             return x.astype(target)
         return x
 
-    def _is_leaf(node: Any) -> bool:
-        return (skip is not None and skip(node)) or isinstance(
-            node, (FourierEmbedding, Linear, PackedTransition, Stacked)
-        )
+    def _apply(sub: Any, skip_ids: frozenset[int]) -> Any:
+        def _is_skipped(node: Any) -> bool:
+            return id(node) in skip_ids or bool(getattr(node, "fp32_weights", False)) or (
+                skip is not None and skip(node)
+            )
 
-    def _walk(node: Any) -> Any:
-        if skip is not None and skip(node):
-            return node
-        if isinstance(node, FourierEmbedding):
-            return node if node.fp32_phase else eqx.tree_at(lambda m: m.proj, node, _walk(node.proj))
-        if isinstance(node, Linear):
-            if node.precision is not None:
+        def _is_leaf(node: Any) -> bool:
+            return (
+                _is_skipped(node)
+                or hasattr(node, "_fp32_subtrees")
+                or isinstance(node, (FourierEmbedding, Linear, PackedTransition, Stacked))
+            )
+
+        def _walk(node: Any) -> Any:
+            if _is_skipped(node):
                 return node
-            return eqx.tree_at(
-                lambda m: (m.weight, m.bias),
-                node,
-                (_cast_leaf(node.weight), _cast_leaf(node.bias)),
-                is_leaf=lambda x: x is None,
-            )
-        if isinstance(node, PackedTransition):
-            return eqx.tree_at(
-                lambda m: (m.fc12_weight, m.fc3),
-                node,
-                (_cast_leaf(node.fc12_weight), _walk(node.fc3)),
-            )
-        if isinstance(node, Stacked):
-            return node.transform(_apply)
-        return node
+            if hasattr(node, "_fp32_subtrees"):
+                sub_skip = frozenset(id(s) for s in node._fp32_subtrees() if s is not None)
+                next_skip = skip_ids | sub_skip
+                children, treedef = jax.tree_util.tree_flatten(node, is_leaf=lambda x: x is not node)
+                return jax.tree_util.tree_unflatten(
+                    treedef,
+                    [c if id(c) in next_skip else _apply(c, next_skip) for c in children],
+                )
+            if isinstance(node, FourierEmbedding):
+                return node if node.fp32_phase else eqx.tree_at(lambda m: m.proj, node, _walk(node.proj))
+            if isinstance(node, Linear):
+                if node.precision is not None:
+                    return node
+                return eqx.tree_at(
+                    lambda m: (m.weight, m.bias),
+                    node,
+                    (_cast_leaf(node.weight), _cast_leaf(node.bias)),
+                    is_leaf=lambda x: x is None,
+                )
+            if isinstance(node, PackedTransition):
+                return eqx.tree_at(
+                    lambda m: (m.fc12_weight, m.fc3),
+                    node,
+                    (_cast_leaf(node.fc12_weight), _walk(node.fc3)),
+                )
+            if isinstance(node, Stacked):
+                return node.transform(lambda combined: _apply(combined, skip_ids))
+            return node
 
-    def _apply(sub: Any) -> Any:
         return jax.tree.map(_walk, sub, is_leaf=_is_leaf)
 
-    return _apply(tree)
+    return _apply(tree, frozenset())
+
+
+def projection_dtype(precision: Any, *, default: Any = None) -> Any:
+    """Load-time projection weight dtype for `precision` (`bfloat16` for `'bf16'`, else `None`)."""
+    import jax.numpy as jnp
+
+    from mufold.nn.precision import resolve_precision
+
+    return jnp.bfloat16 if resolve_precision(precision, default=default) == "bf16" else None
+
+
+def has_bf16_weights(tree: Any) -> bool:
+    """True when `tree` holds any `bfloat16` parameter leaf (e.g. from load-time `bf16` casting)."""
+    return any(str(leaf.dtype).endswith("bfloat16") for leaf in jax.tree.leaves(eqx.filter(tree, is_parameter)))
+
+
+def check_weight_precision(tree: Any, precision: Any) -> None:
+    """Reject running `fp32` or `fp16` against a model whose projection weights were pre-cast to `bf16`."""
+    if precision in ("fp32", "fp16") and has_bf16_weights(tree):
+        raise ValueError(
+            f"model weights were loaded in bfloat16; pass precision={precision!r} to load_model() to run in {precision}"
+        )
+
+
+def prepare_model[T](
+    model: T,
+    block_lists: Callable[[T], Sequence[Any]] | None = None,
+    *,
+    pack: bool = False,
+    dtype: Any = None,
+    skip: Callable[[Any], bool] | None = None,
+) -> T:
+    """Pre-stack scanned block lists, optionally pack SwiGLU transitions, and cast autocast projections."""
+    from mufold.nn.scan import prestack
+    from mufold.nn.transition import pack_transitions
+
+    if block_lists is not None:
+        model = prestack(model, block_lists)
+    if pack:
+        model = pack_transitions(model)
+    return cast_projections(model, dtype, skip=skip)
+
+
+def load_prepare[T](
+    prepare_fn: Callable[..., T],
+    *,
+    stacked: bool = True,
+    precision: Any = None,
+    default: Any = None,
+    skip: Callable[[Any], bool] | None = None,
+    cast: bool = True,
+) -> Callable[[T], T] | None:
+    """Build the `prepare` callback for `load_weights_async` from `stacked` and `precision`."""
+    from functools import partial
+
+    weight_dtype = projection_dtype(precision, default=default) if cast else None
+    if stacked:
+        return partial(prepare_fn, dtype=weight_dtype, skip=skip) if skip is not None else partial(
+            prepare_fn, dtype=weight_dtype
+        )
+    if weight_dtype is not None:
+        return partial(cast_projections, dtype=weight_dtype, skip=skip)
+    return None
 
 
 def load_weights(model: PyTree, source: Source | Sequence[Source], **options: Any) -> PyTree:

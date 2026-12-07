@@ -12,7 +12,7 @@ from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
@@ -40,7 +40,6 @@ from mufold.nn.atoms import token_atom_table
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, default_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
 from mufold.options import PredictionOptions, RandomKey, random_key, random_seed, sampling_config
 from mufold.padding import PadTo
@@ -86,6 +85,7 @@ def load_model(
     *,
     config: ModelConfig | None = None,
     stacked: bool = True,
+    precision: Precision | None = None,
     cache: CacheLike = None,
     dtype: Any = None,
 ) -> Pending[OpenDDE]:
@@ -99,18 +99,19 @@ def load_model(
         (entry or CATALOG[DEFAULT_WEIGHTS]).file,
     )
     shape = eqx.filter_eval_shape(OpenDDE, config or opendde_v1(), key=jax.random.key(0))
+    prep = load_prepare(prepare, stacked=stacked, precision=precision, cast=dtype is None)
     return load_weights_async(
         shape,
         resolved,
         dtype=dtype,
-        prepare=prepare if stacked else None,
+        prepare=prep,
         cache=cache,
     )
 
 
-def prepare(model: OpenDDE) -> OpenDDE:
+def prepare(model: OpenDDE, *, dtype: Any = None) -> OpenDDE:
     """Hold each pairformer block list, and the diffusion transformer's, as one stacked runtime view."""
-    return prestack(
+    return prepare_model(
         model,
         lambda m: (
             m.pairformer_stack.blocks,
@@ -119,6 +120,7 @@ def prepare(model: OpenDDE) -> OpenDDE:
             m.confidence_head.pairformer_stack.blocks,
             m.diffusion_module.diffusion_transformer.blocks,
         ),
+        dtype=dtype,
     )
 
 
@@ -954,13 +956,14 @@ def _executables(
     statics: dict[str, Any],
     autotune_gemms: bool,
 ) -> tuple[Callable[..., Any], ...]:
+    check_weight_precision(model, statics["precision"])
     return staged_executables(
         compilation_cache,
         model,
         arrays,
         statics,
         bind=_bind_stages,
-        options=stage_compiler_options(4, tuned=2, autotune_all=autotune_gemms),
+        options=stage_compiler_options(4, autotune_all=autotune_gemms),
         plan=lambda params, arrs: _stage_args(params, arrs, n_token=statics["n_token"]),
         token_count=statics["n_token"],
     )

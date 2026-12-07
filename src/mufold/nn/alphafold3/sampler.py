@@ -8,7 +8,7 @@ from jax.typing import DTypeLike
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.geometry import center_coordinates
-from mufold.sampling import SamplerDraws, SamplerSchedule, StepDraws, StepInfo, integrate
+from mufold.sampling import SamplerDraws, SamplerSchedule, StepDraws, StepInfo, hoisted_draws, integrate
 
 __all__ = [
     "SamplerConfig",
@@ -146,26 +146,25 @@ def sample_diffusion(
             sigma_data=config.sigma_data,
         )
 
-    key_init, key_steps = jax.random.split(key)
-    x = schedule[0] * (jax.random.normal(key_init, shape) if draws is None else draws.init_noise)
-
-    def draw(inputs: tuple) -> StepDraws:
-        step_key, replayed = inputs
-        key_augment, key_noise, key_guidance = jax.random.split(step_key, 3)
-        if replayed is not None:
-            return replayed._replace(key=key_guidance)
-        key_rot, key_trans = jax.random.split(key_augment)
-        rotation = uniform_random_rotation(key_rot, shape[:-2])
-        return StepDraws(
-            jax.random.normal(key_noise, shape, x.dtype),
-            jnp.swapaxes(rotation, -1, -2),
-            jax.random.normal(key_trans, (*shape[:-2], 3)),
-            key_guidance,
+    num_steps = schedule.shape[0] - 1
+    if draws is None:
+        init_noise, loop_inputs, draw = hoisted_draws(
+            key, num_steps, shape, with_step_key=guidance is not None or guide is not None, dtype=schedule.dtype
         )
+        x = schedule[0] * init_noise
+    else:
+        _, key_steps = jax.random.split(key)
+        x = schedule[0] * draws.init_noise
+        loop_inputs = (jax.random.split(key_steps, num_steps), draws.steps)
+
+        def draw(inputs: tuple) -> StepDraws:
+            step_key, replayed = inputs
+            _, _, key_guidance = jax.random.split(step_key, 3)
+            return replayed._replace(key=key_guidance)
 
     def augment(coords: Array, state: Any, drawn: StepDraws) -> tuple[Array, Any]:
         coords = center_random_augmentation(
-            key_init,
+            key,
             coords,
             mask=mask,
             rotation=jnp.swapaxes(drawn.rotation, -1, -2),
@@ -180,7 +179,6 @@ def sample_diffusion(
             noisy, jnp.reshape(info.schedule.t_hat, (1,)), jnp.asarray(info.schedule.sigma_next), info.key, info.step
         )
 
-    num_steps = schedule.shape[0] - 1
     t_hat, delta = corrector_noise(schedule[:-1], schedule[1:], gamma_0=config.gamma_0, gamma_min=config.gamma_min)
     std = config.noise_scale * delta
     coefficients = SamplerSchedule(
@@ -196,7 +194,7 @@ def sample_diffusion(
         lambda coords, level: denoise(coords, jnp.reshape(level, (1,))),
         x,
         coefficients,
-        (jax.random.split(key_steps, num_steps), None if draws is None else draws.steps),
+        loop_inputs,
         draw=draw,
         augment=augment,
         guide=guide,

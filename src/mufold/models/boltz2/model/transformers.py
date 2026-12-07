@@ -25,7 +25,13 @@ __all__ = [
 
 
 def diffusion_transformer(
-    depth: int, heads: int, dim: int, dim_single_cond: int, *, key: PRNGKeyArray
+    depth: int,
+    heads: int,
+    dim: int,
+    dim_single_cond: int,
+    *,
+    fp32_conditions: bool = False,
+    key: PRNGKeyArray,
 ) -> DiffusionTransformer:
     return DiffusionTransformer(
         depth,
@@ -35,6 +41,7 @@ def diffusion_transformer(
         None,
         compute_pair_bias=False,
         fp32_attention=True,
+        fp32_conditions=fp32_conditions,
         key=key,
     )
 
@@ -61,11 +68,14 @@ class AtomTransformer(eqx.Module):
         dim_single_cond: int,
         depth: int,
         heads: int,
+        fp32_conditions: bool = False,
         key: PRNGKeyArray,
     ) -> None:
         self.attn_window_queries = attn_window_queries
         self.attn_window_keys = attn_window_keys
-        self.diffusion_transformer = diffusion_transformer(depth, heads, dim, dim_single_cond, key=key)
+        self.diffusion_transformer = diffusion_transformer(
+            depth, heads, dim, dim_single_cond, fp32_conditions=fp32_conditions, key=key
+        )
 
     def pair_biases(self, bias: Float[Array, "K W H c"]) -> Array:
         """`[K, W, H, depth * heads]` (as DiffusionConditioning builds it) -> `[depth, K, heads, W, H]`, shared by every

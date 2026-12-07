@@ -1,5 +1,5 @@
 import functools
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -306,7 +306,7 @@ class SwiGLUFFN(eqx.Module):
         self.w_down = Linear(hidden, d_model, key=k_down, use_bias=False)
 
     def __call__(self, x: Float[Array, "... c"]) -> Float[Array, "... c"]:
-        x1, x2 = jnp.split(self.w_up(x.astype(self.w_up.weight.dtype)), 2, axis=-1)
+        x1, x2 = jnp.split(self.w_up(x), 2, axis=-1)
         return self.w_down(jax.nn.silu(x1) * x2)
 
 
@@ -729,3 +729,6 @@ class EsmFold2AtomDecoder(eqx.Module):
         with autocast(None):
             r_update = self.output_linear(self.norm(q_l))
         return r_update, intermediates
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.output_linear,)

@@ -12,7 +12,7 @@ from tensorferry import Pending, exists
 from tensorferry.cache import CacheLike
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.convert import load_weights_async
+from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
@@ -35,9 +35,8 @@ from mufold.nn.alphafold3.confidence import prepare_summary_inputs
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.scan import prestack
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
 from mufold.options import PredictionOptions, RandomKey, random_key, random_seed, sampling_config
 from mufold.padding import PadTo
@@ -81,6 +80,7 @@ def load_model(
     *,
     config: ModelConfig | None = None,
     stacked: bool = True,
+    precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Protenix]:
     """Start loading a converted checkpoint. The default catalog entry is `protenix-v2`."""
@@ -95,12 +95,13 @@ def load_model(
     if (source is None or str(source) != str(weights)) and not exists(weights):
         weights = checkpoint_path(source, "protenix2", filename.removesuffix(".index.json"))
     shape = eqx.filter_eval_shape(Protenix, config or protenix_v2(), key=jax.random.key(0))
-    return load_weights_async(shape, weights, prepare=prepare if stacked else None, cache=cache)
+    prep = load_prepare(prepare, stacked=stacked, precision=precision)
+    return load_weights_async(shape, weights, prepare=prep, cache=cache)
 
 
-def prepare(model: Protenix) -> Protenix:
+def prepare(model: Protenix, *, dtype: Any = None) -> Protenix:
     """Hold each pairformer block list, and the diffusion transformer's, as one stacked runtime view."""
-    return prestack(
+    return prepare_model(
         model,
         lambda m: (
             m.pairformer_stack.blocks,
@@ -108,6 +109,7 @@ def prepare(model: Protenix) -> Protenix:
             m.confidence_head.pairformer_stack.blocks,
             m.diffusion_module.diffusion_transformer.blocks,
         ),
+        dtype=dtype,
     )
 
 
@@ -601,13 +603,14 @@ compilation_cache = StageCache()
 
 def _executables(model: Protenix, arrays: tuple[Any, ...], statics: dict[str, Any]) -> tuple[Any, ...]:
     """The three stages for these inputs, compiled once per signature (the bound bodies under a trace)."""
+    check_weight_precision(model, statics["precision"])
     return staged_executables(
         compilation_cache,
         model,
         arrays,
         statics,
         bind=_bind_stages,
-        options=stage_compiler_options(3, tuned=1, autotune_all=statics["autotune_gemms"]),
+        options=stage_compiler_options(3, autotune_all=statics["autotune_gemms"]),
         plan=_stage_args,
         token_count=arrays[0]["asym_id"].shape[0],
     )

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -93,6 +94,8 @@ class AffinityHeadsTransformer(eqx.Module):
 
 class AffinityModule(eqx.Module):
     """One affinity head: pair re-embedding, pocket distogram, pair-only pairformer, heads."""
+
+    fp32_weights: ClassVar[bool] = True
 
     boundaries: Float[Array, " b"]
     dist_bin_pairwise_embed: Embedding

@@ -1,4 +1,4 @@
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -134,6 +134,9 @@ class Boltz2(eqx.Module):
         else:
             self.affinity_module1 = self.affinity_module2 = None
             self.affinity_mw_correction = False
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.input_embedder,) if self.affinity_module1 is not None else ()
 
     def trunk(
         self,

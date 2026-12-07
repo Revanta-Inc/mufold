@@ -236,11 +236,11 @@ def sample_structures(
 
     def one(inputs: tuple) -> Array:
         draw, condition, step_offset = inputs
+        rotations = rotations_from_normals(draw.rotation_normals)
 
         def step(carry: tuple[Array, Array], inputs: tuple) -> tuple[tuple[Array, Array], None]:
             x, cond = carry
-            sigma, noise_std, step_coef, quaternion, translation, noise, c, mods, step_idx = inputs
-            rotation = rotations_from_normals(quaternion)
+            sigma, noise_std, step_coef, rotation, translation, noise, c, mods, step_idx = inputs
             x = augment_coordinates(x, rotation, translation, context.atom_mask)
             cond = augment_coordinates(cond, rotation, translation, context.atom_mask)
             current = context._replace(coords_cond=cond, layer_modulations=mods)
@@ -256,7 +256,7 @@ def sample_structures(
                 emit_step("diffusion", step_offset + step_idx, total_steps, x)
             return (x, cond), None
 
-        xs = (*scalars, draw.rotation_normals, draw.translations, draw.noise, c_schedule, modulations, step_indices)
+        xs = (*scalars, rotations, draw.translations, draw.noise, c_schedule, modulations, step_indices)
         body = jax.checkpoint(step) if remat else step
         (coords, _), _ = jax.lax.scan(body, (draw.init_noise * schedule[0], condition), xs)
         return coords

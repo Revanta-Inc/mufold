@@ -1,4 +1,4 @@
-from typing import Any, Protocol
+from typing import Any, ClassVar, Protocol
 
 import equinox as eqx
 import jax
@@ -204,6 +204,9 @@ class TemplateV2Module(eqx.Module):
         self.min_dist = min_dist
         self.max_dist = max_dist
         self.num_bins = num_bins
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.a_proj,)
 
     def _template_features_one(
         self,
@@ -458,6 +461,7 @@ class MSAModule(eqx.Module):
 
 
 class DistogramModule(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     distogram: Linear
     num_distograms: int = eqx.field(static=True)
     num_bins: int = eqx.field(static=True)

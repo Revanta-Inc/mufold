@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, PRNGKeyArray
 
+from mufold.geometry import rotations_from_normals
 from mufold.progress import emit_step
 
 
@@ -115,6 +116,32 @@ def edm_schedule(
             for x in (prev, following, gamma, t_hat, variance, std, step_scale * (following - t_hat))
         )
     )
+
+
+def hoisted_draws(
+    key: PRNGKeyArray,
+    num_steps: int,
+    shape: tuple[int, ...],
+    *,
+    with_step_key: bool = False,
+    dtype: Any = jnp.float32,
+) -> tuple[Array, tuple[Array, Array, Array], Callable[[tuple[Array, Array, Array]], StepDraws]]:
+    """Pre-draw initial noise, per-step rotations/translations, and per-step keys with a single `split`."""
+    lead = shape[:-2]
+    n_step_keys = 2 if with_step_key else 1
+    all_keys = jax.random.split(key, 2 + num_steps * n_step_keys)
+    init_noise = jax.random.normal(all_keys[0], shape, dtype)
+    rot_tr = jax.random.normal(all_keys[1], (num_steps, *lead, 7))
+    rotations = rotations_from_normals(rot_tr[..., :4])
+    translations = rot_tr[..., 4:]
+    step_keys = all_keys[2:].reshape((num_steps, n_step_keys, *all_keys.shape[1:]))
+
+    def draw(inputs: tuple[Array, Array, Array]) -> StepDraws:
+        s_keys, rot, tr = inputs
+        k_hook = s_keys[1] if with_step_key else None
+        return StepDraws(jax.random.normal(s_keys[0], shape, dtype), rot, tr, k_hook)
+
+    return init_noise, (step_keys, rotations, translations), draw
 
 
 def integrate(
