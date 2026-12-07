@@ -157,6 +157,26 @@ def test_template_from_file_supports_pdb_cif_bcif_and_gzip(tmp_path: Path):
         assert len(tmpl.atoms) == len(atoms)
         np.testing.assert_allclose(tmpl.atoms.coord, atoms.coord, atol=1e-3)
 
+    for path, fmt in (
+        (pdb_path, "pdb"),
+        (cif_path, "cif"),
+        (cif_path, "mmcif"),
+        (cif_gz_path, "cif.gz"),
+        (cif_gz_path, "cif"),
+        (mmcif_gz_path, "mmcif.gz"),
+        (bcif_path, "bcif"),
+        (bcif_gz_path, "bcif.gz"),
+        (bcif_gz_path, "bcif"),
+    ):
+        tmpl = Template.from_bytes(path.read_bytes(), "T", fmt, name="mem")
+        assert tmpl.chain_id == "T"
+        assert tmpl.name == "mem"
+        assert len(tmpl.atoms) == len(atoms)
+        np.testing.assert_allclose(tmpl.atoms.coord, atoms.coord, atol=1e-3)
+
+    with pytest.raises(ValueError, match="unsupported template format"):
+        Template.from_bytes(b"hello", "T", "xyz")  # ty: ignore[invalid-argument-type]
+
     mapped = Template(atoms, "T", residue_map={1: 0, 2: 1})
     assert mapped.residue_map is not None
     with pytest.raises(TypeError):

@@ -7,6 +7,7 @@ from typing import IO, Any
 import numpy as np
 
 from mufold.cif import write_bcif, write_cif
+from mufold.distributions import DistanceDistribution
 from mufold.prediction import Sample, StructurePrediction
 
 __all__ = [
@@ -15,6 +16,7 @@ __all__ = [
     "prediction_artifacts",
     "sample_summary",
     "write_confidence",
+    "write_distogram",
     "write_prediction",
 ]
 
@@ -123,6 +125,34 @@ def write_confidence(sample: Sample, dest: Path | IO[bytes]) -> None:
                 ("token_plddt", sample.token_plddt),
                 ("pae", sample.pae),
                 ("pde", sample.pde),
+            )
+            if value is not None
+        }
+    )
+    np.savez_compressed(dest, allow_pickle=False, **arrays)
+
+
+def _as_numpy(value: Any) -> np.ndarray:
+    arr = np.asarray(value)
+    return arr.astype(np.float32) if arr.dtype.kind == "V" else arr
+
+
+def write_distogram(distogram: DistanceDistribution, dest: str | Path | IO[bytes]) -> None:
+    """Write a ``DistanceDistribution`` as a compressed ``.npz`` archive."""
+    arrays: dict[str, np.ndarray] = {
+        "values": _as_numpy(distogram.values),
+        "representation": np.asarray(distogram.representation),
+        "token_mask": np.asarray(distogram.token_mask, dtype=bool),
+        "token_index": np.asarray(distogram.token_index),
+    }
+    arrays.update(
+        {
+            key: _as_numpy(value)
+            for key, value in (
+                ("bins", distogram.bins),
+                ("boundaries", distogram.boundaries),
+                ("atom_token", distogram.atom_token),
+                ("asym_id", distogram.asym_id),
             )
             if value is not None
         }

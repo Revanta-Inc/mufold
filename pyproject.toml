@@ -32,7 +32,6 @@ classifiers = [
   "Typing :: Typed",
 ]
 
-# The runtime is deliberately torch-free: torch is an offline conversion dependency only.
 dependencies = [
   # Keep the base floor compatible with cuda13-fractional.
   "jax>=0.10.0",

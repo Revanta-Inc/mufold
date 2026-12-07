@@ -390,7 +390,7 @@ def test_v2_reference_parity(name: str) -> None:
 
 
 # --------------------------------------------------------------------------------------
-# Config, catalog, constraints, masked design, PadTo, OpenDDEDesignLoss, and torch-free
+# Config, catalog, constraints, masked design, PadTo, OpenDDEDesignLoss
 # --------------------------------------------------------------------------------------
 def test_distance_constraint_validation_errors() -> None:
     with pytest.raises(ConstraintInputError, match="empty distance intersection"):
