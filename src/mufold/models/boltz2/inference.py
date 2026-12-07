@@ -580,6 +580,7 @@ def _run_pass(
     trunk, pbfactor = run_stage(
         "trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes"
     )
+    conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.boltz2.steering import SteeringAdapter
@@ -590,6 +591,8 @@ def _run_pass(
         adapter = SteeringAdapter(network, feats, distribution, kernel, plan.templates, precision, plan.padded)
         released, report = steer(adapter, adapter.state(trunk), objective, key=key, config=steering_config)
         trunk = released.sampling_output_like(trunk)
+        if steering_config.confidence_trunk == "steered":
+            conf_trunk = trunk
         pbfactor = _bfactor(network, trunk, precision)
     coords = run_stage(
         "diffusion",
@@ -603,7 +606,7 @@ def _run_pass(
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = conf_fn(params, feats, trunk, coords[i : i + 1])
+                part = conf_fn(params, feats, conf_trunk, coords[i : i + 1])
                 if n_token is not None:
                     part = _trim(part, n_token)
                 parts.append(jax.device_get(part))
@@ -611,7 +614,7 @@ def _run_pass(
         conf_np = {k: np.concatenate([np.asarray(p[k]) for p in parts], axis=0) for k in parts[0]}
         conf_iptm = jnp.asarray(conf_np["iptm"])
     else:
-        conf = run_stage("confidence", lambda: conf_fn(params, feats, trunk, coords), total=n_out, unit="samples")
+        conf = run_stage("confidence", lambda: conf_fn(params, feats, conf_trunk, coords), total=n_out, unit="samples")
         conf_iptm = conf["iptm"]
         if n_token is not None:
             conf = _trim(conf, n_token)

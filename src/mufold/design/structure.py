@@ -483,8 +483,16 @@ class _PairRestraint(_DistogramLoss):
     pairs: jax.Array
     target_probability: float = eqx.field(static=True)
     distance_weight: float = eqx.field(static=True)
+    max_loss: float | None = eqx.field(static=True)
 
-    def __init__(self, pairs: Any, *, target_probability: float = 0.95, distance_weight: float = 0.0) -> None:
+    def __init__(
+        self,
+        pairs: Any,
+        *,
+        target_probability: float = 0.95,
+        distance_weight: float = 0.0,
+        max_loss: float | None = None,
+    ) -> None:
         pairs = np.asarray(pairs)
         if pairs.ndim != 2 or pairs.shape[1] != 2 or not pairs.shape[0]:
             raise ValueError("pairs must be a nonempty [P,2] array of token indices")
@@ -503,9 +511,12 @@ class _PairRestraint(_DistogramLoss):
             raise ValueError("target_probability must be finite and in (0, 1]")
         if isinstance(distance_weight, bool) or not np.isfinite(distance_weight) or distance_weight < 0:
             raise ValueError("distance_weight must be finite and >= 0")
+        if max_loss is not None and (isinstance(max_loss, bool) or not np.isfinite(max_loss) or max_loss <= 0):
+            raise ValueError("max_loss must be finite and positive, or None")
         self.pairs = jnp.asarray(pairs, jnp.int32)
         self.target_probability = float(target_probability)
         self.distance_weight = float(distance_weight)
+        self.max_loss = None if max_loss is None else float(max_loss)
 
     def _log_probabilities(self, output: StructureOutput) -> tuple[jax.Array, jax.Array]:
         logits, boundaries = output.distogram_logits, output.distogram_boundaries
@@ -516,20 +527,23 @@ class _PairRestraint(_DistogramLoss):
         block = logits[pairs[:, 0], pairs[:, 1]].astype(jnp.float32)
         return jax.nn.log_softmax(block, axis=-1), boundaries
 
-    def _hinged_loss(self, log_event: jax.Array) -> jax.Array:
+    def _per_pair_loss(self, log_event: jax.Array) -> jax.Array:
         log_target = jnp.log(self.target_probability)
-        return -jnp.where(log_event >= log_target, log_target, log_event).mean()
+        nll = -jnp.where(log_event >= log_target, log_target, log_event)
+        if self.max_loss is not None:
+            return self.max_loss * jnp.tanh(nll / self.max_loss)
+        return nll
 
     def _interval_loss(
         self, logp: jax.Array, boundaries: jax.Array, lower: jax.Array, upper: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-        """Compute hinged log-likelihood plus optional 1D Wasserstein distance violation outside [lower, upper)."""
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+        """Compute hinged per-pair loss plus optional 1D Wasserstein distance violation outside [lower, upper)."""
         bins = jnp.arange(logp.shape[-1])
         allowed = (lower[:, None] <= bins) & (bins < upper[:, None])
         log_event = jax.nn.logsumexp(jnp.where(allowed, logp, -jnp.inf), axis=-1)
-        loss = self._hinged_loss(log_event)
+        pair_loss = self._per_pair_loss(log_event)
         if self.distance_weight == 0:
-            return loss, log_event, None
+            return pair_loss.mean(), pair_loss, log_event, None
         centers = _boundary_centers(boundaries)
         edges = jnp.concatenate((jnp.zeros(1, boundaries.dtype), boundaries))
         lo_edge = edges[lower]
@@ -537,7 +551,8 @@ class _PairRestraint(_DistogramLoss):
         below = jnp.where(bins < lower[:, None], jnp.maximum(lo_edge[:, None] - centers[None, :], 0.0), 0.0)
         above = jnp.where(bins >= upper[:, None], jnp.maximum(centers[None, :] - hi_edge[:, None], 0.0), 0.0)
         violation = jnp.sum(jnp.exp(logp) * (below + above), axis=-1)
-        return loss + self.distance_weight * violation.mean(), log_event, violation
+        pair_loss = pair_loss + self.distance_weight * violation
+        return pair_loss.mean(), pair_loss, log_event, violation
 
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
         if self.target_probability < 1:
@@ -559,8 +574,11 @@ class PairContacts(_PairRestraint):
         contact: Any = True,
         target_probability: float = 0.95,
         distance_weight: float = 0.0,
+        max_loss: float | None = None,
     ) -> None:
-        super().__init__(pairs, target_probability=target_probability, distance_weight=distance_weight)
+        super().__init__(
+            pairs, target_probability=target_probability, distance_weight=distance_weight, max_loss=max_loss
+        )
         desired = np.asarray(contact)
         if desired.dtype != bool or desired.shape not in ((), (len(self.pairs),)):
             raise ValueError("contact must be boolean or a boolean vector [P]")
@@ -576,9 +594,10 @@ class PairContacts(_PairRestraint):
         near = jnp.arange(n_bins) <= boundary
         lower = jnp.where(self.contact, 0, boundary + 1)
         upper = jnp.where(self.contact, boundary + 1, n_bins)
-        loss, log_event, violation = self._interval_loss(logp, boundaries, lower, upper)
+        loss, pair_loss, log_event, violation = self._interval_loss(logp, boundaries, lower, upper)
         metrics: dict[str, Any] = {
             "pair_contacts": loss,
+            "pair_loss": pair_loss,
             "pair_probability": jnp.exp(log_event),
             "contact_probability": jnp.exp(jax.nn.logsumexp(jnp.where(near, logp, -jnp.inf), axis=-1)),
             "pairs": self.pairs,
@@ -604,8 +623,11 @@ class PairDistanceRange(_PairRestraint):
         max_distance: Any,
         target_probability: float = 0.95,
         distance_weight: float = 0.0,
+        max_loss: float | None = None,
     ) -> None:
-        super().__init__(pairs, target_probability=target_probability, distance_weight=distance_weight)
+        super().__init__(
+            pairs, target_probability=target_probability, distance_weight=distance_weight, max_loss=max_loss
+        )
         shape = (len(self.pairs),)
         lower, upper = (np.asarray(v, dtype=np.float32) for v in (min_distance, max_distance))
         if lower.shape not in ((), shape) or upper.shape not in ((), shape):
@@ -621,9 +643,10 @@ class PairDistanceRange(_PairRestraint):
         lower = jnp.argmin(jnp.abs(self.min_distance[:, None] - edges), axis=-1)
         upper = 1 + jnp.argmin(jnp.abs(self.max_distance[:, None] - boundaries), axis=-1)
         upper = eqx.error_if(upper, jnp.any(lower >= upper), "distance interval contains no resolvable native bin")
-        loss, log_event, violation = self._interval_loss(logp, boundaries, lower, upper)
+        loss, pair_loss, log_event, violation = self._interval_loss(logp, boundaries, lower, upper)
         metrics: dict[str, Any] = {
             "pair_distance_range": loss,
+            "pair_loss": pair_loss,
             "pairs": self.pairs,
             "pair_probability": jnp.exp(log_event),
             "requested_range": jnp.stack((self.min_distance, self.max_distance), axis=-1),

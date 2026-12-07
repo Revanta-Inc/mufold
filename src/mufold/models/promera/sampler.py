@@ -1,3 +1,6 @@
+from collections.abc import Callable
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -6,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.geometry import augment_coordinates, random_rotations, weighted_rigid_align
 from mufold.models.promera.config import DiffusionConfig
 from mufold.models.promera.model.diffusion import AtomDiffusion, ScoreContext
-from mufold.sampling import SamplerDraws, StepDraws, edm_schedule, integrate
+from mufold.sampling import SamplerDraws, StepDraws, StepInfo, edm_schedule, integrate
 
 __all__ = [
     "noise_schedule",
@@ -37,6 +40,7 @@ def sample_diffusion(
     remat: bool = False,
     masked_centering: bool = False,
     draws: SamplerDraws | None = None,
+    guide: Callable[[Any, StepInfo, Array, Array], tuple[Array, Array, Any]] | None = None,
 ) -> Float[Array, "S N 3"]:
     schedule = edm_schedule(
         noise_schedule(cfg, num_steps),
@@ -84,6 +88,7 @@ def sample_diffusion(
         draw=draw,
         augment=augment,
         align=lambda noisy, denoised: weighted_rigid_align(noisy, denoised, atom_mask, atom_mask),
+        guide=guide,
         noise_first=True,
         remat=remat,
     )

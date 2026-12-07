@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -6,7 +7,15 @@ import numpy as np
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.geometry import augment_coordinates, rotations_from_normals, weighted_rigid_align
-from mufold.sampling import SamplerDraws, SamplerSchedule, SamplerTrajectory, StepDraws, edm_schedule, integrate
+from mufold.sampling import (
+    SamplerDraws,
+    SamplerSchedule,
+    SamplerTrajectory,
+    StepDraws,
+    StepInfo,
+    edm_schedule,
+    integrate,
+)
 from mufold.sampling import karras_schedule as karras_schedule
 
 type Denoiser = Callable[[Float[Array, "atoms 3"], Float[Array, ""]], Float[Array, "atoms 3"]]
@@ -56,6 +65,7 @@ def _run(
     trajectory: bool,
     step_offset: int | Array = 0,
     total_steps: int | None = None,
+    guide: Callable[[Any, StepInfo, Array, Array], tuple[Array, Array, Any]] | None = None,
 ) -> tuple[Array, SamplerTrajectory | None]:
     atom_mask = jnp.asarray(atom_mask, jnp.float32)
 
@@ -80,6 +90,7 @@ def _run(
             min_weight=1e-8,
             precision=jax.lax.Precision.HIGHEST,
         ),
+        guide=guide,
         trajectory=trajectory,
         step_offset=step_offset,
         total_steps=total_steps,
@@ -95,6 +106,7 @@ def sample(
     *,
     step_offset: int | Array = 0,
     total_steps: int | None = None,
+    guide: Callable[[Any, StepInfo, Array, Array], tuple[Array, Array, Any]] | None = None,
 ) -> Array:
     return _run(
         denoiser,
@@ -104,6 +116,7 @@ def sample(
         trajectory=False,
         step_offset=step_offset,
         total_steps=total_steps,
+        guide=guide,
     )[0]
 
 
