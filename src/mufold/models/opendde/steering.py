@@ -2,6 +2,7 @@ from typing import Any
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.opendde.model.opendde import OpenDDE, TrunkOutputs
@@ -20,6 +21,13 @@ class SteeringAdapter(eqx.Module):
     trimul_kernel: TriangleKernel = eqx.field(static=True)
     triatt_kernel: TriangleKernel = eqx.field(static=True)
     precision: Precision = eqx.field(static=True)
+    msa_sampling: bool = eqx.field(static=True, default=True)
+    msa_depth: int | None = eqx.field(static=True, default=None)
+
+    @property
+    def deterministic(self) -> bool:
+        depth = self.model.config.msa_depth if self.msa_depth is None else self.msa_depth
+        return not (self.msa_sampling and self.msa is not None and depth > 0 and self.msa["msa"].shape[0] > depth)
 
     def state(self, output: TrunkOutputs, logits: jax.Array) -> TrunkState:
         return TrunkState(
@@ -30,6 +38,7 @@ class SteeringAdapter(eqx.Module):
 
     def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState:
         features, multiplicity = (None, None) if self.templates is None else self.templates
+        msa_key = jax.random.fold_in(key, 1) if self.msa_sampling else None
         with autocast(precision_dtype(self.precision)):
             out = self.model.embed_trunk(
                 self.batch,
@@ -39,10 +48,12 @@ class SteeringAdapter(eqx.Module):
                 template_features=features,
                 template_multiplicity=multiplicity,
                 msa=self.msa,
+                msa_key=msa_key,
+                msa_depth=self.msa_depth,
                 trimul_kernel=self.trimul_kernel,
                 triatt_kernel=self.triatt_kernel,
                 stop_recycling_gradient=False,
                 remat=True,
                 fp32_residuals=self.precision != "fp32",
             )
-        return self.state(out, self.model.distogram_head(out.z))
+        return self.state(out, self.model.distogram_head(out.z.astype(jnp.float32)))

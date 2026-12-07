@@ -18,6 +18,10 @@ class SteeringAdapter(eqx.Module):
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
 
+    @property
+    def deterministic(self) -> bool:
+        return True
+
     def state(self, output: TrunkOutput) -> TrunkState:
         return TrunkState(
             output,

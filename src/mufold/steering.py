@@ -12,7 +12,7 @@ from highpairformer import jax as _mlx
 
 from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import OutputLoss, PairContacts, StructureOutput
+from mufold.design.structure import OutputLoss, StructureOutput
 from mufold.distributions import DistanceDistribution
 from mufold.nn.kernels import fast_inference
 from mufold.nn.recycling import RecyclingState
@@ -302,10 +302,8 @@ class _RoundLoss(eqx.Module):
 
     def task(self, state: TrunkState, key: jax.Array) -> tuple[jax.Array, jax.Array]:
         loss, metrics = _evaluate(self.objective, state, self.rows, key)
-        satisfied = jnp.array(False)
-        if isinstance(self.objective, PairContacts) and self.objective.target_probability < 1:
-            satisfied = jnp.all(metrics["pair_probability"] >= self.objective.target_probability)
-        return loss, satisfied
+        satisfied = self.objective.margin_satisfied(metrics)
+        return loss, jnp.array(False) if satisfied is None else satisfied
 
     def __call__(
         self,
@@ -405,6 +403,7 @@ def steer(
         cur_anchor = anchor0
         probed = initial
         stopped_early = False
+        deterministic = bool(getattr(adapter, "deterministic", False))
 
         for rnd, n_steps in enumerate(round_steps):
             fixed_keys = probe_keys[rnd : rnd + config.lookahead]
@@ -458,6 +457,10 @@ def steer(
                 at_tolerance = config.tolerance is not None and task_f <= config.tolerance
                 reached_margin = bool(satisfied)
                 if reached_margin or at_tolerance:
+                    if deterministic:
+                        stopped_early = at_tolerance
+                        best_is_last = True
+                        break
                     probe = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
                     stopped_early = (
                         at_tolerance and config.tolerance is not None and float(probe.task) <= config.tolerance
@@ -491,7 +494,7 @@ def steer(
             if fixed_eval is None:
                 fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
             chosen_off = offset
-            if not best_is_last:
+            if not best_is_last and (not deterministic or best_total < float(fixed_eval.total)):
                 candidate = loss(adapter, cur_anchor, best_offset, fixed_keys, advance=_advance)
                 if float(candidate.total) < float(fixed_eval.total):
                     fixed_eval = candidate

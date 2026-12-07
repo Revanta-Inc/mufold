@@ -875,6 +875,8 @@ def _forward(
             trimul_kernel,
             triatt_kernel,
             precision,
+            msa_sampling=msa_sampling,
+            msa_depth=msa_depth,
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=key, config=config)
         trunk, distogram = released.sampling_output_like(trunk), jnp.asarray(released.distribution.values)
