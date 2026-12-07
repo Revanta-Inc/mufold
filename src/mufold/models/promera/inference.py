@@ -549,6 +549,7 @@ def _predict(
     trunk = run_stage(
         "trunk", lambda: trunk_fn(params, feats, k_trunk), total=cfg.recycling_steps + 1, unit="passes"
     )
+    conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.promera.steering import SteeringAdapter
@@ -561,11 +562,13 @@ def _predict(
         )
         released, report = steer(adapter, adapter.state(trunk), objective, key=k_trunk, config=config)
         trunk = released.sampling_output_like(trunk)
+        if config.confidence_trunk == "steered":
+            conf_trunk = trunk
     coords = run_stage(
         "diffusion", lambda: sample_fn(params, feats, trunk, k_sample), total=cfg.diffusion_steps, unit="steps"
     )
     conf_dev, contact_dev = run_stage(
-        "confidence", lambda: score_fn(params, feats, trunk, coords), total=cfg.diffusion_samples, unit="samples"
+        "confidence", lambda: score_fn(params, feats, conf_trunk, coords), total=cfg.diffusion_samples, unit="samples"
     )
 
     n_tok = built.n_token

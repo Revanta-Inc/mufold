@@ -133,6 +133,7 @@ def sample_diffusion(
     schedule: Float[Array, " num_steps_plus_one"] | None = None,
     mask: Float[Array, "... n_atom"] | None = None,
     guidance: Guidance | None = None,
+    guide: Callable[[Any, StepInfo, Array, Array], tuple[Array, Array, Any]] | None = None,
     draws: SamplerDraws | None = None,
 ) -> Float[Array, "... num_samples n_atom 3"]:
     config = config or SamplerConfig()
@@ -198,6 +199,7 @@ def sample_diffusion(
         (jax.random.split(key_steps, num_steps), None if draws is None else draws.steps),
         draw=draw,
         augment=augment,
+        guide=guide,
         predictor=predictor if guidance is not None else None,
         remat=True,
     )

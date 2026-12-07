@@ -709,6 +709,7 @@ def _forward(
         x_inputs, token_mask, z, distogram = run_stage(
             "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
         )
+        conf_z = z
     else:
         from mufold.models.esmfold2.steering import SteeringAdapter, initial_state
         from mufold.models.esmfold2.steering import embed as steer_embed
@@ -740,6 +741,7 @@ def _forward(
         initial = initial_state(adapter, k_trunk, statics["recycling_steps"] + 1)
         released, report = steer(adapter, initial, objective, key=k_trunk, config=config)
         z, distogram = released.output, jnp.asarray(released.distribution.values)
+        conf_z = initial.output if config.confidence_trunk == "unsteered" else z
         x_inputs, token_mask = inputs.x_inputs, inputs.token_mask
         del inputs
     f_post = _post_trunk_features(f)
@@ -772,7 +774,7 @@ def _forward(
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = confidence_stage(fold_params, f_post, x_inputs, token_mask, z, coords[i : i + 1], intra)
+                part = confidence_stage(fold_params, f_post, x_inputs, token_mask, conf_z, coords[i : i + 1], intra)
                 if n_real_token is not None and n_real_atom is not None:
                     part = _cut_confidence(part, n_real_token, n_real_atom)
                 parts.append(jax.device_get(part))
@@ -785,7 +787,7 @@ def _forward(
     else:
         confidence = run_stage(
             "confidence",
-            lambda: confidence_stage(fold_params, f_post, x_inputs, token_mask, z, coords, intra),
+            lambda: confidence_stage(fold_params, f_post, x_inputs, token_mask, conf_z, coords, intra),
             total=n_out,
             unit="samples",
         )

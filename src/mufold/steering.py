@@ -25,6 +25,7 @@ _MAX_PAIR_STEP_MULT = 5.0
 _PAIR_RMS_FLOOR_SQ = 0.01
 
 PairScope = Literal["all", "interchain", "local"]
+ConfidenceTrunk = Literal["unsteered", "steered"]
 OffsetParams = jax.Array | tuple[jax.Array, jax.Array]
 
 
@@ -49,6 +50,7 @@ class SteeringConfig:
     jsd_interchain_weight: float = 0.25
     rank: int | None = None
     pair_scope: PairScope = "all"
+    confidence_trunk: ConfidenceTrunk = "unsteered"
     # Optional objective readouts on unforced passes of the same carry. Sampling still uses release.
     probe_releases: tuple[int, ...] = ()
 
@@ -68,6 +70,8 @@ class SteeringConfig:
             raise ValueError("rank must be a positive integer or None")
         if self.pair_scope not in ("all", "interchain", "local"):
             raise ValueError("pair_scope must be 'all', 'interchain', or 'local'")
+        if self.confidence_trunk not in ("unsteered", "steered"):
+            raise ValueError("confidence_trunk must be 'unsteered' or 'steered'")
         if not math.isfinite(self.lr) or self.lr <= 0:
             raise ValueError("lr must be finite and positive")
         for name in ("lr_floor", "jsd_interchain_weight"):
@@ -134,6 +138,7 @@ class SteeringReport:
     metrics_after_release: dict[str, Any]
     sampled_pair_distances: np.ndarray | None = None
     sampled_pair_satisfied: np.ndarray | None = None
+    sampled_pair_violation: np.ndarray | None = None
     max_pair_offset_rms: float = 0.0
     distogram_jsd: float = 0.0
     release_metrics: dict[int, dict[str, Any]] = field(default_factory=dict)
@@ -197,10 +202,68 @@ def sampled_report(prediction: StructurePrediction, report: SteeringReport) -> S
     if "requested_range" in metrics:
         lower, upper = np.asarray(metrics["requested_range"]).T
         satisfied = (lower <= distances) & (distances <= upper)
+        violation = np.where(
+            np.isfinite(distances),
+            np.maximum(lower - distances, 0.0) + np.maximum(distances - upper, 0.0),
+            np.inf,
+        )
     else:
-        contacts = distances <= float(metrics["effective_cutoff"])
-        satisfied = np.isfinite(distances) & (contacts == np.asarray(metrics["contact"])[None])
-    return replace(report, sampled_pair_distances=distances, sampled_pair_satisfied=satisfied)
+        cutoff = float(metrics["effective_cutoff"])
+        contact = np.asarray(metrics["contact"], bool)[None]
+        contacts = distances <= cutoff
+        satisfied = np.isfinite(distances) & (contacts == contact)
+        violation = np.where(
+            np.isfinite(distances),
+            np.where(contact, np.maximum(distances - cutoff, 0.0), np.maximum(cutoff - distances, 0.0)),
+            np.inf,
+        )
+    return replace(
+        report,
+        sampled_pair_distances=distances,
+        sampled_pair_satisfied=satisfied,
+        sampled_pair_violation=violation,
+    )
+
+
+def pair_diagnostics(report: SteeringReport) -> dict[str, np.ndarray]:
+    """Per-pair steering diagnostics to flag unsatisfied or conflicting restraints."""
+    out: dict[str, np.ndarray] = {}
+    if report.probabilities_before is not None:
+        out["probability_before"] = np.asarray(report.probabilities_before, dtype=np.float32)
+    if report.probabilities_after is not None:
+        out["probability_after"] = np.asarray(report.probabilities_after, dtype=np.float32)
+    if "pair_loss" in report.metrics_after_release:
+        out["pair_loss"] = np.asarray(report.metrics_after_release["pair_loss"], dtype=np.float32)
+    if report.sampled_pair_satisfied is not None:
+        out["sample_satisfaction_rate"] = np.asarray(report.sampled_pair_satisfied, dtype=np.float32).mean(axis=0)
+    if report.sampled_pair_violation is not None:
+        out["mean_violation"] = np.asarray(report.sampled_pair_violation, dtype=np.float32).mean(axis=0)
+    return out
+
+
+def restraint_ranking(
+    prediction: StructurePrediction,
+    report: SteeringReport,
+    *,
+    violation_weight: float = 1.0,
+) -> np.ndarray:
+    """Rank samples by restraint satisfaction/violation combined with model confidence."""
+    if not math.isfinite(violation_weight) or violation_weight < 0:
+        raise ValueError("violation_weight must be finite and >= 0")
+    samples = prediction.samples()
+    n = len(samples)
+    conf = np.array(
+        [0.0 if s.ranking_score is None or not math.isfinite(s.ranking_score) else s.ranking_score for s in samples],
+        dtype=np.float64,
+    )
+    if report.sampled_pair_violation is None or report.sampled_pair_satisfied is None:
+        return np.argsort(-conf, kind="stable")
+    sat_rate = np.asarray(report.sampled_pair_satisfied, dtype=np.float64).mean(axis=-1)
+    mean_viol = np.asarray(report.sampled_pair_violation, dtype=np.float64).mean(axis=-1)
+    score = conf - violation_weight * mean_viol
+    # Primary key: higher satisfaction rate, secondary: higher confidence-minus-violation score.
+    order = sorted(range(n), key=lambda i: (-sat_rate[i], -score[i], i))
+    return np.asarray(order, dtype=np.int64)
 
 
 def _validate_objective(objective: OutputLoss, distribution: DistanceDistribution) -> None:

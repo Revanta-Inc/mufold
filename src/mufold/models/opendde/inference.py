@@ -860,6 +860,7 @@ def _forward(
         total=n_cycle,
         unit="passes",
     )
+    conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.opendde.steering import SteeringAdapter
@@ -880,6 +881,8 @@ def _forward(
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=key, config=config)
         trunk, distogram = released.sampling_output_like(trunk), jnp.asarray(released.distribution.values)
+        if config.confidence_trunk == "steered":
+            conf_trunk = trunk
     # Template and MSA inputs are dead past the trunk; drop references so BFC can reuse their VRAM.
     del msa, template_features, arrays
 
@@ -900,7 +903,7 @@ def _forward(
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
                 part = confidence_stage(
-                    params, trunk, coords[i : i + 1], rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
+                    params, conf_trunk, coords[i : i + 1], rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
                 )
                 if n_real_token is not None and n_real_atom is not None:
                     part = _cut_confidence(part, n_real_token, n_real_atom)
@@ -925,7 +928,7 @@ def _forward(
         confidence = run_stage(
             "confidence",
             lambda: confidence_stage(
-                params, trunk, coords, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
+                params, conf_trunk, coords, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
             ),
             total=n_out,
             unit="samples",

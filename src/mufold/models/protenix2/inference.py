@@ -527,6 +527,7 @@ def _forward(
     trunk, distogram = run_stage(
         "trunk", lambda: trunk_stage(params, batch, k_trunk), total=statics["n_cycle"], unit="passes"
     )
+    conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.protenix2.steering import SteeringAdapter
@@ -545,6 +546,8 @@ def _forward(
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=k_trunk, config=config)
         trunk, distogram = released.sampling_output_like(trunk), released.distribution.values
+        if config.confidence_trunk == "steered":
+            conf_trunk = trunk
     coords = run_stage(
         "diffusion",
         lambda: sample_stage(params, batch, trunk, k_sample),
@@ -556,7 +559,7 @@ def _forward(
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = confidence_stage(params, batch, trunk, coords[i : i + 1])
+                part = confidence_stage(params, batch, conf_trunk, coords[i : i + 1])
                 if n_token is not None and n_atom is not None:
                     part = _cut_confidence(part, n_token, n_atom)
                 parts.append(jax.device_get(part))
@@ -578,7 +581,7 @@ def _forward(
         )
     else:
         confidence = run_stage(
-            "confidence", lambda: confidence_stage(params, batch, trunk, coords), total=n_out, unit="samples"
+            "confidence", lambda: confidence_stage(params, batch, conf_trunk, coords), total=n_out, unit="samples"
         )
     return coords, confidence, distogram, report
 

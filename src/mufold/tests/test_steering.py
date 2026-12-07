@@ -32,6 +32,8 @@ from mufold.steering import (
     _output,
     _RoundLoss,
     bypass_report,
+    pair_diagnostics,
+    restraint_ranking,
     sampled_report,
     steer,
 )
@@ -273,6 +275,7 @@ def test_weighted_and_nested_objectives_retain_pair_probabilities(objective):
         {"rank": 0},
         {"rank": True},
         {"pair_scope": "invalid"},
+        {"confidence_trunk": "invalid"},
         {"lr": 0},
         {"lr": float("nan")},
         {"lr_floor": -0.01},
@@ -793,3 +796,76 @@ def test_curriculum_lookahead_schedule():
     assert rep.steps == 6
     assert rep.loss_after_release < rep.loss_before
     np.testing.assert_array_equal(out.carry.s, initial.carry.s + cfg.extra_passes)
+
+
+def test_robust_max_loss_caps_outlier_restraint_and_reports_pair_diagnostics():
+    for bad in (0.0, -1.0, np.nan, True):
+        with pytest.raises(ValueError, match="max_loss"):
+            PairContacts([[0, 1]], cutoff=5.0, max_loss=bad)
+
+    _, initial = fixture()
+    # Pair (0,1) is wildly inconsistent (extreme wrong logits); pair (1,2) is moderately off.
+    logits = (
+        jnp.zeros((3, 3, 2), jnp.float32).at[0, 1].set(jnp.array([-50.0, 50.0])).at[1, 2].set(jnp.array([0.0, 1.0]))
+    )
+    dist = dataclasses.replace(initial.distribution, values=logits)
+    out = _output(dist, jnp.arange(3))
+
+    uncapped = PairContacts([[0, 1], [1, 2]], cutoff=5.0)
+    capped = PairContacts([[0, 1], [1, 2]], cutoff=5.0, max_loss=2.0)
+    loss_u, metrics_u = uncapped(jnp.zeros((3, 20)), out, key=jax.random.key(0))
+    loss_c, metrics_c = capped(jnp.zeros((3, 20)), out, key=jax.random.key(0))
+    assert float(loss_u) > 40.0
+    assert float(loss_c) < 2.0
+    assert float(metrics_c["pair_loss"][0]) == pytest.approx(2.0, abs=1e-4)
+    assert float(metrics_c["pair_loss"][1]) < float(metrics_c["pair_loss"][0])
+    assert float(metrics_u["pair_loss"][0]) > 90.0
+
+    # Gradient on the extreme outlier saturates near zero while the normal pair keeps strong gradient.
+    grad_c = jax.grad(
+        lambda v: capped(
+            jnp.zeros((3, 20)),
+            _output(dataclasses.replace(dist, values=v), jnp.arange(3)),
+            key=jax.random.key(0),
+        )[0]
+    )(logits)
+    assert float(jnp.linalg.norm(grad_c[0, 1])) < 1e-4
+    assert float(jnp.linalg.norm(grad_c[1, 2])) > 0.1
+
+
+def test_sampled_pair_violation_diagnostics_and_restraint_ranking():
+    atoms = AtomArray(3)
+    atoms.chain_id = np.array(["A", "A", "A"])
+    atoms.res_id = np.array([1, 2, 3])
+    atoms.atom_name = np.array(["CA", "CA", "CA"])
+    atoms.res_name = np.array(["GLY", "GLY", "GLY"])
+
+    def mk_sample(idx: int, d01: float, d02: float, rank_score: float):
+        coords = np.array([[0.0, 0.0, 0.0], [d01, 0.0, 0.0], [0.0, d02, 0.0]], np.float32)
+        return make_sample(
+            index=idx,
+            atoms=atoms,
+            coords=coords,
+            atom_token=np.array([0, 1, 2]),
+            token_mol_type=["protein", "protein", "protein"],
+            ranking_score=rank_score,
+        )
+
+    # Sample 0: high confidence (0.9) but violates pair (0,1) by 6 A.
+    # Sample 1: lower confidence (0.7) but satisfies both pairs.
+    # Sample 2: moderate confidence (0.8) and violates pair (0,1) by 2 A.
+    samples = [mk_sample(0, 12.0, 4.0, 0.9), mk_sample(1, 5.0, 4.0, 0.7), mk_sample(2, 8.0, 4.0, 0.8)]
+    d = DistanceDistribution(np.zeros((3, 3, 2), np.float32), representation="logits", boundaries=np.array([6.0]))
+    pred = cast(StructurePrediction, SimpleNamespace(job=None, distogram_distribution=d, samples=lambda: samples))
+
+    report = sampled_report(pred, bypass_report(PairContacts([[0, 1], [0, 2]], cutoff=6.0), d))
+    assert report.sampled_pair_violation is not None
+    np.testing.assert_allclose(report.sampled_pair_violation, [[6.0, 0.0], [0.0, 0.0], [2.0, 0.0]], atol=1e-5)
+
+    diag = pair_diagnostics(report)
+    np.testing.assert_allclose(diag["sample_satisfaction_rate"], [1.0 / 3.0, 1.0], atol=1e-5)
+    np.testing.assert_allclose(diag["mean_violation"], [8.0 / 3.0, 0.0], atol=1e-5)
+    assert "pair_loss" in diag
+
+    # Sample 1 ranks first (100% satisfied), then sample 2 (smaller violation than sample 0), then sample 0.
+    np.testing.assert_array_equal(restraint_ranking(pred, report), [1, 2, 0])
