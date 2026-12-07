@@ -1,13 +1,16 @@
+import io
 import json
 from types import SimpleNamespace
 from typing import Any, cast
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from biotite.structure import AtomArray, BondList
 from biotite.structure.io import pdbx
 
-from mufold.output import write_prediction
+from mufold.distributions import DistanceDistribution
+from mufold.output import write_distogram, write_prediction
 from mufold.prediction import Sample, StructurePrediction, make_sample
 
 
@@ -155,3 +158,39 @@ def test_export_preserves_ranked_samples_arrays_and_native_metadata(tmp_path):
             np.testing.assert_allclose(summary["native"]["chain_ptm"], [0.7, 0.6])
             assert read.bonds is not None
             assert [2, 3, 1] in read.bonds.as_array().tolist()
+
+
+def test_write_distogram_roundtrips_path_buffer_and_bfloat16(tmp_path):
+    values = jnp.arange(36, dtype=jnp.bfloat16).reshape(3, 3, 4)
+    dist = DistanceDistribution(
+        values,
+        representation="logits",
+        bins=np.array([2.0, 6.0, 10.0, 14.0], dtype=np.float32),
+        boundaries=np.array([4.0, 8.0, 12.0], dtype=np.float32),
+        token_mask=np.array([True, True, False]),
+        token_index=np.array([0, 1, 2]),
+        atom_token=np.array([0, 0, 1, 2]),
+        asym_id=np.array([0, 0, 1]),
+    )
+    path = tmp_path / "distogram.npz"
+    write_distogram(dist, path)
+    with np.load(path, allow_pickle=False) as loaded:
+        assert loaded["values"].dtype == np.float32
+        np.testing.assert_allclose(loaded["values"], np.asarray(values, dtype=np.float32))
+        assert str(loaded["representation"]) == "logits"
+        np.testing.assert_array_equal(loaded["bins"], [2.0, 6.0, 10.0, 14.0])
+        np.testing.assert_array_equal(loaded["boundaries"], [4.0, 8.0, 12.0])
+        np.testing.assert_array_equal(loaded["token_mask"], [True, True, False])
+        np.testing.assert_array_equal(loaded["token_index"], [0, 1, 2])
+        np.testing.assert_array_equal(loaded["atom_token"], [0, 0, 1, 2])
+        np.testing.assert_array_equal(loaded["asym_id"], [0, 0, 1])
+
+    minimal = DistanceDistribution(np.full((2, 2, 3), 1 / 3, dtype=np.float32), representation="probabilities")
+    buf = io.BytesIO()
+    write_distogram(minimal, buf)
+    buf.seek(0)
+    with np.load(buf, allow_pickle=False) as loaded:
+        assert str(loaded["representation"]) == "probabilities"
+        np.testing.assert_allclose(loaded["values"], minimal.values)
+        for absent in ("bins", "boundaries", "atom_token", "asym_id"):
+            assert absent not in loaded

@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 572" width="960" height="572" role="img" aria-labelledby="title desc">
+  <title id="title">mufold architecture diagram</title>
+  <desc id="desc">Architecture of mufold: Inputs and TensorFerry checkpoint streaming feed into Workflows and 16 JAX/Equinox Model Ports, which emit Unified Outputs and run on the Shared JAX/Equinox Core and HighPairFormer hardware backends.</desc>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .title { font-size: 16px; font-weight: 700; fill: #0F172A; }
+      .tag { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; }
+      .h3 { font-size: 12.5px; font-weight: 600; fill: #0F172A; }
+      .body { font-size: 11.5px; font-weight: 400; fill: #334155; }
+      .sub { font-size: 11px; font-weight: 400; fill: #64748B; }
+      .code { font-size: 11px; font-weight: 500; fill: #0F172A; }
+    </style>
+    <marker id="arrow-down" viewBox="0 0 8 8" refX="4" refY="7" markerWidth="6" markerHeight="6" orient="0">
+      <path d="M 0.5 0.5 L 4 7.5 L 7.5 0.5 Z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrow-right" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="0">
+      <path d="M 0.5 0.5 L 7.5 4 L 0.5 7.5 Z" fill="#94A3B8"/>
+    </marker>
+  </defs>
+
+  <!-- Crisp outer card -->
+  <rect x="0.5" y="0.5" width="959" height="571" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+
+  <!-- Header -->
+  <text x="28" y="35" class="sans title">mufold</text>
+  <text x="92" y="34" class="mono tag" fill="#64748B">ARCHITECTURE</text>
+  <line x1="28" y1="50" x2="932" y2="50" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- ==================== LEFT COLUMN: INPUTS & WEIGHTS (x=28..224, w=196) ==================== -->
+  <!-- Inputs -->
+  <rect x="28" y="68" width="196" height="128" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="28" y="68" width="196" height="3" fill="#2563EB"/>
+  <text x="40" y="89" class="mono tag" fill="#2563EB">INPUTS</text>
+  <text x="40" y="111" class="sans h3">CLI &amp; Python <tspan class="mono code">Job</tspan></text>
+  <text x="40" y="132" class="sans body">Protein, DNA, RNA, Ligand</text>
+  <text x="40" y="150" class="sans body">Bonds, Mods, Templates</text>
+  <text x="40" y="172" class="sans sub">PDB / UniProt · MSA · CCD</text>
+
+  <!-- TensorFerry -->
+  <rect x="28" y="212" width="196" height="128" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="28" y="212" width="196" height="3" fill="#334155"/>
+  <text x="40" y="233" class="mono tag" fill="#334155">TENSORFERRY</text>
+  <text x="40" y="255" class="sans h3">Checkpoint Streaming</text>
+  <text x="40" y="276" class="sans body">Safetensors &amp; NPZ</text>
+  <text x="40" y="296" class="sans sub">Local cache · async load</text>
+  <text x="40" y="314" class="sans sub">Direct mx.array weights</text>
+
+  <!-- ==================== CENTER COLUMN: WORKFLOWS -> MODEL PORTS (x=254..706, w=452) ==================== -->
+  <!-- Workflows (orchestrate & differentiate through models) -->
+  <rect x="254" y="68" width="452" height="78" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="254" y="68" width="452" height="3" fill="#4F46E5"/>
+  <text x="268" y="89" class="mono tag" fill="#4F46E5">DIFFERENTIABLE WORKFLOWS</text>
+  <text x="268" y="110" class="sans h3">Pair-State Steering · De Novo Sequence Design · Search</text>
+  <text x="268" y="130" class="sans body">Simplex APGM · Pooled distograms · Inverse folding pools</text>
+
+  <!-- Arrow: Workflows -> Model Ports -->
+  <line x1="480" y1="146" x2="480" y2="167" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-down)"/>
+
+  <!-- 16 Model Ports (2x2 sharp grid, all 16 model names) -->
+  <rect x="254" y="170" width="452" height="170" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="254" y="170" width="452" height="3" fill="#0F766E"/>
+  <text x="268" y="191" class="mono tag" fill="#0F766E">16 MODEL PORTS</text>
+  <line x1="254" y1="200" x2="706" y2="200" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="502" y1="200" x2="502" y2="340" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="254" y1="270" x2="706" y2="270" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Top-left: Co-Folding (7) -->
+  <text x="268" y="221" class="sans h3">Co-Folding (7)</text>
+  <text x="268" y="240" class="sans body">Boltz-2 · ESMFold2 · OpenDDE · Mol-1</text>
+  <text x="268" y="257" class="sans body">ProMera · AlphaFold2 · Protenix-v2</text>
+
+  <!-- Top-right: Ensembles & Generation (3) -->
+  <text x="516" y="221" class="sans h3">Ensembles &amp; Generation (3)</text>
+  <text x="516" y="240" class="sans body">BioEmu2 · RFD4 · Genie3</text>
+  <text x="516" y="257" class="sans sub">MD ensembles &amp; flow matching</text>
+
+  <!-- Bottom-left: Inverse Folding & PLMs (5) -->
+  <text x="268" y="291" class="sans h3">Inverse Folding &amp; PLMs (5)</text>
+  <text x="268" y="310" class="sans body">LigandMPNN · ProtonPotts · Nesso-1</text>
+  <text x="268" y="327" class="sans body">ESM-C · ESM-2</text>
+
+  <!-- Bottom-right: Biophysical Energy (1) -->
+  <text x="516" y="291" class="sans h3">Biophysical Energy (1)</text>
+  <text x="516" y="310" class="sans body">tmol</text>
+  <text x="516" y="327" class="sans sub">Scoring, packing &amp; FastRelax</text>
+
+  <!-- ==================== RIGHT COLUMN: UNIFIED OUTPUTS (x=736..932, w=196) ==================== -->
+  <rect x="736" y="68" width="196" height="272" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="736" y="68" width="196" height="3" fill="#2563EB"/>
+  <text x="748" y="89" class="mono tag" fill="#2563EB">UNIFIED OUTPUTS</text>
+
+  <text x="748" y="117" class="sans h3">Structures</text>
+  <text x="748" y="136" class="sans body">mmCIF &amp; BinaryCIF</text>
+  <text x="748" y="154" class="sans sub">Biotite AtomArray</text>
+
+  <line x1="748" y1="173" x2="920" y2="173" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="748" y="197" class="sans h3">Confidence &amp; Arrays</text>
+  <text x="748" y="216" class="sans body">Compressed NPZ</text>
+  <text x="748" y="234" class="sans sub">pLDDT, PAE, PDE, distogram</text>
+
+  <line x1="748" y1="253" x2="920" y2="253" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="748" y="277" class="sans h3">Summaries &amp; Runs</text>
+  <text x="748" y="296" class="sans body">JSON manifests &amp; YAML</text>
+  <text x="748" y="314" class="sans sub">Ranked scores &amp; metadata</text>
+
+  <!-- ==================== HORIZONTAL DATAFLOW ARROWS ==================== -->
+  <!-- Inputs -> Workflows & Model Ports -->
+  <line x1="224" y1="108" x2="251" y2="108" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-right)"/>
+  <path d="M 237 108 L 237 186 L 251 186" fill="none" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-right)"/>
+
+  <!-- TensorFerry -> Model Ports -->
+  <line x1="224" y1="276" x2="251" y2="276" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-right)"/>
+
+  <!-- Workflows & Model Ports -> Unified Outputs -->
+  <line x1="706" y1="108" x2="733" y2="108" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-right)"/>
+  <line x1="706" y1="255" x2="733" y2="255" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-right)"/>
+
+  <!-- ==================== LOWER FOUNDATION: SHARED CORE -> BACKENDS ==================== -->
+  <!-- Arrow: Model Ports -> Shared JAX Core -->
+  <line x1="480" y1="340" x2="480" y2="361" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-down)"/>
+
+  <!-- Shared JAX / Equinox Core (full width) -->
+  <rect x="28" y="364" width="904" height="68" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="28" y="364" width="904" height="3" fill="#0369A1"/>
+  <text x="42" y="385" class="mono tag" fill="#0369A1">SHARED JAX / EQUINOX CORE</text>
+  <text x="42" y="408" class="sans body">Boltz &amp; AF3 Layers  ·  Triangle Attention &amp; TriMul  ·  Diffusion Samplers  ·  Concurrent Stage Cache  ·  Scan &amp; Recycling  ·  Autocast</text>
+
+  <!-- Arrow: Shared JAX Core -> Hardware Backends -->
+  <line x1="480" y1="432" x2="480" y2="453" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-down)"/>
+
+  <!-- HighPairFormer & Hardware Backends (full width, 3 equal columns) -->
+  <rect x="28" y="456" width="904" height="88" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <rect x="28" y="456" width="904" height="3" fill="#0F172A"/>
+  <text x="42" y="477" class="mono tag" fill="#0F172A">HIGHPAIRFORMER &amp; HARDWARE BACKENDS</text>
+  <line x1="28" y1="486" x2="932" y2="486" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="330" y1="486" x2="330" y2="544" stroke="#E2E8F0" stroke-width="1"/>
+  <line x1="631" y1="486" x2="631" y2="544" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Apple Silicon -->
+  <text x="42" y="509" class="sans h3">Apple Silicon</text>
+  <text x="42" y="529" class="sans body">MLX + Metal shaders (folding, steering, tmol)</text>
+
+  <!-- NVIDIA CUDA 13 -->
+  <text x="344" y="509" class="sans h3">NVIDIA CUDA 13</text>
+  <text x="344" y="529" class="sans body">cuEquivariance + Triton kernels</text>
+
+  <!-- CPU -->
+  <text x="645" y="509" class="sans h3">CPU</text>
+  <text x="645" y="529" class="sans body">XLA reference &amp; fallback</text>
+</svg>

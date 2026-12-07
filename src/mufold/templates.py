@@ -10,11 +10,16 @@ from typing import Literal
 import numpy as np
 from biotite.structure import AtomArray, filter_amino_acids, filter_polymer, get_residue_starts
 
-__all__ = ["Template", "place_residues", "query_positions", "template_chain"]
+__all__ = ["StructureFormat", "Template", "place_residues", "query_positions", "template_chain"]
+
+type StructureFormat = Literal["pdb", "cif", "mmcif", "bcif", "pdb.gz", "cif.gz", "mmcif.gz", "bcif.gz"]
+
+_GZIP_MAGIC = b"\x1f\x8b"
 
 
-def _read_structure(
-    path: Path,
+def _read_structure_bytes(
+    data: bytes | bytearray | memoryview,
+    format: str,
     *,
     altloc: Literal["first", "occupancy", "all"] = "occupancy",
     use_author_fields: bool = True,
@@ -22,30 +27,27 @@ def _read_structure(
     from biotite.structure.io import pdb as pdb_io
     from biotite.structure.io import pdbx
 
-    suffixes = [s.lower() for s in path.suffixes]
-    gzipped = bool(suffixes and suffixes[-1] == ".gz")
-    ext = suffixes[-2] if gzipped and len(suffixes) >= 2 else (suffixes[-1] if suffixes else "")
-    if ext == ".bcif":
-        if gzipped:
-            with gzip.open(path, "rb") as handle:
-                bcif = pdbx.BinaryCIFFile.read(io.BytesIO(handle.read()))
-        else:
-            bcif = pdbx.BinaryCIFFile.read(path)
+    raw = bytes(data)
+    fmt = format.strip().lower().lstrip(".")
+    if fmt.endswith(".gz"):
+        raw = gzip.decompress(raw)
+        fmt = fmt[:-3]
+    elif raw[:2] == _GZIP_MAGIC:
+        raw = gzip.decompress(raw)
+
+    if fmt == "bcif":
+        bcif = pdbx.BinaryCIFFile.read(io.BytesIO(raw))
         atoms = pdbx.get_structure(bcif, model=1, altloc=altloc, use_author_fields=use_author_fields)
-    elif ext in (".cif", ".mmcif"):
-        if gzipped:
-            with gzip.open(path, "rt") as handle:
-                cif = pdbx.CIFFile.read(io.StringIO(handle.read()))
-        else:
-            cif = pdbx.CIFFile.read(path)
+    elif fmt in ("cif", "mmcif"):
+        cif = pdbx.CIFFile.read(io.StringIO(raw.decode("utf-8")))
         atoms = pdbx.get_structure(cif, model=1, altloc=altloc, use_author_fields=use_author_fields)
-    else:
-        if gzipped:
-            with gzip.open(path, "rt") as handle:
-                pdb = pdb_io.PDBFile.read(io.StringIO(handle.read()))
-        else:
-            pdb = pdb_io.PDBFile.read(path)
+    elif fmt == "pdb":
+        pdb = pdb_io.PDBFile.read(io.StringIO(raw.decode("utf-8")))
         atoms = pdb.get_structure(model=1, altloc=altloc)
+    else:
+        raise ValueError(
+            f"unsupported template format {format!r}; expected one of 'pdb', 'cif', 'mmcif', 'bcif' (optionally '.gz')"
+        )
     assert isinstance(atoms, AtomArray)
     return atoms
 
@@ -79,6 +81,30 @@ class Template:
             raise ValueError("template with force=True must specify a threshold")
 
     @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        chain_id: str,
+        format: StructureFormat,
+        *,
+        residue_map: Mapping[int, int] | None = None,
+        altloc: Literal["first", "occupancy", "all"] = "occupancy",
+        use_author_fields: bool = True,
+        force: bool = False,
+        threshold: float | None = None,
+        name: str | None = None,
+    ) -> "Template":
+        atoms = _read_structure_bytes(data, format, altloc=altloc, use_author_fields=use_author_fields)
+        return cls(
+            atoms=atoms,
+            chain_id=chain_id,
+            residue_map=residue_map,
+            force=force,
+            threshold=threshold,
+            name=name,
+        )
+
+    @classmethod
     def from_file(
         cls,
         path: str | Path,
@@ -92,14 +118,20 @@ class Template:
         name: str | None = None,
     ) -> "Template":
         file_path = Path(path)
-        atoms = _read_structure(file_path, altloc=altloc, use_author_fields=use_author_fields)
+        suffixes = [s.lower() for s in file_path.suffixes]
+        gzipped = bool(suffixes and suffixes[-1] == ".gz")
+        ext = suffixes[-2] if gzipped and len(suffixes) >= 2 else (suffixes[-1] if suffixes else "")
+        fmt: StructureFormat = "bcif" if ext == ".bcif" else "cif" if ext in (".cif", ".mmcif") else "pdb"
         name_lower = file_path.name.lower()
         gz_exts = (".cif.gz", ".mmcif.gz", ".pdb.gz", ".bcif.gz")
         stem = Path(file_path.stem).stem if name_lower.endswith(gz_exts) else file_path.stem
-        return cls(
-            atoms=atoms,
-            chain_id=chain_id,
+        return cls.from_bytes(
+            file_path.read_bytes(),
+            chain_id,
+            fmt,
             residue_map=residue_map,
+            altloc=altloc,
+            use_author_fields=use_author_fields,
             force=force,
             threshold=threshold,
             name=stem if name is None else name,

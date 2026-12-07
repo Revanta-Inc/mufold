@@ -4,6 +4,8 @@ Biomolecular structure prediction, co-folding, protein design, affinity scoring,
 
 Because the ports share the same JAX layers, one installation runs on NVIDIA CUDA 13 GPUs (with cuEquivariance triangle kernels), Apple Silicon GPUs (via MLX and [highpairformer](https://pypi.org/project/highpairformer/)), and CPU. Checkpoints stream on demand through [tensorferry](https://github.com/Revanta-Inc/tensorferry) while XLA compiles, with local disk caching enabled by default. Differentiable folding ports expose standard JAX gradients for pair-state steering and sequence design.
 
+![mufold architecture](docs/architecture.svg)
+
 ## Contents
 
 - [Install](#install)

@@ -38,7 +38,7 @@ def _format_models_help() -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mufold",
-        description="Torch-free JAX/Equinox protein structure prediction CLI.",
+        description="Protein structure prediction CLI.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
