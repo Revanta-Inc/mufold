@@ -17,6 +17,7 @@ from mufold.distributions import DistanceDistribution
 from mufold.nn.kernels import fast_inference
 from mufold.nn.recycling import RecyclingState
 from mufold.prediction import StructurePrediction
+from mufold.progress import check_aborted
 
 _BETA1 = 0.8
 _BETA2 = 0.99
@@ -598,6 +599,7 @@ def steer(
 
         def zero_at(target_depth: int) -> TrunkState:
             while len(zero_states) <= target_depth:
+                check_aborted()
                 zero_states.append(_advance(adapter, zero_states[-1].carry, probe_keys[len(zero_states) - 1]))
             return zero_states[target_depth]
 
@@ -640,6 +642,7 @@ def steer(
             round_updates = 0
 
             for step in range(n_steps):
+                check_aborted()
                 began = time.perf_counter()
                 step_key = jax.random.fold_in(r_key, step + 1)
                 step_keys = tuple(jax.random.fold_in(step_key, i) for i in range(la)) if la > 1 else (step_key,)
@@ -693,9 +696,11 @@ def steer(
                 best_is_last = False
 
             if fixed_eval is None:
+                check_aborted()
                 fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
             chosen_off = offset
             if not best_is_last and (not deterministic or best_total < float(fixed_eval.total)):
+                check_aborted()
                 candidate = loss(adapter, cur_anchor, best_offset, fixed_keys, advance=_advance)
                 if float(candidate.total) < float(fixed_eval.total):
                     fixed_eval = candidate
@@ -716,6 +721,7 @@ def steer(
         pre_release, metrics_pre = evaluate(probed)
         probe_state = released = probed
         for step in range(max((config.release, *config.probe_releases))):
+            check_aborted()
             release_key = jax.random.fold_in(probe_key, max(200, depth) + step)
             probe_state = _advance(adapter, probe_state.carry, release_key)
             if step < config.release:

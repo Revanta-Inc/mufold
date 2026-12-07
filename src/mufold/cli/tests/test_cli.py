@@ -448,3 +448,50 @@ def test_rich_progress_renders_all_stages():
     rendered = buf.getvalue()
     for token in ("Weights", "MSA", "Compile", "Predict", "trunk", "diffusion", "confidence"):
         assert token in rendered
+
+
+def test_predict_command_abort_cancels_pending_and_writes_canceled_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    import mufold.cli.predict as predict_mod
+    from mufold.progress import AbortController, Aborted, check_aborted
+
+    class FakePending:
+        done = False
+        cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+        def result(self) -> object:
+            return object()
+
+        def close(self) -> None:
+            pass
+
+    pending = FakePending()
+    controller = AbortController()
+
+    def fake_run_predict(loaded, job, **kwargs):
+        controller.abort("user requested stop")
+        check_aborted()
+        return _dummy_prediction()
+
+    monkeypatch.setattr(
+        predict_mod,
+        "start_load",
+        lambda spec, *, weights=None, cache=None: LoadedModel(spec=spec, pending=pending),  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(predict_mod, "run_predict", fake_run_predict)
+
+    buf = StringIO()
+    with pytest.raises(Aborted) as exc_info:
+        run_predict_command(
+            PredictRequest(sequences=("AA",), model="boltz2", out=str(tmp_path), name="aborted_run", quiet=True),
+            console=Console(file=buf, force_terminal=False, width=100),
+            signal=controller.signal,
+        )
+    assert exc_info.value.reason == "user requested stop"
+    assert pending.cancelled
+    result_doc = PredictionJob.model_validate(yaml.safe_load((tmp_path / "aborted_run" / "result.yaml").read_text()))
+    assert result_doc.status == "canceled"

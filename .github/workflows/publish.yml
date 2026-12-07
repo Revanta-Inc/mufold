@@ -27,7 +27,7 @@ jobs:
         run: |
           uv run --no-sync ruff check .
           uv run --no-sync ty check
-          uv run --no-sync pytest src/mufold/tests/test_sequences.py src/mufold/tests/test_msa_skip.py src/mufold/cli/tests/test_cli.py
+          uv run --no-sync pytest src/mufold/tests/test_abort.py src/mufold/tests/test_sequences.py src/mufold/tests/test_msa_skip.py src/mufold/cli/tests/test_cli.py
 
       - name: Build wheel and sdist
         run: uv build

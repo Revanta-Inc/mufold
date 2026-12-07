@@ -15,7 +15,7 @@ import httpx
 import zstandard as zstd
 
 from mufold.msa import parse_fasta
-from mufold.progress import ProgressObserver, active_progress, progress_observer
+from mufold.progress import ProgressObserver, active_progress, active_signal, check_aborted, progress_observer
 
 if TYPE_CHECKING:
     from mufold.job import Job
@@ -140,6 +140,15 @@ def run_mmseqs2(
         # httpx's default; the service asks clients to identify themselves.
         http.headers["User-Agent"] = USER_AGENT
     obs = active_progress()
+    sig = active_signal()
+    if sig is not None:
+        sig.raise_if_aborted()
+
+        def abortable_sleep(seconds: float) -> None:
+            if sig.wait(seconds):
+                sig.raise_if_aborted()
+
+        sleep = abortable_sleep
     try:
         ticket = _submit_and_wait(http, resolved_host, endpoint, unique, mode, sleep, obs=obs)
         archive = _download_archive(http, f"{resolved_host}/result/download/{ticket}", sleep, obs=obs)
@@ -167,6 +176,7 @@ def _request(
     http: httpx.Client, method: str, url: str, sleep: Callable[[float], None], **kwargs: object
 ) -> httpx.Response:
     for attempt in range(1, _REQUEST_ATTEMPTS + 1):
+        check_aborted()
         try:
             response = http.request(method, url, **kwargs)  # ty: ignore[invalid-argument-type]
             response.raise_for_status()
@@ -192,20 +202,23 @@ def _download_archive(
     *,
     obs: ProgressObserver | None = None,
 ) -> bytes:
-    if obs is None:
+    if obs is None and active_signal() is None:
         return _request(http, "GET", url, sleep).content
-    obs.on_msa_status("downloading")
+    receiver = obs or progress_observer()
+    receiver.on_msa_status("downloading")
     for attempt in range(1, _REQUEST_ATTEMPTS + 1):
+        check_aborted()
         try:
             with http.stream("GET", url) as response:
                 response.raise_for_status()
                 header = response.headers.get("Content-Length")
                 total = int(header) if header and header.isdigit() else None
                 buf = bytearray()
-                obs.on_msa_download(0, total)
+                receiver.on_msa_download(0, total)
                 for chunk in response.iter_bytes():
+                    check_aborted()
                     buf.extend(chunk)
-                    obs.on_msa_download(len(buf), total)
+                    receiver.on_msa_download(len(buf), total)
                 return bytes(buf)
         except httpx.HTTPError:
             if attempt == _REQUEST_ATTEMPTS:

@@ -14,7 +14,7 @@ from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
 from mufold.nn.kernels import mlx_available
-from mufold.progress import progress_observer, step_callbacks_enabled
+from mufold.progress import check_aborted, progress_observer, step_callbacks_enabled
 
 __all__ = [
     "CompilationRecord",
@@ -117,12 +117,14 @@ def compile_stages(
 ) -> tuple[Any, ...]:
     """Lower the stages in order, compiling each as soon as it is lowered, on threads."""
     obs = progress_observer()
+    check_aborted()
     stage_names = tuple(getattr(stage, "__name__", f"stage_{i}") for i, stage in enumerate(stages))
     if mlx_available():
         results: list[tuple[Any, float | None]] = []
         outs_mlx: list[Any] = []
         obs.on_compile_start(stage_names, cached=False, lazy=True)
         for index, (stage, make_args) in enumerate(zip(stages, args, strict=True)):
+            check_aborted()
             stage_args = make_args(outs_mlx)
             if stage_args is None:
                 results.append((None, None))
@@ -148,6 +150,7 @@ def compile_stages(
     obs.on_compile_start(stage_names, cached=False, lazy=False)
 
     def compile_one(index: int, name: str, lowered: Any) -> tuple[Any, float]:
+        check_aborted()
         started = perf_counter()
         executable = lowered.compile()
         elapsed = perf_counter() - started
@@ -156,6 +159,7 @@ def compile_stages(
 
     with ThreadPoolExecutor(max_workers=len(stages)) as pool, ThreadPoolExecutor(max_workers=1) as tuned_pool:
         for index, (stage, make_args) in enumerate(zip(jitted, args, strict=True)):
+            check_aborted()
             stage_args = make_args(outs)
             if stage_args is None:
                 compiling.append(None)
@@ -187,6 +191,7 @@ def staged_executables(
     token_count: int | None = None,
 ) -> tuple[Any, ...]:
     """The stages for these inputs, compiled once per signature into `cache` (or the bound bodies under a trace)."""
+    check_aborted()
     params, static = partition_params(model)
     flat = (params, *arrays)
     leaves = jax.tree.leaves(flat)
