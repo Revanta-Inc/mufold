@@ -78,7 +78,9 @@ def test_one_update_then_release_uses_the_final_offset_once():
     mask = jnp.ones((3, 3, 1), bool)
     loss = _RoundLoss(objective, jnp.arange(3), mask, scale, jnp.array(z.size), None, 1.0, 0.0, 0.0)
     *_, grad = _gradient(loss, adapter, initial.carry, jnp.zeros_like(z), (jax.random.fold_in(key, 1),))
-    step_vec = config.lr * grad / jnp.sqrt(jnp.mean(grad**2))
+    g2 = jnp.mean(jnp.square(grad), axis=-1, keepdims=True)
+    denom = jnp.sqrt(jnp.maximum(g2, 0.01 * jnp.max(g2)))
+    step_vec = jnp.where(denom > 1e-12, config.lr * grad / jnp.maximum(denom, 1e-12), 0.0)
     s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
     step_vec = step_vec * jnp.minimum(1.0, (5.0 * config.lr) / s_rms)
     offset = -step_vec
@@ -264,7 +266,13 @@ def test_weighted_and_nested_objectives_retain_pair_probabilities(objective):
         {"probe_releases": (True,)},
         {"probe_releases": [2, 4]},
         {"lookahead": 0},
+        {"lookahead": (1,)},
+        {"lookahead": (0, 2)},
+        {"lookahead": (True, 2)},
         {"rounds": 0},
+        {"rank": 0},
+        {"rank": True},
+        {"pair_scope": "invalid"},
         {"lr": 0},
         {"lr": float("nan")},
         {"lr_floor": -0.01},
@@ -643,3 +651,145 @@ def test_model_steering_adapters_report_determinism():
     assert Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", False, False, "fp32", False).deterministic
     assert not Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", False, True, "fp32", False).deterministic
     assert not Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", None, False, "fp32", False).deterministic
+
+
+def test_per_pair_rms_is_invariant_to_inactive_complex_size():
+    # Enlarging the grid with inactive tokens must not scale up the restrained pair's step.
+    def run(n: int) -> np.ndarray:
+        z = np.zeros((n, n, 2), np.float32)
+        z[:3, :3] = np.linspace(-1, 1, 18).reshape(3, 3, 2)
+        mask = jnp.ones(n, bool)
+        adapter = ToyAdapter(mask, gain=1.0)
+        initial = adapter.state(RecyclingState(jnp.zeros((n, 2)), jnp.asarray(z)))
+        cfg = SteeringConfig(steps=1, lr=0.05, rounds=1, lookahead=1, jsd_weight=0.0, reg_weight=0.0)
+        out, rep = steer(adapter, initial, PairContacts([[0, 2]], cutoff=5.0), key=jax.random.key(0), config=cfg)
+        # Recover raw offset = (out.z - (z + 0.2)) / scale (gain=1.0, 1 lookahead + 1 release pass).
+        return np.asarray((out.carry.z[:3, :3] - (z[:3, :3] + 0.2)) / rep.scale)
+
+    np.testing.assert_allclose(run(3), run(15), atol=1e-5)
+
+
+def test_ordinal_distance_shaping_provides_long_range_gradients():
+    for bad in (-0.1, np.nan, True):
+        with pytest.raises(ValueError, match="distance_weight"):
+            PairContacts([[0, 1]], cutoff=4.0, distance_weight=bad)
+        with pytest.raises(ValueError, match="distance_weight"):
+            PairDistanceRange([[0, 1]], max_distance=4.0, distance_weight=bad)
+
+    boundaries = jnp.array([4.0, 6.0, 8.0])
+
+    def eval_logits(objective, bin_logits):
+        logits = jnp.zeros((3, 3, 4), jnp.float32).at[0, 1].set(bin_logits)
+        dist = DistanceDistribution(logits, representation="logits", boundaries=boundaries)
+        return objective(jnp.zeros((3, 20)), _output(dist, jnp.arange(3)), key=jax.random.key(0))
+
+    # Moving mass from bin 3 (9 A) to bin 2 (7 A) drops loss when target is < 4 A.
+    far = jnp.array([-20.0, -20.0, -20.0, 0.0])
+    closer = jnp.array([-20.0, -20.0, 0.0, -20.0])
+    contact_plain = PairContacts([[0, 1]], cutoff=4.0, distance_weight=0.0)
+    contact_shaped = PairContacts([[0, 1]], cutoff=4.0, distance_weight=0.1)
+    assert float(eval_logits(contact_plain, closer)[0]) == pytest.approx(float(eval_logits(contact_plain, far)[0]))
+    l_far, m_far = eval_logits(contact_shaped, far)
+    l_closer, m_closer = eval_logits(contact_shaped, closer)
+    assert float(l_closer) < float(l_far)
+    assert float(m_closer["expected_violation"][0]) < float(m_far["expected_violation"][0])
+
+    # Forbidden contact pushes mass smoothly from 3 A -> 5 A -> >6 A.
+    very_near = jnp.array([0.0, -20.0, -20.0, -20.0])
+    mid_near = jnp.array([-20.0, 0.0, -20.0, -20.0])
+    forbid_shaped = PairContacts([[0, 1]], cutoff=6.0, contact=False, distance_weight=0.1)
+    assert float(eval_logits(forbid_shaped, mid_near)[0]) < float(eval_logits(forbid_shaped, very_near)[0])
+
+    # PairDistanceRange [4, 6] penalizes both below (bin 0) and above (bin 3), zero inside (bin 1).
+    rng_shaped = PairDistanceRange([[0, 1]], min_distance=4.0, max_distance=6.0, distance_weight=0.1)
+    _, m_in = eval_logits(rng_shaped, jnp.array([-20.0, 0.0, -20.0, -20.0]))
+    _, m_lo = eval_logits(rng_shaped, very_near)
+    _, m_hi = eval_logits(rng_shaped, far)
+    assert float(m_in["expected_violation"][0]) < 1e-6
+    assert float(m_lo["expected_violation"][0]) > 0.5
+    assert float(m_hi["expected_violation"][0]) > 2.0
+
+
+def test_low_rank_steering_respects_norm_and_padding_invariance():
+    objective = PairContacts([[0, 2]], cutoff=5.0)
+    cfg = SteeringConfig(steps=6, lr=0.2, rounds=1, lookahead=1, rank=2, max_pair_norm=0.4, jsd_weight=0.0)
+    runs = []
+    for padding in (0, 3):
+        adapter, initial = fixture(padding=padding, gain=1.0)
+        out, rep = steer(adapter, initial, objective, key=jax.random.key(0), config=cfg)
+        assert rep.loss_after_release < rep.loss_before
+        assert rep.max_pair_offset_rms <= 0.4 + 1e-5
+        runs.append((out, rep))
+    np.testing.assert_allclose(runs[0][0].carry.z, runs[1][0].carry.z[:3, :3], atol=1e-5)
+    np.testing.assert_allclose(runs[0][1].loss_curve, runs[1][1].loss_curve, atol=1e-5)
+
+
+def test_pair_scope_interchain_and_local_mask_perturbations():
+    class ChainToyAdapter(ToyAdapter):
+        asym_id: jax.Array = eqx.field(default_factory=lambda: jnp.array([0, 0, 1, 1]))
+
+        def state(self, carry):
+            st = super().state(carry)
+            return dataclasses.replace(st, distribution=dataclasses.replace(st.distribution, asym_id=self.asym_id))
+
+    n = 4
+    z = jnp.asarray(np.linspace(-1, 1, n * n * 2, dtype=np.float32).reshape(n, n, 2))
+    adapter = ChainToyAdapter(jnp.ones(n, bool), gain=1.0)
+    initial = adapter.state(RecyclingState(jnp.zeros((n, 2)), z))
+    unsteered_z = z + 0.2  # 1 lookahead + 1 release pass with gain=1.0, +0.1 per pass
+
+    # Interchain scope leaves all intra-chain entries untouched.
+    out_inter, _ = steer(
+        adapter,
+        initial,
+        PairContacts([[0, 2], [0, 1]], cutoff=5.0),
+        key=jax.random.key(0),
+        config=SteeringConfig(steps=4, rounds=1, lookahead=1, pair_scope="interchain", jsd_weight=0.0),
+    )
+    delta_inter = np.asarray(out_inter.carry.z - unsteered_z)
+    assert np.linalg.norm(delta_inter[0, 2]) > 0
+    np.testing.assert_allclose(delta_inter[:2, :2], 0.0, atol=1e-6)
+    np.testing.assert_allclose(delta_inter[2:, 2:], 0.0, atol=1e-6)
+
+    # Local scope only perturbs rows/cols touching restrained tokens {0, 2}.
+    out_local, _ = steer(
+        adapter,
+        initial,
+        PairContacts([[0, 2]], cutoff=5.0),
+        key=jax.random.key(0),
+        config=SteeringConfig(steps=4, rounds=1, lookahead=1, pair_scope="local", jsd_weight=0.0),
+    )
+    delta_local = np.asarray(out_local.carry.z - unsteered_z)
+    assert np.linalg.norm(delta_local[0, 2]) > 0
+    np.testing.assert_allclose(delta_local[1, 3], 0.0, atol=1e-6)
+    np.testing.assert_allclose(delta_local[3, 1], 0.0, atol=1e-6)
+
+    # Invalid scope/input combinations raise clearly.
+    with pytest.raises(ValueError, match="explicit pair restraints"):
+        steer(
+            adapter,
+            initial,
+            DistogramCE(jnp.array([0.9, 0.1])),
+            key=jax.random.key(0),
+            config=SteeringConfig(steps=2, pair_scope="local"),
+        )
+    mono_adapter, mono_init = fixture()
+    with pytest.raises(ValueError, match="chain IDs"):
+        steer(
+            mono_adapter,
+            mono_init,
+            PairContacts([[0, 2]], cutoff=5.0),
+            key=jax.random.key(0),
+            config=SteeringConfig(steps=2, pair_scope="interchain"),
+        )
+
+
+def test_curriculum_lookahead_schedule():
+    adapter, initial = fixture(gain=1.0)
+    objective = PairContacts([[0, 2]], cutoff=5.0, target_probability=1.0)
+    cfg = SteeringConfig(steps=6, rounds=2, lookahead=(1, 2), release=1, jsd_weight=0.3)
+    assert cfg.extra_passes == 4
+    out, rep = steer(adapter, initial, objective, key=jax.random.key(0), config=cfg)
+    assert rep.steps == 6
+    assert rep.loss_after_release < rep.loss_before
+    np.testing.assert_array_equal(out.carry.s, initial.carry.s + cfg.extra_passes)

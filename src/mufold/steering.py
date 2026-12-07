@@ -2,7 +2,7 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any, NamedTuple, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 import equinox as eqx
 import jax
@@ -12,7 +12,7 @@ from highpairformer import jax as _mlx
 
 from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import OutputLoss, StructureOutput
+from mufold.design.structure import OutputCombination, OutputLoss, StructureOutput, _PairRestraint
 from mufold.distributions import DistanceDistribution
 from mufold.nn.kernels import fast_inference
 from mufold.nn.recycling import RecyclingState
@@ -21,6 +21,11 @@ from mufold.prediction import StructurePrediction
 _BETA1 = 0.8
 _BETA2 = 0.99
 _MAX_PAIR_STEP_MULT = 5.0
+# Floor per-pair RMS at 10% of the peak pair RMS so weak background pairs are not amplified.
+_PAIR_RMS_FLOOR_SQ = 0.01
+
+PairScope = Literal["all", "interchain", "local"]
+OffsetParams = jax.Array | tuple[jax.Array, jax.Array]
 
 
 @dataclass(frozen=True)
@@ -33,7 +38,7 @@ class SteeringConfig:
     lr: float = 0.08
     tolerance: float | None = None
     release: int = 1
-    lookahead: int = 2
+    lookahead: int | tuple[int, ...] = 2
     rounds: int = 2
     pass1_weight: float = 0.25
     jsd_weight: float = 0.3
@@ -42,16 +47,27 @@ class SteeringConfig:
     lr_floor: float = 0.1
     jsd_entropy_weighting: bool = True
     jsd_interchain_weight: float = 0.25
+    rank: int | None = None
+    pair_scope: PairScope = "all"
     # Optional objective readouts on unforced passes of the same carry. Sampling still uses release.
     probe_releases: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.probe_releases, tuple) or any(type(n) is not int or n < 1 for n in self.probe_releases):
             raise ValueError("probe_releases must be a tuple of positive integer depths")
-        for name, minimum in (("steps", 0), ("release", 1), ("lookahead", 1), ("rounds", 1)):
+        for name, minimum in (("steps", 0), ("release", 1), ("rounds", 1)):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValueError(f"{name} must be an integer >= {minimum}")
+        if isinstance(self.lookahead, tuple):
+            if len(self.lookahead) != self.rounds or any(type(n) is not int or n < 1 for n in self.lookahead):
+                raise ValueError("lookahead must be a tuple of length rounds with integer entries >= 1")
+        elif isinstance(self.lookahead, bool) or not isinstance(self.lookahead, int) or self.lookahead < 1:
+            raise ValueError("lookahead must be an integer >= 1 or a tuple of length rounds")
+        if self.rank is not None and (isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank < 1):
+            raise ValueError("rank must be a positive integer or None")
+        if self.pair_scope not in ("all", "interchain", "local"):
+            raise ValueError("pair_scope must be 'all', 'interchain', or 'local'")
         if not math.isfinite(self.lr) or self.lr <= 0:
             raise ValueError("lr must be finite and positive")
         for name in ("lr_floor", "jsd_interchain_weight"):
@@ -71,12 +87,18 @@ class SteeringConfig:
         if self.max_pair_norm is not None and (not math.isfinite(self.max_pair_norm) or self.max_pair_norm <= 0):
             raise ValueError("max_pair_norm must be finite and positive, or None")
 
+    def lookahead_for(self, n_rounds: int) -> tuple[int, ...]:
+        if isinstance(self.lookahead, int):
+            return (self.lookahead,) * n_rounds
+        return self.lookahead[:n_rounds]
+
     @property
     def extra_passes(self) -> int:
         """Maximum depth added after the initial anchor, for depth-matched unsteered controls."""
         if self.steps == 0:
             return 0
-        return min(self.rounds, self.steps) - 1 + self.lookahead + self.release
+        n_rounds = min(self.rounds, self.steps)
+        return n_rounds - 1 + self.lookahead_for(n_rounds)[-1] + self.release
 
 
 DEFAULT_STEERING_CONFIG = SteeringConfig()
@@ -281,6 +303,114 @@ def _advance(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) ->
     return _advance_body(adapter, carry, key)
 
 
+def _restraint_tokens(objective: OutputLoss) -> np.ndarray:
+    if isinstance(objective, _PairRestraint):
+        return np.unique(np.asarray(objective.pairs, dtype=np.int64))
+    if isinstance(objective, OutputCombination):
+        parts = [p for t in objective.terms if (p := _restraint_tokens(t)).size]
+        return np.unique(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)
+    return np.empty(0, dtype=np.int64)
+
+
+def _scoped_pair_mask(distribution: DistanceDistribution, objective: OutputLoss, scope: PairScope) -> jax.Array:
+    mask = np.asarray(distribution.token_mask, bool)
+    valid = mask[:, None] & mask[None, :]
+    if scope == "all":
+        return jnp.asarray(valid)[..., None]
+    if scope == "interchain":
+        if distribution.asym_id is None:
+            raise ValueError("pair_scope='interchain' requires chain IDs (asym_id)")
+        chain = np.asarray(distribution.asym_id)
+        scoped = valid & (chain[:, None] != chain[None, :])
+        if not scoped.any():
+            raise ValueError("pair_scope='interchain' requires at least two chains")
+        return jnp.asarray(scoped)[..., None]
+    tokens = _restraint_tokens(objective)
+    if tokens.size == 0:
+        raise ValueError("pair_scope='local' requires an objective with explicit pair restraints")
+    if (tokens < 0).any() or (tokens >= mask.size).any() or not mask[tokens].all():
+        raise ValueError("pair_scope='local' restraint token index is out of range")
+    active = np.zeros(mask.size, dtype=bool)
+    active[tokens] = True
+    return jnp.asarray(valid & (active[:, None] | active[None, :]))[..., None]
+
+
+def _materialize_offset(params: OffsetParams, pair_mask: jax.Array) -> jax.Array:
+    if isinstance(params, tuple):
+        u, v = params
+        delta = jnp.einsum("irc,jrc->ijc", u, v) / math.sqrt(u.shape[1])
+    else:
+        delta = params
+    return jnp.where(pair_mask, delta, 0.0)
+
+
+def _init_params(z0: jax.Array, token_mask: jax.Array, rank: int | None, key: jax.Array) -> OffsetParams:
+    if rank is None:
+        return jnp.zeros_like(z0)
+    n, c = z0.shape[0], z0.shape[-1]
+    u = jnp.zeros((n, rank, c), dtype=jnp.float32)
+    v = jnp.where(token_mask[:, None, None], jax.random.normal(key, (n, rank, c), dtype=jnp.float32), 0.0)
+    return (u, v)
+
+
+def _step_leaf(
+    param: jax.Array,
+    grad: jax.Array,
+    m: jax.Array,
+    v: jax.Array,
+    mask: jax.Array,
+    step_num: jax.Array,
+    lr_t: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    g = jnp.where(mask, grad, 0.0)
+    m_new = _BETA1 * m + (1.0 - _BETA1) * g
+    g2 = jnp.mean(jnp.square(g), axis=-1, keepdims=True)
+    v_new = _BETA2 * v + (1.0 - _BETA2) * g2
+    m_hat = m_new / (1.0 - _BETA1**step_num)
+    v_hat = v_new / (1.0 - _BETA2**step_num)
+    max_v = jnp.max(jnp.where(mask, v_hat, 0.0))
+    denom = jnp.sqrt(jnp.maximum(v_hat, _PAIR_RMS_FLOOR_SQ * max_v))
+    step_vec = jnp.where(denom > 1e-12, lr_t * m_hat / jnp.maximum(denom, 1e-12), 0.0)
+    s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
+    step_vec = step_vec * jnp.minimum(1.0, (_MAX_PAIR_STEP_MULT * lr_t) / s_rms)
+    return jnp.where(mask, param - step_vec, 0.0), m_new, v_new
+
+
+@eqx.filter_jit
+def _opt_step(
+    params: OffsetParams,
+    grad: OffsetParams,
+    m_buf: OffsetParams,
+    v_buf: OffsetParams,
+    param_mask: jax.Array,
+    pair_mask: jax.Array,
+    step_num: jax.Array,
+    lr_t: jax.Array,
+    max_pair_norm: float | None,
+) -> tuple[OffsetParams, OffsetParams, OffsetParams]:
+    leaves, treedef = jax.tree.flatten(params)
+    stepped = [
+        _step_leaf(p, g, m, v, param_mask, step_num, lr_t)
+        for p, g, m, v in zip(
+            leaves, jax.tree.leaves(grad), jax.tree.leaves(m_buf), jax.tree.leaves(v_buf), strict=True
+        )
+    ]
+    new_p = [s[0] for s in stepped]
+    if max_pair_norm is not None:
+        if len(new_p) == 2:
+            delta = _materialize_offset((new_p[0], new_p[1]), pair_mask)
+            max_p = jnp.sqrt(jnp.max(jnp.mean(jnp.square(delta), axis=-1)) + 1e-12)
+            new_p[0] = new_p[0] * jnp.minimum(1.0, max_pair_norm / max_p)
+        else:
+            p_rms = jnp.sqrt(jnp.mean(jnp.square(new_p[0]), axis=-1, keepdims=True) + 1e-12)
+            new_p[0] = new_p[0] * jnp.minimum(1.0, max_pair_norm / p_rms)
+    return (
+        treedef.unflatten(new_p),
+        treedef.unflatten([s[1] for s in stepped]),
+        treedef.unflatten([s[2] for s in stepped]),
+    )
+
+
 class _RoundEvaluation(NamedTuple):
     first: TrunkState
     last: TrunkState
@@ -309,12 +439,12 @@ class _RoundLoss(eqx.Module):
         self,
         adapter: SteeringAdapter,
         anchor: RecyclingState,
-        offset: jax.Array,
+        offset: OffsetParams,
         keys: tuple[jax.Array, ...],
         *,
         advance: Callable[[SteeringAdapter, RecyclingState, jax.Array], TrunkState] = _advance_body,
     ) -> _RoundEvaluation:
-        masked = offset * self.pair_mask
+        masked = _materialize_offset(offset, self.pair_mask)
         first = advance(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
         task_loss, satisfied = self.task(first, keys[0])
         last = first
@@ -335,14 +465,19 @@ class _RoundLoss(eqx.Module):
 
 @_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
 def _gradient(
-    loss: _RoundLoss, adapter: SteeringAdapter, anchor: RecyclingState, offset: jax.Array, keys: tuple[jax.Array, ...]
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    def loss_fn(delta: jax.Array) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    loss: _RoundLoss,
+    adapter: SteeringAdapter,
+    anchor: RecyclingState,
+    offset: OffsetParams,
+    keys: tuple[jax.Array, ...],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, OffsetParams]:
+    def loss_fn(delta: OffsetParams) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
         result = loss(adapter, anchor, delta, keys)
         return result.total, (result.task, result.satisfied)
 
     (total, (task, satisfied)), grad = jax.value_and_grad(loss_fn, has_aux=True)(offset)
-    return total, task, satisfied, grad
+    g_norm = jnp.sqrt(sum((jnp.square(g).sum() for g in jax.tree.leaves(grad)), jnp.float32(0.0)))
+    return total, task, satisfied, g_norm, grad
 
 
 def steer(
@@ -357,14 +492,17 @@ def steer(
     mask = np.asarray(initial.distribution.token_mask, bool)
     if not mask.any():
         raise ValueError("steering needs at least one real token")
+    token_mask = jnp.asarray(mask)
     rows = jnp.asarray(np.flatnonzero(mask))
-    pair_mask = jnp.asarray(mask[:, None] & mask[None, :])[..., None]
+    valid_pair_mask = jnp.asarray(mask[:, None] & mask[None, :])[..., None]
+    opt_pair_mask = _scoped_pair_mask(initial.distribution, objective, config.pair_scope)
     anchor0 = jax.tree.map(jax.lax.stop_gradient, initial.carry)
     z0 = anchor0.z.astype(jnp.float32)
-    pair_count = pair_mask.sum(dtype=jnp.float32)
-    elem_count = pair_count * z0.shape[-1]
-    mean = jnp.where(pair_mask, z0, 0).sum() / elem_count
-    scale = jnp.sqrt(jnp.where(pair_mask, (z0 - mean) ** 2, 0).sum() / elem_count)
+    valid_pair_count = valid_pair_mask.sum(dtype=jnp.float32)
+    valid_elem_count = valid_pair_count * z0.shape[-1]
+    opt_elem_count = opt_pair_mask.sum(dtype=jnp.float32) * z0.shape[-1]
+    mean = jnp.where(valid_pair_mask, z0, 0).sum() / valid_elem_count
+    scale = jnp.sqrt(jnp.where(valid_pair_mask, (z0 - mean) ** 2, 0).sum() / valid_elem_count)
     # A constant/zero carry has no empirical scale; use unit scale in that case.
     scale = jnp.where(scale > 0, scale, 1.0)
 
@@ -388,13 +526,18 @@ def steer(
         n_rounds = min(config.rounds, config.steps)
         base_steps, rem = divmod(config.steps, n_rounds)
         round_steps = [base_steps + (1 if r < rem else 0) for r in range(n_rounds)]
+        lookaheads = config.lookahead_for(n_rounds)
 
-        # Keep one unsteered carry. Adjacent round probes overlap by lookahead - 1 passes.
-        depth = n_rounds - 1 + config.lookahead
+        # Keep one unsteered carry indexed by depth so curriculum lookaheads stay depth-matched.
+        depth = max(r + la for r, la in enumerate(lookaheads))
         probe_keys = tuple(jax.random.fold_in(probe_key, d) for d in range(depth)) if depth > 1 else (probe_key,)
-        zero_state = initial
-        for k in probe_keys[: config.lookahead - 1]:
-            zero_state = _advance(adapter, zero_state.carry, k)
+        zero_states: list[TrunkState] = [initial]
+
+        def zero_at(target_depth: int) -> TrunkState:
+            while len(zero_states) <= target_depth:
+                zero_states.append(_advance(adapter, zero_states[-1].carry, probe_keys[len(zero_states) - 1]))
+            return zero_states[target_depth]
+
         weights = (
             _jsd_weights(initial.distribution, config.jsd_entropy_weighting, config.jsd_interchain_weight)
             if config.jsd_weight > 0
@@ -402,19 +545,21 @@ def steer(
         )
         cur_anchor = anchor0
         probed = initial
+        zero_state = initial
         stopped_early = False
         deterministic = bool(getattr(adapter, "deterministic", False))
+        param_mask = opt_pair_mask if config.rank is None else token_mask[:, None, None]
 
-        for rnd, n_steps in enumerate(round_steps):
-            fixed_keys = probe_keys[rnd : rnd + config.lookahead]
-            zero_state = _advance(adapter, zero_state.carry, fixed_keys[-1])
+        for rnd, (n_steps, la) in enumerate(zip(round_steps, lookaheads, strict=True)):
+            fixed_keys = probe_keys[rnd : rnd + la]
+            zero_state = zero_at(rnd + la)
             reference = None if weights is None else (jnp.asarray(zero_state.distribution.probabilities), weights)
             loss = _RoundLoss(
                 objective,
                 rows,
-                pair_mask,
+                opt_pair_mask,
                 scale,
-                elem_count,
+                opt_elem_count,
                 reference,
                 config.pass1_weight,
                 config.jsd_weight,
@@ -422,9 +567,9 @@ def steer(
             )
             r_key = key if n_rounds == 1 else jax.random.fold_in(key, 1000 + rnd)
 
-            offset = jnp.zeros_like(z0)
-            m_buf = jnp.zeros_like(z0)
-            v_scalar = jnp.array(0.0, dtype=jnp.float32)
+            offset = _init_params(z0, token_mask, config.rank, jax.random.fold_in(r_key, 0))
+            m_buf = jax.tree.map(jnp.zeros_like, offset)
+            v_buf = jax.tree.map(lambda a: jnp.zeros((*a.shape[:-1], 1), dtype=jnp.float32), offset)
             best_offset = offset
             best_total = float("inf")
             best_is_last = True
@@ -434,18 +579,11 @@ def steer(
             for step in range(n_steps):
                 began = time.perf_counter()
                 step_key = jax.random.fold_in(r_key, step + 1)
-                step_keys = (
-                    tuple(jax.random.fold_in(step_key, i) for i in range(config.lookahead))
-                    if config.lookahead > 1
-                    else (step_key,)
-                )
-                total, task_loss, satisfied, grad = _gradient(loss, adapter, cur_anchor, offset, step_keys)
-                jax.block_until_ready((total, task_loss, grad))
+                step_keys = tuple(jax.random.fold_in(step_key, i) for i in range(la)) if la > 1 else (step_key,)
+                total, task_loss, satisfied, g_norm, grad = _gradient(loss, adapter, cur_anchor, offset, step_keys)
+                total_h, task_h, sat_h, norm_h = jax.device_get((total, task_loss, satisfied, g_norm))
                 timings.append(time.perf_counter() - began)
-                total_f, task_f = float(total), float(task_loss)
-                grad = jnp.where(pair_mask, grad, 0.0)
-                g_rms2 = jnp.square(grad).sum() / elem_count
-                norm = float(jnp.sqrt(g_rms2))
+                total_f, task_f, norm = float(total_h), float(task_h), float(norm_h)
                 if not math.isfinite(total_f) or not math.isfinite(task_f) or not math.isfinite(norm):
                     raise FloatingPointError("nonfinite steering loss or gradient")
                 curve.append(task_f)
@@ -455,7 +593,7 @@ def steer(
                     best_is_last = True
 
                 at_tolerance = config.tolerance is not None and task_f <= config.tolerance
-                reached_margin = bool(satisfied)
+                reached_margin = bool(sat_h)
                 if reached_margin or at_tolerance:
                     if deterministic:
                         stopped_early = at_tolerance
@@ -476,19 +614,19 @@ def steer(
                     break
 
                 round_updates += 1
-                m_buf = _BETA1 * m_buf + (1.0 - _BETA1) * grad
-                v_scalar = _BETA2 * v_scalar + (1.0 - _BETA2) * g_rms2
-                m_hat = m_buf / (1.0 - _BETA1**round_updates)
-                v_hat = v_scalar / (1.0 - _BETA2**round_updates)
                 cosine = 0.5 * (1.0 + math.cos(math.pi * step / n_steps))
                 lr_t = config.lr * (config.lr_floor + (1 - config.lr_floor) * cosine)
-                step_vec = lr_t * m_hat / jnp.maximum(jnp.sqrt(v_hat), 1e-12)
-                s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
-                step_vec = step_vec * jnp.minimum(1.0, (_MAX_PAIR_STEP_MULT * lr_t) / s_rms)
-                offset = jnp.where(pair_mask, offset - step_vec, 0.0)
-                if config.max_pair_norm is not None:
-                    p_rms = jnp.sqrt(jnp.mean(jnp.square(offset), axis=-1, keepdims=True) + 1e-12)
-                    offset = offset * jnp.minimum(1.0, config.max_pair_norm / p_rms)
+                offset, m_buf, v_buf = _opt_step(
+                    offset,
+                    grad,
+                    m_buf,
+                    v_buf,
+                    param_mask,
+                    opt_pair_mask,
+                    jnp.asarray(round_updates, jnp.float32),
+                    jnp.asarray(lr_t, jnp.float32),
+                    config.max_pair_norm,
+                )
                 best_is_last = False
 
             if fixed_eval is None:
@@ -501,10 +639,9 @@ def steer(
                     chosen_off = best_offset
                 del candidate
 
-            off_rms_sq.append(float(jnp.square(chosen_off * pair_mask).sum() / elem_count))
-            max_pair_rms = max(
-                max_pair_rms, float(jnp.sqrt(jnp.max(jnp.mean(jnp.square(chosen_off * pair_mask), axis=-1))))
-            )
+            chosen_delta = _materialize_offset(chosen_off, opt_pair_mask)
+            off_rms_sq.append(float(jnp.square(chosen_delta).sum() / valid_elem_count))
+            max_pair_rms = max(max_pair_rms, float(jnp.sqrt(jnp.max(jnp.mean(jnp.square(chosen_delta), axis=-1)))))
             probed = fixed_eval.last
             cur_anchor = jax.tree.map(jax.lax.stop_gradient, fixed_eval.first.carry)
             del fixed_eval
@@ -528,7 +665,7 @@ def steer(
             _jsd_distogram(
                 jnp.asarray(zero_state.distribution.probabilities),
                 released.distribution.values,
-                pair_mask[..., 0] / pair_count,
+                valid_pair_mask[..., 0] / valid_pair_count,
             )
         )
     else:
