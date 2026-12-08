@@ -5,11 +5,17 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, DTypeLike, Float
 
+from mufold.nn.kernels import _fast_inference_allowed
+
 __all__ = ["fused_swiglu_supported", "swiglu_transition", "swiglu_transition_reference"]
 
 
 def fused_swiglu_supported(dtype: Any, channels: int, w12: Array, w3: Array) -> bool:
-    return jax.config.jax_default_matmul_precision is None and hpf_jax.supports_swiglu(dtype, channels, w12, w3)
+    return (
+        _fast_inference_allowed()
+        and jax.config.jax_default_matmul_precision is None
+        and hpf_jax.supports_swiglu(dtype, channels, w12, w3)
+    )
 
 
 def swiglu_transition_reference(
