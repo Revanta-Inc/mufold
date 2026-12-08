@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from mufold.nn.kernels import TriangleKernel
     from mufold.nn.precision import Precision
     from mufold.prediction import StructurePrediction
+    from mufold.soft import SoftInputs
 
 DEFAULT_MODEL = "boltz2"
 
@@ -133,6 +134,7 @@ def run_predict(
     recycling_steps: int | None = None,
     sampling_steps: int | None = None,
     num_samples: int | None = None,
+    soft_inputs: "SoftInputs | None" = None,
     kernel: "TriangleKernel" = "auto",
     precision: "Precision | None" = None,
     unload_esmc: bool = False,
@@ -144,11 +146,12 @@ def run_predict(
             ("recycling_steps", recycling_steps),
             ("sampling_steps", sampling_steps),
             ("num_samples", num_samples),
+            ("soft_inputs", soft_inputs),
         )
         if v is not None
     }
     if loaded.spec.family == "esmfold2" and loaded.aux_pendings:
         esmc_pending = loaded.aux_pendings[0]
         with esmc_pending if unload_esmc else nullcontext(esmc_pending) as lm:
-            overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision)
+            overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision, soft_inputs=soft_inputs)
     return module.predict(loaded.pending, job, key=key, kernel=kernel, precision=precision, **overrides)

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from dataclasses import replace
 from importlib import import_module
 from io import StringIO
 from pathlib import Path
@@ -254,7 +255,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         obs = active_progress()
         if obs is not None:
             obs.on_msa_complete(num_sequences=12, cached=True)
-        return job
+        return replace(job, sequences=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.sequences])
 
     def fake_run_predict(loaded, job, *, num_samples=1, **kwargs):
         obs = active_progress()
@@ -277,15 +278,12 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     # Single sample with default r-<ulid> folder (MSA disabled by default) and RichProgress.
     buf = StringIO()
     console = Console(file=buf, force_terminal=True, width=100)
-    written = run_predict_command(
+    returned = run_predict_command(
         PredictRequest(sequences=("AAAAAAAA",), model="opendde2:co", out=str(tmp_path), num_samples=1),
         console=console,
     )
     assert msa_calls == []
-    assert len(written) == 1
-    assert written[0].prefix == "a0001"
-    run_dir = written[0].bcif_path.parent
-    assert run_dir.parent == tmp_path
+    run_dir = tmp_path / returned.id
     assert run_dir.name.startswith("r-")
     assert len(run_dir.name) == 28
     bcif_path = run_dir / "a0001.bcif"
@@ -306,16 +304,19 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert run_doc.output.include_confidence_arrays is True
 
     result_doc = PredictionJob.model_validate(yaml.safe_load((run_dir / "result.yaml").read_text()))
+    assert result_doc == returned
     assert result_doc.id == run_dir.name
     assert result_doc.status == "succeeded"
     assert result_doc.model == "opendde2:co"
     assert result_doc.completed_at is not None
     assert [(g.component_index, g.kind, g.chain_ids) for g in result_doc.resolved_chains] == [(0, "protein", ["A"])]
-    assert len(result_doc.samples) == 1
-    assert result_doc.samples[0].rank == 0
-    assert result_doc.samples[0].structure == "a0001.bcif"
-    assert result_doc.samples[0].confidence == "a0001_pae.npz"
-    assert result_doc.samples[0].ptm == pytest.approx(0.75)
+    assert result_doc.result is not None
+    [sample] = result_doc.result.samples
+    assert sample.rank == 0
+    assert sample.structure.url == bcif_path.resolve().as_uri()
+    assert sample.confidence is not None
+    assert sample.confidence.url == pae_path.resolve().as_uri()
+    assert sample.ptm == pytest.approx(0.75)
 
     structure = pdbx.get_structure(pdbx.BinaryCIFFile.read(bcif_path), model=1)
     assert len(structure) == 4
@@ -351,7 +352,11 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert (multi_dir / "a0002_pae.npz").is_file()
     multi_run = PredictionJobInput.model_validate(yaml.safe_load((multi_dir / "run.yaml").read_text()))
     assert [c.sequence for c in multi_run.assembly.components] == ["AA", "GG"]
-    assert [c.source for c in multi_run.assembly.components] == [None, None]
+    assert multi_run.metadata is None
+    # Fetched MSAs are stored in the run folder and referenced by file:// URIs.
+    msa_refs = [c.msa.unpaired if c.msa else None for c in multi_run.assembly.components]
+    assert msa_refs == [(multi_dir / "msa" / f"{i}_unpaired.a3m").resolve().as_uri() for i in range(2)]
+    assert (multi_dir / "msa" / "1_unpaired.a3m").read_text() == ">query\nGG\n"
     multi_result = PredictionJob.model_validate(yaml.safe_load((multi_dir / "result.yaml").read_text()))
     assert [(g.component_index, g.kind, g.chain_ids) for g in multi_result.resolved_chains] == [
         (0, "protein", ["A"]),
@@ -370,12 +375,13 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         )
     assert ref_code == 0
     ref_run = PredictionJobInput.model_validate(yaml.safe_load((tmp_path / "refs" / "run.yaml").read_text()))
-    assert [(c.sequence, c.source) for c in ref_run.assembly.components] == [
-        ("MQIF", "pdb:1UBQ:A:1-4"),
-        ("MEE", "uniprot:P04637-2:1-3"),
+    assert [c.sequence for c in ref_run.assembly.components] == ["MQIF", "MEE"]
+    assert ref_run.metadata == {"source.0": "pdb:1UBQ:A:1-4", "source.1": "uniprot:P04637-2:1-3"}
+    assert multi_result.result is not None
+    assert [s.structure.url for s in multi_result.result.samples] == [
+        (multi_dir / name).resolve().as_uri() for name in ("a0001.bcif", "a0002.bcif")
     ]
-    assert [s.structure for s in multi_result.samples] == ["a0001.bcif", "a0002.bcif"]
-    assert [s.rank for s in multi_result.samples] == [0, 1]
+    assert [s.rank for s in multi_result.result.samples] == [0, 1]
     # a0001 should be the higher-scoring sample index 1 (PAE 2.0).
     with np.load(multi_dir / "a0001_pae.npz", allow_pickle=False) as top:
         np.testing.assert_allclose(top["pae"], 2.0)
@@ -495,3 +501,28 @@ def test_predict_command_abort_cancels_pending_and_writes_canceled_result(
     assert pending.cancelled
     result_doc = PredictionJob.model_validate(yaml.safe_load((tmp_path / "aborted_run" / "result.yaml").read_text()))
     assert result_doc.status == "canceled"
+
+
+def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
+    from types import SimpleNamespace
+
+    import mufold.cli.models as models_mod
+    from mufold.cli.models import run_predict
+
+    calls: dict[str, Any] = {}
+    soft_inputs = object()
+
+    def embed(lm, job, *, precision=None, soft_inputs=None):
+        calls["embed"] = soft_inputs
+        return "hidden"
+
+    def predict(pending, job, **kwargs):
+        calls["predict"] = kwargs
+        return "prediction"
+
+    monkeypatch.setattr(models_mod, "import_module", lambda name: SimpleNamespace(embed=embed, predict=predict))
+    loaded = SimpleNamespace(spec=SimpleNamespace(family="esmfold2"), aux_pendings=[object()], pending=object())
+    assert run_predict(loaded, object(), key=0, soft_inputs=soft_inputs) == "prediction"  # ty: ignore[invalid-argument-type]
+    assert calls["embed"] is soft_inputs
+    assert calls["predict"]["soft_inputs"] is soft_inputs
+    assert calls["predict"]["lm_hidden_states"] == "hidden"

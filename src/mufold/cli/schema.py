@@ -1,6 +1,9 @@
-"""Pydantic v2 schemas for CLI ``run.yaml`` and ``result.yaml`` (subset of ``fold.openapi.yaml``)."""
+"""Pydantic v2 schemas for CLI ``run.yaml`` and ``result.yaml``: the fold API's ``PredictionJobInput`` and
+``PredictionJob`` (the subset the CLI writes), so either document is valid as the API's request or response.
 
-import json
+Local files are referenced by ``file://`` URIs where the API uses artifact file IDs and URLs.
+"""
+
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -8,22 +11,23 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from mufold.job import Job, Protein
-
 ChainId = Annotated[str, Field(min_length=1, max_length=16, pattern=r"^[A-Za-z0-9]+$")]
-
-
-def to_plain_json(value: Any) -> Any:
-    """Convert NumPy scalars/arrays into plain YAML-safe Python objects."""
-    return json.loads(json.dumps(value, default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v)))
+MAX_METADATA_ENTRIES = 16
+JobMetadata = Annotated[
+    dict[Annotated[str, Field(min_length=1, max_length=64)], Annotated[str, Field(max_length=256)]],
+    Field(max_length=MAX_METADATA_ENTRIES),
+]
 
 
 class _Schema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    def document(self) -> dict[str, Any]:
+        """The JSON document, as the API sends and receives it."""
+        return self.model_dump(mode="json", exclude_none=True)
+
     def write_yaml(self, path: Path) -> None:
-        data = self.model_dump(mode="json", exclude_none=True)
-        path.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+        path.write_text(yaml.safe_dump(self.document(), sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
 class ProteinMsa(_Schema):
@@ -40,7 +44,6 @@ class ProteinMsa(_Schema):
 class ProteinComponent(_Schema):
     kind: Literal["protein"] = "protein"
     sequence: str = Field(pattern=r"^[ARNDCQEGHILKMFPSTWYVX]+$")
-    source: str | None = None
     chain_ids: list[ChainId] | None = Field(default=None, min_length=1)
     copies: int | None = Field(default=None, ge=1)
     msa: ProteinMsa | None = None
@@ -79,10 +82,7 @@ class PredictionJobInput(_Schema):
     assembly: Assembly
     options: PredictionOptions = Field(default_factory=PredictionOptions)
     output: PredictionOutputOptions = Field(default_factory=PredictionOutputOptions)
-
-    def to_mufold_job(self, *, name: str) -> Job:
-        entries = tuple(Protein(c.sequence, ids=c.chain_ids, copies=c.copies) for c in self.assembly.components)
-        return Job(name=name, sequences=entries)
+    metadata: JobMetadata | None = None
 
 
 class JobError(_Schema):
@@ -97,6 +97,11 @@ class ResolvedChainGroup(_Schema):
     chain_ids: list[ChainId] = Field(min_length=1)
 
 
+class JobFile(_Schema):
+    id: str | None = Field(default=None, description="Artifact file ID; absent for local files.")
+    url: str = Field(min_length=1, description="Artifact URL, or a file:// URI for local files.")
+
+
 class PredictionSample(_Schema):
     rank: int = Field(ge=0)
     mean_plddt: float | None = Field(default=None, ge=0.0, le=100.0)
@@ -104,22 +109,27 @@ class PredictionSample(_Schema):
     ptm: float | None = Field(default=None, ge=0.0, le=1.0)
     iptm: float | None = Field(default=None, ge=0.0, le=1.0)
     chain_pair_min_pae: dict[str, dict[str, float]] | None = None
-    native: dict[str, Any] | None = None
-    structure: str = Field(min_length=1)
-    confidence: str | None = None
+    structure: JobFile
+    confidence: JobFile | None = None
+
+
+class PredictionResult(_Schema):
+    samples: list[PredictionSample]
+    distogram: JobFile | None = None
 
 
 class PredictionJob(_Schema):
     """Run status and outputs serialized to ``result.yaml``."""
 
-    id: str = Field(min_length=1)
+    id: str = Field(min_length=1, description="The job ID, or the run folder name for local runs.")
     kind: Literal["prediction"] = "prediction"
     status: Literal["queued", "running", "succeeded", "failed", "canceled"]
     model: str = Field(min_length=1)
+    metadata: JobMetadata | None = None
     created_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
     error: JobError | None = None
     resolved_chains: list[ResolvedChainGroup]
     resolved_options: PredictionOptions
-    samples: list[PredictionSample] = Field(default_factory=list)
+    result: PredictionResult | None = None
