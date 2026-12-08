@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.kernels import cuda_dt
+from mufold.nn.kernels import TriangleKernel, cuda_dt
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype, dropout_residual
@@ -263,12 +263,16 @@ def msa_row_update(
     transition: Any,
     *,
     chunk_size: int | None = None,
+    kernel: TriangleKernel = "xla",
 ) -> Float[Array, "s n c_m"]:
     """Fused sequence-chunked `m + dropout_residual(pwa(m, z))` followed by `m + transition(m)`."""
     w = pwa.pair_weights(z, token_mask, m_dtype=m.dtype)
 
     def update_chunk(m_c: Array) -> Array:
-        m_c = m_c + dropout_residual(pwa.apply_with_weights(m_c, w))
+        upd = dropout_residual(pwa.apply_with_weights(m_c, w))
+        if kernel != "xla":
+            return transition(m_c, kernel=kernel, residual=True, update=upd, chunk_size=0)
+        m_c = m_c + upd
         return m_c + transition(m_c, chunk_size=0)
 
     n_seq, n_tok, c_m = m.shape

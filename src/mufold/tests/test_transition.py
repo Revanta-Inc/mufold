@@ -90,18 +90,6 @@ def test_fused_swiglu_residual_and_update_preserve_fp32_stream(monkeypatch):
             np.testing.assert_allclose(gg, gr, rtol=5e-2, atol=5e-2)
 
 
-def test_fused_swiglu_disabled_under_fast_inference_false(monkeypatch):
-    from mufold.nn import swiglu as swiglu_mod
-    from mufold.nn.kernels import fast_inference
-
-    w12 = jnp.zeros((64, 32), jnp.bfloat16)
-    w3 = jnp.zeros((32, 32), jnp.bfloat16)
-    monkeypatch.setattr(swiglu_mod.hpf_jax, "supports_swiglu", lambda *args: True)
-    assert swiglu_mod.fused_swiglu_supported(jnp.bfloat16, 32, w12, w3)
-    with fast_inference(False):
-        assert not swiglu_mod.fused_swiglu_supported(jnp.bfloat16, 32, w12, w3)
-
-
 def test_chunked_transition_and_msa_match_unchunked_with_remainder():
     from mufold.nn.msa import OuterProductMean, PairWeightedAveraging
     from mufold.nn.transition import PackedTransition

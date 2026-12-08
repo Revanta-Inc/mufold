@@ -193,7 +193,7 @@ class MSALayer(eqx.Module):
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
-        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition)
+        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=kernel)
         z = z + self.outer_product_mean(m, msa_mask)
         if pair_plan is not None and prepared_pair is not None:
             z = pair_plan.apply(z, token_mask, prepared_pair)
