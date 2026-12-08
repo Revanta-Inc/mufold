@@ -99,6 +99,7 @@ or another URL to override it.
 | | |
 | --- | --- |
 | `job.py` | Unified `Job`, `Protein`, `DNA`, `RNA`, `Ligand` shared across all 7 folding ports (re-exported from `mufold`) |
+| `api.py` | Fold API documents: `prepare_prediction` builds a `Job` from a `PredictionJobInput`, `write_result` writes ranked samples and returns the `PredictionResult`; shared by `mufold predict` and the fold worker |
 | `requests.py` | Shared `Bond`, `Modification`, `Entity`, `InputCapabilities`, and chain-ID / component helpers |
 | `templates.py` | Shared `Template` (`Template.from_file`, `Template.from_bytes`) and residue placement rules across template-capable ports |
 | `ccd.py` | Chemical Component Dictionary (`ConformerStore`, `Component.from_smiles`/`from_mol`/`from_cif`) |

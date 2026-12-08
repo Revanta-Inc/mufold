@@ -113,20 +113,25 @@ order using an `a{04d}` prefix starting at `a0001`:
   a0001_pae.npz
   a0002.bcif
   a0002_pae.npz
+  msa/              (with --msa)
+    0_unpaired.a3m
+    0_paired.a3m
   ...
 ```
 
 The folder contains:
 
-1. **`run.yaml`** — Run configuration validated by Pydantic v2
-   (`mufold.cli.schema.PredictionJobInput`), mirroring the supported subset of
-   `PredictionJobInput` (`kind`, `model`, `assembly.components`, `options`,
-   `output`, plus cached local MSA paths when `--msa` is used).
-2. **`result.yaml`** — Run status and outputs validated by Pydantic v2
-   (`mufold.cli.schema.PredictionJob`), recording `id`, `status` (`running`,
-   `succeeded`, `failed`, or `canceled`), `model`, UTC timestamps,
-   `resolved_chains`, `resolved_options`, and ranked `samples` (metrics and
-   relative paths to each structure and confidence file).
+1. **`run.yaml`** — The run's fold API `PredictionJobInput`
+   (`mufold.cli.schema.PredictionJobInput`): `kind`, `model`,
+   `assembly.components`, `options`, `output`, and `metadata`, which records
+   the `uniprot:` / `pdb:` source of each component as `source.<index>`. With
+   `--msa`, the fetched alignments are written to `msa/` and referenced by
+   `file://` URIs where the API uses uploaded file IDs.
+2. **`result.yaml`** — The run's fold API `PredictionJob`
+   (`mufold.cli.schema.PredictionJob`): `id` (the run folder name), `status`
+   (`running`, `succeeded`, `failed`, or `canceled`), `model`, UTC timestamps,
+   `resolved_chains`, `resolved_options`, and `result.samples` in rank order,
+   with metrics and `file://` URLs of each structure and confidence file.
 3. **`a{04d}.bcif`** — BinaryCIF structure written via `mufold.cif.write_bcif`.
    Atom B-factors store atom-level pLDDT on a `0–100` scale.
 4. **`a{04d}_pae.npz`** — Compressed NumPy `.npz` archive written via
@@ -136,8 +141,8 @@ The folder contains:
    (`atom_token`, `token_chain_id`, `token_res_id`, `token_mol_type`).
 
 After writing files, the CLI prints a compact `rich` summary to `stderr`
-listing the model, sequence length, mean pLDDT, pTM (and ipTM for multi-chain
-inputs), wall time, run folder, and output file paths.
+listing the model, mean pLDDT, pTM (and ipTM for multi-chain inputs), wall
+time, run folder, and output file paths.
 
 ## Progress bars (`rich`)
 
