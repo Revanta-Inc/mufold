@@ -73,15 +73,15 @@
   <text x="516" y="240" class="sans body">BioEmu2 · RFD4 · Genie3</text>
   <text x="516" y="257" class="sans sub">MD ensembles &amp; flow matching</text>
 
-  <!-- Bottom-left: Inverse Folding & PLMs (5) -->
-  <text x="268" y="291" class="sans h3">Inverse Folding &amp; PLMs (5)</text>
-  <text x="268" y="310" class="sans body">LigandMPNN · ProtonPotts · Nesso-1</text>
+  <!-- Bottom-left: Inverse Folding & PLMs (4) -->
+  <text x="268" y="291" class="sans h3">Inverse Folding &amp; PLMs (4)</text>
+  <text x="268" y="310" class="sans body">LigandMPNN · ProtonPotts</text>
   <text x="268" y="327" class="sans body">ESM-C · ESM-2</text>
 
-  <!-- Bottom-right: Biophysical Energy (1) -->
-  <text x="516" y="291" class="sans h3">Biophysical Energy (1)</text>
-  <text x="516" y="310" class="sans body">tmol</text>
-  <text x="516" y="327" class="sans sub">Scoring, packing &amp; FastRelax</text>
+  <!-- Bottom-right: Affinity & Energy (2) -->
+  <text x="516" y="291" class="sans h3">Affinity &amp; Energy (2)</text>
+  <text x="516" y="310" class="sans body">Nesso-1 <tspan class="sub">· Binding affinity</tspan></text>
+  <text x="516" y="327" class="sans body">tmol <tspan class="sub">· Scoring, packing &amp; FastRelax</tspan></text>
 
   <!-- ==================== RIGHT COLUMN: UNIFIED OUTPUTS (x=736..932, w=196) ==================== -->
   <rect x="736" y="68" width="196" height="272" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
