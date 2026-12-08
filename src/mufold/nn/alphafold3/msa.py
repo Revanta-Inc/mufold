@@ -342,6 +342,7 @@ class MSAStack(eqx.Module):
         *,
         chunk_size: int | None = None,
         active_seqs: Array | None = None,
+        kernel: TriangleKernel = "xla",
     ) -> Float[Array, "... n_seq n_token c_m"]:
         # Walk the sequence axis in chunks across both ops together so neither
         # residual copy nor the expanded intermediates are materialized for all rows.
@@ -350,7 +351,7 @@ class MSAStack(eqx.Module):
 
         def update_chunk(m_c: Array) -> Array:
             m_c = m_c + pwa.apply_with_weights(m_c, w, eqn)
-            return m_c + self.transition_m(m_c, chunk_size=0)
+            return self.transition_m(m_c, kernel=kernel, residual=True, chunk_size=0)
 
         lead = m.shape[:-3]
         n_seq, n_tok, c_m = m.shape[-3:]
@@ -415,10 +416,10 @@ class MSABlock(eqx.Module):
         if self.opm_first:
             z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
             if self.msa_stack is not None:
-                m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs)
+                m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs, kernel=trimul_kernel)
         else:
             assert self.msa_stack is not None
-            m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs)
+            m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs, kernel=trimul_kernel)
             z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
         _, z = self.pair_stack(
             None,

@@ -36,7 +36,7 @@ dependencies = [
   # Keep the base floor compatible with cuda13-fractional.
   "jax>=0.10.0",
   "equinox>=0.13.8",
-  "highpairformer>=0.5.2",
+  "highpairformer>=0.5.3",
   "jaxtyping>=0.2.36",
   "numpy>=2.0",
   "scipy>=1.14",

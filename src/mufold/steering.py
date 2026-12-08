@@ -323,7 +323,7 @@ def _evaluate(objective: OutputLoss, state: TrunkState, rows: jax.Array, key: ja
     return objective(jnp.zeros((rows.size, 20)), _output(state.distribution, rows), key=key)
 
 
-@eqx.filter_jit
+@_mlx.filter_jit
 def _jsd_weights(distribution: DistanceDistribution, entropy_weighting: bool, interchain_weight: float) -> jax.Array:
     """Normalized preservation weights from the unsteered anchor."""
     weights = jnp.asarray(distribution.pair_mask, jnp.float32)
@@ -340,7 +340,7 @@ def _jsd_weights(distribution: DistanceDistribution, entropy_weighting: bool, in
     return weights / jnp.where(total > 0, total, 1.0)
 
 
-@eqx.filter_jit
+@_mlx.filter_jit
 def _jsd_distogram(ref_probs: jax.Array, logits: jax.Array | np.ndarray, weights: jax.Array) -> jax.Array:
     """Weighted mean Jensen-Shannon divergence for normalized pair weights."""
     valid = weights[..., None] > 0
@@ -437,7 +437,7 @@ def _step_leaf(
     return jnp.where(mask, param - step_vec, 0.0), m_new, v_new
 
 
-@eqx.filter_jit
+@_mlx.filter_jit
 def _opt_step(
     params: OffsetParams,
     grad: OffsetParams,

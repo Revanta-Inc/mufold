@@ -346,7 +346,7 @@ class MSALayer(eqx.Module):
         prepared_pair: Any = None,
         num_mask: Float[Array, "n n"] | None = None,
     ) -> tuple[Float[Array, "n n c_z"], Float[Array, "s n c_m"]]:
-        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition)
+        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=kernel)
         z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask)
         z = self.pairformer_layer(z, token_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         return z, m
