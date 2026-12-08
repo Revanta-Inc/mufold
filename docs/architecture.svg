@@ -1,16 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 572" width="960" height="572" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="27.5 67.5 905 477" width="905" height="477" role="group" aria-labelledby="title" aria-describedby="desc">
   <title id="title">mufold architecture diagram</title>
   <desc id="desc">Architecture of mufold: Inputs and TensorFerry checkpoint streaming feed into Workflows and 16 JAX/Equinox Model Ports, which emit Unified Outputs and run on the Shared JAX/Equinox Core and HighPairFormer hardware backends.</desc>
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
-      .title { font-size: 16px; font-weight: 700; fill: #0F172A; }
       .tag { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; }
       .h3 { font-size: 12.5px; font-weight: 600; fill: #0F172A; }
       .body { font-size: 11.5px; font-weight: 400; fill: #334155; }
       .sub { font-size: 11px; font-weight: 400; fill: #64748B; }
       .code { font-size: 11px; font-weight: 500; fill: #0F172A; }
+      a { cursor: pointer; }
+      a:hover .link-box, a:focus-visible .link-box { stroke: #2563EB; }
     </style>
     <marker id="arrow-down" viewBox="0 0 8 8" refX="4" refY="7" markerWidth="6" markerHeight="6" orient="0">
       <path d="M 0.5 0.5 L 4 7.5 L 7.5 0.5 Z" fill="#94A3B8"/>
@@ -20,13 +21,7 @@
     </marker>
   </defs>
 
-  <!-- Crisp outer card -->
-  <rect x="0.5" y="0.5" width="959" height="571" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
-
-  <!-- Header -->
-  <text x="28" y="35" class="sans title">mufold</text>
-  <text x="92" y="34" class="mono tag" fill="#64748B">ARCHITECTURE</text>
-  <line x1="28" y1="50" x2="932" y2="50" stroke="#E2E8F0" stroke-width="1"/>
+  <rect x="27.5" y="67.5" width="905" height="477" fill="#FFFFFF"/>
 
   <!-- ==================== LEFT COLUMN: INPUTS & WEIGHTS (x=28..224, w=196) ==================== -->
   <!-- Inputs -->
@@ -39,13 +34,15 @@
   <text x="40" y="172" class="sans sub">PDB / UniProt · MSA · CCD</text>
 
   <!-- TensorFerry -->
-  <rect x="28" y="212" width="196" height="128" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
-  <rect x="28" y="212" width="196" height="3" fill="#334155"/>
-  <text x="40" y="233" class="mono tag" fill="#334155">TENSORFERRY</text>
-  <text x="40" y="255" class="sans h3">Checkpoint Streaming</text>
-  <text x="40" y="276" class="sans body">Safetensors &amp; NPZ</text>
-  <text x="40" y="296" class="sans sub">Local cache · async load</text>
-  <text x="40" y="314" class="sans sub">Direct mx.array weights</text>
+  <a href="https://github.com/Revanta-Inc/tensorferry" aria-label="TensorFerry on GitHub">
+    <rect class="link-box" x="28" y="212" width="196" height="128" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <rect x="28" y="212" width="196" height="3" fill="#334155"/>
+    <text x="40" y="233" class="mono tag" fill="#334155">TENSORFERRY</text>
+    <text x="40" y="255" class="sans h3">Checkpoint Streaming</text>
+    <text x="40" y="276" class="sans body">Safetensors &amp; NPZ</text>
+    <text x="40" y="296" class="sans sub">Local cache · async load</text>
+    <text x="40" y="314" class="sans sub">Direct mx.array weights</text>
+  </a>
 
   <!-- ==================== CENTER COLUMN: WORKFLOWS -> MODEL PORTS (x=254..706, w=452) ==================== -->
   <!-- Workflows (orchestrate & differentiate through models) -->
@@ -131,22 +128,24 @@
   <line x1="480" y1="432" x2="480" y2="453" stroke="#94A3B8" stroke-width="1.25" marker-end="url(#arrow-down)"/>
 
   <!-- HighPairFormer & Hardware Backends (full width, 3 equal columns) -->
-  <rect x="28" y="456" width="904" height="88" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
-  <rect x="28" y="456" width="904" height="3" fill="#0F172A"/>
-  <text x="42" y="477" class="mono tag" fill="#0F172A">HIGHPAIRFORMER &amp; HARDWARE BACKENDS</text>
-  <line x1="28" y1="486" x2="932" y2="486" stroke="#E2E8F0" stroke-width="1"/>
-  <line x1="330" y1="486" x2="330" y2="544" stroke="#E2E8F0" stroke-width="1"/>
-  <line x1="631" y1="486" x2="631" y2="544" stroke="#E2E8F0" stroke-width="1"/>
+  <a href="https://github.com/Revanta-Inc/highpairformer" aria-label="HighPairFormer on GitHub">
+    <rect class="link-box" x="28" y="456" width="904" height="88" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+    <rect x="28" y="456" width="904" height="3" fill="#0F172A"/>
+    <text x="42" y="477" class="mono tag" fill="#0F172A">HIGHPAIRFORMER &amp; HARDWARE BACKENDS</text>
+    <line x1="28" y1="486" x2="932" y2="486" stroke="#E2E8F0" stroke-width="1"/>
+    <line x1="330" y1="486" x2="330" y2="544" stroke="#E2E8F0" stroke-width="1"/>
+    <line x1="631" y1="486" x2="631" y2="544" stroke="#E2E8F0" stroke-width="1"/>
 
-  <!-- Apple Silicon -->
-  <text x="42" y="509" class="sans h3">Apple Silicon</text>
-  <text x="42" y="529" class="sans body">MLX + Metal shaders (folding, steering, tmol)</text>
+    <!-- Apple Silicon -->
+    <text x="42" y="509" class="sans h3">Apple Silicon</text>
+    <text x="42" y="529" class="sans body">MLX + Metal shaders (folding, steering, tmol)</text>
 
-  <!-- NVIDIA CUDA 13 -->
-  <text x="344" y="509" class="sans h3">NVIDIA CUDA 13</text>
-  <text x="344" y="529" class="sans body">cuEquivariance + Triton kernels</text>
+    <!-- NVIDIA CUDA 13 -->
+    <text x="344" y="509" class="sans h3">NVIDIA CUDA 13</text>
+    <text x="344" y="529" class="sans body">cuEquivariance + Triton kernels</text>
 
-  <!-- CPU -->
-  <text x="645" y="509" class="sans h3">CPU</text>
-  <text x="645" y="529" class="sans body">XLA reference &amp; fallback</text>
+    <!-- CPU -->
+    <text x="645" y="509" class="sans h3">CPU</text>
+    <text x="645" y="529" class="sans body">XLA reference &amp; fallback</text>
+  </a>
 </svg>
