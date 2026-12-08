@@ -567,18 +567,26 @@ def _predict(
     conf_trunk = trunk
     report = None
     if objective is not None:
-        from mufold.models.promera.steering import SteeringAdapter
+        from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
 
         distribution = _distogram_distribution(
             trunk["pdistogram"], token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
+        embedded = embed_from_trunk(trunk, precision, has_distogram_emb="distogram_emb" in feats)
         adapter = SteeringAdapter(
-            network, feats, distribution, kernel, precision, pad_to is not None or not bool(built.token_mask.all())
+            network,
+            feats,
+            distribution,
+            kernel,
+            precision,
+            pad_to is not None or not bool(built.token_mask.all()),
+            embedded=embedded,
         )
         released, report = steer(adapter, adapter.state(trunk), objective, key=k_trunk, config=config)
         trunk = released.sampling_output_like(trunk)
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
+        del adapter, embedded, released, distribution
     coords = run_stage(
         "diffusion", lambda: sample_fn(params, feats, trunk, k_sample), total=cfg.diffusion_steps, unit="steps"
     )

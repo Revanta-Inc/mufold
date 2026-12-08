@@ -865,8 +865,9 @@ def _forward(
     conf_trunk = trunk
     report = None
     if objective is not None:
-        from mufold.models.opendde.steering import SteeringAdapter
+        from mufold.models.opendde.steering import SteeringAdapter, embed_inputs
 
+        embedded = embed_inputs(model, residue_batch, n_token)
         adapter = SteeringAdapter(
             model,
             residue_batch,
@@ -880,11 +881,13 @@ def _forward(
             precision,
             msa_sampling=msa_sampling,
             msa_depth=msa_depth,
+            embedded=embedded,
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=key, config=config)
         trunk, distogram = released.sampling_output_like(trunk), jnp.asarray(released.distribution.values)
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
+        del adapter, embedded, released
     # Template and MSA inputs are dead past the trunk; drop references so BFC can reuse their VRAM.
     del msa, template_features, arrays
 

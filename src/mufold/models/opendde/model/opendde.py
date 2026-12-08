@@ -279,6 +279,7 @@ class OpenDDE(eqx.Module):
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         fp32_residuals: bool = False,
+        embedded: tuple[Array, Array, Array] | None = None,
     ) -> TrunkOutputs:
         """Template multiplicity records how many identical template slots each stored slot represents."""
         n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
@@ -291,8 +292,11 @@ class OpenDDE(eqx.Module):
             else None
         )
         with autocast(None if fp32_residuals else compute_dtype()):
-            s_inputs, s_init = self.embed_inputs(batch, n_token)
-            z_init = self.initial_pair(s_init, batch)
+            if embedded is None:
+                s_inputs, s_init = self.embed_inputs(batch, n_token)
+                z_init = self.initial_pair(s_init, batch)
+            else:
+                s_inputs, s_init, z_init = embedded
 
             msa_mask = None
             if msa is not None:

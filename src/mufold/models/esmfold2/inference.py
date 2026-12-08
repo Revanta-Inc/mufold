@@ -744,7 +744,7 @@ def _forward(
         z, distogram = released.output, jnp.asarray(released.distribution.values)
         conf_z = initial.output if config.confidence_trunk == "unsteered" else z
         x_inputs, token_mask = inputs.x_inputs, inputs.token_mask
-        del inputs
+        del adapter, initial, released, distribution, inputs, states
     f_post = _post_trunk_features(f)
     n_tokens = int(f_post["token_index"].shape[0])
     del lm, lm_given, f, arrays

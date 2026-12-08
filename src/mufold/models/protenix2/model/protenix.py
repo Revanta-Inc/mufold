@@ -254,6 +254,7 @@ class Protenix(eqx.Module):
         remat: bool = False,
         padded: bool = True,
         fp32_residuals: bool = False,
+        embedded: tuple[Array, Array, Array] | None = None,
     ) -> TrunkOutputs:
         n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
         token_mask = batch["token_mask"]
@@ -261,8 +262,11 @@ class Protenix(eqx.Module):
         attn_bias = key_mask_bias(token_mask) if padded else None
 
         with autocast(None if fp32_residuals else compute_dtype()):
-            s_inputs, s_init = self.embed_inputs(batch)
-            z_init = self.initial_pair(s_init, batch)
+            if embedded is None:
+                s_inputs, s_init = self.embed_inputs(batch)
+                z_init = self.initial_pair(s_init, batch)
+            else:
+                s_inputs, s_init, z_init = embedded
         # Match the residual stream dtype to avoid widening bfloat16 activations.
         pairs = None if pairs is None else pairs.astype(z_init.dtype)
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0

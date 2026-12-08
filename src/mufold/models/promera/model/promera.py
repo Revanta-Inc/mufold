@@ -113,8 +113,10 @@ class PromeraModel(eqx.Module):
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         padded: bool = True,
+        embedded: dict[str, Array] | None = None,
+        compute_distogram: bool = True,
     ) -> dict[str, Array]:
-        out = self.embed(feats)
+        out = self.embed(feats) if embedded is None else embedded
         s_init, z_init, s_inputs = out["s_init"], out["z_init"], out["s_inputs"]
         mask = feats["token_pad_mask"].astype(jnp.float32)
         pair_mask = mask[:, None] * mask[None, :] if padded else None
@@ -136,4 +138,5 @@ class PromeraModel(eqx.Module):
         start = initial_carry(initial_state, s_init, z_init, jnp.float32)
         keys = jax.random.split(key, recycling_steps)
         s, z = recycle(cycle, start, recycling_steps, keys, stop_gradient=stop_recycling_gradient)
-        return out | {"s": s, "z": z, "pdistogram": self.distogram_module(z)}
+        result = out | {"s": s, "z": z}
+        return result | {"pdistogram": self.distogram_module(z)} if compute_distogram else result

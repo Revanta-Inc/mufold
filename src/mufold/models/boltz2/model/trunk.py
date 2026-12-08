@@ -564,12 +564,14 @@ def trunk_forward(
     stop_recycling_gradient: bool = False,
     initial_state: RecyclingState | None = None,
     padded: bool = True,
+    msa_num_mask: Float[Array, "n n"] | None = None,
 ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
     """Runs recycling_steps + 1 passes. The returned single and pair states can seed a subsequent call."""
     mask = feats["token_pad_mask"].astype(jnp.float32)
     pair_mask = mask[:, None] * mask[None, :] if padded else None
-    msa_mask = feats["msa_mask"].astype(jnp.float32)
-    msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
+    if msa_num_mask is None:
+        msa_mask = feats["msa_mask"].astype(jnp.float32)
+        msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
     template_module = model.template_module if templates else None
 
     def one_pass(carry: tuple[Array, Array], _: None) -> tuple[Array, Array]:

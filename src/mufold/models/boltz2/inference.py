@@ -584,16 +584,20 @@ def _run_pass(
     conf_trunk = trunk
     report = None
     if objective is not None:
-        from mufold.models.boltz2.steering import SteeringAdapter
+        from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 
         distribution = _distogram_distribution(
             trunk.pdistogram[:, :, 0], token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
-        adapter = SteeringAdapter(network, feats, distribution, kernel, plan.templates, precision, plan.padded)
+        embedded = embed_inputs(network, feats, precision, s_inputs=trunk.s_inputs)
+        adapter = SteeringAdapter(
+            network, feats, distribution, kernel, plan.templates, precision, plan.padded, embedded=embedded
+        )
         released, report = steer(adapter, adapter.state(trunk), objective, key=key, config=steering_config)
         trunk = released.sampling_output_like(trunk)
         if steering_config.confidence_trunk == "steered":
             conf_trunk = trunk
+        del adapter, embedded, released, distribution
         pbfactor = _bfactor(network, trunk, precision)
     coords = run_stage(
         "diffusion",

@@ -9,7 +9,7 @@ from mufold.models.esmfold2.model.common import ESMFold2Common
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold.nn.recycling import RecyclingState
-from mufold.steering import TrunkState
+from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
 class SteeringAdapter(eqx.Module):
@@ -63,6 +63,6 @@ def initial_state(adapter: SteeringAdapter, key: jax.Array, passes: int) -> Trun
     return adapter.run(None, key, passes)
 
 
-@_mlx.filter_jit
+@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed(model: ESMFold2Common, features: dict) -> Any:
     return model.embed_inputs(features)

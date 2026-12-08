@@ -1,12 +1,22 @@
 import equinox as eqx
 import jax
+from highpairformer import jax as _mlx
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision, autocast, precision_dtype
 from mufold.nn.recycling import RecyclingState
-from mufold.steering import TrunkState
+from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
+
+
+@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
+def embed_inputs(model: Protenix, batch: dict) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Precompute constant input-embedder and initial-pair tensors once before steering."""
+    with autocast(None):
+        s_inputs, s_init = model.embed_inputs(batch)
+        z_init = model.initial_pair(s_init, batch)
+    return s_inputs, s_init, z_init
 
 
 class SteeringAdapter(eqx.Module):
@@ -19,6 +29,7 @@ class SteeringAdapter(eqx.Module):
     msa_sampling: bool = eqx.field(static=True)
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
+    embedded: tuple[jax.Array, jax.Array, jax.Array] | None = None
 
     @property
     def deterministic(self) -> bool:
@@ -52,5 +63,6 @@ class SteeringAdapter(eqx.Module):
                 remat=True,
                 fp32_residuals=self.precision != "fp32",
                 padded=self.padded,
+                embedded=self.embedded,
             )
         return self.state(out, self.model.distogram(out))
