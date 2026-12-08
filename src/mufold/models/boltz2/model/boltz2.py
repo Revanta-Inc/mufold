@@ -149,9 +149,15 @@ class Boltz2(eqx.Module):
         stop_recycling_gradient: bool = False,
         initial_state: RecyclingState | None = None,
         padded: bool = True,
+        embedded: tuple[Array, Array, Array, Array] | None = None,
+        msa_num_mask: Array | None = None,
+        compute_distogram: bool = True,
     ) -> TrunkOutput:
-        s_inputs = self.input_embedder(feats)
-        s_init, z_init, relpos = trunk_inputs(self, s_inputs, feats)
+        if embedded is None:
+            s_inputs = self.input_embedder(feats)
+            s_init, z_init, relpos = trunk_inputs(self, s_inputs, feats)
+        else:
+            s_inputs, s_init, z_init, relpos = embedded
         s, z = trunk_forward(
             self,
             s_inputs,
@@ -165,8 +171,10 @@ class Boltz2(eqx.Module):
             stop_recycling_gradient=stop_recycling_gradient,
             initial_state=initial_state,
             padded=padded,
+            msa_num_mask=msa_num_mask,
         )
-        return TrunkOutput(s_inputs, s, z, relpos, self.distogram_module(z))
+        pdistogram = self.distogram_module(z) if compute_distogram else jnp.empty((0,), z.dtype)
+        return TrunkOutput(s_inputs, s, z, relpos, pdistogram)
 
     def bfactor(self, trunk: TrunkOutput) -> Array | None:
         return None if self.bfactor_module is None else self.bfactor_module(trunk.s)

@@ -532,9 +532,10 @@ def _forward(
     conf_trunk = trunk
     report = None
     if objective is not None:
-        from mufold.models.protenix2.steering import SteeringAdapter
+        from mufold.models.protenix2.steering import SteeringAdapter, embed_inputs
 
         distribution = _distogram_distribution(distogram, token_mask=batch["token_mask"], asym_id=batch["asym_id"])
+        embedded = embed_inputs(model, batch)
         adapter = SteeringAdapter(
             model,
             batch,
@@ -545,11 +546,13 @@ def _forward(
             statics["msa_sampling"],
             statics["precision"],
             statics["padded"],
+            embedded=embedded,
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=k_trunk, config=config)
         trunk, distogram = released.sampling_output_like(trunk), released.distribution.values
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
+        del adapter, embedded, released, distribution
     coords = run_stage(
         "diffusion",
         lambda: sample_stage(params, batch, trunk, k_sample),

@@ -22,6 +22,7 @@ from mufold.progress import check_aborted
 _BETA1 = 0.8
 _BETA2 = 0.99
 _MAX_PAIR_STEP_MULT = 5.0
+EMBED_COMPILER_OPTIONS = {**COMPILER_OPTIONS, "xla_gpu_autotune_level": 0}
 
 PairScope = Literal["all", "interchain", "local"]
 ConfidenceTrunk = Literal["unsteered", "steered"]
