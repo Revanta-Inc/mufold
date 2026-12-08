@@ -22,8 +22,6 @@ from mufold.progress import check_aborted
 _BETA1 = 0.8
 _BETA2 = 0.99
 _MAX_PAIR_STEP_MULT = 5.0
-# Floor per-pair RMS at 10% of the peak pair RMS so weak background pairs are not amplified.
-_PAIR_RMS_FLOOR_SQ = 0.01
 
 PairScope = Literal["all", "interchain", "local"]
 ConfidenceTrunk = Literal["unsteered", "steered"]
@@ -427,14 +425,13 @@ def _step_leaf(
     lr_t: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     g = jnp.where(mask, grad, 0.0)
+    elem_count = jnp.maximum(mask.sum(dtype=jnp.float32) * (param.size // mask.size), 1.0)
+    g_rms2 = jnp.square(g).sum() / elem_count
     m_new = _BETA1 * m + (1.0 - _BETA1) * g
-    g2 = jnp.mean(jnp.square(g), axis=-1, keepdims=True)
-    v_new = _BETA2 * v + (1.0 - _BETA2) * g2
+    v_new = _BETA2 * v + (1.0 - _BETA2) * g_rms2
     m_hat = m_new / (1.0 - _BETA1**step_num)
     v_hat = v_new / (1.0 - _BETA2**step_num)
-    max_v = jnp.max(jnp.where(mask, v_hat, 0.0))
-    denom = jnp.sqrt(jnp.maximum(v_hat, _PAIR_RMS_FLOOR_SQ * max_v))
-    step_vec = jnp.where(denom > 1e-12, lr_t * m_hat / jnp.maximum(denom, 1e-12), 0.0)
+    step_vec = lr_t * m_hat / jnp.maximum(jnp.sqrt(v_hat), 1e-12)
     s_rms = jnp.sqrt(jnp.mean(jnp.square(step_vec), axis=-1, keepdims=True) + 1e-12)
     step_vec = step_vec * jnp.minimum(1.0, (_MAX_PAIR_STEP_MULT * lr_t) / s_rms)
     return jnp.where(mask, param - step_vec, 0.0), m_new, v_new
@@ -634,7 +631,7 @@ def steer(
 
             offset = _init_params(z0, token_mask, config.rank, jax.random.fold_in(r_key, 0))
             m_buf = jax.tree.map(jnp.zeros_like, offset)
-            v_buf = jax.tree.map(lambda a: jnp.zeros((*a.shape[:-1], 1), dtype=jnp.float32), offset)
+            v_buf = jax.tree.map(lambda _: jnp.zeros((), dtype=jnp.float32), offset)
             best_offset = offset
             best_total = float("inf")
             best_is_last = True

@@ -531,7 +531,7 @@ class _PairRestraint(_DistogramLoss):
         log_target = jnp.log(self.target_probability)
         nll = -jnp.where(log_event >= log_target, log_target, log_event)
         if self.max_loss is not None:
-            return self.max_loss * jnp.tanh(nll / self.max_loss)
+            return nll / (1.0 + nll / self.max_loss)
         return nll
 
     def _interval_loss(
