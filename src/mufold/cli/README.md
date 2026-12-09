@@ -75,6 +75,30 @@ mufold predict pdb:1UBQ:A:1-70 uniprot:P0CG48:1-76 --msa
 mufold predict AAAAAAAA -m esmfold2:fast
 ```
 
+### `mufold login`, `logout`, `whoami`
+
+```text
+mufold login [--api-url URL] [--no-browser]
+mufold logout [--api-url URL]
+mufold whoami [--api-url URL]
+```
+
+`mufold login` prints a link and an eight-letter code, and opens the link in a
+browser when one is available locally (not over SSH). Approve the login there
+after checking the code matches the terminal. The session is stored per API URL
+in `$XDG_CONFIG_HOME/mufold/credentials.json` (default
+`~/.config/mufold/credentials.json`, mode `0600`). Access tokens refresh
+automatically; parallel `mufold` processes share a lock so a refresh never
+invalidates another process's session. Sessions end after 30 days without use
+and at most 90 days after login.
+
+`mufold logout` revokes the session on the server and removes it locally.
+`mufold whoami` prints the signed-in account and organization.
+
+For CI and other unattended use, set `MU_TOKEN` to an API token instead of
+logging in. It takes precedence over a stored session and is never written to
+disk.
+
 ## Models
 
 `--model` selects a model family and optional weight variant using
@@ -221,6 +245,8 @@ MuFold overlaps I/O and compilation rather than running everything serially; the
 
 | Variable | Effect |
 | --- | --- |
+| `MU_TOKEN` | API token used instead of the `mufold login` session (for CI). |
+| `MU_API_URL` | Mu API URL for `login`, `logout`, and `whoami` (default `https://mu.revanta.bio`). |
 | `MUFOLD_WEIGHTS` | Checkpoint root directory or URL (default `https://mufold.revanta.bio/v1/weights/`). |
 | `TENSORFERRY_CACHE` | Set to `1` or a directory path to cache downloaded checkpoints on disk. |
 | `MUFOLD_MSA_CACHE` | Directory for cached ColabFold MSAs (default `$XDG_CACHE_HOME/mufold/msa` or `~/.cache/mufold/msa`; set to `0` to disable). |
