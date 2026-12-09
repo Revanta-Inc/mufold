@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, cast
 from mufold.cli.models import DEFAULT_MODEL, MODELS
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from mufold.nn.kernels import TriangleKernel
     from mufold.nn.precision import Precision
 
@@ -102,24 +104,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     predict.add_argument("--no-progress", action="store_true", help="Disable interactive progress bars.")
     predict.add_argument("-q", "--quiet", action="store_true", help="Suppress progress bars and summary output.")
+    predict.set_defaults(run=_run_predict)
+
+    api = argparse.ArgumentParser(add_help=False)
+    api.add_argument("--api-url", default=None, help="Mu API URL (defaults to $MU_API_URL or https://mu.revanta.bio).")
+    login = subparsers.add_parser(
+        "login", parents=[api], help="Sign in to the Mu API by approving a code in the browser."
+    )
+    login.add_argument("--no-browser", action="store_true", help="Print the approval link without opening a browser.")
+    login.set_defaults(run=_run_login)
+    subparsers.add_parser("logout", parents=[api], help="Revoke and remove the stored session.").set_defaults(
+        run=_run_logout
+    )
+    subparsers.add_parser("whoami", parents=[api], help="Show the signed-in account and organization.").set_defaults(
+        run=_run_whoami
+    )
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    try:
-        import pydantic  # noqa: F401
-        import yaml  # noqa: F401
-        from rich.console import Console
-    except ModuleNotFoundError as exc:
-        raise SystemExit(
-            "mufold CLI requires optional dependencies; install with `uv tool install 'mufold[cli]'`."
-        ) from exc
-    console = Console(stderr=True)
-
-    if args.command != "predict":
-        return 2
-
+def _run_predict(args: argparse.Namespace, console: "Console") -> None:
     from mufold.cli.predict import PredictRequest, run_predict_command
 
     request = PredictRequest(
@@ -139,8 +142,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_progress=args.no_progress,
         quiet=args.quiet,
     )
+    run_predict_command(request, console=console)
+
+
+def _run_login(args: argparse.Namespace, console: "Console") -> None:
+    from mufold.cli.auth import run_login
+
+    run_login(args.api_url, open_browser=not args.no_browser, console=console)
+
+
+def _run_logout(args: argparse.Namespace, console: "Console") -> None:
+    from mufold.cli.auth import run_logout
+
+    run_logout(args.api_url, console=console)
+
+
+def _run_whoami(args: argparse.Namespace, console: "Console") -> None:
+    from mufold.cli.auth import run_whoami
+
+    run_whoami(args.api_url, console=console)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     try:
-        run_predict_command(request, console=console)
+        import pydantic  # noqa: F401
+        import yaml  # noqa: F401
+        from rich.console import Console
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            "mufold CLI requires optional dependencies; install with `uv tool install 'mufold[cli]'`."
+        ) from exc
+    console = Console(stderr=True)
+    try:
+        args.run(args, console)
         return 0
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted.[/]", highlight=False)
