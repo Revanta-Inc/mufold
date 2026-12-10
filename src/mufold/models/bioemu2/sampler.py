@@ -22,7 +22,7 @@ class SamplerConfig:
     gamma_min: float = 1.0
     alignment_reverse_diff: bool = True
     cache_conditioning: bool = True
-    sample_batch_size: int = 4
+    sample_batch_size: int = 8
     modulation_cache_bytes: int = 0
     algorithm: Literal["edm", "edm_gd", "edm_fk", "edm_fkc"] = "edm"
     resampling_interval: int | None = None

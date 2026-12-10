@@ -16,6 +16,7 @@ from mufold.design.structure import OutputCombination, OutputLoss, StructureOutp
 from mufold.distributions import DistanceDistribution
 from mufold.nn.kernels import fast_inference
 from mufold.nn.recycling import RecyclingState
+from mufold.nn.stages import to_jax_arrays
 from mufold.prediction import StructurePrediction
 from mufold.progress import check_aborted
 
@@ -546,6 +547,7 @@ def steer(
     key: jax.Array,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
 ) -> tuple[TrunkState, SteeringReport]:
+    initial = to_jax_arrays(initial)
     _validate_objective(objective, initial.distribution)
     mask = np.asarray(initial.distribution.token_mask, bool)
     if not mask.any():

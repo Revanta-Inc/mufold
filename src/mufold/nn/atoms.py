@@ -5,6 +5,8 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float, Int
 
+from mufold.nn.kernels import cuda_dt_op
+
 __all__ = [
     "broadcast_to_atoms",
     "indexing_matrix",
@@ -86,6 +88,27 @@ def mean_over_token_atoms(
     q: Float[Array, "... N d"], index: Int[Array, "M A"], mask: Float[Array, "M A"]
 ) -> Float[Array, "... M d"]:
     """`mean_over_atoms` as a gather and a masked sum over `token_atom_table`."""
-    gathered = jnp.take(q.astype(jnp.float32), index, axis=-2)  # [..., M, A, d]
-    summed = jnp.sum(gathered * mask[..., None], axis=-2)
-    return (summed / (mask.sum(-1)[:, None] + 1e-6)).astype(q.dtype)
+
+    def _ref(qa: Array, ia: Array, ma: Array) -> Array:
+        gathered = jnp.take(qa.astype(jnp.float32), ia, axis=-2)  # [..., M, A, d]
+        summed = jnp.sum(gathered * ma[..., None], axis=-2)
+        return (summed / (ma.sum(-1)[:, None] + 1e-6)).astype(qa.dtype)
+
+    if (
+        q.ndim >= 2
+        and index.ndim == 2
+        and mask.shape == index.shape
+        and 1 <= int(index.shape[1]) <= 64
+        and q.dtype in (jnp.float32, jnp.bfloat16)
+        and (
+            mean_fn := cuda_dt_op(
+                "supports_token_atom_mean",
+                "token_atom_mean",
+                fallback_flag="has_token_atom_mean",
+                fallback_op="token_atom_mean",
+            )
+        )
+        is not None
+    ):
+        return mean_fn(q, index, mask, fallback=_ref)
+    return _ref(q, index, mask)

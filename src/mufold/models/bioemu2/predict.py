@@ -22,10 +22,10 @@ from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_center
 from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
 from mufold.models.bioemu2.potentials import Potential, get_default_potentials
 from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures, sampler_from_preset
-from mufold.nn.kernels import TriangleKernel, mlx_available
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.kernels import TriangleKernel, stage_backend_available
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, env_threshold, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import StageCache, partition_params, stage_compiler_options, staged_executables, to_host_numpy
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -49,6 +49,13 @@ from mufold.weights import checkpoint_path
 
 _AA_COLUMNS = tuple(TOKEN_IDS[a] for a in AMINO_ACIDS)
 
+OFFLOAD_DISTOGRAM_ABOVE = 1536
+
+
+def _offload_distogram(n_tokens: int) -> bool:
+    return n_tokens > env_threshold("MUFOLD_OFFLOAD_DISTOGRAM_ABOVE", OFFLOAD_DISTOGRAM_ABOVE)
+
+
 compilation_cache = StageCache()
 
 
@@ -59,13 +66,16 @@ def _bind_stages(static: Any, options: Mapping[str, Any]) -> tuple:
 
     def trunk(params: Any, features: dict) -> Any:
         model, _ = combined(params)
-        with autocast(precision_dtype(options.get("precision", "fp32"))):
+        prec = options.get("precision", "fp32")
+        n_tokens = len(features["token_pad_mask"])
+        keep_pair = bf16_pair_carry(n_tokens, precision=prec)
+        with autocast(precision_dtype(prec)):
             result = model.trunk(
                 features,
                 recycling_steps=options["recycling_steps"],
                 kernel=options["kernel"],
             )
-        return result.float32()
+        return result.float32(keep_pair_dtype=keep_pair)
 
     def sample(params: Any, features: dict, embeddings: Any, key: Any) -> Any:
         model, potentials = combined(params)
@@ -98,23 +108,34 @@ def _bind_stages(static: Any, options: Mapping[str, Any]) -> tuple:
     return trunk, sample
 
 
-def _stage_args(params: Any, arrays: tuple) -> tuple:
+def _stage_args(params: Any, arrays: tuple, *, offload_distogram: bool = False) -> tuple:
     features, key = arrays
-    return lambda outs: (params, features), lambda outs: (params, features, outs[0], key)
+
+    def sample_embeddings(outs: Any) -> Any:
+        emb = outs[0]
+        if offload_distogram:
+            return eqx.tree_at(lambda t: t.distogram, emb, jax.ShapeDtypeStruct((0,), emb.distogram.dtype))
+        return emb
+
+    return lambda outs: (params, features), lambda outs: (params, features, sample_embeddings(outs), key)
 
 
 def _executables(model: BioEmu2, features: dict, key: Any, options: dict[str, Any]) -> tuple:
     check_weight_precision(model.sequence_embedder, options.get("precision", "fp32"))
     check_weight_precision(model.structure_module, options.get("sampler_precision", "fp32"))
+    n_tokens = len(features["token_pad_mask"])
+    offload_disto = _offload_distogram(n_tokens)
+    statics = {name: value for name, value in options.items() if name != "potentials"}
+    statics["offload_distogram"] = offload_disto
     return staged_executables(
         compilation_cache,
         _model_bundle(model, options),
         (features, key),
-        {name: value for name, value in options.items() if name != "potentials"},
+        statics,
         bind=_bind_stages,
-        plan=_stage_args,
+        plan=lambda params, arrays: _stage_args(params, arrays, offload_distogram=offload_disto),
         options=stage_compiler_options(2),
-        token_count=len(features["token_pad_mask"]),
+        token_count=n_tokens,
     )
 
 
@@ -225,7 +246,7 @@ def load_model(
 ) -> Pending[BioEmu2]:
     """Return TensorFerry Pending[BioEmu2], as the other folding ports do."""
     shape = eqx.filter_eval_shape(BioEmu2, config, key=jax.random.key(0))
-    default_prec: Precision | None = None if mlx_available() else "fp32"
+    default_prec: Precision | None = None if stage_backend_available() else "fp32"
     sampler_prec = resolve_precision(sampler_precision, default=default_prec)
     skip = (lambda node: isinstance(node, type(shape.structure_module))) if sampler_prec != "bf16" else None
     prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec, skip=skip)
@@ -345,8 +366,8 @@ def _inputs(
     resolved_trimul, _ = resolve_triangle_kernels(
         {"kernel": kernel, "trimul_kernel": trimul_kernel, "triattn_kernel": triattn_kernel}
     )
-    precision = resolve_precision(precision, default=None if mlx_available() else "fp32")
-    sampler_precision = resolve_precision(sampler_precision, default=precision if mlx_available() else "fp32")
+    precision = resolve_precision(precision, default=None if stage_backend_available() else "fp32")
+    sampler_precision = resolve_precision(sampler_precision, default=precision if stage_backend_available() else "fp32")
     steps_val = 200 if sampling_steps is None else sampling_steps
     samples_val = 1 if num_samples is None else num_samples
     if not isinstance(steps_val, int) or isinstance(steps_val, bool) or steps_val < 2:
@@ -386,7 +407,15 @@ def _inputs(
         if pad_to is not None
         else unpadded
     )
-    feats = jax.tree.map(jnp.asarray, padded.features)
+    raw_feats = dict(padded.features)
+    cc_raw = raw_feats.get("contact_conditioning")
+    if cc_raw is not None and (jnp.issubdtype(cc_raw.dtype, jnp.integer) or cc_raw.dtype == jnp.bool_):
+        raw_feats["contact_conditioning"] = (
+            cc_raw.astype(jnp.uint8)
+            if isinstance(cc_raw, jax.Array)
+            else np.asarray(cc_raw).astype(np.uint8, copy=False)
+        )
+    feats = jax.tree.map(jnp.asarray, raw_feats)
     feats["method_feature"] = jnp.full_like(feats["method_feature"], 4 if mode == "equilibrium" else 7)
     if soft_inputs is not None and probs_by_pos is not None:
         rows, probs = resolve_soft_rows(unpadded, probs_by_pos)
@@ -449,21 +478,43 @@ def predict(
     loaded = model.result() if isinstance(model, Pending) else model
     params, _ = partition_params(_model_bundle(loaded, settings))
     trunk = run_stage("trunk", trunk_stage, params, feats, total=settings["recycling_steps"] + 1, unit="recycles")
+    n_tokens = len(feats["token_pad_mask"])
+    distogram: Any
+    if _offload_distogram(n_tokens):
+        disto_raw = trunk.distogram
+        if isinstance(disto_raw, jax.Array):
+            disto_host = np.asarray(to_host_numpy(disto_raw[: unpadded.n_token, : unpadded.n_token]))
+        else:
+            disto_host = np.asarray(to_host_numpy(disto_raw))[: unpadded.n_token, : unpadded.n_token].copy()
+        cpus = jax.devices("cpu")
+        distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
+        trunk = eqx.tree_at(lambda t: t.distogram, trunk, jnp.empty((0,), trunk.distogram.dtype))
+    else:
+        distogram = trunk.distogram[: unpadded.n_token, : unpadded.n_token]
     sampler_cfg: SamplerConfig = settings["sampler"]
     batch_size = min(sampler_cfg.sample_batch_size, settings["num_samples"])
     n_batches = 1 if sampler_cfg.algorithm != "edm" else -(-settings["num_samples"] // max(batch_size, 1))
+
+    def _run_sample() -> Any:
+        nonlocal trunk, feats
+        consume = getattr(sample_stage, "call_consuming", None)
+        if consume is not None:
+            sample_args = [params, feats, trunk, resolved_key]
+            trunk = None
+            feats = None
+            return consume(sample_args)
+        out = sample_stage(params, feats, trunk, resolved_key)
+        trunk = None
+        feats = None
+        return out
+
     coords = run_stage(
         "diffusion",
-        sample_stage,
-        params,
-        feats,
-        trunk,
-        resolved_key,
+        _run_sample,
         total=settings["sampling_steps"] * n_batches,
         unit="steps",
     )
     coords = coords[:, : unpadded.n_allocated_atom]
-    distogram = trunk.distogram[: unpadded.n_token, : unpadded.n_token]
     return Prediction(unpadded, coords, distogram, mode, lag, rounded_residues=rounded)
 
 

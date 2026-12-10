@@ -3,7 +3,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from types import ModuleType
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 from highpairformer import jax as hpf_jax
@@ -13,16 +13,20 @@ __all__ = [
     "TriangleKernelSpec",
     "check_kernel",
     "cuda_dt",
+    "cuda_dt_op",
     "cuda_infer",
+    "cuda_rt_available",
     "fast_inference",
     "fast_inference_state",
     "highpairformer_available",
     "is_differentiating",
+    "is_stage_array",
     "mlx_available",
     "resolve_kernel",
     "resolve_triattn_kernel",
     "resolve_trimul_kernel",
     "split_triangle_kernels",
+    "stage_backend_available",
 ]
 
 _FAST_INFERENCE: ContextVar[bool | None] = ContextVar("mufold_fast_inference", default=None)
@@ -59,14 +63,28 @@ def is_differentiating() -> bool:
     return _is_differentiating()
 
 
+def _infer_available(mod: ModuleType | None) -> bool:
+    if mod is None:
+        return False
+    pred = getattr(mod, "available", None) or getattr(mod, "infer_available", None)
+    return bool(callable(pred) and pred())
+
+
+def _dt_available(mod: ModuleType | None) -> bool:
+    if mod is None:
+        return False
+    pred = getattr(mod, "supports_diffusion_transformer", None) or getattr(mod, "dt_available", None)
+    return bool(callable(pred) and pred())
+
+
 def _has_fast_inference_backend() -> bool:
-    if jax.default_backend() != "gpu":
+    if jax.default_backend() != "gpu" and not cuda_rt_available():
         return False
     hpf = load_highpairformer()
     if hpf is None:
         return False
     mod = getattr(hpf, "infer", None)
-    return hasattr(hpf, "fast_inference") or (mod is not None and bool(mod.infer_available() or mod.dt_available()))
+    return hasattr(hpf, "fast_inference") or _infer_available(mod) or _dt_available(mod)
 
 
 def fast_inference_state() -> bool:
@@ -87,6 +105,24 @@ type TriangleKernelSpec = TriangleKernel | tuple[TriangleKernel, TriangleKernel]
 
 def mlx_available() -> bool:
     return hpf_jax.active_backend() == "mlx"
+
+
+def cuda_rt_available() -> bool:
+    """True when highpairformer's CUDA stage runtime is active."""
+    return hpf_jax.active_backend() == "cuda_rt"
+
+
+def stage_backend_available() -> bool:
+    """True when highpairformer runs whole stages lazily on GPU (MLX or CUDA stage runtime)."""
+    return hpf_jax.active_backend() in ("mlx", "cuda_rt")
+
+
+def is_stage_array(leaf: Any) -> bool:
+    """True when ``leaf`` is a backend-resident array from a highpairformer stage runtime."""
+    if hpf_jax.is_mlx_array(leaf):
+        return True
+    is_cuda = getattr(hpf_jax, "is_cuda_array", None)
+    return bool(is_cuda is not None and is_cuda(leaf))
 
 
 def check_kernel(kernel: TriangleKernel) -> TriangleKernel:
@@ -126,7 +162,7 @@ def cuda_infer(requested: TriangleKernel = "auto") -> ModuleType | None:
         return None
     hpf = load_highpairformer()
     mod = getattr(hpf, "infer", None) if hpf is not None else None
-    return mod if mod is not None and mod.infer_available() else None
+    return mod if _infer_available(mod) else None
 
 
 def cuda_dt() -> ModuleType | None:
@@ -134,7 +170,31 @@ def cuda_dt() -> ModuleType | None:
         return None
     hpf = load_highpairformer()
     mod = getattr(hpf, "infer", None) if hpf is not None else None
-    return mod if mod is not None and mod.dt_available() else None
+    return mod if _dt_available(mod) else None
+
+
+def cuda_dt_op(
+    flag: str,
+    op: str,
+    *,
+    fallback_flag: str | None = None,
+    fallback_op: str | None = None,
+    flag_kwargs: dict[str, Any] | None = None,
+) -> Any | None:
+    """Return an optional fused op from ``cuda_dt()`` when its capability predicate is present and True."""
+    dt = cuda_dt()
+    if dt is None:
+        return None
+    pred = getattr(dt, flag, None)
+    fn = getattr(dt, op, None)
+    if callable(pred) and callable(fn):
+        return fn if (pred(**flag_kwargs) if flag_kwargs else pred()) else None
+    if fallback_flag is not None:
+        fb_pred = getattr(dt, fallback_flag, None)
+        fb_fn = getattr(dt, fallback_op or op, None)
+        if callable(fb_pred) and callable(fb_fn) and fb_pred():
+            return fb_fn
+    return None
 
 
 def _explicit_matmul_precision() -> bool:

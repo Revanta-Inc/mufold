@@ -1,26 +1,26 @@
+from collections.abc import Callable
 from typing import Any, ClassVar, Protocol
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.data import const
+from mufold.models.boltz2.model._templates import TemplateV2Module, has_templates, torch_linspace
 from mufold.models.boltz2.model.pairformer import (
     PairformerModule,
     PairformerNoSeqLayer,
-    PairformerNoSeqModule,
     _plan_pair_layer,
     _prepare_pair_layer,
 )
 from mufold.nn.conditioning import FourierEmbedding
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, cuda_dt_op, cuda_infer, split_triangle_kernels
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, cast
+from mufold.nn.precision import BF16_PAIR_ABOVE, bf16_pair_carry, cast, compute_dtype, env_threshold
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import Transition
@@ -28,6 +28,7 @@ from mufold.nn.transition import Transition
 __all__ = [
     "NUM_BOND_TYPES",
     "NUM_TOKENS",
+    "RECOMPUTE_Z_INIT_ABOVE",
     "BFactorModule",
     "ContactConditioning",
     "DistogramModule",
@@ -52,20 +53,13 @@ NUM_TOKENS = const.num_tokens  # 33
 NUM_CONTACT_CLASSES = len(const.contact_conditioning_info)
 # The bond types plus 0 = no bond.
 NUM_BOND_TYPES = len(const.bond_types) + 1
+RECOMPUTE_Z_INIT_ABOVE: int = 4096
 
 
 def _one_hot_table(weight: Array) -> tuple[Array, jnp.dtype]:
     """`weight.T` for replacing `one_hot(idx) @ weight.T` by `table[idx]`."""
     (w,) = cast(weight)
     return w.T.astype(jnp.float32), w.dtype
-
-
-def torch_linspace(start: float, end: float, steps: int) -> np.ndarray:
-    step = np.float64(np.float32((np.float32(end) - np.float32(start)) / np.float32(steps - 1)))
-    i = np.arange(steps, dtype=np.float64)
-    forward = np.float64(np.float32(start)) + i * step
-    backward = np.float64(np.float32(end)) - (steps - 1 - i) * step
-    return np.where(i < steps // 2, forward, backward).astype(np.float32)
 
 
 class RelativePositionEncoder(eqx.Module):
@@ -91,46 +85,102 @@ class RelativePositionEncoder(eqx.Module):
         self.fix_sym_check = fix_sym_check
         self.cyclic_pos_enc = cyclic_pos_enc
 
-    def __call__(self, feats: Feats) -> Float[Array, "n n c_z"]:
+    def _slab(
+        self,
+        feats: Feats,
+        start: Array | int,
+        size: int,
+        table: Array,
+        dtype: jnp.dtype,
+        has_cyclic: Array | None,
+        period: Array | None,
+    ) -> Float[Array, "r n c_z"]:
         r, s = self.r_max, self.s_max
-
-        def outer_eq(x: Array) -> Array:
-            return x[:, None] == x[None, :]
-
-        same_chain = outer_eq(feats["asym_id"])
-        same_residue = outer_eq(feats["residue_index"])
-        same_entity = outer_eq(feats["entity_id"])
-
+        asym = feats["asym_id"]
         res = feats["residue_index"]
-        d_residue = res[:, None] - res[None, :]
+        entity = feats["entity_id"]
+        tok = feats["token_index"]
+        sym = feats["sym_id"]
+
+        asym_i = jax.lax.dynamic_slice_in_dim(asym, start, size, axis=0)
+        res_i = jax.lax.dynamic_slice_in_dim(res, start, size, axis=0)
+        entity_i = jax.lax.dynamic_slice_in_dim(entity, start, size, axis=0)
+        tok_i = jax.lax.dynamic_slice_in_dim(tok, start, size, axis=0)
+        sym_i = jax.lax.dynamic_slice_in_dim(sym, start, size, axis=0)
+
+        same_chain = asym_i[:, None] == asym[None, :]
+        same_residue = res_i[:, None] == res[None, :]
+        same_entity = entity_i[:, None] == entity[None, :]
+
+        d_residue = res_i[:, None] - res[None, :]
         if self.cyclic_pos_enc:
-            cyclic = feats["cyclic_period"]
-            # [n] against [n, n] broadcasts over rows: the period is the key
-            # token's (j). Within a chain -- the only pairs that keep this
-            # offset -- both tokens share it.
-            period = jnp.where(cyclic > 0, cyclic, 10000.0).astype(jnp.float32)[None, :]
+            assert has_cyclic is not None
+            assert period is not None
             d = d_residue.astype(jnp.float32)
             wrapped = (d - period * jnp.round(d / period)).astype(d_residue.dtype)
-            d_residue = jnp.where(jnp.any(cyclic > 0), wrapped, d_residue)
+            d_residue = jnp.where(has_cyclic, wrapped, d_residue)
         d_residue = jnp.where(same_chain, jnp.clip(d_residue + r, 0, 2 * r), 2 * r + 1)
 
-        tok = feats["token_index"]
-        d_token = jnp.clip(tok[:, None] - tok[None, :] + r, 0, 2 * r)
+        d_token = jnp.clip(tok_i[:, None] - tok[None, :] + r, 0, 2 * r)
         d_token = jnp.where(same_chain & same_residue, d_token, 2 * r + 1)
 
-        sym = feats["sym_id"]
-        d_chain = jnp.clip(sym[:, None] - sym[None, :] + s, 0, 2 * s)
+        d_chain = jnp.clip(sym_i[:, None] - sym[None, :] + s, 0, 2 * s)
         unrelated = ~same_entity if self.fix_sym_check else same_chain
         d_chain = jnp.where(unrelated, 2 * s + 1, d_chain)
 
         # Feature layout: rel_pos (2r + 2) | rel_token (2r + 2) | same_entity | rel_chain,
         # summed in that (the one-hot matmul's) order.
         n_pos = 2 * r + 2
-        table, dtype = _one_hot_table(self.linear_layer.weight)
         out = table[d_residue] + table[n_pos + d_token]
         out = out + same_entity[..., None] * table[2 * n_pos]
         out = out + table[2 * n_pos + 1 + d_chain]
         return out.astype(dtype)
+
+    def _cyclic_params(self, feats: Feats) -> tuple[Array | None, Array | None]:
+        if not self.cyclic_pos_enc:
+            return None, None
+        cyclic = feats["cyclic_period"]
+        # [n] against [r, n] broadcasts over rows: the period is the key
+        # token's (j). Within a chain -- the only pairs that keep this
+        # offset -- both tokens share it.
+        return jnp.any(cyclic > 0), jnp.where(cyclic > 0, cyclic, 10000.0).astype(jnp.float32)[None, :]
+
+    def row_slice(self, feats: Feats, start: Array | int, size: int) -> Float[Array, "r n c_z"]:
+        table, dtype = _one_hot_table(self.linear_layer.weight)
+        has_cyclic, period = self._cyclic_params(feats)
+        return self._slab(feats, start, size, table, dtype, has_cyclic, period)
+
+    def __call__(
+        self,
+        feats: Feats,
+        *,
+        row_slice: tuple[Array | int, int] | None = None,
+        row_chunk: int | None = None,
+    ) -> Float[Array, "n n c_z"]:
+        table, dtype = _one_hot_table(self.linear_layer.weight)
+        has_cyclic, period = self._cyclic_params(feats)
+        if row_slice is not None:
+            start, size = row_slice
+            return self._slab(feats, start, size, table, dtype, has_cyclic, period)
+        n = int(feats["asym_id"].shape[0])
+        c_z = self.linear_layer.out_features
+        if row_chunk is None:
+            per_row = n * c_z * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return self._slab(feats, 0, n, table, dtype, has_cyclic, period)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: self._slab(feats, i0, row_chunk, table, dtype, has_cyclic, period),
+            prevent_cse=False,
+        )
+        out = jax.lax.map(body, starts).reshape(full, n, c_z)
+        if full != n:
+            tail = self._slab(feats, full, n - full, table, dtype, has_cyclic, period)
+            out = jnp.concatenate((out, tail), axis=0)
+        return out
 
 
 class ContactConditioning(eqx.Module):
@@ -151,12 +201,10 @@ class ContactConditioning(eqx.Module):
         self.cutoff_min = cutoff_min
         self.cutoff_max = cutoff_max
 
-    def __call__(self, feats: Feats) -> Float[Array, "n n c_z"]:
-        cc = feats["contact_conditioning"].astype(jnp.float32)
-        threshold = feats["contact_threshold"]
-        normalized = (threshold - self.cutoff_min) / (self.cutoff_max - self.cutoff_min)
-        fourier = self.fourier_embedding(normalized.reshape(-1))
-        fourier = fourier.reshape(*normalized.shape, -1)
+    def _slab(self, cc_sl: Array, thr_sl: Array) -> Float[Array, "r n c_z"]:
+        cc = cc_sl.astype(jnp.float32)
+        normalized = (thr_sl - self.cutoff_min) / (self.cutoff_max - self.cutoff_min)
+        fourier = self.fourier_embedding(normalized.reshape(-1)).reshape(*normalized.shape, -1)
         x = jnp.concatenate([cc[..., 2:], normalized[..., None], fourier], axis=-1)
         x = self.encoder(x)
         return (
@@ -165,150 +213,157 @@ class ContactConditioning(eqx.Module):
             + self.encoding_unselected * cc[..., 1:2]
         )
 
+    def row_slice(self, feats: Feats, start: Array | int, size: int) -> Float[Array, "r n c_z"]:
+        cc_sl = jax.lax.dynamic_slice_in_dim(feats["contact_conditioning"], start, size, axis=0)
+        thr_sl = jax.lax.dynamic_slice_in_dim(feats["contact_threshold"], start, size, axis=0)
+        return self._slab(cc_sl, thr_sl)
 
-class TemplateV2Module(eqx.Module):
-    """An all-zero template mask contributes exactly zero to the pair representation."""
-
-    z_norm: LayerNorm
-    v_norm: LayerNorm
-    z_proj: Linear
-    a_proj: Linear
-    u_proj: Linear
-    pairformer: PairformerNoSeqModule
-    min_dist: float = eqx.field(static=True)
-    max_dist: float = eqx.field(static=True)
-    num_bins: int = eqx.field(static=True)
-
-    def __init__(
-        self,
-        token_z: int,
-        template_dim: int,
-        template_blocks: int,
-        pairwise_head_width: int = 32,
-        pairwise_num_heads: int = 4,
-        min_dist: float = 3.25,
-        max_dist: float = 50.75,
-        num_bins: int = 38,
-        *,
-        key: PRNGKeyArray,
-    ) -> None:
-        keys = jax.random.split(key, 4)
-        self.z_norm = LayerNorm(token_z)
-        self.v_norm = LayerNorm(template_dim)
-        self.z_proj = linear(token_z, template_dim, keys[0])
-        self.a_proj = linear(NUM_TOKENS * 2 + num_bins + 5, template_dim, keys[1])
-        self.u_proj = linear(template_dim, token_z, keys[2])
-        self.pairformer = PairformerNoSeqModule(
-            template_dim, template_blocks, pairwise_head_width, pairwise_num_heads, key=keys[3]
-        )
-        self.min_dist = min_dist
-        self.max_dist = max_dist
-        self.num_bins = num_bins
-
-    def _fp32_subtrees(self) -> tuple[Any, ...]:
-        return (self.a_proj,)
-
-    def _template_features_one(
-        self,
-        cb: Array,
-        ca: Array,
-        rot: Array,
-        trans: Array,
-        cb_mask: Array,
-        frame_mask: Array,
-        vis: Array,
-        res_type: Array,
-    ) -> Float[Array, "n n d"]:
-        f32 = jnp.float32
-        w = self.a_proj.weight.astype(f32)  # [d, 109]
-        nb = self.num_bins
-        w_dist, w_cb, w_unit, w_frame = w[:, :nb], w[:, nb], w[:, nb + 1 : nb + 4], w[:, nb + 4]
-        w_res_i, w_res_j = w[:, nb + 5 : nb + 5 + NUM_TOKENS], w[:, nb + 5 + NUM_TOKENS :]
-
-        cb = cb.astype(f32)
-        ca = ca.astype(f32)
-        rot = rot.astype(f32)
-        trans = trans.astype(f32)
-        cb_mask = cb_mask.astype(f32)
-        frame_mask = frame_mask.astype(f32)
-        res_type = res_type.astype(f32)
-
-        # Distogram of CB distances: count of edges strictly below the distance.
-        dists = jnp.sqrt(jnp.sum(jnp.square(cb[:, None] - cb[None, :]), axis=-1))
-        edges = jnp.asarray(torch_linspace(self.min_dist, self.max_dist, nb - 1))
-        bins = jnp.sum(dists[..., None] > edges, axis=-1)
-
-        # The length-one trailing axis normalizes the local coordinates component by component.
-        vector = jnp.einsum("jba,ijb->ija", rot, ca[:, None] - trans[None, :])
-        unit = jnp.sign(vector)
-
-        pair_cb = cb_mask[:, None] * cb_mask[None, :]
-        pair_frame = frame_mask[:, None] * frame_mask[None, :]
-        same_vis = (vis[:, None] == vis[None, :]).astype(f32)
-
-        geometric = w_dist.T[bins] + pair_cb[..., None] * w_cb + unit @ w_unit.T + pair_frame[..., None] * w_frame
-        return geometric * same_vis[..., None] + (res_type @ w_res_i.T)[:, None] + (res_type @ w_res_j.T)[None, :]
-
-    def template_features(self, feats: Feats) -> Float[Array, "t n n d"]:
-        return jax.lax.map(
-            lambda args: self._template_features_one(*args),
-            (
-                feats["template_cb"],
-                feats["template_ca"],
-                feats["template_frame_rot"],
-                feats["template_frame_t"],
-                feats["template_mask_cb"],
-                feats["template_mask_frame"],
-                feats["visibility_ids"],
-                feats["template_restype"],
+    def __call__(self, feats: Feats, *, row_chunk: int | None = None) -> Float[Array, "n n c_z"]:
+        cc = feats["contact_conditioning"]
+        threshold = feats["contact_threshold"]
+        n = int(cc.shape[0])
+        c_z = self.encoder.out_features
+        if row_chunk is None:
+            per_row = n * (2 * c_z + NUM_CONTACT_CLASSES) * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return self._slab(cc, threshold)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: self._slab(
+                jax.lax.dynamic_slice_in_dim(cc, i0, row_chunk, axis=0),
+                jax.lax.dynamic_slice_in_dim(threshold, i0, row_chunk, axis=0),
             ),
+            prevent_cse=False,
+        )
+        out = jax.lax.map(body, starts).reshape(full, n, c_z)
+        if full != n:
+            out = jnp.concatenate((out, self._slab(cc[full:], threshold[full:])), axis=0)
+        return out
+
+
+def _add_opm_in_place(
+    opm: OuterProductMean,
+    z: Float[Array, "n n c_z"],
+    m: Float[Array, "s n c_m"],
+    msa_mask: Float[Array, "s n"],
+    *,
+    num_mask: Float[Array, "n n"] | None = None,
+    row_chunk: int | None = None,
+) -> Float[Array, "n n c_z"]:
+    """Add ``opm(m, msa_mask, num_mask=num_mask)`` directly into ``z`` per row slab via ``lax.scan``."""
+    mask_dt = msa_mask.astype(m.dtype)
+    n_seq, n_tok, c_in = m.shape
+    c = opm.proj_a.out_features
+    c_out = opm.proj_o.out_features
+    num = jnp.maximum(jnp.einsum("si,sj->ij", mask_dt, mask_dt), 1) if num_mask is None else num_mask.astype(m.dtype)
+
+    if n_seq < c:
+        ln = opm.norm(m)
+        a = opm.proj_a(ln)
+        b = opm.proj_b(ln)
+        g = mask_dt[..., None].astype(a.dtype)
+        a, b, w = cast(a * g, b * g, opm.proj_o.weight.reshape(-1, c, c))
+        t = jnp.einsum("sjd,ocd->sjoc", b, w)
+        assert opm.proj_o.bias is not None
+        bias = opm.proj_o.bias.astype(t.dtype)
+
+        def opm_slab(i0: Array | int, size: int) -> Array:
+            a_i = jax.lax.dynamic_slice_in_dim(a, i0, size, axis=1)
+            num_i = jax.lax.dynamic_slice_in_dim(num, i0, size, axis=0)
+            z_i = (
+                jnp.einsum("sic,sjoc->ijo", a_i, t, preferred_element_type=jnp.float32)
+                / num_i[..., None].astype(jnp.float32)
+            ).astype(t.dtype)
+            return (z_i + bias).astype(z.dtype)
+
+        per_row = n_tok * c_out * 4
+    else:
+        ab_dtype = (
+            m.dtype
+            if opm.proj_a.precision is not None
+            else (compute_dtype() or jnp.result_type(m.dtype, opm.proj_a.weight.dtype))
         )
 
-    def __call__(
-        self,
-        z: Float[Array, "n n c_z"],
-        feats: Feats,
-        pair_mask: Float[Array, "n n"] | None,
-        *,
-        kernel: TriangleKernelSpec = "auto",
-        remat: bool = False,
-    ) -> Float[Array, "n n c_z"]:
-        template_mask = jnp.any(feats["template_mask"] != 0, axis=1).astype(jnp.float32)
-        num_templates = jnp.maximum(template_mask.sum(), 1.0)
-        # z_proj(z_norm(z)) is the same for every template: computed once.
-        z_base = self.z_proj(self.z_norm(z))
+        def proj_seq(m_s: Array, mask_s: Array) -> tuple[Array, Array]:
+            ln = opm.norm(m_s)
+            if opm.proj_a.precision is None and opm.proj_b.precision is None and ln.dtype != ab_dtype:
+                ln = ln.astype(ab_dtype)
+            a_s = opm.proj_a(ln)
+            b_s = opm.proj_b(ln)
+            g = mask_s[..., None].astype(a_s.dtype)
+            return a_s * g, b_s * g
 
-        # Scan sequentially over templates: build, refine, norm, and accumulate one [n, n, d] slab at a time
-        # instead of materializing [T, n, n, d] x 4 (~25 GiB at N=2560, T=4).
-        per_template = (
-            feats["template_cb"],
-            feats["template_ca"],
-            feats["template_frame_rot"],
-            feats["template_frame_t"],
-            feats["template_mask_cb"],
-            feats["template_mask_frame"],
-            feats["visibility_ids"],
-            feats["template_restype"],
-            template_mask,
+        per_seq = n_tok * (c_in * m.dtype.itemsize + 2 * c * jnp.dtype(ab_dtype).itemsize)
+        raw_s = max(1, (256 << 20) // max(1, per_seq))
+        s_chunk = min(n_seq, 1 << (raw_s.bit_length() - 1))
+        if n_seq <= s_chunk:
+            a, b = proj_seq(m, mask_dt)
+        else:
+            full_s = (n_seq // s_chunk) * s_chunk
+            starts_s = jnp.arange(0, full_s, s_chunk, dtype=jnp.int32)
+            body_s = jax.checkpoint(
+                lambda s0: proj_seq(
+                    jax.lax.dynamic_slice_in_dim(m, s0, s_chunk, axis=0),
+                    jax.lax.dynamic_slice_in_dim(mask_dt, s0, s_chunk, axis=0),
+                ),
+                prevent_cse=False,
+            )
+            a_sl, b_sl = jax.lax.map(body_s, starts_s)
+            a, b = a_sl.reshape(full_s, n_tok, c), b_sl.reshape(full_s, n_tok, c)
+            if full_s != n_seq:
+                a_t, b_t = proj_seq(m[full_s:], mask_dt[full_s:])
+                a, b = jnp.concatenate((a, a_t), axis=0), jnp.concatenate((b, b_t), axis=0)
+
+        opm_fn = (
+            cuda_dt_op(
+                "supports_outer_product_mean",
+                "outer_product_mean",
+                fallback_flag="has_opm_outer_bf16",
+                fallback_op="opm_outer_bf16",
+            )
+            if (
+                c == 32
+                and a.dtype == jnp.bfloat16
+                and b.dtype == jnp.bfloat16
+                and opm.proj_o.precision is None
+                and jax.config.jax_default_matmul_precision is None
+            )
+            else None
         )
 
-        def step(acc: Array, xs: tuple[Array, ...]) -> tuple[Array, None]:
-            *tpl_args, t_mask = xs
-            with autocast(None):
-                a_t = self._template_features_one(*tpl_args)
-            v_t = z_base + a_t
-            # The stack returns the updated input, so the residual adds v_t twice.
-            v_t = self.v_norm(v_t + self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat))
-            return acc + v_t * t_mask.astype(v_t.dtype), None
+        def opm_slab(i0: Array | int, size: int) -> Array:
+            a_i = jax.lax.dynamic_slice_in_dim(a, i0, size, axis=1)
+            num_i = jax.lax.dynamic_slice_in_dim(num, i0, size, axis=0)
+            if opm_fn is not None:
+                return opm.proj_o(opm_fn(a_i, b, num_i)).astype(z.dtype)
+            z_i = jnp.einsum("sic,sjd->ijcd", a_i, b, preferred_element_type=jnp.float32)
+            z_i = z_i.reshape(*z_i.shape[:2], -1) / num_i[..., None]
+            return opm.proj_o(z_i).astype(z.dtype)
 
-        init = jnp.zeros(z_base.shape, dtype=jnp.float32)
-        u_sum, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, init, per_template)
-        u = u_sum / num_templates
-        return self.u_proj(jax.nn.relu(u))
+        per_row = n_tok * c * c * (2 if opm_fn is not None else 4)
 
+    if row_chunk is None:
+        raw = max(1, (256 << 20) // max(1, per_row))
+        i_chunk = min(n_tok, 1 << (raw.bit_length() - 1))
+    else:
+        i_chunk = min(n_tok, row_chunk)
+    if n_tok <= i_chunk:
+        return z + opm_slab(0, n_tok)
+    full = (n_tok // i_chunk) * i_chunk
+    starts = jnp.arange(0, full, i_chunk, dtype=jnp.int32)
 
-def has_templates(feats: dict[str, np.ndarray]) -> bool:
-    return bool(np.any(np.asarray(feats["template_mask"]) != 0))
+    def step(z_c: Array, i0: Array) -> tuple[Array, None]:
+        z_sl = jax.lax.dynamic_slice_in_dim(z_c, i0, i_chunk, axis=0)
+        return jax.lax.dynamic_update_slice_in_dim(z_c, z_sl + opm_slab(i0, i_chunk), i0, axis=0), None
+
+    z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z, starts)
+    if full != n_tok:
+        z_tail = jax.lax.dynamic_slice_in_dim(z_out, full, n_tok - full, axis=0)
+        z_out = jax.lax.dynamic_update_slice_in_dim(z_out, z_tail + opm_slab(full, n_tok - full), full, axis=0)
+    return z_out
 
 
 class MSALayer(eqx.Module):
@@ -354,7 +409,10 @@ class MSALayer(eqx.Module):
             self.msa_transition,
             kernel=split_triangle_kernels(kernel)[0],
         )
-        z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask)
+        if z.dtype == jnp.bfloat16 and z.shape[0] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+            z = _add_opm_in_place(self.outer_product_mean, z, m, msa_mask, num_mask=num_mask)
+        else:
+            z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask).astype(z.dtype)
         z = self.pairformer_layer(z, token_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         return z, m
 
@@ -403,6 +461,21 @@ class MSAModule(eqx.Module):
             m = m + value.astype(dtype).astype(jnp.float32)[..., None] * table[row]
         return m.astype(dtype) + self.s_proj(emb)[None]
 
+    def prepare_pair(
+        self, z: Float[Array, "n n c_z"], kernel: TriangleKernelSpec = "auto"
+    ) -> tuple[Any, Any, Any, Any]:
+        """Pre-stack and optionally FP8-quantize MSA pairformer weights once outside recycles."""
+        stacked, static = stack_blocks(self.layers, "MSA")
+        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pairformer_layer
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        plan = _plan_pair_layer(sample, z.astype(z_dtype), kernel)
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(split_triangle_kernels(kernel)[0])
+            assert infer is not None
+            prepared = _prepare_pair_layer(stacked.pairformer_layer, plan, infer)
+        return stacked, static, plan, prepared
+
     def __call__(
         self,
         z: Float[Array, "n n c_z"],
@@ -413,24 +486,27 @@ class MSAModule(eqx.Module):
         padded: bool = True,
         num_mask: Float[Array, "n n"] | None = None,
         remat: bool = False,
+        m_init: Float[Array, "s n c_m"] | None = None,
+        prepared_stack: tuple[Any, Any, Any, Any] | None = None,
     ) -> Float[Array, "n n c_z"]:
-        m = self.embed(emb, feats)
+        m = self.embed(emb, feats) if m_init is None else m_init
         token_mask = None
         if padded:
             token_mask = feats["token_pad_mask"].astype(jnp.float32)
             token_mask = token_mask[:, None] * token_mask[None, :]
         msa_mask = feats["msa_mask"].astype(jnp.float32)
 
-        # One carry dtype for the scan; the first layer widens both streams to
-        # float32 anyway (dropout_residual), so start there.
-        carry = (z.astype(jnp.float32), m.astype(jnp.float32))
+        # One carry dtype for the scan; keep `m` in fp32 and keep `z` in bf16 for large-N bf16.
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        carry = (z.astype(z_dtype), m.astype(jnp.float32))
         if not self.layers:
             return carry[0]
         if num_mask is None:
             num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
-        stacked, static = stack_blocks(self.layers, "MSA")
-        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pairformer_layer
-        plan = _plan_pair_layer(sample, carry[0], kernel)
+        if prepared_stack is not None:
+            stacked, static, plan, prepared = prepared_stack
+        else:
+            stacked, static, plan, prepared = self.prepare_pair(carry[0], kernel)
         if plan is None:
 
             def apply(layer: MSALayer, c: tuple[Array, Array]) -> tuple[Array, Array]:
@@ -443,9 +519,6 @@ class MSAModule(eqx.Module):
                 what="MSA",
             )
             return z
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked.pairformer_layer, plan, infer)
 
         def step(carry_: tuple[Array, Array], xs: tuple[MSALayer, Any]) -> tuple[tuple[Array, Array], None]:
             params, q_params = xs
@@ -478,8 +551,27 @@ class DistogramModule(eqx.Module):
         self.num_distograms = num_distograms
         self.num_bins = num_bins
 
-    def __call__(self, z: Float[Array, "n n c_z"]) -> Float[Array, "n n k b"]:
-        out = self.distogram(z + jnp.swapaxes(z, 0, 1))
+    def __call__(self, z: Float[Array, "n n c_z"], *, row_chunk: int | None = None) -> Float[Array, "n n k b"]:
+        n, _, c_z = z.shape
+
+        def slab(i0: Array | int, size: int) -> Array:
+            z_row = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=0)
+            z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=1)
+            return self.distogram(z_row + jnp.swapaxes(z_col, 0, 1))
+
+        if row_chunk is None:
+            per_row = n * (c_z + self.num_distograms * self.num_bins) * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            out = self.distogram(z + jnp.swapaxes(z, 0, 1))
+        else:
+            full = (n // row_chunk) * row_chunk
+            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+            body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
+            out = jax.lax.map(body, starts).reshape(full, n, -1)
+            if full != n:
+                out = jnp.concatenate((out, slab(full, n - full)), axis=0)
         return out.reshape(*z.shape[:2], self.num_distograms, self.num_bins)
 
 
@@ -541,35 +633,154 @@ class TrunkModel(Protocol):
     pairformer_module: PairformerModule
 
 
-def trunk_inputs(model: TrunkModel, s_inputs: Float[Array, "n c_s"], feats: Feats) -> EmbeddedInputs:
+def _pair_init_slab(
+    model: TrunkModel,
+    z1: Array,
+    z2: Array,
+    feats: Feats,
+    i0: Array | int,
+    size: int,
+    *,
+    out_dtype: Any = None,
+) -> Array:
+    z1_sl = jax.lax.dynamic_slice_in_dim(z1, i0, size, axis=0)
+    z_sl = z1_sl[:, None] + z2[None, :]
+    z_sl = z_sl + model.rel_pos.row_slice(feats, i0, size)
+    tb_sl = jax.lax.dynamic_slice_in_dim(feats["token_bonds"], i0, size, axis=0)
+    z_sl = z_sl + model.token_bonds(tb_sl.astype(jnp.float32))
+    if model.token_bonds_type is not None:
+        ty_sl = jax.lax.dynamic_slice_in_dim(feats["type_bonds"], i0, size, axis=0)
+        z_sl = z_sl + model.token_bonds_type(ty_sl)
+    z_sl = z_sl + model.contact_conditioning.row_slice(feats, i0, size)
+    return z_sl.astype(out_dtype) if out_dtype is not None else z_sl
+
+
+def trunk_inputs(
+    model: TrunkModel,
+    s_inputs: Float[Array, "n c_s"],
+    feats: Feats,
+    *,
+    return_relpos: bool = True,
+    row_chunk: int | None = None,
+) -> EmbeddedInputs:
     s_init = model.s_init(s_inputs)
-    z_init = model.z_init_1(s_inputs)[:, None] + model.z_init_2(s_inputs)[None, :]
-    z_init, relpos = add_pair_inputs(
-        z_init,
-        feats,
-        rel_pos=model.rel_pos,
-        token_bonds=model.token_bonds,
-        token_bonds_type=model.token_bonds_type,
-        contact_conditioning=model.contact_conditioning,
-    )
+    z1 = model.z_init_1(s_inputs)
+    z2 = model.z_init_2(s_inputs)
     msa_num_mask = None
     if "msa_mask" in feats:
         msa_mask = feats["msa_mask"].astype(jnp.float32)
         msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
+    if return_relpos:
+        z_init = z1[:, None] + z2[None, :]
+        z_init, relpos = add_pair_inputs(
+            z_init,
+            feats,
+            rel_pos=model.rel_pos,
+            token_bonds=model.token_bonds,
+            token_bonds_type=model.token_bonds_type,
+            contact_conditioning=model.contact_conditioning,
+        )
+        return EmbeddedInputs(
+            s_inputs=s_inputs,
+            s_init=s_init,
+            z_init=z_init,
+            relpos=relpos,
+            msa_num_mask=msa_num_mask,
+        )
+
+    n, c_z = int(z1.shape[0]), int(z1.shape[-1])
+    out_dtype = jnp.bfloat16 if bf16_pair_carry(n) else None
+
+    def slab(i0: Array | int, size: int) -> Array:
+        return _pair_init_slab(model, z1, z2, feats, i0, size, out_dtype=out_dtype)
+
+    if row_chunk is None:
+        per_row = n * (3 * c_z) * 4
+        raw = max(1, (64 << 20) // max(1, per_row))
+        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+    if n <= row_chunk:
+        z_init = slab(0, n)
+    else:
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
+        z_init = jax.lax.map(body, starts).reshape(full, n, c_z)
+        if full != n:
+            z_init = jnp.concatenate((z_init, slab(full, n - full)), axis=0)
     return EmbeddedInputs(
         s_inputs=s_inputs,
         s_init=s_init,
         z_init=z_init,
-        relpos=relpos,
+        relpos=None,
         msa_num_mask=msa_num_mask,
     )
+
+
+def _recycle_pair(
+    z_init: Array | None,
+    z: Array,
+    z_norm: LayerNorm,
+    z_recycle: Linear,
+    *,
+    z_dtype: Any,
+    z_init_slab: Callable[[Array | int, int], Array] | None = None,
+    row_chunk: int | None = None,
+) -> Array:
+    """Compute ``z_init + z_recycle(z_norm(z)).astype(z_dtype)`` row-chunked (in-place over bf16/recomputed z)."""
+    if z_init is None and z_init_slab is None:
+        raise ValueError("either z_init or z_init_slab must be provided")
+    n, _, c_z = z.shape
+
+    def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+        if z_init_slab is not None:
+            zi = z_init_slab(i0, size)
+        else:
+            assert z_init is not None
+            zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=0)
+        zs = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=0)
+        return (zi + z_recycle(z_norm(zs)).astype(z_dtype)).astype(z_dtype)
+
+    if row_chunk is None:
+        if (
+            z_init_slab is None
+            and not bf16_pair_carry(n)
+            and n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+        ):
+            assert z_init is not None
+            return z_init + z_recycle(z_norm(z)).astype(z_dtype)
+        if z_init_slab is not None:
+            per_row = n * (3 * c_z) * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+        else:
+            per_row = n * c_z * max(z.dtype.itemsize, 2)
+            raw = max(1, (512 << 20) // max(1, per_row))
+        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+    if n <= row_chunk:
+        return slab(z, 0, n)
+    full = (n // row_chunk) * row_chunk
+    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+    if z.dtype == jnp.bfloat16 or z_init_slab is not None:
+        z_work = z if z.dtype == z_dtype else z.astype(z_dtype)
+
+        def step(z_c: Array, i0: Array) -> tuple[Array, None]:
+            return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
+
+        out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z_work, starts)
+        if full != n:
+            out = jax.lax.dynamic_update_slice_in_dim(out, slab(out, full, n - full), full, axis=0)
+        return out
+    body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
+    out = jax.lax.map(body, starts).reshape(full, n, c_z)
+    if full != n:
+        out = jnp.concatenate((out, slab(z, full, n - full)), axis=0)
+    return out
 
 
 def trunk_forward(
     model: TrunkModel,
     s_inputs: Float[Array, "n c_s"],
     s_init: Float[Array, "n c_s"],
-    z_init: Float[Array, "n n c_z"],
+    z_init: Float[Array, "n n c_z"] | None,
     feats: Feats,
     *,
     recycling_steps: int,
@@ -588,15 +799,54 @@ def trunk_forward(
         msa_mask = feats["msa_mask"].astype(jnp.float32)
         msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
     template_module = model.template_module if templates else None
+    n_tok = int(s_inputs.shape[0])
+    z_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok) else jnp.float32
+    z_init_slab: Callable[[Array | int, int], Array] | None = None
+    if z_init is None:
+        c_z = int(model.z_init_1.out_features)
+        z1 = model.z_init_1(s_inputs)
+        z2 = model.z_init_2(s_inputs)
+        z_init_slab = lambda i0, size: _pair_init_slab(model, z1, z2, feats, i0, size, out_dtype=z_dtype)  # noqa: E731
+        z_like: Any = jax.ShapeDtypeStruct((n_tok, n_tok, c_z), z_dtype)
+    else:
+        if z_init.dtype != z_dtype:
+            z_init = z_init.astype(z_dtype)
+        z_like = z_init
+    carry = initial_carry(initial_state, s_init, z_like, dtype=jnp.float32, z_dtype=z_dtype)
+    prepared_msa = (
+        model.msa_module.prepare_pair(carry[1], kernel) if getattr(model.msa_module, "layers", None) else None
+    )
+    prepared_pf = (
+        model.pairformer_module.prepare_pair(carry[1], kernel)
+        if getattr(model.pairformer_module, "layers", None)
+        else None
+    )
+    # Hoist loop-invariant MSA embedding out of recycles when its buffer is compact (< ~128 MB).
+    m_shape = feats["msa_mask"].shape
+    embed_msa = getattr(model.msa_module, "embed", None)
+    m_init = (
+        embed_msa(s_inputs, feats)
+        if (embed_msa is not None and not remat and recycling_steps > 0 and m_shape[0] * m_shape[1] <= 1_000_000)
+        else None
+    )
 
     def one_pass(carry: tuple[Array, Array], _: None) -> tuple[Array, Array]:
         s, z = carry
         s = s_init + model.s_recycle(model.s_norm(s))
-        z = z_init + model.z_recycle(model.z_norm(z))
+        z = _recycle_pair(z_init, z, model.z_norm, model.z_recycle, z_dtype=z_dtype, z_init_slab=z_init_slab)
         if template_module is not None:
-            z = z + template_module(z, feats, pair_mask, kernel=kernel, remat=remat)
-        z = z + model.msa_module(z, s_inputs, feats, kernel=kernel, padded=padded, num_mask=msa_num_mask, remat=remat)
-        return model.pairformer_module(s, z, mask, pair_mask, kernel=kernel, remat=remat)
+            z = z + template_module(z, feats, pair_mask, kernel=kernel, remat=remat).astype(z_dtype)
+        z = z + model.msa_module(
+            z,
+            s_inputs,
+            feats,
+            kernel=kernel,
+            padded=padded,
+            num_mask=msa_num_mask,
+            remat=remat,
+            m_init=m_init,
+            prepared_stack=prepared_msa,
+        ).astype(z_dtype)
+        return model.pairformer_module(s, z, mask, pair_mask, kernel=kernel, remat=remat, prepared_stack=prepared_pf)
 
-    carry = initial_carry(initial_state, s_init, z_init, dtype=jnp.float32)
     return recycle(one_pass, carry, recycling_steps + 1, stop_gradient=stop_recycling_gradient)

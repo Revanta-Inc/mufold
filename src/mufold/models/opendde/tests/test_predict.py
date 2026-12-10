@@ -262,7 +262,7 @@ def _stage_matmuls(model, job) -> dict[str, int]:
         triattn_kernel="xla",
         precision="bf16",
     )
-    batch, structural, structural_batch, msa, templates, rep_atoms, tokatom, key, tm_proj = arrays
+    batch, structural, structural_batch, msa, templates, rep_atoms, tokatom, key = arrays
     params, static = predict_module.partition_params(model)
     trunk, expand, sample, confidence = predict_module._bind_stages(static, statics)
     trunk_out, _ = jax.eval_shape(trunk, params, batch, msa, templates)
@@ -281,7 +281,7 @@ def _stage_matmuls(model, job) -> dict[str, int]:
             batch["atom_to_token_idx"],
             tokatom,
             batch.get("token_mask"),
-            tm_proj,
+            batch["asym_id"],
         ),
     }
 

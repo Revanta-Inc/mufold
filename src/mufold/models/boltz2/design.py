@@ -305,7 +305,13 @@ class BoltzDesignLoss(StructureDesignLoss):
         if required.confidence:
             with autocast(precision_dtype(self.trunk_precision)):
                 conf = self.model.confidence(
-                    feats, trunk, coords[None], kernel=self.kernel, remat=self.remat, padded=self.padded
+                    feats,
+                    trunk,
+                    coords[None],
+                    kernel=self.kernel,
+                    remat=self.remat,
+                    padded=self.padded,
+                    keep_pair_logits=True,
                 )
             output = eqx.tree_at(
                 lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),

@@ -345,17 +345,17 @@ energy, grad = energy_and_grad(system.scorer, completed.builder, jnp.asarray(hea
 
 ## Performance & hardware notes
 
-Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell** (`precision="bf16"`, real ColabFold MSAs, 5 diffusion samples except AlphaFold2's 1 sample, excluding one-time cold XLA compile):
+Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell** using the `cuda13` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time cold XLA compile):
 
 | Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) | Hemoglobin (`N=746`) |
 | --- | ---: | ---: | ---: |
-| `esmfold2_fast` (20, 200, 5) | 0.26 s | 0.65 s | 5.02 s |
-| `esmfold2` (20, 200, 5) | 0.41 s | 1.15 s | 9.43 s |
-| `promera` (3, 200, 5) | 0.50 s | 1.21 s | 7.33 s |
-| `boltz2` (3, 200, 5) | 0.56 s | 1.25 s | 6.98 s |
-| `alphafold2` (3, –, 1) | 0.76 s | 3.17 s | – |
-| `opendde` (9, 200, 5) | 1.17 s | 3.88 s | 26.41 s |
-| `mol1` (19, 200, 5) | 1.84 s | 5.54 s | 36.92 s |
+| `esmfold2_fast` (20, 200, 5) | 0.41 s | 1.27 s | 12.05 s |
+| `esmfold2` (20, 200, 5) | 0.53 s | 2.25 s | 22.80 s |
+| `promera` (3, 200, 5) | 0.75 s | 1.35 s | 7.25 s |
+| `boltz2` (3, 200, 5) | 0.87 s | 1.87 s | 13.01 s |
+| `opendde` (9, 200, 5) | 1.00 s | 3.84 s | 33.70 s |
+| `opendde2` (9, 200, 5) | 1.09 s | 5.14 s | 45.21 s |
+| `mol1` (19, 200, 5) | 1.76 s | 7.25 s | 63.03 s |
 
 Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using the `mlx` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
 

@@ -318,9 +318,11 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             atom_plddt = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
             ca, contact = atom_plddt[f["backbone_indices"][:, 1]], atom_plddt[f["distogram_rep_atoms"]]
             plddt_token = ca if self.plddt_token_atom == "ca" else contact
+        pae_logits = None
         if confidence.pae is not None:
+            pae_logits = confidence.pae.astype(jnp.float32)
             pae_bins = jnp.asarray(PAE_BINS.centers())
-            pae = jax.nn.softmax(confidence.pae, -1) @ pae_bins
+            pae = jax.nn.softmax(pae_logits, -1) @ pae_bins
         return eqx.tree_at(
             lambda o: (o.plddt_token, o.plddt_atom, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
             output,
@@ -330,7 +332,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 ca,
                 contact,
                 pae,
-                confidence.pae,
+                pae_logits,
                 pae_bins,
             ),
             is_leaf=lambda x: x is None,

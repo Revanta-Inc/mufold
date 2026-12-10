@@ -65,28 +65,28 @@ def _plan_pair_layer(
 
 def _tm_weights(tm: TriangleMultiplication, infer: Any) -> Any:
     return infer.TriMulWeights(
-        tm.g_in.weight,
-        tm.p_in.weight,
-        tm.p_out.weight,
-        tm.g_out.weight,
-        tm.norm_in.weight,
-        tm.norm_in.bias,
-        tm.norm_out.weight,
-        tm.norm_out.bias,
+        wg_in=tm.g_in.weight,
+        wp_in=tm.p_in.weight,
+        wo=tm.p_out.weight,
+        wg_out=tm.g_out.weight,
+        nw_in=tm.norm_in.weight,
+        nb_in=tm.norm_in.bias,
+        nw_out=tm.norm_out.weight,
+        nb_out=tm.norm_out.bias,
     )
 
 
 def _ta_weights(ta: TriangleAttention, infer: Any) -> Any:
     assert ta.mha.linear_g is not None
     return infer.TriAttnWeights(
-        ta.mha.linear_q.weight,
-        ta.mha.linear_k.weight,
-        ta.mha.linear_v.weight,
-        ta.linear.weight,
-        ta.mha.linear_g.weight,
-        ta.mha.linear_o.weight,
-        ta.layer_norm.weight,
-        ta.layer_norm.bias,
+        wq=ta.mha.linear_q.weight,
+        wk=ta.mha.linear_k.weight,
+        wv=ta.mha.linear_v.weight,
+        wb=ta.linear.weight,
+        wg=ta.mha.linear_g.weight,
+        wo=ta.mha.linear_o.weight,
+        nw=ta.layer_norm.weight,
+        nb=ta.layer_norm.bias,
     )
 
 

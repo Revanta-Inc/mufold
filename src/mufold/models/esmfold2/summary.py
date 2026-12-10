@@ -95,14 +95,22 @@ def has_af3_clash(
     threshold: float = AF3_CLASH_THRESHOLD,
 ) -> bool:
     """AF3's clash flag over the given atoms: two chains with >100 or >50% clashing polymer atoms."""
+    from scipy.spatial import KDTree
+
     coords = np.asarray(coords, np.float32)
     polymer = ~np.asarray(is_ligand, bool)
     chains = np.unique(chain_id[polymer])
-    for i, a in enumerate(chains):
-        for b in chains[i + 1 :]:
-            first, second = coords[(chain_id == a) & polymer], coords[(chain_id == b) & polymer]
-            distance = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=-1)
-            total = int((distance < threshold).sum())
+    if chains.size < 2:
+        return False
+    chain_coords = [coords[(chain_id == c) & polymer] for c in chains]
+    # Strict `< threshold` matches the original pairwise norm comparison.
+    strict_r = float(np.nextafter(np.float32(threshold), np.float32(0.0)))
+    trees = [KDTree(c) for c in chain_coords]
+    for i in range(len(chain_coords)):
+        first = chain_coords[i]
+        for j in range(i + 1, len(chain_coords)):
+            second = chain_coords[j]
+            total = int(trees[i].count_neighbors(trees[j], strict_r))
             if total > 100 or total / min(len(first), len(second)) > 0.5:
                 return True
     return False

@@ -77,19 +77,46 @@ class DiffusionConditioning(eqx.Module):
             dims.token_z, cfg.token_transformer_heads, cfg.token_transformer_depth, keys[4]
         )
 
+    def encode_pair_and_atoms(
+        self,
+        s_trunk: Float[Array, "M token_s"],
+        z_trunk: Float[Array, "M M token_z"],
+        relative_position_encoding: Float[Array, "M M token_z"] | None,
+        feats: Feats,
+        *,
+        rel_pos: Any = None,
+        project_token_bias: bool = True,
+    ) -> tuple[DiffusionConditioningOutput, Float[Array, "M M token_z"]]:
+        if relative_position_encoding is None:
+            if rel_pos is None:
+                raise ValueError("either relative_position_encoding or rel_pos must be provided")
+            z = self.pairwise_conditioner(
+                z_trunk, None, relpos_slice=lambda i0, size: rel_pos.row_slice(feats, i0, size)
+            )
+        else:
+            z = self.pairwise_conditioner(z_trunk, relative_position_encoding)
+        enc = self.atom_encoder(feats, s_trunk, z)
+        token_bias = _project(self.token_trans_proj_z, z) if project_token_bias else jnp.empty((0,), z.dtype)
+        return (
+            DiffusionConditioningOutput(
+                q=enc.q,
+                c=enc.c,
+                atom_enc_bias=_project(self.atom_enc_proj_z, enc.p),
+                atom_dec_bias=_project(self.atom_dec_proj_z, enc.p),
+                token_trans_bias=token_bias,
+            ),
+            z,
+        )
+
     def __call__(
         self,
         s_trunk: Float[Array, "M token_s"],
         z_trunk: Float[Array, "M M token_z"],
-        relative_position_encoding: Float[Array, "M M token_z"],
+        relative_position_encoding: Float[Array, "M M token_z"] | None,
         feats: Feats,
+        *,
+        rel_pos: Any = None,
     ) -> DiffusionConditioningOutput:
-        z = self.pairwise_conditioner(z_trunk, relative_position_encoding)
-        enc = self.atom_encoder(feats, s_trunk, z)
-        return DiffusionConditioningOutput(
-            q=enc.q,
-            c=enc.c,
-            atom_enc_bias=_project(self.atom_enc_proj_z, enc.p),
-            atom_dec_bias=_project(self.atom_dec_proj_z, enc.p),
-            token_trans_bias=_project(self.token_trans_proj_z, z),
-        )
+        return self.encode_pair_and_atoms(
+            s_trunk, z_trunk, relative_position_encoding, feats, rel_pos=rel_pos, project_token_bias=True
+        )[0]

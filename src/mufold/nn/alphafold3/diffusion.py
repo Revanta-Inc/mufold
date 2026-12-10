@@ -135,6 +135,8 @@ class DiffusionConditioning(eqx.Module):
                 )
             return self.relpe(jax.lax.dynamic_slice_in_dim(relp, i0, size, axis=-3))
 
+        dt = compute_dtype() or z_trunk.dtype
+
         def slab(relp_emb: Array, z_i: Array) -> Array:
             z_pair_trunk = z_i
             if self.layernorm_z_trunk is not None and self.linear_no_bias_z_trunk is not None:
@@ -142,7 +144,7 @@ class DiffusionConditioning(eqx.Module):
             pair_z = jnp.concatenate([z_pair_trunk, relp_emb], axis=-1)
             pair_z = self.linear_no_bias_z(self.layernorm_z(pair_z))
             pair_z = pair_z + self.transition_z1(pair_z)
-            return pair_z + self.transition_z2(pair_z)
+            return (pair_z + self.transition_z2(pair_z)).astype(dt)
 
         n = z_trunk.shape[-2]
         c_zpd = self.linear_no_bias_z.out_features

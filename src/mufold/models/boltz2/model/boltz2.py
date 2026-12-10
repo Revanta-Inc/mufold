@@ -8,11 +8,17 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.models.boltz2.config import Boltz2Config
 from mufold.models.boltz2.model.affinity import AffinityModule, affinity_modules, predict_affinity
 from mufold.models.boltz2.model.confidence import ConfidenceModule, confidence_module
-from mufold.models.boltz2.model.diffusion import AtomDiffusion, ScoreContext, score_model_blocks
+from mufold.models.boltz2.model.diffusion import (
+    HOIST_TOKEN_BIASES_ABOVE,
+    AtomDiffusion,
+    ScoreContext,
+    score_model_blocks,
+)
 from mufold.models.boltz2.model.diffusion_conditioning import DiffusionConditioning
 from mufold.models.boltz2.model.encoders import InputEmbedder
 from mufold.models.boltz2.model.pairformer import PairformerModule
 from mufold.models.boltz2.model.trunk import (
+    RECOMPUTE_Z_INIT_ABOVE,
     BFactorModule,
     ContactConditioning,
     DistogramModule,
@@ -28,6 +34,7 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["Boltz2", "RecyclingState", "TrunkOutput", "block_lists"]
@@ -39,7 +46,7 @@ class TrunkOutput(NamedTuple):
     s_inputs: Float[Array, "n c_s"]
     s: Float[Array, "n c_s"]
     z: Float[Array, "n n c_z"]
-    relpos: Float[Array, "n n c_z"]
+    relpos: Float[Array, "n n c_z"] | None
     pdistogram: Float[Array, "n n b"]
 
     @property
@@ -158,14 +165,28 @@ class Boltz2(eqx.Module):
         msa_num_mask: Array | None = None,
         compute_distogram: bool = True,
     ) -> TrunkOutput:
-        emb = self.embed_inputs(feats) if embedded is None else embedded
-        assert emb.s_init is not None
-        assert emb.relpos is not None
+        if embedded is None:
+            s_inputs = self.input_embedder(feats)
+            n_tok = int(s_inputs.shape[0])
+            keep_relpos = n_tok <= env_threshold("MUFOLD_DROP_RELPOS_ABOVE", BF16_PAIR_ABOVE)
+            if not keep_relpos and n_tok > env_threshold("MUFOLD_RECOMPUTE_Z_INIT_ABOVE", RECOMPUTE_Z_INIT_ABOVE):
+                s_init, z_init, relpos = self.s_init(s_inputs), None, None
+            else:
+                emb = trunk_inputs(self, s_inputs, feats, return_relpos=keep_relpos)
+                assert emb.s_init is not None
+                s_init, z_init, relpos = emb.s_init, emb.z_init, emb.relpos
+                if msa_num_mask is None:
+                    msa_num_mask = emb.msa_num_mask
+        else:
+            assert embedded.s_init is not None
+            s_inputs, s_init, z_init, relpos = embedded.s_inputs, embedded.s_init, embedded.z_init, embedded.relpos
+            if msa_num_mask is None:
+                msa_num_mask = embedded.msa_num_mask
         s, z = trunk_forward(
             self,
-            emb.s_inputs,
-            emb.s_init,
-            emb.z_init,
+            s_inputs,
+            s_init,
+            z_init,
             feats,
             recycling_steps=recycling_steps,
             templates=templates and self.template_module is not None,
@@ -174,18 +195,32 @@ class Boltz2(eqx.Module):
             stop_recycling_gradient=stop_recycling_gradient,
             initial_state=initial_state,
             padded=padded,
-            msa_num_mask=emb.msa_num_mask if msa_num_mask is None else msa_num_mask,
+            msa_num_mask=msa_num_mask,
         )
         pdistogram = self.distogram_module(z)[:, :, 0] if compute_distogram else jnp.empty((0,), z.dtype)
-        return TrunkOutput(emb.s_inputs, s, z, emb.relpos, pdistogram)
+        return TrunkOutput(s_inputs, s, z, relpos, pdistogram)
 
     def bfactor(self, trunk: TrunkOutput) -> Array | None:
         return None if self.bfactor_module is None else self.bfactor_module(trunk.s)
 
     def score_context(self, feats: Feats, trunk: TrunkOutput) -> ScoreContext:
-        conditioning = self.diffusion_conditioning(trunk.s, trunk.z, trunk.relpos, feats)
+        n_tok = int(trunk.z.shape[0])
+        hoist = n_tok <= env_threshold("MUFOLD_HOIST_TOKEN_BIASES_ABOVE", HOIST_TOKEN_BIASES_ABOVE)
+        conditioning, z_cond = self.diffusion_conditioning.encode_pair_and_atoms(
+            trunk.s,
+            trunk.z,
+            trunk.relpos,
+            feats,
+            rel_pos=self.rel_pos,
+            project_token_bias=hoist,
+        )
         return self.structure_module.context(
-            feats, trunk.s_inputs.astype(jnp.float32), trunk.s.astype(jnp.float32), conditioning
+            feats,
+            trunk.s_inputs.astype(jnp.float32),
+            trunk.s.astype(jnp.float32),
+            conditioning,
+            z_cond=None if hoist else z_cond,
+            token_trans_proj_z=None if hoist else self.diffusion_conditioning.token_trans_proj_z,
         )
 
     def confidence(
@@ -197,6 +232,8 @@ class Boltz2(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
+        distogram_contact: Float[Array, "n n"] | None = None,
+        keep_pair_logits: bool | None = None,
     ) -> dict[str, Array]:
         return self.confidence_module(
             trunk.s_inputs,
@@ -204,10 +241,11 @@ class Boltz2(eqx.Module):
             trunk.z,
             coords,
             feats,
-            trunk.pdistogram,
+            trunk.pdistogram if distogram_contact is None else distogram_contact,
             kernel=kernel,
             remat=remat,
             padded=padded,
+            keep_pair_logits=keep_pair_logits,
         )
 
     def affinity(

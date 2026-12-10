@@ -6,23 +6,25 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.models.boltz2.config import Boltz2Config
 from mufold.models.boltz2.metrics import (
     aggregated_metric,
+    bin_centers,
     compute_ptms,
     pde_aggregates,
     plddt_aggregates,
+    tm_function,
 )
 from mufold.models.boltz2.model.pairformer import PairformerModule
 from mufold.models.boltz2.model.trunk import (
     ContactConditioning,
     RelativePositionEncoder,
-    add_pair_inputs,
     token_bonds_linear,
     token_bonds_type_embedding,
     torch_linspace,
 )
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernelSpec
+from mufold.nn.kernels import TriangleKernelSpec, is_differentiating
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import BF16_PAIR_ABOVE, bf16_pair_carry, env_threshold
 
 __all__ = [
     "ConfidenceHeads",
@@ -106,18 +108,104 @@ class ConfidenceHeads(eqx.Module):
         self.to_resolved_logits = linear(token_s, 2, k[5])
 
     @staticmethod
-    def _pair_logits(
+    def _pair_logits_slab(
         intra: Linear | None,
         inter: Linear | None,
         joint: Linear | None,
         z: Array,
-        same_chain: Array,
-    ) -> Float[Array, "n n b"]:
+        asym: Array,
+        i0: Array | int,
+        size: int,
+        *,
+        sym: bool = False,
+    ) -> Array:
+        z_sl = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=0)
+        if sym:
+            z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=1)
+            z_sl = z_sl + jnp.swapaxes(z_col, 0, 1)
         if joint is not None:
-            return joint(z).astype(jnp.float32)
+            return joint(z_sl).astype(jnp.float32)
         assert intra is not None
         assert inter is not None
-        return jnp.where(same_chain[..., None], intra(z).astype(jnp.float32), inter(z).astype(jnp.float32))
+        asym_i = jax.lax.dynamic_slice_in_dim(asym, i0, size, axis=0)
+        same_sl = asym_i[:, None] == asym[None, :]
+        return jnp.where(same_sl[..., None], intra(z_sl).astype(jnp.float32), inter(z_sl).astype(jnp.float32))
+
+    @classmethod
+    def _pair_logits(
+        cls,
+        intra: Linear | None,
+        inter: Linear | None,
+        joint: Linear | None,
+        z: Array,
+        asym: Array,
+        *,
+        sym: bool = False,
+        row_chunk: int | None = None,
+    ) -> Float[Array, "n n b"]:
+        n, _, c_z = z.shape
+        out_bins = joint.out_features if joint is not None else (intra.out_features if intra is not None else 0)
+        if row_chunk is None:
+            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                row_chunk = n
+            else:
+                per_row = n * (c_z + 2 * out_bins) * 4
+                raw = max(1, (64 << 20) // max(1, per_row))
+                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return cls._pair_logits_slab(intra, inter, joint, z, asym, 0, n, sym=sym)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: cls._pair_logits_slab(intra, inter, joint, z, asym, i0, row_chunk, sym=sym),
+            prevent_cse=False,
+        )
+        out = jax.lax.map(body, starts).reshape(full, n, out_bins)
+        if full != n:
+            out = jnp.concatenate(
+                (out, cls._pair_logits_slab(intra, inter, joint, z, asym, full, n - full, sym=sym)), axis=0
+            )
+        return out
+
+    @classmethod
+    def _stream_pair_expectations(
+        cls,
+        intra: Linear | None,
+        inter: Linear | None,
+        joint: Linear | None,
+        z: Array,
+        asym: Array,
+        weights: tuple[Array, ...],
+        *,
+        sym: bool = False,
+        row_chunk: int | None = None,
+    ) -> tuple[Array, ...]:
+        """Row-chunked float32 softmax expectations without materializing ``[n, n, bins]`` logits."""
+        n, _, c_z = z.shape
+        out_bins = joint.out_features if joint is not None else (intra.out_features if intra is not None else 0)
+        if row_chunk is None:
+            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                row_chunk = n
+            else:
+                per_row = n * (c_z + 2 * out_bins) * 4
+                raw = max(1, (64 << 20) // max(1, per_row))
+                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+
+        def slab(i0: Array | int, size: int) -> tuple[Array, ...]:
+            logits_sl = cls._pair_logits_slab(intra, inter, joint, z, asym, i0, size, sym=sym)
+            probs_sl = jax.nn.softmax(logits_sl, axis=-1)
+            return tuple(jnp.sum(probs_sl * w, axis=-1) for w in weights)
+
+        if n <= row_chunk:
+            return slab(0, n)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        mapped = jax.lax.map(jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False), starts)
+        outs = tuple(m.reshape(full, n) for m in mapped)
+        if full != n:
+            tails = slab(full, n - full)
+            outs = tuple(jnp.concatenate((o, t), axis=0) for o, t in zip(outs, tails, strict=True))
+        return outs
 
     def __call__(
         self,
@@ -126,26 +214,85 @@ class ConfidenceHeads(eqx.Module):
         x_pred: Float[Array, "N 3"],
         d: Float[Array, "n n"],
         feats: Feats,
-        pred_distogram_logits: Float[Array, "n n b"],
+        pred_distogram_logits: Float[Array, "n n b"] | Float[Array, "n n"],
+        *,
+        row_chunk: int | None = None,
+        keep_pair_logits: bool | None = None,
     ) -> dict[str, Array]:
-        """One sample. `d` is the representative-atom distance matrix; logits come out float32."""
+        """One sample. `d` is the representative-atom distance matrix; expectations run in float32."""
         asym = feats["asym_id"]
-        same_chain = asym[:, None] == asym[None, :]
+        n = int(z.shape[0])
+        if keep_pair_logits is None:
+            is_diff = is_differentiating()
+            keep_pair_logits = not (bf16_pair_carry(n) and not is_diff)
+
+        resolved_logits = self.to_resolved_logits(s).astype(jnp.float32)
+        plddt_logits = self.to_plddt_logits(s).astype(jnp.float32)
+        plddt = aggregated_metric(plddt_logits)
+
+        if not keep_pair_logits:
+            pae_bins = (
+                self.to_pae_logits.out_features
+                if self.to_pae_logits is not None
+                else (self.to_pae_intra_logits.out_features if self.to_pae_intra_logits is not None else 64)
+            )
+            pde_bins = (
+                self.to_pde_logits.out_features
+                if self.to_pde_logits is not None
+                else (self.to_pde_intra_logits.out_features if self.to_pde_intra_logits is not None else 64)
+            )
+            pae_centers = jnp.asarray(bin_centers(pae_bins, 32.0))
+            pde_centers = jnp.asarray(bin_centers(pde_bins, 32.0))
+            tm_value = tm_function(pae_centers, feats["token_pad_mask"].astype(jnp.float32).sum())
+            pae, tm = self._stream_pair_expectations(
+                self.to_pae_intra_logits,
+                self.to_pae_inter_logits,
+                self.to_pae_logits,
+                z,
+                asym,
+                (pae_centers, tm_value),
+                sym=False,
+                row_chunk=row_chunk,
+            )
+            (pde,) = self._stream_pair_expectations(
+                self.to_pde_intra_logits,
+                self.to_pde_inter_logits,
+                self.to_pde_logits,
+                z,
+                asym,
+                (pde_centers,),
+                sym=True,
+                row_chunk=row_chunk,
+            )
+            return {
+                "plddt_logits": plddt_logits,
+                "resolved_logits": resolved_logits,
+                "pde": pde,
+                "plddt": plddt,
+                **plddt_aggregates(plddt, d, feats),
+                **pde_aggregates(pde, pred_distogram_logits, feats),
+                "pae": pae,
+                **compute_ptms(None, x_pred, feats, tm=tm),
+            }
+
         pae_logits = self._pair_logits(
-            self.to_pae_intra_logits, self.to_pae_inter_logits, self.to_pae_logits, z, same_chain
+            self.to_pae_intra_logits,
+            self.to_pae_inter_logits,
+            self.to_pae_logits,
+            z,
+            asym,
+            sym=False,
+            row_chunk=row_chunk,
         )
-        z_sym = z + jnp.swapaxes(z, 0, 1)
         pde_logits = self._pair_logits(
             self.to_pde_intra_logits,
             self.to_pde_inter_logits,
             self.to_pde_logits,
-            z_sym,
-            same_chain,
+            z,
+            asym,
+            sym=True,
+            row_chunk=row_chunk,
         )
-        resolved_logits = self.to_resolved_logits(s).astype(jnp.float32)
-        plddt_logits = self.to_plddt_logits(s).astype(jnp.float32)
-
-        plddt = aggregated_metric(plddt_logits)
         pde = aggregated_metric(pde_logits, end=32.0)
         return {
             "pde_logits": pde_logits,
@@ -258,32 +405,109 @@ class ConfidenceModule(eqx.Module):
         s: Float[Array, "n c_s"],
         z: Float[Array, "n n c_z"],
         feats: Feats,
+        *,
+        row_chunk: int | None = None,
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
         """The sample-independent ``(s, z)`` the pairformer starts from, minus the distogram."""
         s_inputs = self.s_inputs_norm(s_inputs)
         s = self.s_norm(s)
         if self.s_input_to_s is not None:
             s = s + self.s_input_to_s(s_inputs)
-        z = self.z_norm(z)
-        if self.rel_pos is not None:
-            assert self.token_bonds is not None
-            assert self.contact_conditioning is not None
-            z, _ = add_pair_inputs(
-                z,
-                feats,
-                rel_pos=self.rel_pos,
-                token_bonds=self.token_bonds,
-                token_bonds_type=self.token_bonds_type,
-                contact_conditioning=self.contact_conditioning,
-            )
-        z = z + self.s_to_z(s_inputs)[:, None, :] + self.s_to_z_transpose(s_inputs)[None, :, :]
-        if self.s_to_z_prod_out is not None:
-            assert self.s_to_z_prod_in1 is not None
-            assert self.s_to_z_prod_in2 is not None
-            z = z + self.s_to_z_prod_out(
-                self.s_to_z_prod_in1(s_inputs)[:, None, :] * self.s_to_z_prod_in2(s_inputs)[None, :, :]
-            )
-        return s, z
+        sz1 = self.s_to_z(s_inputs)
+        sz2 = self.s_to_z_transpose(s_inputs)
+        p1 = self.s_to_z_prod_in1(s_inputs) if self.s_to_z_prod_in1 is not None else None
+        p2 = self.s_to_z_prod_in2(s_inputs) if self.s_to_z_prod_in2 is not None else None
+
+        n, _, c_z = z.shape
+        out_dtype = jnp.bfloat16 if bf16_pair_carry(n) else None
+
+        def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+            z_sl = self.z_norm(jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=0))
+            if self.rel_pos is not None:
+                assert self.token_bonds is not None
+                assert self.contact_conditioning is not None
+                z_sl = z_sl + self.rel_pos.row_slice(feats, i0, size)
+                tb_sl = jax.lax.dynamic_slice_in_dim(feats["token_bonds"], i0, size, axis=0)
+                z_sl = z_sl + self.token_bonds(tb_sl.astype(jnp.float32))
+                if self.token_bonds_type is not None:
+                    ty_sl = jax.lax.dynamic_slice_in_dim(feats["type_bonds"], i0, size, axis=0)
+                    z_sl = z_sl + self.token_bonds_type(ty_sl)
+                z_sl = z_sl + self.contact_conditioning.row_slice(feats, i0, size)
+            sz1_sl = jax.lax.dynamic_slice_in_dim(sz1, i0, size, axis=0)
+            z_sl = z_sl + sz1_sl[:, None, :] + sz2[None, :, :]
+            if self.s_to_z_prod_out is not None:
+                assert p1 is not None
+                assert p2 is not None
+                p1_sl = jax.lax.dynamic_slice_in_dim(p1, i0, size, axis=0)
+                z_sl = z_sl + self.s_to_z_prod_out(p1_sl[:, None, :] * p2[None, :, :])
+            return z_sl.astype(out_dtype) if out_dtype is not None else z_sl
+
+        if row_chunk is None:
+            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                row_chunk = n
+            else:
+                per_row = n * (3 * c_z) * 4
+                raw = max(1, (64 << 20) // max(1, per_row))
+                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            z_out = slab(z, 0, n)
+        elif z.dtype == jnp.bfloat16 and out_dtype == jnp.bfloat16:
+            full = (n // row_chunk) * row_chunk
+            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+
+            def step_in(z_c: Array, i0: Array) -> tuple[Array, None]:
+                return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
+
+            z_out, _ = jax.lax.scan(jax.checkpoint(step_in, prevent_cse=False), z, starts)
+            if full != n:
+                z_out = jax.lax.dynamic_update_slice_in_dim(z_out, slab(z_out, full, n - full), full, axis=0)
+        else:
+            full = (n // row_chunk) * row_chunk
+            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+            body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
+            z_out = jax.lax.map(body, starts).reshape(full, n, c_z)
+            if full != n:
+                z_out = jnp.concatenate((z_out, slab(z, full, n - full)), axis=0)
+        return s, z_out
+
+    def _add_dist_embed(
+        self, z: Float[Array, "n n c_z"], d: Float[Array, "n n"], *, row_chunk: int | None = None
+    ) -> Float[Array, "n n c_z"]:
+        n, _, c_z = z.shape
+        z_dtype = z.dtype
+        narrow = z_dtype == jnp.bfloat16 or bf16_pair_carry(n)
+
+        def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+            z_sl = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=0)
+            d_sl = jax.lax.dynamic_slice_in_dim(d, i0, size, axis=0)
+            emb = self.dist_bin_pairwise_embed(distogram_bins(d_sl, self.boundaries))
+            return z_sl + (emb.astype(z_dtype) if narrow else emb)
+
+        if row_chunk is None:
+            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                row_chunk = n
+            else:
+                per_row = n * (c_z + int(self.boundaries.shape[0])) * 4
+                raw = max(1, (64 << 20) // max(1, per_row))
+                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return slab(z, 0, n)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        if z_dtype == jnp.bfloat16:
+
+            def step(z_c: Array, i0: Array) -> tuple[Array, None]:
+                return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
+
+            out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z, starts)
+            if full != n:
+                out = jax.lax.dynamic_update_slice_in_dim(out, slab(out, full, n - full), full, axis=0)
+            return out
+        body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
+        out = jax.lax.map(body, starts).reshape(full, n, c_z)
+        if full != n:
+            out = jnp.concatenate((out, slab(z, full, n - full)), axis=0)
+        return out
 
     def __call__(
         self,
@@ -292,22 +516,30 @@ class ConfidenceModule(eqx.Module):
         z: Float[Array, "n n c_z"],
         x_pred: Float[Array, "S N 3"],
         feats: Feats,
-        pred_distogram_logits: Float[Array, "n n b"],
+        pred_distogram_logits: Float[Array, "n n b"] | Float[Array, "n n"],
         *,
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
+        keep_pair_logits: bool | None = None,
     ) -> dict[str, Array]:
         s, z = self.pair_input(s_inputs, s, z, feats)
         mask = feats["token_pad_mask"].astype(jnp.float32)
         pair_mask = mask[:, None] * mask[None, :] if padded else None
+        prepared_pf = self.pairformer_stack.prepare_pair(z, kernel) if self.pairformer_stack.layers else None
 
         def one_sample(x: Array) -> dict[str, Array]:
             d = torch_cdist(representative_coords(x, feats))
-            z_x = z + self.dist_bin_pairwise_embed(distogram_bins(d, self.boundaries))
-            s_t, z_t = self.pairformer_stack(s, z_x, mask, pair_mask, kernel=kernel, remat=remat)
-            return self.confidence_heads(s_t, z_t, x, d, feats, pred_distogram_logits)
+            z_x = self._add_dist_embed(z, d)
+            s_t, z_t = self.pairformer_stack(
+                s, z_x, mask, pair_mask, kernel=kernel, remat=remat, prepared_stack=prepared_pf
+            )
+            return self.confidence_heads(
+                s_t, z_t, x, d, feats, pred_distogram_logits, keep_pair_logits=keep_pair_logits
+            )
 
+        if x_pred.shape[0] == 1:
+            return jax.tree.map(lambda a: a[None], one_sample(x_pred[0]))
         return jax.lax.map(one_sample, x_pred)
 
 

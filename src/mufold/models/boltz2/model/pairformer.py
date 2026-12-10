@@ -6,9 +6,9 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import AttentionPairBias
-from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, cuda_rt_available, split_triangle_kernels
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype, dropout_residual
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition, Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
@@ -49,28 +49,28 @@ def _plan_pair_layer(sample: "PairformerLayer | PairformerNoSeqLayer", z: Array,
 
 def _tm_weights(tm: TriangleMultiplication, infer: Any) -> Any:
     return infer.TriMulWeights(
-        tm.g_in.weight,
-        tm.p_in.weight,
-        tm.p_out.weight,
-        tm.g_out.weight,
-        tm.norm_in.weight,
-        tm.norm_in.bias,
-        tm.norm_out.weight,
-        tm.norm_out.bias,
+        wg_in=tm.g_in.weight,
+        wp_in=tm.p_in.weight,
+        wo=tm.p_out.weight,
+        wg_out=tm.g_out.weight,
+        nw_in=tm.norm_in.weight,
+        nb_in=tm.norm_in.bias,
+        nw_out=tm.norm_out.weight,
+        nb_out=tm.norm_out.bias,
     )
 
 
 def _ta_weights(ta: TriangleAttention, infer: Any) -> Any:
     assert ta.mha.linear_g is not None
     return infer.TriAttnWeights(
-        ta.mha.linear_q.weight,
-        ta.mha.linear_k.weight,
-        ta.mha.linear_v.weight,
-        ta.linear.weight,
-        ta.mha.linear_g.weight,
-        ta.mha.linear_o.weight,
-        ta.layer_norm.weight,
-        ta.layer_norm.bias,
+        wq=ta.mha.linear_q.weight,
+        wk=ta.mha.linear_k.weight,
+        wv=ta.mha.linear_v.weight,
+        wb=ta.linear.weight,
+        wg=ta.mha.linear_g.weight,
+        wo=ta.mha.linear_o.weight,
+        nw=ta.layer_norm.weight,
+        nb=ta.layer_norm.bias,
     )
 
 
@@ -117,12 +117,16 @@ def _pair_stack(
         infer = cuda_infer(tm_k)
         assert infer is not None
         return plan.apply(z, pair_mask, _prepare_pair_layer(layer, plan, infer))
-    z = z + dropout_residual(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
-    z = z + dropout_residual(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
-    z = z + dropout_residual(layer.tri_att_start(z, pair_mask, kernel=ta_k))
-    return layer.transition_z(
-        z, kernel=tm_k, residual=True, update=dropout_residual(layer.tri_att_end(z, pair_mask, kernel=ta_k))
-    )
+    z_dt = z.dtype
+
+    def _res(u: Array) -> Array:
+        return u.astype(z_dt) if z_dt == jnp.bfloat16 else dropout_residual(u)
+
+    z = z + _res(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
+    z = z + _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
+    z = z + _res(layer.tri_att_start(z, pair_mask, kernel=ta_k))
+    out = layer.transition_z(z, kernel=tm_k, residual=True, update=_res(layer.tri_att_end(z, pair_mask, kernel=ta_k)))
+    return out.astype(z_dt) if out.dtype != z_dt else out
 
 
 class PairformerLayer(eqx.Module):
@@ -168,15 +172,23 @@ class PairformerLayer(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
+        qkvg_weight: Array | None = None,
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
         z = _pair_stack(self, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         f32 = jnp.float32
+        outer_dt = compute_dtype()
         with autocast(None):
             s = s.astype(f32)
             s_normed = self.pre_norm_s(s)
-            bias = self.attention.pair_bias(z.astype(f32))
-            s = s + self.attention(s_normed, bias, None if pair_mask is None else mask.astype(f32))
-            s = s + self.transition_s(s)
+            bias = self.attention.pair_bias(z if z.dtype == jnp.bfloat16 else z.astype(f32))
+            s = s + self.attention(
+                s_normed, bias, None if pair_mask is None else mask.astype(f32), qkvg_weight=qkvg_weight
+            )
+            if outer_dt == jnp.bfloat16 and cuda_rt_available():
+                with autocast(outer_dt):
+                    s = s + self.transition_s(s, kernel="xla").astype(f32)
+            else:
+                s = s + self.transition_s(s)
         return s, z
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
@@ -202,22 +214,14 @@ class PairformerModule(eqx.Module):
             for k in jax.random.split(key, num_blocks)
         ]
 
-    def __call__(
-        self,
-        s: Float[Array, "n c_s"],
-        z: Float[Array, "n n c_z"],
-        mask: Float[Array, " n"],
-        pair_mask: Float[Array, "n n"] | None,
-        *,
-        kernel: TriangleKernelSpec = "auto",
-        remat: bool = False,
-    ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
-        carry = (s.astype(jnp.float32), z.astype(jnp.float32))
-        if not self.layers:
-            return carry
+    def prepare_pair(
+        self, z: Float[Array, "n n c_z"], kernel: TriangleKernelSpec = "auto"
+    ) -> tuple[Any, Any, Any, Any, Array | None]:
+        """Pre-stack and optionally FP8-quantize pair weights once outside a recycle or sample loop."""
         stacked, static = stack_blocks(self.layers, "Pairformer")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_layer(sample, carry[1], kernel)
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        plan = _plan_pair_layer(sample, z.astype(z_dtype), kernel)
         prepared = None
         if plan is not None:
             infer = cuda_infer(split_triangle_kernels(kernel)[0])
@@ -227,32 +231,72 @@ class PairformerModule(eqx.Module):
             stacked = cast_stacked_bf16(
                 stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
             )
+        attn = stacked.attention
+        qkvg = (
+            jnp.concatenate([attn.proj_q.weight, attn.proj_k.weight, attn.proj_v.weight, attn.proj_g.weight], axis=-2)
+            if (attn.proj_k.bias is None and attn.proj_v.bias is None and attn.proj_g.bias is None)
+            else None
+        )
+        return stacked, static, plan, prepared, qkvg
+
+    def __call__(
+        self,
+        s: Float[Array, "n c_s"],
+        z: Float[Array, "n n c_z"],
+        mask: Float[Array, " n"],
+        pair_mask: Float[Array, "n n"] | None,
+        *,
+        kernel: TriangleKernelSpec = "auto",
+        remat: bool = False,
+        prepared_stack: tuple[Any, Any, Any, Any, Array | None] | None = None,
+    ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        carry = (s.astype(jnp.float32), z.astype(z_dtype))
+        if not self.layers:
+            return carry
+        if prepared_stack is not None:
+            stacked, static, plan, prepared, qkvg = prepared_stack
+        else:
+            stacked, static, plan, prepared, qkvg = self.prepare_pair(carry[1], kernel)
 
         if active_recycle() is not None:
             n_blocks = len(self.layers)
 
             def tracked_step(
-                carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any]
+                carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any, Any]
             ) -> tuple[tuple[Array, Array], None]:
-                params, q_params, idx = xs
+                params, q_params, qkvg_i, idx = xs
                 layer = eqx.combine(params, static)
-                out_ = layer(*carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params)
+                out_ = layer(
+                    *carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params, qkvg_weight=qkvg_i
+                )
                 emit_trunk_block(idx, n_blocks, out_)
                 return out_, None
 
             out, _ = jax.lax.scan(
                 jax.checkpoint(tracked_step) if remat else tracked_step,
                 carry,
-                (stacked, prepared, jnp.arange(n_blocks)),
+                (stacked, prepared, qkvg, jnp.arange(n_blocks)),
             )
             return out
 
-        def step(carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any]) -> tuple[tuple[Array, Array], None]:
-            params, q_params = xs
+        def step(carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any]) -> tuple[tuple[Array, Array], None]:
+            params, q_params, qkvg_i = xs
             layer = eqx.combine(params, static)
-            return layer(*carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
+            return (
+                layer(
+                    *carry_,
+                    mask,
+                    pair_mask,
+                    kernel=kernel,
+                    pair_plan=plan,
+                    prepared_pair=q_params,
+                    qkvg_weight=qkvg_i,
+                ),
+                None,
+            )
 
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, carry, (stacked, prepared))
+        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, carry, (stacked, prepared, qkvg))
         return out
 
 
@@ -316,12 +360,13 @@ class PairformerNoSeqModule(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c_z"]:
-        z32 = z.astype(jnp.float32)
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        z_carry = z.astype(z_dtype)
         if not self.layers:
-            return z32
+            return z_carry
         stacked, static = stack_blocks(self.layers, "PairformerNoSeq")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_layer(sample, z32, kernel)
+        plan = _plan_pair_layer(sample, z_carry, kernel)
         if plan is None:
 
             def apply(layer: PairformerNoSeqLayer, carry: Array) -> Array:
@@ -329,7 +374,7 @@ class PairformerNoSeqModule(eqx.Module):
 
             return scan_blocks(
                 Stacked(cast_stacked_bf16(stacked), static),
-                z32,
+                z_carry,
                 eqx.filter_checkpoint(apply) if remat else apply,
                 what="PairformerNoSeq",
             )
@@ -342,5 +387,5 @@ class PairformerNoSeqModule(eqx.Module):
             layer = eqx.combine(params, static)
             return layer(carry_, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
 
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, z32, (stacked, prepared))
+        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, z_carry, (stacked, prepared))
         return out

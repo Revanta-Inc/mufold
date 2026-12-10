@@ -18,6 +18,7 @@ __all__ = [
     "confidence_features",
     "confidence_score",
     "confidence_summary",
+    "distogram_contact_probs",
     "frame_mask",
     "pde_aggregates",
     "plddt_aggregates",
@@ -126,10 +127,61 @@ def bin_centers(num_bins: int, end: float) -> np.ndarray:
     return (0.5 * width + width * np.arange(num_bins, dtype=np.float64)).astype(np.float32)
 
 
+def _chunked_weighted_softmax(logits: Float[Array, "n n b"], weights: Float[Array, " b"]) -> Float[Array, "n n"]:
+    """Row-chunked ``sum(softmax(logits.astype(f32), -1) * weights, -1)`` without materializing ``[n, n, b]`` probs."""
+    n, _, b = logits.shape
+    per_row = n * b * 4
+    raw = max(1, (64 << 20) // max(1, per_row))
+    row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+
+    def slab(x: Array) -> Array:
+        return jnp.sum(jax.nn.softmax(x.astype(jnp.float32), axis=-1) * weights, axis=-1)
+
+    if n <= row_chunk:
+        return slab(logits)
+    full = (n // row_chunk) * row_chunk
+    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+    body = jax.checkpoint(
+        lambda i0: slab(jax.lax.dynamic_slice_in_dim(logits, i0, row_chunk, axis=0)),
+        prevent_cse=False,
+    )
+    out = jax.lax.map(body, starts).reshape(full, n)
+    if full != n:
+        out = jnp.concatenate((out, slab(logits[full:])), axis=0)
+    return out
+
+
+def distogram_contact_probs(distogram_logits: Float[Array, "n n b"]) -> Float[Array, "n n"]:
+    """Sum of softmax probabilities over the first ``CONTACT_BINS`` distogram bins, row-chunked."""
+    n, _, b = distogram_logits.shape
+    per_row = n * b * 4
+    raw = max(1, (64 << 20) // max(1, per_row))
+    row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+
+    def slab(x: Array) -> Array:
+        return jnp.sum(jax.nn.softmax(x.astype(jnp.float32), axis=-1)[..., :CONTACT_BINS], axis=-1)
+
+    if n <= row_chunk:
+        return slab(distogram_logits)
+    full = (n // row_chunk) * row_chunk
+    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+    body = jax.checkpoint(
+        lambda i0: slab(jax.lax.dynamic_slice_in_dim(distogram_logits, i0, row_chunk, axis=0)),
+        prevent_cse=False,
+    )
+    out = jax.lax.map(body, starts).reshape(full, n)
+    if full != n:
+        out = jnp.concatenate((out, slab(distogram_logits[full:])), axis=0)
+    return out
+
+
 def aggregated_metric(logits: Float[Array, "... b"], end: float = 1.0) -> Float[Array, "..."]:
     """The expectation of the binned prediction (float32)."""
+    centers = jnp.asarray(bin_centers(logits.shape[-1], end))
+    if logits.ndim == 3:
+        return _chunked_weighted_softmax(logits, centers)
     probs = jax.nn.softmax(logits.astype(jnp.float32), axis=-1)
-    return jnp.sum(probs * jnp.asarray(bin_centers(logits.shape[-1], end)), axis=-1)
+    return jnp.sum(probs * centers, axis=-1)
 
 
 def tm_function(d: Float[Array, "..."], n_res: Float[Array, ""]) -> Float[Array, "..."]:
@@ -170,7 +222,13 @@ def _best_row(tm: Array, mask: Array) -> Array:
     return jnp.max(jnp.sum(tm * mask, axis=-1) / (jnp.sum(mask, axis=-1) + 1e-5))
 
 
-def compute_ptms(pae_logits: Float[Array, "n n b"], x: Float[Array, "N 3"], feats: Feats) -> dict[str, Array]:
+def compute_ptms(
+    pae_logits: Float[Array, "n n b"] | None,
+    x: Float[Array, "N 3"],
+    feats: Feats,
+    *,
+    tm: Float[Array, "n n"] | None = None,
+) -> dict[str, Array]:
     f32 = jnp.float32
     pad = feats["token_pad_mask"].astype(f32)
     valid = frame_mask(x, feats)
@@ -179,9 +237,10 @@ def compute_ptms(pae_logits: Float[Array, "n n b"], x: Float[Array, "N 3"], feat
     pair_ptm = valid[:, None] * pad[None, :] * pad[:, None]
     pair_iptm = pair_ptm * other_chain
 
-    tm_value = tm_function(jnp.asarray(bin_centers(pae_logits.shape[-1], 32.0)), pad.sum())
-    probs = jax.nn.softmax(pae_logits.astype(f32), axis=-1)
-    tm = jnp.sum(probs * tm_value, axis=-1)  # [n, n]
+    if tm is None:
+        assert pae_logits is not None
+        tm_value = tm_function(jnp.asarray(bin_centers(pae_logits.shape[-1], 32.0)), pad.sum())
+        tm = _chunked_weighted_softmax(pae_logits, tm_value)  # [n, n]
 
     mol_type = feats["mol_type"]
     ligand = (mol_type == NONPOLYMER).astype(f32)
@@ -222,12 +281,15 @@ def plddt_aggregates(plddt: Float[Array, " n"], d: Float[Array, "n n"], feats: F
     return {"complex_plddt": complex_plddt, "complex_iplddt": complex_iplddt}
 
 
-def pde_aggregates(pde: Float[Array, "n n"], distogram_logits: Float[Array, "n n b"], feats: Feats) -> dict[str, Array]:
+def pde_aggregates(
+    pde: Float[Array, "n n"], distogram_logits: Float[Array, "n n b"] | Float[Array, "n n"], feats: Feats
+) -> dict[str, Array]:
     f32 = jnp.float32
     pad = feats["token_pad_mask"].astype(f32)
     asym = feats["asym_id"]
-    probs = jax.nn.softmax(distogram_logits.astype(f32), axis=-1)
-    prob_contact = jnp.sum(probs[..., :CONTACT_BINS], axis=-1)
+    prob_contact = (
+        distogram_logits.astype(f32) if distogram_logits.ndim == 2 else distogram_contact_probs(distogram_logits)
+    )
     n = pad.shape[0]
     pair = pad[:, None] * pad[None, :] * (1.0 - jnp.eye(n, dtype=f32))
     weight = pair * prob_contact

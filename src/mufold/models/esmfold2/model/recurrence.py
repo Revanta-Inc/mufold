@@ -79,7 +79,14 @@ class MsaLoop(NamedTuple):
     deletion_value: Array | None
 
     def encode(
-        self, rows: Array, pair: Array, inputs: EmbeddedInputs, kernel: TriangleKernel, *, remat: bool = False
+        self,
+        rows: Array,
+        pair: Array,
+        inputs: EmbeddedInputs,
+        kernel: TriangleKernel,
+        *,
+        remat: bool = False,
+        prepared: Any = None,
     ) -> Array:
         assert inputs.token_mask is not None
         msa, mask, deletion, value = subsample_msa(rows, self.msa, self.mask, self.has_deletion, self.deletion_value)
@@ -96,7 +103,9 @@ class MsaLoop(NamedTuple):
             zeros = jnp.zeros(mask_t.shape, jnp.float32)
             hd = zeros if deletion is None else deletion.T.astype(jnp.float32)
             dv = zeros if value is None else value.T.astype(jnp.float32)
-            out = self.encoder(pair, inputs.s_inputs, msa.T, hd, dv, mask_t, kernel=kernel, remat=remat)
+            out = self.encoder(
+                pair, inputs.s_inputs, msa.T, hd, dv, mask_t, kernel=kernel, remat=remat, prepared=prepared
+            )
         else:
             mi = prepare_msa_inputs(msa, mask, deletion, value, inputs.token_mask)
             out = self.encoder(
@@ -108,6 +117,7 @@ class MsaLoop(NamedTuple):
                 mi.msa_attention_mask,
                 kernel=kernel,
                 remat=remat,
+                prepared=prepared,
             )
         return out.astype(pair.dtype)
 
@@ -146,7 +156,9 @@ def scan_loops(
     return recycle(lambda c, x: step(c, x)[0], carry, steps, xs, stop_gradient=stop_gradient)
 
 
-def starting_pair(initial_state: RecyclingState | None, z_like: Array, *, stop_gradient: bool) -> Array | None:
+def starting_pair(
+    initial_state: RecyclingState | None, z_like: Array | jax.ShapeDtypeStruct, *, stop_gradient: bool
+) -> Array | None:
     """The pair stream a recurrence starts from, taken from `initial_state`; None without one."""
     if initial_state is None:
         return None

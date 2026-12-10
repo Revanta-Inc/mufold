@@ -19,7 +19,7 @@ from mufold.nn.alphafold3.template import TemplateEmbedder
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, compute_dtype, env_threshold
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
@@ -29,6 +29,7 @@ __all__ = [
     "OpenDDE",
     "RecyclingState",
     "TrunkOutputs",
+    "_recycle_pair_z",
     "subsample_msa",
 ]
 
@@ -94,6 +95,54 @@ class TrunkOutputs(eqx.Module):
     @property
     def recycling_state(self) -> RecyclingState:
         return RecyclingState(self.s, self.z)
+
+
+def _recycle_pair_z(
+    z_init: Array,
+    z: Array,
+    z_norm: LayerNorm,
+    z_cycle: Linear,
+    *,
+    row_chunk: int | None = None,
+) -> Array:
+    """Compute ``z_init + z_cycle(z_norm(z))`` row-chunked (in-place over bf16 ``z`` at large N)."""
+    n = z.shape[-2]
+    c_z = z.shape[-1]
+    in_place = z.dtype == jnp.bfloat16 and z.ndim == 3 and z_init.dtype == jnp.bfloat16
+    if row_chunk is None:
+        if not (in_place and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)):
+            return z_init + z_cycle(z_norm(z))
+        per_row = n * c_z * 4
+        raw = max(1, (64 << 20) // max(1, per_row))
+        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+    if n <= row_chunk:
+        return z_init + z_cycle(z_norm(z))
+
+    def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+        zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=-3)
+        zs = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=-3)
+        return (zi + z_cycle(z_norm(zs))).astype(z_src.dtype)
+
+    full = (n // row_chunk) * row_chunk
+    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+    if in_place:
+
+        def step(z_c: Array, i0: Array) -> tuple[Array, None]:
+            return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
+
+        z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z, starts)
+        if full != n:
+            z_out = jax.lax.dynamic_update_slice_in_dim(z_out, slab(z_out, full, n - full), full, axis=0)
+        return z_out
+    body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
+    slabs = jax.lax.map(body, starts)
+    lead = z.shape[:-3]
+    if lead:
+        slabs = jnp.moveaxis(slabs, 0, -4)
+    out = slabs.reshape(*lead, full, n, c_z)
+    if full != n:
+        out = jnp.concatenate((out, slab(z, full, n - full)), axis=-3)
+    return out
 
 
 class OpenDDE(eqx.Module):
@@ -244,21 +293,83 @@ class OpenDDE(eqx.Module):
         z_init = self.initial_pair(s_init, batch)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
-    def initial_pair(self, s_init: Float[Array, "... n c_s"], batch: dict[str, Any]) -> Float[Array, "... n n c_z"]:
+    def initial_pair(
+        self, s_init: Float[Array, "... n c_s"], batch: dict[str, Any], *, row_chunk: int | None = None
+    ) -> Float[Array, "... n n c_z"]:
         """Algorithm 1 lines 3-5: the pair representation before any recycling."""
-        z = self.linear_no_bias_zinit1(s_init)[..., None, :] + self.linear_no_bias_zinit2(s_init)[..., None, :, :]
-        relp_emb = (
-            self.relative_position_encoding(batch["relp"])
-            if "relp" in batch
-            else self.relative_position_encoding.from_batch(batch)
-        )
-        z = z + relp_emb + self.linear_no_bias_token_bond(batch["token_bonds"][..., None])
         distance_constraint = batch.get("distance_constraint")
-        if distance_constraint is not None:
-            if self.constraint_embedder is None:
-                raise ValueError("distance_constraint needs a model with the constraint embedder (opendde_v2)")
-            z = z + self.constraint_embedder(distance_constraint)
-        return z
+        if distance_constraint is not None and self.constraint_embedder is None:
+            raise ValueError("distance_constraint needs a model with the constraint embedder (opendde_v2)")
+        z1 = self.linear_no_bias_zinit1(s_init)
+        z2 = self.linear_no_bias_zinit2(s_init)
+        n = int(s_init.shape[-2])
+        c_z = int(z1.shape[-1])
+        use_chunk = (
+            s_init.ndim == 2
+            and "relp" not in batch
+            and (row_chunk is not None or n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE))
+        )
+        if not use_chunk:
+            z = z1[..., None, :] + z2[..., None, :, :]
+            relp_emb = (
+                self.relative_position_encoding(batch["relp"])
+                if "relp" in batch
+                else self.relative_position_encoding.from_batch(batch)
+            )
+            z = z + relp_emb + self.linear_no_bias_token_bond(batch["token_bonds"][..., None])
+            if distance_constraint is not None:
+                assert self.constraint_embedder is not None
+                z = z + self.constraint_embedder(distance_constraint)
+            return z
+
+        asym, res, ent, tok, sym = (
+            batch["asym_id"],
+            batch["residue_index"],
+            batch["entity_id"],
+            batch["token_index"],
+            batch["sym_id"],
+        )
+        cyc = batch.get("cyclic_period")
+        bonds = batch["token_bonds"]
+
+        def slab(i0: Array | int, size: int) -> Array:
+            z1_sl = jax.lax.dynamic_slice_in_dim(z1, i0, size, axis=0)
+            rel_sl = self.relative_position_encoding.from_ids(
+                asym,
+                res,
+                ent,
+                tok,
+                sym,
+                cyclic_period=cyc,
+                row_asym_id=jax.lax.dynamic_slice_in_dim(asym, i0, size, axis=0),
+                row_residue_index=jax.lax.dynamic_slice_in_dim(res, i0, size, axis=0),
+                row_entity_id=jax.lax.dynamic_slice_in_dim(ent, i0, size, axis=0),
+                row_token_index=jax.lax.dynamic_slice_in_dim(tok, i0, size, axis=0),
+                row_sym_id=jax.lax.dynamic_slice_in_dim(sym, i0, size, axis=0),
+                row_cyclic_period=None if cyc is None else jax.lax.dynamic_slice_in_dim(cyc, i0, size, axis=0),
+            )
+            tb_sl = jax.lax.dynamic_slice_in_dim(bonds, i0, size, axis=0)
+            z_sl = z1_sl[:, None, :] + z2[None, :, :] + rel_sl + self.linear_no_bias_token_bond(tb_sl[..., None])
+            if distance_constraint is not None:
+                assert self.constraint_embedder is not None
+                dc_sl = jax.lax.dynamic_slice_in_dim(distance_constraint, i0, size, axis=0)
+                z_sl = z_sl + self.constraint_embedder(dc_sl)
+            return z_sl
+
+        if row_chunk is None:
+            per_row = n * (2 * c_z) * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return slab(0, n)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        out = jax.lax.map(jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False), starts).reshape(
+            full, n, c_z
+        )
+        if full != n:
+            out = jnp.concatenate((out, slab(full, n - full)), axis=0)
+        return out
 
     def embed_trunk(
         self,
@@ -294,6 +405,7 @@ class OpenDDE(eqx.Module):
                 embedded = self.embed_inputs(batch, n_token)
             s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
             assert s_init is not None
+            assert z_init is not None
 
             msa_mask = None
             if msa is not None:
@@ -307,10 +419,18 @@ class OpenDDE(eqx.Module):
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
         subsample = msa is not None and msa_key is not None and depth > 0 and msa["msa"].shape[0] > depth
         cycle_keys = jax.random.split(msa_key, n_cycle) if subsample and msa_key is not None else None
+        msa_prepared = (
+            self.msa_module.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
+            if msa is not None
+            else None
+        )
+        pairformer_prepared = self.pairformer_stack.prepare_pair(
+            z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
+        )
 
         def cycle(carry: tuple[Array, Array], cycle_key: PRNGKeyArray | None) -> tuple[Array, Array]:
             s, z = carry
-            z = z_init + self.linear_no_bias_z_cycle(self.layernorm_z_cycle(z))
+            z = _recycle_pair_z(z_init, z, self.layernorm_z_cycle, self.linear_no_bias_z_cycle)
             if template_features is not None and has_templates:
                 z = z + self.template_embedder(
                     template_features,
@@ -340,6 +460,7 @@ class OpenDDE(eqx.Module):
                     trimul_kernel=trimul_kernel,
                     triattn_kernel=triattn_kernel,
                     remat=remat,
+                    prepared_pair=msa_prepared,
                 )
             s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
             s_next, z = self.pairformer_stack(
@@ -349,6 +470,7 @@ class OpenDDE(eqx.Module):
                 extra_attn_bias=attn_bias,
                 trimul_kernel=trimul_kernel,
                 triattn_kernel=triattn_kernel,
+                prepared_groups=pairformer_prepared,
                 **({"remat": True} if remat else {}),
             )
             # The trunk stack is built with c_s > 0, so it always returns `s`.
@@ -358,25 +480,36 @@ class OpenDDE(eqx.Module):
         s, z = recycle(cycle, (s, z), n_cycle, cycle_keys, stop_gradient=stop_recycling_gradient)
         return TrunkOutputs(s_inputs=s_inputs, s=s, z=z)
 
-    def expand_structural_tokens(
+    def expand_structural_init(
         self,
         trunk: TrunkOutputs,
         batch: dict[str, Any],
         *,
-        refine: bool = True,
         role_pairs: Sequence[int] | None = None,
-        remat: bool = False,
-        trimul_kernel: TriangleKernel = "auto",
-        triattn_kernel: TriangleKernel = "auto",
     ) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
         s_inputs, s, z, attn_bias = self.structural_token_expander(
             trunk.s_inputs, trunk.s, trunk.z, batch, role_pairs=role_pairs
         )
         mask = batch.get("token_mask")
-        pair_mask_bool = None if mask is None else mask[:, None] & mask[None, :]
-        pair_mask = None if pair_mask_bool is None else pair_mask_bool.astype(z.dtype)
         if mask is not None:
             attn_bias = attn_bias + jnp.where(mask[None, :], 0.0, -1e9)
+        return TrunkOutputs(s_inputs=s_inputs, s=s, z=z), attn_bias
+
+    def refine_structural_tokens(
+        self,
+        expanded: TrunkOutputs,
+        attn_bias: Float[Array, "n n"],
+        batch: dict[str, Any],
+        *,
+        refine: bool = True,
+        remat: bool = False,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+    ) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
+        s_inputs, s, z = expanded.s_inputs, expanded.s, expanded.z
+        mask = batch.get("token_mask")
+        pair_mask_bool = None if mask is None else mask[:, None] & mask[None, :]
+        pair_mask = None if pair_mask_bool is None else pair_mask_bool.astype(z.dtype)
         if refine:
             s, z = self.structural_token_refiner(
                 s,
@@ -394,16 +527,40 @@ class OpenDDE(eqx.Module):
             z = jnp.where(pair_mask_bool[..., None], z, 0)
         return TrunkOutputs(s_inputs=s_inputs, s=s, z=z), attn_bias
 
+    def expand_structural_tokens(
+        self,
+        trunk: TrunkOutputs,
+        batch: dict[str, Any],
+        *,
+        refine: bool = True,
+        role_pairs: Sequence[int] | None = None,
+        remat: bool = False,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+    ) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
+        expanded, attn_bias = self.expand_structural_init(trunk, batch, role_pairs=role_pairs)
+        return self.refine_structural_tokens(
+            expanded,
+            attn_bias,
+            batch,
+            refine=refine,
+            remat=remat,
+            trimul_kernel=trimul_kernel,
+            triattn_kernel=triattn_kernel,
+        )
+
     def denoiser(
         self,
         batch: dict[str, Any],
         trunk: TrunkOutputs,
         *,
         extra_attn_bias: Float[Array, "... n n"] | None = None,
+        pair_z: Float[Array, "... n n c_zpd"] | None = None,
     ) -> Callable[[Float[Array, "..."], Float[Array, " n_sample"]], Float[Array, "..."]]:
         """Bind the trunk conditioning and return a `(x_noisy, sigma) -> x` step."""
         diffusion = self.diffusion_module
-        pair_z = diffusion.diffusion_conditioning.prepare_pair(batch.get("relp", batch), trunk.z)
+        if pair_z is None:
+            pair_z = diffusion.diffusion_conditioning.prepare_pair(batch.get("relp", batch), trunk.z)
         cache = diffusion.atom_attention_encoder.prepare_cache(
             batch["ref_pos"],
             batch["ref_charge"],
@@ -458,13 +615,14 @@ class OpenDDE(eqx.Module):
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         atom_mask: Float[Array, " n_atom"] | None = None,
         draws: SamplerDraws | None = None,
+        pair_z: Float[Array, "... n n c_zpd"] | None = None,
     ) -> Float[Array, "n_sample n_atom 3"]:
         config = config or SamplerConfig()
         n_atom = batch["atom_to_token_idx"].shape[-1]
         if atom_mask is None:
             atom_mask = batch.get("atom_mask")
         with jax.named_scope("diffusion_context"):
-            denoiser = self.denoiser(batch, trunk, extra_attn_bias=extra_attn_bias)
+            denoiser = self.denoiser(batch, trunk, extra_attn_bias=extra_attn_bias, pair_z=pair_z)
         with jax.named_scope("diffusion_steps"):
             coords = sample_diffusion(
                 denoiser,
