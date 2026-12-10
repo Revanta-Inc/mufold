@@ -13,6 +13,7 @@ from mufold.sampling import (
     SamplerTrajectory,
     StepDraws,
     StepInfo,
+    atom_noise,
     edm_schedule,
     integrate,
 )
@@ -50,7 +51,7 @@ def draw_sampler_noise(
     k_init, k_rotation, k_translation, k_noise = jax.random.split(key, 4)
     return SamplerDraws(
         init_noise=jax.random.normal(k_init, (num_atoms, 3)),
-        noise=jax.random.normal(k_noise, (num_steps, num_atoms, 3)),
+        noise=atom_noise(k_noise, (num_steps, num_atoms, 3)),
         rotation=rotations_from_normals(jax.random.normal(k_rotation, (num_steps, 4))),
         translation=jax.random.normal(k_translation, (num_steps, 3)),
     )

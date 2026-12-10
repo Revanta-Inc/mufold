@@ -65,24 +65,18 @@ def awake(model):
     return jax.tree.map(wake, model)
 
 
-def run_stages(model, features, lm, *, real_tokens, real_atoms, rows):
+def run_stages(model, features, lm, *, rows):
     f = {k: jnp.asarray(v) for k, v in features.items() if k in MODEL_KEYS}
     n, a = f["token_index"].shape[0], f["ref_pos"].shape[0]
     inputs = model.embed_inputs(f)
-    width = inputs.z_init.shape[-1]
-    start = jax.random.normal(jax.random.key(7), (real_tokens, real_tokens, width))
-    parcae = jax.random.normal(jax.random.key(8), (n, n, width)).at[:real_tokens, :real_tokens].set(start)
+    # Drawn at the padded sizes, as predict draws them.
     draws = TrunkDraws(
-        parcae_init=parcae if hasattr(model, "draw_parcae_init") else None,
+        parcae_init=model.draw_parcae_init(jax.random.key(7), n) if hasattr(model, "draw_parcae_init") else None,
         msa_row_indices=jnp.tile(jnp.arange(rows), (3, 1)),
     )
     z = model.trunk(f, inputs, lm, draws, num_loops=2, lm_dropout=0.0, kernel="xla")
     schedule = model.structure_head.schedule(4)
-    real = draw_sampler_noise(jax.random.key(3), schedule.num_steps, real_atoms, 1)
-    noise = real._replace(
-        init_noise=jnp.pad(real.init_noise, ((0, 0), (0, a - real_atoms), (0, 0))),
-        noise=jnp.pad(real.noise, ((0, 0), (0, 0), (0, a - real_atoms), (0, 0))),
-    )
+    noise = draw_sampler_noise(jax.random.key(3), schedule.num_steps, a, 1)
     coords = model.sample_structures(f, inputs, z, schedule, noise)
     intra = jnp.asarray(intra_token_index(np.asarray(f["atom_to_token"])))
     scores = model.score(f, inputs, z, coords, intra, kernel="xla")
@@ -124,7 +118,7 @@ def test_padding_changes_nothing_the_model_returns_for_the_real_tokens_and_atoms
     model = awake(tiny_model(kind))
     n, a, rows = small.n_token, small.n_allocated_atom, small.features["msa"].shape[0]
     lm = random_lm_states(n)
-    want = run_stages(model, small.features, lm, real_tokens=n, real_atoms=a, rows=rows)
+    want = run_stages(model, small.features, lm, rows=rows)
     tokens, atoms, depth = n + 9, a + 96, rows + 4
     padded = (
         pad_features(small.features, tokens=tokens, atoms=atoms, msa_rows=depth)
@@ -135,8 +129,6 @@ def test_padding_changes_nothing_the_model_returns_for_the_real_tokens_and_atoms
         model,
         padded,
         jnp.zeros((tokens, *lm.shape[1:])).at[:n].set(lm),
-        real_tokens=n,
-        real_atoms=a,
         rows=rows,
     )
     worst = deviation(got, want)

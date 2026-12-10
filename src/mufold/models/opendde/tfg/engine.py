@@ -8,6 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.opendde.tfg.potentials import POTENTIALS, Features, PotentialFn
 from mufold.models.opendde.tfg.rigid import RigidConfig, RigidPlan
+from mufold.sampling import atom_noise
 
 __all__ = [
     "GuidanceConfig",
@@ -98,7 +99,7 @@ def guided_step(
     key_eps, key_noise = jax.random.split(key)
     noise = None
     if config.eps_std > 0.0 and config.eps_batch > 0:
-        noise = config.eps_std * jax.random.normal(key_eps, (config.eps_batch, *x_noisy.shape), x_noisy.dtype)
+        noise = config.eps_std * atom_noise(key_eps, (config.eps_batch, *x_noisy.shape), x_noisy.dtype)
 
     def logp(coords: Array) -> Array:
         return _log_density(coords, noise, feats, config.terms, step).sum()
@@ -138,7 +139,7 @@ def guided_step(
         # 5. Re-noise, so a further outer iteration starts from the right
         #    marginal. The value returned is the one *before* re-noising.
         sigma = jnp.sqrt(jnp.maximum(t_hat[..., None, None] ** 2 - c_tau**2, 0.0))
-        x = x_next + sigma * jax.random.normal(key_noise, x_next.shape, x_next.dtype)
+        x = x_next + sigma * atom_noise(key_noise, x_next.shape, x_next.dtype)
     return x_next
 
 
@@ -175,7 +176,7 @@ def guided_sample_diffusion(
 
     schedule = noise_schedule(num_steps, sigma_data=sigma_data, sigma_max=s_max, sigma_min=s_min, rho=rho)
     k_init, key = jax.random.split(key)
-    x_l = schedule[0] * jax.random.normal(k_init, (n_sample, n_atom, 3), dtype=jnp.float32)
+    x_l = schedule[0] * atom_noise(k_init, (n_sample, n_atom, 3))
 
     for step_i in range(num_steps):
         c_tau_last = schedule[step_i]
@@ -185,7 +186,7 @@ def guided_sample_diffusion(
         gamma = gamma0 if float(c_tau) > gamma_min else 0.0
         t_hat_scalar = c_tau_last * (gamma + 1.0)
         delta_sigma = jnp.sqrt(jnp.maximum(t_hat_scalar**2 - c_tau_last**2, 0.0))
-        x_noisy = x_aug + noise_scale * delta_sigma * jax.random.normal(k_noise, x_aug.shape, x_aug.dtype)
+        x_noisy = x_aug + noise_scale * delta_sigma * atom_noise(k_noise, x_aug.shape, x_aug.dtype)
         t_hat = jnp.broadcast_to(t_hat_scalar, (n_sample,))
         x_l = guided_step(
             denoise,

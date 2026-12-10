@@ -1,8 +1,8 @@
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 from tensorferry import exists, join
 
 from mufold import Job, Protein
@@ -44,7 +44,8 @@ def base() -> dict:
 
 @pytest.fixture(scope="module")
 def model():
-    return load_model(WEIGHTS).result()
+    # Padding changes reduction shapes, so only fp32 rounds alike (MLX defaults to bf16).
+    return load_model(WEIGHTS, precision="fp32").result()
 
 
 def _sizes(feats: dict) -> tuple[int, int]:
@@ -148,7 +149,7 @@ def test_trunk_and_confidence_ignore_padding(base: dict, model, grow_tokens: int
     n_tok, n_atom = _sizes(base)
     coords = np.asarray(np.random.default_rng(0).normal(size=(1, n_atom, 3)), np.float32) * 10.0
 
-    @eqx.filter_jit
+    @hpf_jax.filter_jit
     def run(m, feats, x):
         trunk = m.trunk(feats, recycling_steps=0, templates=False, kernel="auto")
         return trunk, m.confidence(feats, trunk, x, kernel="auto")
@@ -177,7 +178,7 @@ def test_masked_centering_is_padding_invariant(base: dict, model) -> None:
     key = jax.random.key(7)
 
     def rollout(feats: dict, *, masked: bool) -> np.ndarray:
-        @eqx.filter_jit
+        @hpf_jax.filter_jit
         def run(m, f, k):
             trunk = m.trunk(f, recycling_steps=0, templates=False, kernel="auto")
             ctx = m.score_context(f, trunk)
@@ -194,8 +195,8 @@ def test_masked_centering_is_padding_invariant(base: dict, model) -> None:
 def test_predict_is_padding_invariant(model) -> None:
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=8)
     key = jax.random.key(3)
-    small = predict(model, JOB, key=key, cfg=cfg, pad_to=PadTo(50, 512, chains=2, token_atoms=14))
-    large = predict(model, JOB, key=key, cfg=cfg, pad_to=PadTo(180, 1280, chains=2, token_atoms=14))
+    small = predict(model, JOB, key=key, cfg=cfg, precision="fp32", pad_to=PadTo(50, 512, chains=2, token_atoms=14))
+    large = predict(model, JOB, key=key, cfg=cfg, precision="fp32", pad_to=PadTo(180, 1280, chains=2, token_atoms=14))
 
     assert small.coords.shape == large.coords.shape
     assert np.abs(small.coords - large.coords).max() < 1e-2
