@@ -63,21 +63,50 @@ class TokenConditioning(NamedTuple):
                 return None
             weights.extend(p.weight * gamma[:, None, :] for p in (mod.s_scale, mod.s_bias))
             biases.extend((offset, jnp.zeros_like(offset)))
-        return cls(
+        packed = (
             jnp.concatenate(weights, axis=1),
             jnp.concatenate(biases, axis=1),
             jnp.concatenate((att_gate.weight, ff_gate.weight), axis=1),
             jnp.concatenate((att_gate.bias, ff_gate.bias), axis=1),
         )
+        return cls(*(x.astype(jnp.float32) for x in packed))
 
     def project(self, s: Array, normed_s: Array) -> LayerCondition:
-        scale1, shift1, scale2, shift2 = jnp.split(normed_s @ self.modulation.T + self.modulation_bias, 4, axis=-1)
-        gate1, gate2 = jnp.split(jax.nn.sigmoid(s @ self.gates.T + self.gate_bias), 2, axis=-1)
-        return LayerCondition(
-            (jax.nn.sigmoid(scale1), shift1),
-            gate1,
-            TransitionCondition((jax.nn.sigmoid(scale2), shift2), gate2),
-        )
+        return _layer_condition(normed_s @ self.modulation.T + self.modulation_bias, s @ self.gates.T + self.gate_bias)
+
+    def project_stacked(self, s: Array, normed_s: Array) -> LayerCondition:
+        """Every layer's condition, `[depth, ..., c]`, from one product per input instead of one per layer.
+
+        With few rows a product per layer cannot fill the GPU; one over every layer's weights can (colabfold-metal
+        folds its conditioning the same way).
+        """
+        depth = self.modulation.shape[0]
+
+        def by_layer(x: Array) -> Array:
+            return jnp.moveaxis(x.reshape(*x.shape[:-1], depth, -1), -2, 0)
+
+        modulation = normed_s @ self.modulation.reshape(-1, self.modulation.shape[-1]).T + self.modulation_bias.ravel()
+        gates = s @ self.gates.reshape(-1, self.gates.shape[-1]).T + self.gate_bias.ravel()
+        return _layer_condition(by_layer(modulation), by_layer(gates))
+
+    def stacked_nbytes(self, s: Array) -> int:
+        """The bytes `project_stacked(s, ...)` returns."""
+        width = self.modulation.shape[0] * (self.modulation.shape[1] + self.gates.shape[1])
+        return math.prod(s.shape[:-1]) * width * 4
+
+
+def _layer_condition(modulation: Array, gates: Array) -> LayerCondition:
+    scale1, shift1, scale2, shift2 = jnp.split(modulation, 4, axis=-1)
+    gate1, gate2 = jnp.split(jax.nn.sigmoid(gates), 2, axis=-1)
+    return LayerCondition(
+        (jax.nn.sigmoid(scale1), shift1),
+        gate1,
+        TransitionCondition((jax.nn.sigmoid(scale2), shift2), gate2),
+    )
+
+
+# Every layer's condition is projected before the layers run while it takes no more than this.
+_STACKED_CONDITION_BYTES = 256 << 20
 
 
 class TokenProjections(NamedTuple):
@@ -388,7 +417,7 @@ class DiffusionTransformer(eqx.Module):
         return TokenProjections(
             jnp.concatenate([p.weight for p in qkvg], axis=1).astype(dtype),
             jnp.concatenate([up_gate.weight, up_lin.weight], axis=1).astype(dtype),
-            TokenConditioning.pack(st) if dtype == jnp.float32 else None,
+            TokenConditioning.pack(st),
         )
 
     def __call__(
@@ -432,6 +461,9 @@ class DiffusionTransformer(eqx.Module):
             and projections.conditioning is not None
         ):
             normed_s = LayerNorm(s.shape[-1], create_scale=False, create_offset=False, eps=static.adaln.s_norm.eps)(s)
+            if projections.conditioning.stacked_nbytes(s) <= _STACKED_CONDITION_BYTES:
+                conditions = projections.conditioning.project_stacked(s, normed_s)
+                projections, normed_s = projections._replace(conditioning=None), None
 
         def step(a: Array, xs: tuple) -> tuple[Array, None]:
             params, bias, condition, packed = xs

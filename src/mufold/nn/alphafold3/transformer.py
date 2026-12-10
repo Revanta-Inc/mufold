@@ -24,6 +24,7 @@ __all__ = [
     "DiffusionTransformer",
     "DiffusionTransformerBlock",
     "DtWeights",
+    "FoldedConditioning",
     "Prepared",
     "TransitionCondition",
 ]
@@ -48,12 +49,55 @@ class BlockCondition(NamedTuple):
     transition: TransitionCondition
 
 
+class FoldedConditioning(NamedTuple):
+    """Every block's conditioning projections, stacked `[depth, ..., c_s]` with the adaLN scales folded in."""
+
+    modulation: Array  # attention then transition adaLN (scale, shift): [depth, 4 * c_a, c_s]
+    modulation_bias: Array
+    gates: Array  # attention then transition output gate: [depth, 2 * c_a, c_s]
+    gate_bias: Array
+
+    def nbytes(self, s: Array) -> int:
+        """The float32 bytes `project(s, ...)` computes."""
+        depth, width = self.modulation.shape[0], self.modulation.shape[1] + self.gates.shape[1]
+        return math.prod(s.shape[:-1]) * depth * width * 4
+
+    def project(self, s: Array, eps: float) -> BlockCondition:
+        """Every block's condition, `[depth, ..., c_a]`, from one product per input instead of six per block.
+
+        With few rows a product per block cannot fill the GPU; one over every block's weights can (colabfold-metal
+        folds its conditioning the same way).
+        """
+        depth = self.modulation.shape[0]
+        x = s.astype(jnp.float32)
+        centered = x - x.mean(-1, keepdims=True)
+        normed = centered * jax.lax.rsqrt(jnp.mean(centered**2, -1, keepdims=True) + eps)
+
+        def by_block(x: Array, w: Array, b: Array) -> Array:
+            out = x @ w.reshape(-1, w.shape[-1]).T + b.ravel()
+            return jnp.moveaxis(out.reshape(*out.shape[:-1], depth, -1), -2, 0)
+
+        scale1, shift1, scale2, shift2 = jnp.split(by_block(normed, self.modulation, self.modulation_bias), 4, axis=-1)
+        gate1, gate2 = jnp.split(jax.nn.sigmoid(by_block(x, self.gates, self.gate_bias)), 2, axis=-1)
+        scale1, shift1, scale2, shift2, gate1, gate2 = (
+            y.astype(s.dtype) for y in (jax.nn.sigmoid(scale1), shift1, jax.nn.sigmoid(scale2), shift2, gate1, gate2)
+        )
+        return BlockCondition(
+            AttentionCondition((scale1, shift1), None, gate1), TransitionCondition((scale2, shift2), gate2)
+        )
+
+
 class Prepared(NamedTuple):
     """Per-block tensors fixed across denoising steps, stacked along axis 0."""
 
     bias: Array | None
     condition: BlockCondition | None
     dt_bundle: DtWeights | None = None
+    folded: FoldedConditioning | None = None  # projects `condition` for a new `s` when that is None
+
+
+# Every block's condition is projected before the blocks run while it takes no more than this.
+_FOLDED_CONDITION_BYTES = 256 << 20
 
 
 class AttentionPairBias(eqx.Module):
@@ -412,6 +456,43 @@ class DiffusionTransformer(eqx.Module):
             wdn=st.conditioned_transition_block.linear_nobias_b.weight,
         )
 
+    def fold_conditioning(self) -> FoldedConditioning | None:
+        """Every block's conditioning weights for `FoldedConditioning.project`; None when a block's do not fold."""
+        if not self.blocks:
+            return None
+        st = eqx.combine(*stack_blocks(self.blocks, "Transformer"))
+        apb, ctb = st.attention_pair_bias, st.conditioned_transition_block
+        attn_norm, attn_gate = apb.layernorm_a, apb.linear_a_last
+        if (
+            apb.cross_attention_mode
+            or not isinstance(attn_norm, AdaptiveLayerNorm)
+            or attn_gate is None
+            or attn_gate.bias is None
+            or ctb.linear_s.bias is None
+            or attn_norm.layernorm_s.eps != ctb.adaln.layernorm_s.eps
+        ):
+            return None
+        weights, biases = [], []
+        for norm in (attn_norm, ctb.adaln):
+            gamma, offset = norm.layernorm_s.weight, norm.linear_s.bias
+            if (
+                gamma is None
+                or offset is None
+                or norm.layernorm_s.bias is not None
+                or norm.linear_nobias_s.bias is not None
+            ):
+                return None
+            # Both adaLNs normalize the same `s`: fold each one's learned scale into its weights.
+            weights += [norm.linear_s.weight * gamma[:, None, :], norm.linear_nobias_s.weight * gamma[:, None, :]]
+            biases += [offset, jnp.zeros_like(offset)]
+        packed = (
+            jnp.concatenate(weights, axis=1),
+            jnp.concatenate(biases, axis=1),
+            jnp.concatenate((attn_gate.weight, ctb.linear_s.weight), axis=1),
+            jnp.concatenate((attn_gate.bias, ctb.linear_s.bias), axis=1),
+        )
+        return FoldedConditioning(*(x.astype(jnp.float32) for x in packed))
+
     def prepare(
         self,
         s: Float[Array, "... n c_s"] | None = None,
@@ -420,7 +501,8 @@ class DiffusionTransformer(eqx.Module):
         local: bool = False,
         extra_attn_bias: Float[Array, "... n n"] | None = None,
     ) -> Prepared:
-        """Every block's pair bias (from `z`) and/or conditioning (from `s`), stacked."""
+        """Every block's pair bias (from `z`) and/or conditioning (from `s`), stacked. Without `s`, the folded
+        conditioning weights project it at each call instead."""
 
         def stack(fn: Callable[[DiffusionTransformerBlock], Any]) -> Any:
             if isinstance(self.blocks, Stacked):  # prestacked weights: one block at a time (see Stacked.map)
@@ -433,7 +515,8 @@ class DiffusionTransformer(eqx.Module):
         if s is not None:
             condition = stack(lambda b: b.condition(s))
         dt_bundle = self._prepare_dt_weights() if (z is not None and not local and s is None) else None
-        return Prepared(bias, condition, dt_bundle)  # ty: ignore[invalid-argument-type]
+        folded = self.fold_conditioning() if s is None and not local and dt_bundle is None else None
+        return Prepared(bias, condition, dt_bundle, folded)  # ty: ignore[invalid-argument-type]
 
     def __call__(
         self,
@@ -472,7 +555,19 @@ class DiffusionTransformer(eqx.Module):
         # denoiser runs 24 per evaluation; unrolled they dominated its compile
         # time). Prepared per-block tensors are scanned alongside.
         stacked, static = stack_blocks(self.blocks, "Transformer")
-        scan_prepared = None if prepared is None else (prepared.bias, prepared.condition)
+        scan_prepared = None
+        if prepared is not None:
+            condition, folded = prepared.condition, prepared.folded
+            if (
+                condition is None
+                and folded is not None
+                and s is not None
+                and folded.nbytes(s) <= _FOLDED_CONDITION_BYTES
+            ):
+                norm = static.attention_pair_bias.layernorm_a
+                assert isinstance(norm, AdaptiveLayerNorm)  # only adaLN blocks fold
+                condition = folded.project(s, norm.layernorm_s.eps)
+            scan_prepared = (prepared.bias, condition)
 
         def step(a: Array, xs: tuple) -> tuple[Array, None]:
             params, this = xs
