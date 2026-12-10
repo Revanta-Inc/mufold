@@ -114,7 +114,7 @@ To run the same complex through another co-folding model, swap `boltz2` for `ope
 
 Shared prediction options across diffusion folding ports:
 
-- `recycling_steps`: additional trunk passes (`0` runs a single pass; omit to keep the model's preset).
+- `recycling_steps`: additional trunk passes (`0` runs a single pass; omit to use the model's preset, 10 for ESMFold2).
 - `sampling_steps`: diffusion denoising steps.
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
@@ -359,7 +359,7 @@ Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell*
 
 Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using the `mlx` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
 
-| Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
+| Model (recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
 | --- | ---: | ---: |
 | `esmfold2_fast` (20, 200, 5) | 8.44 s | 38.16 s |
 | `promera` (3, 200, 5) | 12.00 s | 32.64 s |

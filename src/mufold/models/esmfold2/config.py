@@ -127,7 +127,7 @@ class ModelConfig:
     parcae_num_coda_layers: int = 2
     n_relative_residx_bins: int = 32
     n_relative_chain_bins: int = 2
-    num_loops: int = 20
+    num_loops: int = 10
     num_diffusion_samples: int = 32
     disable_msa_features: bool = False
     lm_dropout: float = 0.0

@@ -86,7 +86,12 @@ type Model = ESMFold2 | ESMFold2Experimental
 DEFAULT_WEIGHTS = "esmfold2"
 
 # Folding defaults differ from the checkpoint settings of 14 steps, 32 samples, and dropout 0.25.
-FOLD_DEFAULTS: dict[str, Any] = {"recycling_steps": 20, "num_steps": 200, "num_samples": 1, "lm_dropout": 0.3}
+FOLD_DEFAULTS: dict[str, Any] = {
+    "recycling_steps": 10,
+    "num_steps": 200,
+    "num_samples": 1,
+    "lm_dropout": 0.3,
+}
 # ESM-C input lengths are padded to a multiple of this, so a handful of jitted shapes serve many sequences.
 LM_BUCKET = 64
 

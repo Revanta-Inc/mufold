@@ -46,7 +46,7 @@ print(best.ptm, best.ranking_score)
 write_prediction(result, "out/example")
 ```
 
-Defaults: `recycling_steps=20` (21 passes), `sampling_steps=200`, `num_samples=1`.
+Defaults: `recycling_steps=10` (11 trunk passes), `sampling_steps=200`, `num_samples=1`.
 
 ## Usage
 
