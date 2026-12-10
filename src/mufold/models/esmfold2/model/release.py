@@ -81,9 +81,10 @@ class ESMFold2(ESMFold2Common):
     ) -> Float[Array, "n n c"]:
         width = self.config.pairwise_hidden_size
         std = (2.0 / (5.0 * width)) ** 0.5
-        return (jax.random.truncated_normal(key, -3.0, 3.0, (n_tokens, n_tokens, width), dtype=dtype) * std).astype(
-            dtype
-        )
+        # A key per row: one draw over all rows would give every row after the first new values as padding grows n.
+        rows = jax.vmap(jax.random.fold_in, in_axes=(None, 0))(key, jnp.arange(n_tokens))
+        init = jax.vmap(lambda k: jax.random.truncated_normal(k, -3.0, 3.0, (n_tokens, width), dtype=dtype))(rows)
+        return (init * std).astype(dtype)
 
     def draw_trunk(
         self,

@@ -25,6 +25,15 @@ def test_hoisted_draws_supports_typed_and_legacy_keys(key, with_step_key: bool) 
     assert (step0.key is not None) == with_step_key
 
 
+def test_hoisted_draws_keep_every_samples_noise_when_padding_appends_atoms() -> None:
+    def noise(atoms: int) -> tuple[np.ndarray, np.ndarray]:
+        init_noise, (step_keys, rotations, translations), draw = hoisted_draws(jax.random.key(0), 2, (3, atoms, 3))
+        return np.asarray(init_noise), np.asarray(draw((step_keys[1], rotations[1], translations[1])).noise)
+
+    for real, padded in zip(noise(8), noise(13), strict=True):
+        np.testing.assert_array_equal(padded[:, :8], real)
+
+
 def test_protenix2_and_mol1_prepare_bf16(on_cpu) -> None:
     from mufold.models.mol1.config import mol1_base
     from mufold.models.protenix2.config import protenix_v2

@@ -118,6 +118,15 @@ def edm_schedule(
     )
 
 
+def atom_noise(key: PRNGKeyArray, shape: tuple[int, ...], dtype: Any = jnp.float32) -> Array:
+    """Standard normal `[..., atoms, 3]` that keeps the real atoms' values when padding appends atoms.
+
+    Each value derives from its flat index. In a `[..., atoms, 3]` draw that index counts the atoms of every leading
+    row before it, padding included; in an atom-major draw it does not.
+    """
+    return jnp.moveaxis(jax.random.normal(key, (shape[-2], *shape[:-2], shape[-1]), dtype), 0, -2)
+
+
 def hoisted_draws(
     key: PRNGKeyArray,
     num_steps: int,
@@ -130,7 +139,7 @@ def hoisted_draws(
     lead = shape[:-2]
     n_step_keys = 2 if with_step_key else 1
     all_keys = jax.random.split(key, 2 + num_steps * n_step_keys)
-    init_noise = jax.random.normal(all_keys[0], shape, dtype)
+    init_noise = atom_noise(all_keys[0], shape, dtype)
     rot_tr = jax.random.normal(all_keys[1], (num_steps, *lead, 7))
     rotations = rotations_from_normals(rot_tr[..., :4])
     translations = rot_tr[..., 4:]
@@ -139,7 +148,7 @@ def hoisted_draws(
     def draw(inputs: tuple[Array, Array, Array]) -> StepDraws:
         s_keys, rot, tr = inputs
         k_hook = s_keys[1] if with_step_key else None
-        return StepDraws(jax.random.normal(s_keys[0], shape, dtype), rot, tr, k_hook)
+        return StepDraws(atom_noise(s_keys[0], shape, dtype), rot, tr, k_hook)
 
     return init_noise, (step_keys, rotations, translations), draw
 
