@@ -16,12 +16,12 @@ from mufold.models.boltz2.model.pairformer import (
 )
 from mufold.nn.conditioning import FourierEmbedding
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, cast
-from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import Transition
 
@@ -270,7 +270,7 @@ class TemplateV2Module(eqx.Module):
         feats: Feats,
         pair_mask: Float[Array, "n n"] | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c_z"]:
         template_mask = jnp.any(feats["template_mask"] != 0, axis=1).astype(jnp.float32)
@@ -341,12 +341,19 @@ class MSALayer(eqx.Module):
         token_mask: Float[Array, "n n"] | None,
         msa_mask: Float[Array, "s n"],
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
         num_mask: Float[Array, "n n"] | None = None,
     ) -> tuple[Float[Array, "n n c_z"], Float[Array, "s n c_m"]]:
-        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=kernel)
+        m = msa_row_update(
+            m,
+            z,
+            token_mask,
+            self.pair_weighted_averaging,
+            self.msa_transition,
+            kernel=split_triangle_kernels(kernel)[0],
+        )
         z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask)
         z = self.pairformer_layer(z, token_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         return z, m
@@ -402,7 +409,7 @@ class MSAModule(eqx.Module):
         emb: Float[Array, "n c_s"],
         feats: Feats,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         padded: bool = True,
         num_mask: Float[Array, "n n"] | None = None,
         remat: bool = False,
@@ -436,7 +443,7 @@ class MSAModule(eqx.Module):
                 what="MSA",
             )
             return z
-        infer = cuda_infer(kernel)
+        infer = cuda_infer(split_triangle_kernels(kernel)[0])
         assert infer is not None
         prepared = _prepare_pair_layer(stacked.pairformer_layer, plan, infer)
 
@@ -534,9 +541,7 @@ class TrunkModel(Protocol):
     pairformer_module: PairformerModule
 
 
-def trunk_inputs(
-    model: TrunkModel, s_inputs: Float[Array, "n c_s"], feats: Feats
-) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"], Float[Array, "n n c_z"]]:
+def trunk_inputs(model: TrunkModel, s_inputs: Float[Array, "n c_s"], feats: Feats) -> EmbeddedInputs:
     s_init = model.s_init(s_inputs)
     z_init = model.z_init_1(s_inputs)[:, None] + model.z_init_2(s_inputs)[None, :]
     z_init, relpos = add_pair_inputs(
@@ -547,7 +552,17 @@ def trunk_inputs(
         token_bonds_type=model.token_bonds_type,
         contact_conditioning=model.contact_conditioning,
     )
-    return s_init, z_init, relpos
+    msa_num_mask = None
+    if "msa_mask" in feats:
+        msa_mask = feats["msa_mask"].astype(jnp.float32)
+        msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
+    return EmbeddedInputs(
+        s_inputs=s_inputs,
+        s_init=s_init,
+        z_init=z_init,
+        relpos=relpos,
+        msa_num_mask=msa_num_mask,
+    )
 
 
 def trunk_forward(
@@ -559,7 +574,7 @@ def trunk_forward(
     *,
     recycling_steps: int,
     templates: bool = True,
-    kernel: TriangleKernel = "auto",
+    kernel: TriangleKernelSpec = "auto",
     remat: bool = False,
     stop_recycling_gradient: bool = False,
     initial_state: RecyclingState | None = None,

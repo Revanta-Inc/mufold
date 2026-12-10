@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import equinox as eqx
@@ -13,7 +14,7 @@ from mufold.models.bioemu2.model.layers import FusedRelativePositionEncoder
 from mufold.models.bioemu2.model.trunk import PairMixerSequenceEmbedder
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.weights import checkpoint_path
 
 
@@ -63,6 +64,17 @@ class BioEmu2(eqx.Module):
         shape = eqx.filter_eval_shape(cls, config, key=jax.random.key(0))
         return load_weights(shape, source)
 
+    def embed_inputs(
+        self,
+        feats: dict[str, Array],
+        *,
+        remat: bool = False,
+        fp32_residuals: bool = False,
+    ) -> EmbeddedInputs:
+        inputs = self.input_embedder(feats, remat=remat)
+        emb = self.sequence_embedder.embed_inputs(inputs, feats, fp32_residuals=fp32_residuals)
+        return replace(emb, relpos=self.rel_pos(feats))
+
     def trunk(
         self,
         feats: dict[str, Array],
@@ -74,8 +86,9 @@ class BioEmu2(eqx.Module):
         initial_state: RecyclingState | None = None,
         unconditional: bool = False,
         fp32_residuals: bool = False,
+        embedded: EmbeddedInputs | None = None,
     ) -> TrunkEmbeddings:
-        inputs = self.input_embedder(feats, remat=remat)
+        inputs = self.input_embedder(feats, remat=remat) if embedded is None else embedded.s_inputs
         state = self.sequence_embedder(
             inputs,
             feats,
@@ -86,9 +99,11 @@ class BioEmu2(eqx.Module):
             initial_state=initial_state,
             unconditional=unconditional,
             fp32_residuals=fp32_residuals,
+            embedded=embedded,
         )
         assert state.s is not None
-        return TrunkEmbeddings(inputs, state.s, state.z, self.rel_pos(feats), self.distogram_module(state.z))
+        relpos = self.rel_pos(feats) if embedded is None or embedded.relpos is None else embedded.relpos
+        return TrunkEmbeddings(inputs, state.s, state.z, relpos, self.distogram_module(state.z))
 
     def compute_static_context(
         self,

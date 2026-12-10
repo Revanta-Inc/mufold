@@ -31,16 +31,30 @@ from mufold.models.protenix2.summary import (
     rank_samples,
     summarize_sample,
 )
-from mufold.nn.alphafold3.confidence import prepare_summary_inputs
+from mufold.nn.alphafold3.confidence import (
+    ReducedAf3Confidence,
+    build_af3_confidence_outputs,
+    concat_af3_confidence,
+    cut_af3_confidence,
+    prepare_af3_summary_inputs,
+)
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
-from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.options import PredictionOptions, RandomKey, random_key, random_seed, sampling_config
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    random_key,
+    random_seed,
+    resolve_triangle_kernels,
+    sampling_config,
+    should_keep_confidence_logits,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage, stage_scope
 from mufold.soft import (
     RoundedResidue,
@@ -117,8 +131,8 @@ def prepare(model: Protenix, *, dtype: Any = None) -> Protenix:
 class Prediction(RankedPrediction):
     name: str
     coords: Float[Array, "n_sample n_atom 3"]
-    confidence: ConfidencePredictions
-    distogram: Float[Array, "n_token n_token 64"]
+    confidence: ConfidenceOutputs
+    distogram_logits: Float[Array, "n_token n_token 64"]
     summaries: tuple[SummaryConfidence, ...]
     job: JobFeatures | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
@@ -130,14 +144,13 @@ class Prediction(RankedPrediction):
     @property
     def distogram_distribution(self) -> DistanceDistribution:
         if self.job is None:
-            return _distogram_distribution(self.distogram)
-        n_tok = self.job.n_token
+            return _distogram_distribution(self.distogram_logits)
         return _distogram_distribution(
-            self.distogram,
-            token_mask=self.job.token_mask[:n_tok],
-            token_index=self.job.features["token_index"][:n_tok],
+            self.distogram_logits,
+            token_mask=self.job.token_mask[: self.job.n_token],
+            token_index=self.job.token_index,
             atom_token=self.job.atom_token[self.job.atom_mask],
-            asym_id=self.job.features["asym_id"][:n_tok],
+            asym_id=self.job.asym_id,
         )
 
     @property
@@ -145,21 +158,13 @@ class Prediction(RankedPrediction):
         """Sample indices from best to worst ranking score."""
         return rank_samples(list(self.summaries))
 
-    def plddt(self) -> Float[Array, "n_sample n_atom"]:
-        """Per-atom pLDDT of every sample, 0-100."""
-        if self.confidence.plddt is None:
-            raise ValueError("this prediction did not compute pLDDT")
-        n_bins = self.confidence.plddt.shape[-1]
-        centers = (jnp.arange(n_bins) + 0.5) * (100.0 / n_bins)
-        return jax.nn.softmax(self.confidence.plddt, axis=-1) @ centers
-
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
         from mufold.models.protenix2.postprocess import fix_cterminal_carboxyl_oxygens
 
         if self.job is None:
             raise ValueError("this prediction carries no job: samples() needs the one `predict` was given")
-        if self.confidence.plddt is None:
+        if self.confidence.plddt_atom is None and self.confidence.plddt_token is None:
             raise ValueError("samples() needs the pLDDT head, which this prediction did not compute")
         coords = fix_cterminal_carboxyl_oxygens(np.asarray(self.coords, np.float32), self.job.atom_array)
         return [
@@ -169,11 +174,12 @@ class Prediction(RankedPrediction):
                 coords=coords[i],
                 atom_token=self.job.atom_token[self.job.atom_mask],
                 token_mol_type=self.job.token_mol_type,
-                atom_plddt=100 * summary.plddt_per_atom,
-                pae=None if self.confidence.pae is None else summary.pae,
+                plddt_atom=None if self.confidence.plddt_atom is None else np.asarray(self.confidence.plddt_atom[i]),
+                plddt_token=None if self.confidence.plddt_token is None else np.asarray(self.confidence.plddt_token[i]),
+                pae=None if self.confidence.pae is None else np.asarray(self.confidence.pae[i]),
                 ptm=summary.ptm,
                 iptm=summary.iptm,
-                pde=None if self.confidence.pde is None else summary.pde,
+                pde=None if self.confidence.pde is None else np.asarray(self.confidence.pde[i]),
                 ranking_score=summary.ranking_score,
                 summary=summary.to_json(),
                 components=self.job.components,
@@ -186,7 +192,6 @@ def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistributio
     spec = BinSpec(DISTOGRAM_BINS.min_bin, DISTOGRAM_BINS.max_bin, values.shape[-1])
     return DistanceDistribution(
         values,
-        representation="logits",
         bins=spec.centers(),
         boundaries=np.linspace(spec.min_bin, spec.max_bin, spec.no_bins - 1, dtype=np.float32),
         **metadata,
@@ -204,11 +209,7 @@ class FoldOptions(PredictionOptions, total=False):
     sampler: SamplerConfig | None
     mc_dropout: bool | None
     msa_sampling: bool
-    trimul_kernel: TriangleKernel
-    triatt_kernel: TriangleKernel
     autotune_gemms: bool
-    pad_to: PadTo | None
-    soft_inputs: SoftInputs | None
 
 
 def _resolve_job(
@@ -247,12 +248,11 @@ def _apply_soft_batch(
         out["msa"] = jax.ShapeDtypeStruct((*out["msa"].shape, _NUM_RESTYPES), jnp.float32)
         return out
     res_enc, aln_enc, prof_enc = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, _NUM_RESTYPES)
-    restype = np.asarray(out["restype"], dtype=np.float32).copy()
-    restype[rows] = res_enc
+    rows_idx = jnp.asarray(rows, dtype=jnp.int32)
     msa_oh, profile = apply_af3_soft_msa(
         job,
-        np.asarray(out["msa"], dtype=np.int32),
-        np.asarray(out["profile"], dtype=np.float32),
+        out["msa"],
+        out["profile"],
         rows,
         aln_enc,
         prof_enc,
@@ -260,9 +260,9 @@ def _apply_soft_batch(
         gap_token=_MSA_GAP,
         vocab_size=_NUM_RESTYPES,
     )
-    out["restype"] = jnp.asarray(restype)
-    out["msa"] = jnp.asarray(msa_oh)
-    out["profile"] = jnp.asarray(profile)
+    out["restype"] = jnp.asarray(out["restype"], dtype=jnp.float32).at[rows_idx].set(res_enc)
+    out["msa"] = msa_oh
+    out["profile"] = profile
     return out
 
 
@@ -356,7 +356,7 @@ def _predict[M: Protenix](
     if loading:
         _executables(shape, arrays, statics)  # while the weights arrive
     network = model.result() if loading else model
-    coords, confidence, distogram, report = _forward(
+    coords, raw_conf, distogram, report = _forward(
         network,
         arrays,
         statics,
@@ -365,13 +365,14 @@ def _predict[M: Protenix](
         objective=objective,
         config=config,
     )
-    coords, confidence, distogram = _cut(coords, confidence, distogram, job.n_token, job.n_atom)
+    coords, raw_conf, distogram = _cut(coords, raw_conf, distogram, job.n_token, job.n_atom)
+    summaries = _summarize(job, coords, raw_conf, distogram, statics["n_cycle"])
     return Prediction(
         name=job.name,
         coords=coords,
-        confidence=confidence,
-        distogram=distogram,
-        summaries=_summarize(job, coords, confidence, distogram, statics["n_cycle"]),
+        confidence=build_af3_confidence_outputs(summaries, job.atom_token[job.atom_mask], job.n_token, raw_conf),
+        distogram_logits=distogram,
+        summaries=summaries,
         job=job,
         rounded_residues=rounded,
     ), report
@@ -398,16 +399,15 @@ def _prepare(
     probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """The stages' array arguments and static arguments for one job (shared by `predict` and `precompile`)."""
-    unknown = options.keys() - FoldOptions.__annotations__.keys()
-    if unknown:
-        raise TypeError(f"unexpected prediction options: {', '.join(sorted(unknown))}")
+    validate_fold_options(options, FoldOptions)
     key = random_key(key)
     sampler = sampling_config(
         options.get("sampler") or SamplerConfig(),
         sampling_steps=options.get("sampling_steps"),
         num_samples=options.get("num_samples"),
     )
-    kernel = check_kernel(options.get("kernel", "auto"))
+    trimul_kernel, triattn_kernel = resolve_triangle_kernels(options)
+    keep_logits = should_keep_confidence_logits(options)
     recycling_steps = resolve_recycling_steps(options.get("recycling_steps"), default=model.config.n_cycle - 1)
     features = job.features
     pad_to = options.get("pad_to")
@@ -438,42 +438,26 @@ def _prepare(
         "mc_dropout": options.get("mc_dropout"),
         "msa_sampling": options.get("msa_sampling", True),
         "sampler": sampler,
-        "trimul_kernel": check_kernel(options.get("trimul_kernel", kernel)),
-        "triatt_kernel": check_kernel(options.get("triatt_kernel", kernel)),
+        "trimul_kernel": trimul_kernel,
+        "triattn_kernel": triattn_kernel,
         "precision": precision,
         "autotune_gemms": options.get("autotune_gemms", False),
         "padded": padded,
+        "keep_logits": keep_logits,
     }
     return (batch, k_trunk, k_sample), statics
 
 
-def _cut_confidence(confidence: ConfidencePredictions, n_token: int, n_atom: int) -> ConfidencePredictions:
-    """Trim confidence outputs to ``(n_token, n_atom)``, skipping already-trimmed arrays."""
-
-    def pairs(x: Array | None) -> Array | None:
-        if x is None or (x.shape[1] == n_token and x.shape[2] == n_token):
-            return x
-        return x[:, :n_token, :n_token]
-
-    def atoms(x: Array | None) -> Array | None:
-        if x is None or x.shape[1] == n_atom:
-            return x
-        return x[:, :n_atom]
-
-    return ConfidencePredictions(
-        plddt=atoms(confidence.plddt),
-        pae=pairs(confidence.pae),
-        pde=pairs(confidence.pde),
-        resolved=atoms(confidence.resolved),
-    )
-
-
 def _cut(
-    coords: Array, confidence: ConfidencePredictions, distogram: Array, n_token: int, n_atom: int
-) -> tuple[Array, ConfidencePredictions, Array]:
+    coords: Array,
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+    distogram: Array,
+    n_token: int,
+    n_atom: int,
+) -> tuple[Array, ConfidencePredictions | ReducedAf3Confidence, Array]:
     return (
         coords if coords.shape[1] == n_atom else coords[:, :n_atom],
-        _cut_confidence(confidence, n_token, n_atom),
+        cut_af3_confidence(confidence, n_token, n_atom),
         distogram
         if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
         else distogram[:n_token, :n_token],
@@ -481,34 +465,37 @@ def _cut(
 
 
 def _summarize(
-    job: JobFeatures, coords: Array, confidence: ConfidencePredictions, distogram: Array, n_cycle: int
+    job: JobFeatures,
+    coords: Array,
+    raw_conf: ConfidencePredictions | ReducedAf3Confidence,
+    distogram: Array,
+    n_cycle: int,
 ) -> tuple[SummaryConfidence, ...]:
     """Score each sample on the host, where the chain layout is plain data."""
-    if confidence.plddt is None or confidence.pae is None or confidence.pde is None:
-        raise ValueError("summaries need the pLDDT, PAE and PDE heads")
     f = job.features
-    n_tok, n_atom = job.n_token, job.n_atom
-    contact, coords_host, sample_scores = prepare_summary_inputs(
+    asym_id = job.asym_id
+    has_frame = np.asarray(f["has_frame"], bool)[job.token_mask]
+    atom_token = job.atom_token[job.atom_mask]
+    is_ligand = np.asarray(f["is_ligand"])[job.atom_mask]
+    contact, coords_h, sample_scores = prepare_af3_summary_inputs(
         distogram=distogram,
-        plddt=confidence.plddt,
-        pae=confidence.pae,
-        pde=confidence.pde,
+        confidence=raw_conf,
         coords=coords,
-        asym_id=f["asym_id"][:n_tok],
+        asym_id=asym_id,
         contact_mask=DISTOGRAM_BINS.centers() < CONTACT_THRESHOLD,
     )
     return tuple(
         summarize_sample(
             **sample_scores[i],
             contact_probs=contact,
-            coords=coords_host[i],
-            asym_id=f["asym_id"][:n_tok],
-            has_frame=f["has_frame"][:n_tok],
-            atom_to_token_idx=f["atom_to_token_idx"][:n_atom],
-            is_ligand=f["is_ligand"][:n_atom],
+            coords=coords_h[i],
+            asym_id=asym_id,
+            has_frame=has_frame,
+            atom_to_token_idx=atom_token,
+            is_ligand=is_ligand,
             num_recycles=n_cycle,
         )
-        for i in range(coords_host.shape[0])
+        for i in range(coords_h.shape[0])
     )
 
 
@@ -541,7 +528,7 @@ def _forward(
             batch,
             distribution,
             statics["trimul_kernel"],
-            statics["triatt_kernel"],
+            statics["triattn_kernel"],
             statics["mc_dropout"],
             statics["msa_sampling"],
             statics["precision"],
@@ -549,7 +536,7 @@ def _forward(
             embedded=embedded,
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=k_trunk, config=config)
-        trunk, distogram = released.sampling_output_like(trunk), released.distribution.values
+        trunk, distogram = released.sampling_output_like(trunk), released.distribution.logits
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
         del adapter, embedded, released, distribution
@@ -566,27 +553,16 @@ def _forward(
             for i in range(n_out):
                 part = confidence_stage(params, batch, conf_trunk, coords[i : i + 1])
                 if n_token is not None and n_atom is not None:
-                    part = _cut_confidence(part, n_token, n_atom)
+                    part = cut_af3_confidence(part, n_token, n_atom)
                 parts.append(jax.device_get(part))
                 step(i + 1)
-
-        def _cat_host(name: str) -> Array | None:
-            vals = [getattr(p, name) for p in parts]
-            if vals[0] is None:
-                return None
-            cat = np.concatenate([np.asarray(v) for v in vals], axis=0)
-            cpus = jax.devices("cpu")
-            return jax.device_put(cat, cpus[0]) if cpus else jnp.asarray(cat)
-
-        confidence = ConfidencePredictions(
-            plddt=_cat_host("plddt"),
-            pae=_cat_host("pae"),
-            pde=_cat_host("pde"),
-            resolved=_cat_host("resolved"),
-        )
+        confidence: ConfidencePredictions | ReducedAf3Confidence = concat_af3_confidence(parts)
     else:
         confidence = run_stage(
-            "confidence", lambda: confidence_stage(params, batch, conf_trunk, coords), total=n_out, unit="samples"
+            "confidence",
+            lambda: confidence_stage(params, batch, conf_trunk, coords),
+            total=n_out,
+            unit="samples",
         )
     return coords, confidence, distogram, report
 
@@ -639,10 +615,11 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
 
 def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable[..., Any], ...]:
     sampler: SamplerConfig = statics["sampler"]
-    kernels = {"trimul_kernel": statics["trimul_kernel"], "triatt_kernel": statics["triatt_kernel"]}
+    kernels = {"trimul_kernel": statics["trimul_kernel"], "triattn_kernel": statics["triattn_kernel"]}
     dtype = precision_dtype(statics["precision"])
 
     padded: bool = statics["padded"]
+    keep_logits: bool = statics["keep_logits"]
 
     def trunk(params: Any, batch: Any, key: Any) -> tuple[TrunkOutputs, Array]:
         model = eqx.combine(params, static)
@@ -665,9 +642,11 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
         with autocast(dtype):
             return model.sample_coordinates(batch, trunk, key=key, config=sampler, padded=padded)
 
-    def confidence(params: Any, batch: Any, trunk: TrunkOutputs, coords: Array) -> ConfidencePredictions:
+    def confidence(
+        params: Any, batch: Any, trunk: TrunkOutputs, coords: Array
+    ) -> ConfidencePredictions | ReducedAf3Confidence:
         model = eqx.combine(params, static)
         with autocast(dtype):
-            return model.confidence(batch, trunk, coords, padded=padded, **kernels)
+            return model.confidence(batch, trunk, coords, padded=padded, keep_logits=keep_logits, **kernels)
 
     return trunk, sample, confidence

@@ -7,7 +7,7 @@ from jaxtyping import Array, DTypeLike, Float, PRNGKeyArray
 
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2.config import ModelConfig
-from mufold.models.esmfold2.model.common import ESMFold2Common, Inputs, TrunkDraws
+from mufold.models.esmfold2.model.common import ESMFold2Common, TrunkDraws
 from mufold.models.esmfold2.model.embedders import lm_dropout_keep
 from mufold.models.esmfold2.model.heads import ConfidenceHead
 from mufold.models.esmfold2.model.msa import MSAEncoder
@@ -16,7 +16,7 @@ from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa,
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["ESMFold2"]
 
@@ -127,7 +127,7 @@ class ESMFold2(ESMFold2Common):
     def _trunk(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         lm_hidden_states: Float[Array, "n layers d_model"] | None,
         draws: TrunkDraws,
         *,
@@ -156,6 +156,7 @@ class ESMFold2(ESMFold2Common):
         elif fp32_residuals and lm_z is not None:
             lm_z = lm_z.astype(z_init.dtype)
         a, b_mat = self.discretized_dynamics()
+        assert inputs.token_mask is not None
         loop, rows_xs = msa_loop(self.msa_encoder, f, draws, inputs.token_mask, steps)
         drop_xs = None
         if dropout:

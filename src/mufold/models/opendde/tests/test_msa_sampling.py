@@ -136,7 +136,7 @@ def test_predict_subsamples_msa_for_v1_and_v2(constraint_embedder: bool):
     full_b = run(1, False)
 
     # Disabling msa_sampling keeps the trunk distogram deterministic across keys.
-    np.testing.assert_allclose(np.asarray(full_a.distogram), np.asarray(full_b.distogram), atol=1e-6)
+    np.testing.assert_allclose(np.asarray(full_a.distogram_logits), np.asarray(full_b.distogram_logits), atol=1e-6)
     # Enabling msa_sampling draws different 3-row subsets per key and differs from the full 10-row MSA.
-    assert np.abs(np.asarray(sub_a.distogram) - np.asarray(sub_b.distogram)).max() > 1e-5
-    assert np.abs(np.asarray(sub_a.distogram) - np.asarray(full_a.distogram)).max() > 1e-5
+    assert np.abs(np.asarray(sub_a.distogram_logits) - np.asarray(sub_b.distogram_logits)).max() > 1e-5
+    assert np.abs(np.asarray(sub_a.distogram_logits) - np.asarray(full_a.distogram_logits)).max() > 1e-5

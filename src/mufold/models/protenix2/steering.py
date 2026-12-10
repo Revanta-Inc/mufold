@@ -6,17 +6,15 @@ from mufold.distributions import DistanceDistribution
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision, autocast, precision_dtype
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
 @_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
-def embed_inputs(model: Protenix, batch: dict) -> tuple[jax.Array, jax.Array, jax.Array]:
+def embed_inputs(model: Protenix, batch: dict) -> EmbeddedInputs:
     """Precompute constant input-embedder and initial-pair tensors once before steering."""
     with autocast(None):
-        s_inputs, s_init = model.embed_inputs(batch)
-        z_init = model.initial_pair(s_init, batch)
-    return s_inputs, s_init, z_init
+        return model.embed_inputs(batch)
 
 
 class SteeringAdapter(eqx.Module):
@@ -24,12 +22,12 @@ class SteeringAdapter(eqx.Module):
     batch: dict
     distribution: DistanceDistribution
     trimul_kernel: TriangleKernel = eqx.field(static=True)
-    triatt_kernel: TriangleKernel = eqx.field(static=True)
+    triattn_kernel: TriangleKernel = eqx.field(static=True)
     mc_dropout: bool | None = eqx.field(static=True)
     msa_sampling: bool = eqx.field(static=True)
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
-    embedded: tuple[jax.Array, jax.Array, jax.Array] | None = None
+    embedded: EmbeddedInputs | None = None
 
     @property
     def deterministic(self) -> bool:
@@ -39,7 +37,7 @@ class SteeringAdapter(eqx.Module):
         return TrunkState(
             output,
             output.recycling_state,
-            eqx.tree_at(lambda d: d.values, self.distribution, logits),
+            eqx.tree_at(lambda d: d.logits, self.distribution, logits),
         )
 
     def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState:
@@ -58,7 +56,7 @@ class SteeringAdapter(eqx.Module):
                 n_cycle=1,
                 initial_state=carry,
                 trimul_kernel=self.trimul_kernel,
-                triatt_kernel=self.triatt_kernel,
+                triattn_kernel=self.triattn_kernel,
                 stop_recycling_gradient=False,
                 remat=True,
                 fp32_residuals=self.precision != "fp32",

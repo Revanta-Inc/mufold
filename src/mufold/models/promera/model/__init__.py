@@ -1,3 +1,3 @@
-from mufold.models.promera.model.promera import PromeraModel
+from mufold.models.promera.model.promera import PromeraModel, TrunkOutputs
 
-__all__ = ["PromeraModel"]
+__all__ = ["PromeraModel", "TrunkOutputs"]

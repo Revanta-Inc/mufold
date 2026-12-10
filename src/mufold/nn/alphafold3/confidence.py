@@ -1,10 +1,14 @@
-from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+
+from mufold.nn.alphafold3.heads import ConfidencePredictions
+from mufold.prediction import ConfidenceOutputs
 
 __all__ = [
     "AF3_CLASH_THRESHOLD",
@@ -12,16 +16,22 @@ __all__ = [
     "PDE_BINS",
     "PLDDT_BINS",
     "BinSpec",
+    "ReducedAf3Confidence",
+    "build_af3_confidence_outputs",
     "chain_gpde_tables",
     "chain_plddt_tables",
     "chain_ptm_tables",
     "compute_iptm",
     "compute_ptm",
+    "concat_af3_confidence",
     "contiguous_chain_ids",
+    "cut_af3_confidence",
     "has_af3_clash",
     "logits_to_score",
+    "pae_tm_matrices",
+    "prepare_af3_summary_inputs",
     "prepare_summary_inputs",
-    "reduce_pae_tm_on_device",
+    "reduce_af3_confidence",
     "softmax",
     "tm_weight",
 ]
@@ -69,17 +79,17 @@ def tm_weight(n: int) -> np.ndarray:
 
 
 def _token_pair_tm(
-    pae_prob: np.ndarray | Mapping[int, np.ndarray], n: int, mask: np.ndarray | None = None
+    pae_prob: np.ndarray | tuple[np.ndarray, np.ndarray], n: int, mask: np.ndarray | None = None
 ) -> np.ndarray:
-    if isinstance(pae_prob, Mapping):
-        per_pair = pae_prob[n]
-        return per_pair if mask is None else per_pair[mask][:, mask]
+    if isinstance(pae_prob, tuple):
+        ptm_arr, pair_ptm_arr = pae_prob
+        return ptm_arr if mask is None else pair_ptm_arr[mask][:, mask]
     sub = pae_prob if mask is None else pae_prob[mask][:, mask]
     return sub @ tm_weight(n)
 
 
 def compute_ptm(
-    pae_prob: np.ndarray | Mapping[int, np.ndarray], has_frame: np.ndarray, mask: np.ndarray | None = None
+    pae_prob: np.ndarray | tuple[np.ndarray, np.ndarray], has_frame: np.ndarray, mask: np.ndarray | None = None
 ) -> float:
     """pTM aligned on each framed token in turn; the best alignment wins."""
     hf = has_frame if mask is None else has_frame[mask]
@@ -90,7 +100,7 @@ def compute_ptm(
 
 
 def compute_iptm(
-    pae_prob: np.ndarray | Mapping[int, np.ndarray],
+    pae_prob: np.ndarray | tuple[np.ndarray, np.ndarray],
     has_frame: np.ndarray,
     asym_id: np.ndarray,
     mask: np.ndarray | None = None,
@@ -108,7 +118,7 @@ def compute_iptm(
 
 
 def chain_ptm_tables(
-    pae_prob: np.ndarray | Mapping[int, np.ndarray],
+    pae_prob: np.ndarray | tuple[np.ndarray, np.ndarray],
     has_frame: np.ndarray,
     asym_id: np.ndarray,
     token_is_ligand: np.ndarray,
@@ -254,36 +264,33 @@ def has_af3_clash(
     return False
 
 
-_MAX_DEVICE_TM_SIZES = 16
-
-
 def _on_gpu(arr: Any) -> bool:
-    return (
-        jax.default_backend() == "gpu"
-        and isinstance(arr, jax.Array)
-        and next(iter(arr.devices())).platform == "gpu"
+    return jax.default_backend() == "gpu" and isinstance(arr, jax.Array) and next(iter(arr.devices())).platform == "gpu"
+
+
+def pae_tm_matrices(
+    pae_probs: jax.Array, asym_id: jax.Array, token_mask: jax.Array | None = None
+) -> tuple[jax.Array, jax.Array]:
+    """Compute complex ``ptm_arr`` and chain/pair ``pair_ptm_arr`` from ``[N, N, 64]`` PAE probabilities."""
+    pae_bins = jnp.asarray(PAE_BINS.centers(), jnp.float32)
+    tok_mask = jnp.ones(asym_id.shape, dtype=jnp.bool_) if token_mask is None else token_mask.astype(jnp.bool_)
+    n_res = jnp.sum(tok_mask.astype(jnp.float32))
+    same_chain = (asym_id[:, None] == asym_id[None, :]) & (tok_mask[:, None] & tok_mask[None, :])
+    chain_len = jnp.sum(same_chain.astype(jnp.float32), axis=-1)
+    pair_sz = jnp.where(
+        asym_id[:, None] == asym_id[None, :], chain_len[:, None], chain_len[:, None] + chain_len[None, :]
     )
 
+    def _d0(sz: jax.Array) -> jax.Array:
+        return jnp.float32(1.24) * jnp.power(
+            jnp.maximum(sz, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1 / 3)
+        ) - jnp.float32(1.8)
 
-def _tm_projection_columns(
-    asym_id: np.ndarray, *, include_pae: bool
-) -> tuple[set[int], dict[int, int], np.ndarray] | None:
-    counts = np.bincount(contiguous_chain_ids(np.asarray(asym_id))).tolist()
-    all_sizes = {
-        sum(counts),
-        *counts,
-        *(counts[a] + counts[b] for a in range(len(counts)) for b in range(a + 1, len(counts))),
-    }
-    unique_keys = sorted({max(sz, 19) for sz in all_sizes})
-    if len(unique_keys) > _MAX_DEVICE_TM_SIZES:
-        return None
-    offset = int(include_pae)
-    cols = np.zeros((PAE_BINS.no_bins, offset + _MAX_DEVICE_TM_SIZES), np.float32)
-    if include_pae:
-        cols[:, 0] = PAE_BINS.centers()
-    for idx, key in enumerate(unique_keys):
-        cols[:, idx + offset] = tm_weight(key)
-    return all_sizes, {key: idx + offset for idx, key in enumerate(unique_keys)}, cols
+    w_all = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0(n_res)))
+    ptm_arr = jnp.matmul(pae_probs, w_all, precision=jax.lax.Precision.HIGHEST)
+    w_pair = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0(pair_sz)[..., None]))
+    pair_ptm_arr = jnp.sum(pae_probs * w_pair, axis=-1)
+    return ptm_arr, pair_ptm_arr
 
 
 @jax.jit
@@ -294,6 +301,19 @@ def _softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
 @jax.jit
 def _map_softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
     return jax.lax.map(lambda x: _softmax_proj(x, proj), logits)
+
+
+@jax.jit
+def _map_pae_summary(logits: jax.Array, asym_id: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    centers = jnp.asarray(PAE_BINS.centers(), jnp.float32)
+
+    def one(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        probs = jax.nn.softmax(x.astype(jnp.float32), axis=-1)
+        pae = jnp.matmul(probs, centers, precision=jax.lax.Precision.HIGHEST)
+        ptm_arr, pair_ptm_arr = pae_tm_matrices(probs, asym_id)
+        return pae, ptm_arr, pair_ptm_arr
+
+    return jax.lax.map(one, logits)
 
 
 def prepare_summary_inputs(
@@ -308,27 +328,22 @@ def prepare_summary_inputs(
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
     """Return ``(contact, coords_host, per_sample_kwargs)``, reducing 50/64-bin logits on GPU when available."""
     mask_f32 = np.asarray(contact_mask, np.float32)
-    if _on_gpu(pae) and (proj := _tm_projection_columns(asym_id, include_pae=True)) is not None:
-        all_sizes, key_to_col, pae_cols = proj
-        contact, atom_plddts, pdes, pae_reds, coords_host = jax.device_get((
-            _softmax_proj(distogram, jnp.asarray(mask_f32)),
-            _map_softmax_proj(plddt, jnp.asarray(PLDDT_BINS.centers())),
-            _map_softmax_proj(pde, jnp.asarray(PDE_BINS.centers())),
-            _map_softmax_proj(pae, jnp.asarray(pae_cols)),
-            coords,
-        ))
+    if _on_gpu(pae):
+        aid = jnp.asarray(contiguous_chain_ids(np.asarray(asym_id)), jnp.int32)
+        contact, atom_plddts, pdes, (pae_mats, ptm_arrs, pair_ptm_arrs), coords_host = jax.device_get(
+            (
+                _softmax_proj(distogram, jnp.asarray(mask_f32)),
+                _map_softmax_proj(plddt, jnp.asarray(PLDDT_BINS.centers())),
+                _map_softmax_proj(pde, jnp.asarray(PDE_BINS.centers())),
+                _map_pae_summary(pae, aid),
+                coords,
+            )
+        )
         return (
             contact,
             coords_host,
             [
-                {
-                    "reduced": (
-                        atom_plddts[i],
-                        pdes[i],
-                        pae_reds[i, ..., 0],
-                        {sz: pae_reds[i, ..., key_to_col[max(sz, 19)]] for sz in all_sizes},
-                    )
-                }
+                {"reduced": (atom_plddts[i], pdes[i], pae_mats[i], (ptm_arrs[i], pair_ptm_arrs[i]))}
                 for i in range(coords_host.shape[0])
             ],
         )
@@ -345,10 +360,168 @@ def prepare_summary_inputs(
     )
 
 
-def reduce_pae_tm_on_device(pae_logits: Any, asym_id: np.ndarray) -> list[dict[int, np.ndarray]] | None:
-    """Reduce ``[S, N, N, 64]`` PAE logits to per-size TM matrices on GPU."""
-    if not _on_gpu(pae_logits) or (proj := _tm_projection_columns(asym_id, include_pae=False)) is None:
-        return None
-    all_sizes, key_to_col, tm_cols = proj
-    reduced = np.asarray(jax.device_get(_map_softmax_proj(pae_logits, jnp.asarray(tm_cols))))
-    return [{sz: reduced[i, ..., key_to_col[max(sz, 19)]] for sz in all_sizes} for i in range(reduced.shape[0])]
+class ReducedAf3Confidence(eqx.Module):
+    """Per-sample reduced AF3 confidence expectations plus complex and per-chain/pair TM matrices."""
+
+    plddt_atom: jax.Array
+    pae: jax.Array
+    pde: jax.Array
+    ptm_arr: jax.Array
+    pair_ptm_arr: jax.Array
+
+
+def _reduce_one_af3(
+    preds: ConfidencePredictions, asym_id: jax.Array, token_mask: jax.Array | None
+) -> ReducedAf3Confidence:
+    assert preds.plddt is not None
+    assert preds.pae is not None
+    assert preds.pde is not None
+    hi = jax.lax.Precision.HIGHEST
+    pae_probs = jax.nn.softmax(preds.pae.astype(jnp.float32), axis=-1)
+    ptm_arr, pair_ptm_arr = pae_tm_matrices(pae_probs, asym_id, token_mask)
+    return ReducedAf3Confidence(
+        plddt_atom=jnp.matmul(
+            jax.nn.softmax(preds.plddt.astype(jnp.float32), axis=-1), jnp.asarray(PLDDT_BINS.centers()), precision=hi
+        ),
+        pae=jnp.matmul(pae_probs, jnp.asarray(PAE_BINS.centers()), precision=hi),
+        pde=jnp.matmul(
+            jax.nn.softmax(preds.pde.astype(jnp.float32), axis=-1), jnp.asarray(PDE_BINS.centers()), precision=hi
+        ),
+        ptm_arr=ptm_arr,
+        pair_ptm_arr=pair_ptm_arr,
+    )
+
+
+def reduce_af3_confidence(
+    preds: ConfidencePredictions,
+    asym_id: jax.Array,
+    token_mask: jax.Array | None = None,
+) -> ReducedAf3Confidence:
+    """Reduce single-sample or sample-batched AF3 confidence logits inside a compiled stage."""
+    assert preds.plddt is not None
+    if preds.plddt.ndim == 3:
+        core = ConfidencePredictions(plddt=preds.plddt, pae=preds.pae, pde=preds.pde, resolved=None)
+        return jax.lax.map(lambda p: _reduce_one_af3(p, asym_id, token_mask), core)
+    return _reduce_one_af3(preds, asym_id, token_mask)
+
+
+def cut_af3_confidence(
+    confidence: ConfidencePredictions | ReducedAf3Confidence, n_token: int, n_atom: int
+) -> ConfidencePredictions | ReducedAf3Confidence:
+    """Trim padded AF3 confidence outputs back to ``(n_token, n_atom)``."""
+
+    def pair(x: jax.Array | None) -> Any:
+        if x is None or (x.shape[1] == n_token and x.shape[2] == n_token):
+            return x
+        return x[:, :n_token, :n_token]
+
+    def atom(x: jax.Array | None) -> Any:
+        return x if (x is None or x.shape[1] == n_atom) else x[:, :n_atom]
+
+    if isinstance(confidence, ReducedAf3Confidence):
+        return ReducedAf3Confidence(
+            atom(confidence.plddt_atom),
+            pair(confidence.pae),
+            pair(confidence.pde),
+            pair(confidence.ptm_arr),
+            pair(confidence.pair_ptm_arr),
+        )
+    return ConfidencePredictions(
+        atom(confidence.plddt), pair(confidence.pae), pair(confidence.pde), atom(confidence.resolved)
+    )
+
+
+def concat_af3_confidence[T](parts: Sequence[T]) -> T:
+    """Concatenate streamed single-sample AF3 confidence outputs onto host CPU arrays."""
+    cpus = jax.devices("cpu")
+
+    def cat(*xs: Any) -> Any:
+        arr = np.concatenate([np.asarray(x) for x in xs], axis=0)
+        return jax.device_put(arr, cpus[0]) if cpus else jnp.asarray(arr)
+
+    return jax.tree.map(cat, *parts)
+
+
+def prepare_af3_summary_inputs(
+    *,
+    distogram: Any,
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+    coords: Any,
+    asym_id: np.ndarray,
+    contact_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Prepare ``(contact, coords_host, per_sample_kwargs)`` for either raw logits or ``ReducedAf3Confidence``."""
+    if not isinstance(confidence, ReducedAf3Confidence):
+        if confidence.plddt is None or confidence.pae is None or confidence.pde is None:
+            raise ValueError("summaries need the pLDDT, PAE and PDE heads")
+        return prepare_summary_inputs(
+            distogram=distogram,
+            plddt=confidence.plddt,
+            pae=confidence.pae,
+            pde=confidence.pde,
+            coords=coords,
+            asym_id=asym_id,
+            contact_mask=contact_mask,
+        )
+    mask_f32 = np.asarray(contact_mask, np.float32)
+    contact_in = (
+        _softmax_proj(distogram, jnp.asarray(mask_f32))
+        if _on_gpu(distogram)
+        else softmax(np.asarray(distogram)) @ mask_f32
+    )
+    contact, coords_host, atom_plddts, pae_mats, pdes, ptm_arrs, pair_ptm_arrs = jax.device_get(
+        (
+            contact_in,
+            coords,
+            confidence.plddt_atom,
+            confidence.pae,
+            confidence.pde,
+            confidence.ptm_arr,
+            confidence.pair_ptm_arr,
+        )
+    )
+    sample_scores = [
+        {"reduced": (atom_plddts[i], pdes[i], pae_mats[i], (ptm_arrs[i], pair_ptm_arrs[i]))}
+        for i in range(coords_host.shape[0])
+    ]
+    return np.asarray(contact), np.asarray(coords_host), sample_scores
+
+
+def build_af3_confidence_outputs(
+    summaries: Sequence[Any],
+    atom_token: np.ndarray,
+    n_token: int,
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+) -> ConfidenceOutputs:
+    """Assemble shared ``ConfidenceOutputs`` from AF3 summaries and optional raw logits."""
+    plddt_atom = np.stack([s.plddt_per_atom for s in summaries], axis=0).astype(np.float32)
+    valid = (atom_token >= 0) & (atom_token < n_token)
+    owners = atom_token[valid]
+    counts = np.bincount(owners, minlength=n_token)
+    sums = np.zeros((len(summaries), n_token), dtype=np.float64)
+    for i in range(len(summaries)):
+        np.add.at(sums[i], owners, plddt_atom[i, valid])
+    plddt_token = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0).astype(np.float32)
+    chain_ptm = np.stack([s.chain_ptm for s in summaries], axis=0).astype(np.float32)
+    chain_pair_iptm = np.stack([s.chain_pair_iptm for s in summaries], axis=0).astype(np.float32)
+    diag = np.arange(chain_pair_iptm.shape[-1])
+    chain_pair_iptm[:, diag, diag] = chain_ptm
+    kept = confidence if isinstance(confidence, ConfidencePredictions) else None
+    return ConfidenceOutputs(
+        plddt_token=plddt_token,
+        plddt_atom=plddt_atom,
+        plddt_logits=None if kept is None else kept.plddt,
+        pae=np.stack([s.pae for s in summaries], axis=0).astype(np.float32),
+        pae_logits=None if kept is None else kept.pae,
+        pde=np.stack([s.pde for s in summaries], axis=0).astype(np.float32),
+        pde_logits=None if kept is None else kept.pde,
+        resolved_logits=None if kept is None else kept.resolved,
+        ptm=np.array([s.ptm for s in summaries], dtype=np.float32),
+        iptm=np.array([s.iptm for s in summaries], dtype=np.float32),
+        ranking_score=np.array([s.ranking_score for s in summaries], dtype=np.float32),
+        chain_ptm=chain_ptm,
+        chain_pair_iptm=chain_pair_iptm,
+        chain_iptm=np.stack([s.chain_iptm for s in summaries], axis=0).astype(np.float32),
+        has_clash=np.array([s.has_clash for s in summaries], dtype=bool),
+        disorder=np.array([s.disorder for s in summaries], dtype=np.float32),
+    )

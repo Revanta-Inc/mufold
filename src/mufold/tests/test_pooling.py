@@ -11,7 +11,6 @@ from mufold.design import (
     EvaluationOptions,
     GradientPolicy,
     OutputCapabilities,
-    OutputConventions,
     OutputLoss,
     OutputRequirements,
     PLDDTLoss,
@@ -67,7 +66,6 @@ def output(logits: jax.Array, layout: str, binder: int) -> StructureOutput:
         jnp.arange(binder),
         jnp.arange(binder, n),
         distogram_boundaries=jnp.asarray(boundaries, jnp.float32),
-        conventions=OutputConventions(distogram_bins="centers"),
     )
 
 
@@ -179,7 +177,7 @@ class BilinearDesigner(StructureDesignLoss):
 
     @property
     def capabilities(self) -> OutputCapabilities:
-        return OutputCapabilities(OutputRequirements(distogram=True), OutputConventions(distogram_bins="centers"))
+        return OutputCapabilities(OutputRequirements(distogram=True))
 
     def trunk(self, sequence: jax.Array, /, *, key: jax.Array | None) -> jax.Array:
         return jnp.concatenate([sequence, self.target])
@@ -197,7 +195,6 @@ class BilinearDesigner(StructureDesignLoss):
             jnp.arange(binder),
             jnp.arange(binder, n),
             distogram_boundaries=self.boundaries,
-            conventions=self.capabilities.conventions,
         )
 
 
@@ -248,8 +245,8 @@ class StructureDesigner(BilinearDesigner):
 
     @property
     def capabilities(self) -> OutputCapabilities:
-        products = OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt=True)
-        return OutputCapabilities(products, OutputConventions(distogram_bins="centers", plddt="token"))
+        products = OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt_token=True)
+        return OutputCapabilities(products)
 
     def sample(self, state, *, key):
         state = self.gradients.sampling_inputs(state)
@@ -267,7 +264,7 @@ class StructureDesigner(BilinearDesigner):
                 out.backbone_mask,
                 out.structure_coordinates,
                 out.structure_mask,
-                out.plddt,
+                out.plddt_token,
             ),
             result,
             (

@@ -16,7 +16,7 @@ from mufold.design.evaluation import (
     gradient_policy,
 )
 from mufold.design.inputs import check_windows, design_target_rows
-from mufold.design.outputs import OutputCapabilities, OutputConventions, OutputRequirements
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.protenix2.design_features import AA_COLUMNS, ProtenixDesignFeatures
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
@@ -42,7 +42,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
     distogram_bins: jax.Array
     distogram_boundaries: jax.Array
     augment_geometry: bool = eqx.field(static=True)
-    plddt_atom: str = eqx.field(static=True)
+    plddt_token_atom: Literal["ca", "contact"] = eqx.field(static=True)
     msa_sampling: bool = eqx.field(static=True)
     mc_dropout: bool | None = eqx.field(static=True)
     kernel: TriangleKernel = eqx.field(static=True)
@@ -64,7 +64,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
         sampling_steps: int | Unset = Unset.DEFAULT,
         num_samples: int | Unset = Unset.DEFAULT,
         coordinate_gradients: bool | None = None,
-        plddt_atom: Literal["ca", "contact"] = "contact",
+        plddt_token_atom: Literal["ca", "contact"] = "ca",
         msa_sampling: bool = False,
         mc_dropout: bool | None = False,
         kernel: TriangleKernel = "auto",
@@ -74,8 +74,8 @@ class ProtenixDesignLoss(StructureDesignLoss):
     ) -> None:
         check_kernel(kernel)
         trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
-        if plddt_atom not in ("ca", "contact"):
-            raise ValueError("invalid plddt_atom")
+        if plddt_token_atom not in ("ca", "contact"):
+            raise ValueError("invalid plddt_token_atom")
         self.kernel, self.trunk_precision = kernel, trunk_precision
         self.evaluation = evaluation_options(
             evaluation,
@@ -92,7 +92,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
             stop_recycling_gradient=stop_recycling_gradient,
             coordinate_gradients=coordinate_gradients,
         )
-        self.plddt_atom = plddt_atom
+        self.plddt_token_atom = plddt_token_atom
         self.msa_sampling, self.mc_dropout = msa_sampling, mc_dropout
         self.capabilities.validate(output_loss.requirements)
         rows = design_target_rows(len(features.counts), features.binder_rows, target_rows)
@@ -128,13 +128,13 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 coordinates=True,
                 ligand_context=True,
                 sidechain_context=True,
-                plddt=True,
+                plddt_token=True,
+                plddt_atom=True,
                 plddt_ca=True,
                 plddt_contact_rep=True,
                 pae=True,
                 pae_logits=True,
-            ),
-            OutputConventions(distogram_bins="centers", plddt="ca" if self.plddt_atom == "ca" else "contact_rep"),
+            )
         )
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
@@ -164,7 +164,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 stop_recycling_gradient=self.stop_recycling_gradient,
                 remat=self.remat,
                 trimul_kernel=self.kernel,
-                triatt_kernel=self.kernel,
+                triattn_kernel=self.kernel,
                 padded=False,
                 fp32_residuals=self.trunk_precision != "fp32",
             )
@@ -202,7 +202,6 @@ class ProtenixDesignLoss(StructureDesignLoss):
             token_mask=jnp.ones(len(self.features.counts), bool),
             binder_rows=self.features.binder_rows,
             target_rows=self.target_rows,
-            conventions=self.capabilities.conventions,
             ligand_context=(
                 LigandContext(
                     self.gradients.coordinates(self.ligand_context.coordinates),
@@ -246,7 +245,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
         if not required.confidence:
             return output
         compute = set()
-        if required.plddt or required.plddt_ca or required.plddt_contact_rep:
+        if required.plddt_token or required.plddt_atom or required.plddt_ca or required.plddt_contact_rep:
             compute.add("plddt")
         if required.pae or required.pae_logits:
             compute.add("pae")
@@ -261,19 +260,21 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 f["atom_to_tokatom_idx"],
                 compute=compute,
                 trimul_kernel=self.kernel,
-                triatt_kernel=self.kernel,
+                triattn_kernel=self.kernel,
                 remat=self.remat,
             )
-        ca = contact = pae = pae_bins = None
+        plddt_token = plddt_atom = ca = contact = pae = pae_bins = None
         if confidence.plddt is not None:
-            atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
-            ca, contact = atom_plddt[f["backbone_indices"][:, 1]], atom_plddt[f["rep_atom_idx"]]
+            raw_atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
+            plddt_atom = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
+            ca, contact = plddt_atom[f["backbone_indices"][:, 1]], plddt_atom[f["rep_atom_idx"]]
+            plddt_token = ca if self.plddt_token_atom == "ca" else contact
         if confidence.pae is not None:
             pae_bins = jnp.asarray(PAE_BINS.centers())
             pae = jax.nn.softmax(confidence.pae, -1) @ pae_bins
         return eqx.tree_at(
-            lambda o: (o.plddt, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
+            lambda o: (o.plddt_token, o.plddt_atom, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
             output,
-            (ca if self.plddt_atom == "ca" else contact, ca, contact, pae, confidence.pae, pae_bins),
+            (plddt_token, plddt_atom, ca, contact, pae, confidence.pae, pae_bins),
             is_leaf=lambda x: x is None,
         )

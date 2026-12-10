@@ -13,7 +13,6 @@ from mufold.design import (
     GradientPolicy,
     IPTMLoss,
     OutputCapabilities,
-    OutputConventions,
     OutputLoss,
     OutputRequirements,
     PLDDTLoss,
@@ -219,29 +218,14 @@ def test_confidence_retains_trunk_gradient_and_coordinate_policy():
 
 def test_precise_requirements_and_early_capability_validation():
     required = (BinderTargetContact() + PLDDTLoss() + IPTMLoss()).requirements
-    assert required == OutputRequirements(distogram=True, plddt=True, pae_logits=True)
+    assert required == OutputRequirements(distogram=True, plddt_token=True, pae_logits=True)
     assert required.structure
     assert required.confidence
     assert PLDDTLoss().requires_confidence
     with pytest.raises(ValueError, match="pae_logits"):
         TinyAdapter(IPTMLoss())
-    with pytest.raises(ValueError, match="Angstrom"):
-        OutputCapabilities(OutputRequirements(), OutputConventions(distance_unit="nm")).validate(OutputRequirements())
-    with pytest.raises(ValueError, match="representative"):
-        OutputCapabilities(OutputRequirements(plddt=True)).validate(PLDDTLoss().requirements)
-
-
-def test_adapter_cannot_silently_change_declared_output_conventions():
-    class WrongConvention(TinyAdapter):
-        __init__ = TinyAdapter.__init__
-
-        def output(self, state, coordinates, *, requirements):
-            out = super().output(state, coordinates, requirements=requirements)
-            return replace(out, conventions=OutputConventions(plddt="ca"))
-
-    x, keys = inputs(1)
-    with pytest.raises(ValueError, match="declared capabilities"):
-        WrongConvention(BinderTargetContact())(x, key=keys)
+    with pytest.raises(ValueError, match="plddt_token"):
+        OutputCapabilities(OutputRequirements(plddt_ca=True)).validate(PLDDTLoss().requirements)
 
 
 def test_output_shape_units_and_padding_contract():
@@ -252,7 +236,7 @@ def test_output_shape_units_and_padding_contract():
     required = loss.terms.requirements | OutputRequirements(distogram=True, backbone=True)
     validate_output(out, required, check_values=True)
     for changed, message in (
-        ({"plddt": out.plddt * 100 + 1}, "pLDDT"),
+        ({"plddt_token": out.plddt_token * 100 + 1}, "pLDDT"),
         ({"binder_rows": jnp.array([4])}, "padding"),
         ({"target_rows": out.binder_rows}, "disjoint"),
         ({"distogram_bins": jnp.ones(3)}, "distogram_bins"),

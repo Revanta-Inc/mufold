@@ -109,7 +109,7 @@ def _run_stages(
     cfg = InferenceConfig(recycling_steps=1, diffusion_steps=3, diffusion_samples=2)
     score = model.structure_module.score_model
     ctx = eqx.filter_jit(
-        lambda m, f, t: score.context(f, t["s_inputs"], t["s"], t["z"], t["relpos"], 2, broadcast_window_bias=True)
+        lambda m, f, t: score.context(f, t.s_inputs, t.s, t.z, t.relpos, 2, broadcast_window_bias=True)
     )(model, feats, trunk)
     coords = eqx.filter_jit(
         lambda m, f, c: sample_diffusion(
@@ -131,9 +131,9 @@ def _run_stages(
         model, feats, trunk, coords
     )
     return {
-        "s": trunk["s"],
-        "z": trunk["z"],
-        "pdistogram": trunk["pdistogram"],
+        "s": trunk.s,
+        "z": trunk.z,
+        "distogram_logits": trunk.distogram_logits,
         "coords": coords,
         "plddt": conf["plddt"],
         "pae": conf["pae"],
@@ -184,7 +184,7 @@ def test_padded_job_gives_the_unpadded_outputs(tiny_model, job) -> None:
 
     assert _relative(grown["s"][:n], plain["s"]) < TOLERANCE
     assert _relative(grown["z"][:n, :n], plain["z"]) < TOLERANCE
-    assert _relative(grown["pdistogram"][:n, :n], plain["pdistogram"]) < TOLERANCE
+    assert _relative(grown["distogram_logits"][:n, :n], plain["distogram_logits"]) < TOLERANCE
     assert _relative(grown["coords"][:, :a_real], plain["coords"][:, :a_real]) < TOLERANCE
     assert _relative(grown["plddt"][:, :n], plain["plddt"]) < TOLERANCE
     assert _relative(grown["pae"][:, :n, :n], plain["pae"]) < TOLERANCE
@@ -243,9 +243,9 @@ def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, jo
     for item in (small, job):
         result = predict(tiny_model, item, cfg=cfg, kernel="xla", precision="fp32", pad_to=pad)
         assert result.coords.shape == (2, item.n_atom, 3)
-        assert result.distogram.shape[:2] == (item.n_token, item.n_token)
-        assert result.token_plddt.shape == (2, item.n_token)
-        assert result.pae.shape == (2, item.n_token, item.n_token)
+        assert result.distogram_logits.shape[:2] == (item.n_token, item.n_token)
+        assert result.confidence.plddt_token.shape == (2, item.n_token)
+        assert result.confidence.pae.shape == (2, item.n_token, item.n_token)
         assert np.isfinite(result.coords).all()
     assert len(predict_module.compilation_cache) == before
 
@@ -266,7 +266,7 @@ def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) 
         tiny_model, job, objective=objective, config=steer_cfg, cfg=inf_cfg, kernel="xla", precision="fp32", pad_to=pad
     )
     assert padded.coords.shape == plain.coords.shape
-    assert padded.distogram.shape == plain.distogram.shape
+    assert padded.distogram_logits.shape == plain.distogram_logits.shape
     assert padded_report.loss_at_zero_offset == pytest.approx(plain_report.loss_at_zero_offset, abs=1e-4)
     assert padded_report.loss_before_release == pytest.approx(plain_report.loss_before_release, abs=1e-4)
     assert padded_report.loss_after_release == pytest.approx(plain_report.loss_after_release, abs=1e-4)

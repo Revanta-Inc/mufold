@@ -118,7 +118,6 @@ class AcidOnLoss(OutputLoss):
     def _prepare(self, sequence: Array, output: StructureOutput) -> _AcidContext:
         if output.backbone_coordinates is None or output.backbone_mask is None:
             raise ValueError("AcidOnLoss requires N/CA/C/O backbone coordinates and masks")
-        output.conventions.validate()
         n = output.full_sequence.shape[0]
         for name in ("binder_rows", "target_rows"):
             selected_rows = getattr(output, name)

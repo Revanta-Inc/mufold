@@ -11,7 +11,7 @@ from mufold.distributions import DistanceDistribution
 from mufold.geometry import weighted_rigid_align
 
 from .losses import loss_weight
-from .outputs import OutputConventions, OutputRequirements
+from .outputs import OutputRequirements
 
 
 class LigandContext(eqx.Module):
@@ -173,7 +173,8 @@ class StructureOutput(eqx.Module):
     backbone_coordinates: jax.Array | None = None  # [N,4,3]
     backbone_mask: jax.Array | None = None  # [N,4]
     structure_coordinates: jax.Array | None = None  # native [A,3]
-    plddt: jax.Array | None = None
+    plddt_token: jax.Array | None = None
+    plddt_atom: jax.Array | None = None
     pae: jax.Array | None = None
     pae_logits: jax.Array | None = None
     pae_bins: jax.Array | None = None
@@ -184,7 +185,6 @@ class StructureOutput(eqx.Module):
     sidechain_context: SidechainContext | None = None
     # [K-1] the boundaries the model's distogram was trained on: a distance d falls in bin sum(d > boundaries).
     distogram_boundaries: jax.Array | None = None
-    conventions: OutputConventions = eqx.field(static=True, default=OutputConventions())
     # A steering prediction has no designated binder. Its two row selections cover the same tokens.
     shared_contact_rows: bool = eqx.field(static=True, default=False)
 
@@ -194,7 +194,6 @@ class StructureOutput(eqx.Module):
             return None
         return DistanceDistribution(
             self.distogram_logits,
-            representation="logits",
             bins=self.distogram_bins,
             boundaries=self.distogram_boundaries,
             token_mask=self.token_mask,
@@ -227,7 +226,7 @@ class OutputLoss(eqx.Module):
             distogram=True,
             backbone=self.requires_structure,
             coordinates=self.requires_structure,
-            plddt=self.requires_confidence,
+            plddt_token=self.requires_confidence,
             pae=self.requires_confidence,
             pae_logits=self.requires_confidence,
         )
@@ -969,13 +968,13 @@ class PLDDTLoss(_ConfidenceLoss):
 
     @property
     def requirements(self) -> OutputRequirements:
-        return OutputRequirements(plddt=True)
+        return OutputRequirements(plddt_token=True)
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
-        if output.plddt is None:
-            raise ValueError("PLDDTLoss requires plddt")
+        if output.plddt_token is None:
+            raise ValueError("PLDDTLoss requires plddt_token")
         rows = output.binder_rows
-        score = _masked_mean(output.plddt[rows], output.token_mask[rows].astype(bool))
+        score = _masked_mean(output.plddt_token[rows], output.token_mask[rows].astype(bool))
         return -score, {"plddt": score}
 
 

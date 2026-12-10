@@ -40,8 +40,20 @@ from mufold.models.promera.data.conditioning import DistanceConditioning
 from mufold.models.promera.design import PromeraDesignLoss, ResidueProximityBias
 from mufold.models.promera.design_features import AA_COLUMNS, PromeraDesignFeatures, build_atom_templates
 from mufold.models.promera.inference import prepare
-from mufold.models.promera.model.promera import PromeraModel, subsample_msa
+from mufold.models.promera.model.promera import PromeraModel, TrunkOutputs, subsample_msa
 from mufold.weights import repo_path
+
+
+def _dummy_trunk(n_tokens: int) -> TrunkOutputs:
+    return TrunkOutputs(
+        s_inputs=jnp.zeros((n_tokens, 1)),
+        s_init=jnp.zeros((n_tokens, 1)),
+        z_init=jnp.zeros((n_tokens, n_tokens, 1)),
+        relpos=jnp.zeros((n_tokens, n_tokens, 1)),
+        s=jnp.zeros((n_tokens, 1)),
+        z=jnp.zeros((n_tokens, n_tokens, 1)),
+        distogram_logits=jnp.zeros((n_tokens, n_tokens, 64)),
+    )
 
 
 class CenteredRNG:
@@ -214,7 +226,7 @@ def test_ligand_atoms_match_native_and_condition_the_trunk(model, templates):
     expected_mask = jnp.broadcast_to(~features.ligand_tokens[:, None], out.backbone_mask.shape)
     np.testing.assert_array_equal(out.backbone_mask, expected_mask)
     assert np.all(np.asarray(out.backbone_coordinates)[np.asarray(features.ligand_tokens)] == 0)
-    grad = jax.grad(lambda p: loss.trunk(p, key=jax.random.key(0))[1]["pdistogram"].sum())(probabilities("AGW"))
+    grad = jax.grad(lambda p: loss.trunk(p, key=jax.random.key(0))[1].distogram_logits.sum())(probabilities("AGW"))
     assert np.isfinite(grad).all()
     assert np.any(grad)
 
@@ -344,7 +356,7 @@ def test_fixed_sugar_context_survives_rounded_atom_refresh(model, templates, wit
     def output(loss, p):
         f = loss.features(p)
         xyz = jnp.arange(loss.features.atom_capacity * 3, dtype=jnp.float32).reshape(-1, 3)
-        trunk = {"pdistogram": jnp.zeros((len(f["restype"]), len(f["restype"]), 64))}
+        trunk = _dummy_trunk(len(f["restype"]))
         return loss.output((f, trunk), xyz, requirements=loss.terms.requirements)
 
     for sequence in ("AGW", "WGA"):
@@ -553,11 +565,11 @@ def test_native_conditioned_prediction(model, templates, scope):
         kernel="xla",
         precision="fp32",
     )
-    np.testing.assert_allclose(result.distogram, jax.nn.softmax(trunk["pdistogram"], -1), atol=1e-6)
+    np.testing.assert_allclose(result.distogram_logits, trunk.distogram_logits, atol=1e-6)
     assert np.isfinite(result.coords).all()
     plain = eqx.tree_at(lambda f: f.features.features["distogram_mask"], loss, jnp.zeros((5, 5), bool))
     _, unconditioned = eqx.filter_jit(lambda loss: loss.trunk(probabilities("AGW"), key=jax.random.key(0)))(plain)
-    assert not np.allclose(trunk["z"], unconditioned["z"])
+    assert not np.allclose(trunk.z, unconditioned.z)
     x = (0.8 * probabilities("AGW") + 0.01)[None]
     keys = jax.random.split(jax.random.key(1), 1)
     (_, _), gradient = batch_value_and_grad(loss, x, keys)
@@ -589,11 +601,15 @@ def test_samples_expose_native_coordinates_and_confidences(model):
     assert [s.index for s in samples] == [0, 1]
     for s, summary in zip(samples, result.summaries, strict=True):
         np.testing.assert_array_equal(s.atoms.coord, result.coords[s.index])
-        np.testing.assert_allclose(s.atoms.b_factor, result.plddt()[s.index], rtol=1e-6)
+        np.testing.assert_allclose(
+            s.atoms.b_factor,
+            100 * result.confidence.plddt_token[s.index, s.atom_token],
+            rtol=1e-6,
+        )
         np.testing.assert_array_equal(s.atom_token, result.job.atom_token[result.job.atom_mask])
-        assert s.token_plddt is not None
-        np.testing.assert_allclose(s.token_plddt, 100 * result.token_plddt[s.index], rtol=1e-6)
-        np.testing.assert_array_equal(s.pae, result.pae[s.index])
+        assert s.plddt_token is not None
+        np.testing.assert_allclose(s.plddt_token, result.confidence.plddt_token[s.index], rtol=1e-6)
+        np.testing.assert_array_equal(s.pae, result.confidence.pae[s.index])
         assert s.iptm is not None
         assert (s.ptm, s.iptm) == (summary.ptm, summary.iptm)
     tokens = samples[0]
@@ -610,7 +626,7 @@ def test_sidechain_context_uses_current_atom_templates_and_sample(model, templat
     def output(loss, p, shift):
         f = loss.features(p)
         xyz = jnp.arange(loss.features.atom_capacity * 3, dtype=jnp.float32).reshape(-1, 3) + shift
-        trunk = {"pdistogram": jnp.zeros((len(f["restype"]), len(f["restype"]), 64))}
+        trunk = _dummy_trunk(len(f["restype"]))
         return loss.output((f, trunk), xyz, requirements=loss.terms.requirements)
 
     counts = []
@@ -625,7 +641,7 @@ def test_sidechain_context_uses_current_atom_templates_and_sample(model, templat
 
 
 def test_straight_through_inputs_read_the_rounded_sequence_with_the_soft_gradient(templates):
-    from mufold.design.losses import rounded
+    from mufold.soft import rounded
 
     feats, _, host = job()
     rows = np.arange(2, 5)
@@ -669,7 +685,7 @@ def test_an_unpadded_job_skips_the_pair_masks_exactly(model):
         return eqx.filter_jit(fold)(model, feats)
 
     (masked, masked_conf), (unmasked, unmasked_conf) = run(True), run(False)
-    for name in ("s", "z", "pdistogram"):
-        np.testing.assert_allclose(unmasked[name], masked[name], rtol=1e-6, atol=1e-6, err_msg=name)
+    for name in ("s", "z", "distogram_logits"):
+        np.testing.assert_allclose(getattr(unmasked, name), getattr(masked, name), rtol=1e-6, atol=1e-6, err_msg=name)
     for name in ("plddt", "pae"):
         np.testing.assert_allclose(unmasked_conf[name], masked_conf[name], rtol=1e-6, atol=1e-6, err_msg=name)

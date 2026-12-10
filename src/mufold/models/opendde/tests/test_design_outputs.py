@@ -145,7 +145,7 @@ def test_expansion_and_denoiser_match_native_without_phantom_glycine(full_model,
         sampler=SamplerConfig(),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     residue_batch, structural, structural_batch, msa, template = args[:5]
     f, _ = loss.trunk(p, key=jax.random.key(0))
@@ -158,7 +158,7 @@ def test_expansion_and_denoiser_match_native_without_phantom_glycine(full_model,
         f, trunk = loss.trunk(p, key=jax.random.key(0))
         metadata, batch = loss.structural_features(f)
         actual, bias = loss.model.expand_structural_tokens(
-            trunk, metadata, role_pairs=static["role_pairs"], trimul_kernel="xla", triatt_kernel="xla"
+            trunk, metadata, role_pairs=static["role_pairs"], trimul_kernel="xla", triattn_kernel="xla"
         )
         nt = loss.model.embed_trunk(
             residue_batch,
@@ -168,10 +168,10 @@ def test_expansion_and_denoiser_match_native_without_phantom_glycine(full_model,
             template_features=None if template is None else template[0],
             template_multiplicity=None if template is None else template[1],
             trimul_kernel="xla",
-            triatt_kernel="xla",
+            triattn_kernel="xla",
         )
         expected, nbias = loss.model.expand_structural_tokens(
-            nt, structural, role_pairs=static["role_pairs"], trimul_kernel="xla", triatt_kernel="xla"
+            nt, structural, role_pairs=static["role_pairs"], trimul_kernel="xla", triattn_kernel="xla"
         )
         xyz = jax.random.normal(jax.random.key(4), (1, loss.features.atom_capacity, 3))
         xyz = xyz.at[:, n_atom:].set(10000)
@@ -213,7 +213,8 @@ def test_sampling_masks_and_stopped_coordinate_gradients(full_model, templates):
     np.testing.assert_array_equal(output.structure_coordinates[~output.structure_mask], 0)
     assert output.backbone_mask.all()
     assert output.backbone_coordinates.shape == (5, 4, 3)
-    assert output.plddt is None
+    assert output.plddt_token is None
+    assert output.plddt_atom is None
 
 
 def test_confidence_values_and_gradients_with_fixed_coordinates(full_model, templates):
@@ -236,9 +237,15 @@ def test_confidence_values_and_gradients_with_fixed_coordinates(full_model, temp
     grad, output = derivatives(loss, p, xyz)
     assert np.isfinite(grad).all()
     assert np.all(np.linalg.norm(grad, axis=(1, 2)) > 0)
-    np.testing.assert_array_equal(output.plddt, output.plddt_contact_rep)
+    assert output.plddt_atom is not None
+    np.testing.assert_array_equal(output.plddt_token, output.plddt_ca)
     assert not np.allclose(output.plddt_ca, output.plddt_contact_rep)
     assert output.plddt_ca[3] == output.plddt_contact_rep[3]
+    contact_loss = adapter(full_model, templates, terms[0], plddt_token_atom="contact")
+    contact_out = eqx.filter_jit(lambda m, q, x: m.model_output(*m.trunk(q, key=jax.random.key(0)), coordinates=x))(
+        contact_loss, p, xyz
+    )
+    np.testing.assert_array_equal(contact_out.plddt_token, contact_out.plddt_contact_rep)
     direction = jax.random.normal(jax.random.key(21), p.shape)
     direction -= direction.mean(-1, keepdims=True)
     direction /= jnp.linalg.norm(direction)
@@ -287,7 +294,7 @@ def test_only_requested_confidence_heads_run(full_model, templates, term):
     output = evaluate(loss, probabilities("AGW"))
     validate_output(output, term.requirements, check_values=True)
     assert output.distogram_logits is None
-    assert (output.plddt is not None) == term.requirements.plddt
+    assert (output.plddt_token is not None) == term.requirements.plddt_token
     assert (output.pae is not None) == term.requirements.pae
 
 

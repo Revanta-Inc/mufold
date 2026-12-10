@@ -1,4 +1,3 @@
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -32,6 +31,7 @@ D_MODEL, D_COND, D_PAIR, HEADS = 64, 48, 16, 4
 C_S_INPUTS, FOURIER, SIGMA_DATA = 24, 32, 16.0
 
 pytestmark = fx_.needs(AREA)
+
 
 class Core(eqx.Module):
     conditioning: DiffusionConditioning

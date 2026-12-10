@@ -107,7 +107,10 @@ def test_features_for_job_recycling_override_pad_to_and_soft_monomer(monomer_mod
     assert sm_pad["final_atom_positions"].shape[0] == 6
     assert sm_pad["final_atom14_positions"].shape[0] == 6
     assert sm_pad["final_affines"].shape[0] == 6
-    assert res_pad.confidence["plddt"].shape == (6,)
+    assert res_pad.confidence is not None
+    assert res_pad.confidence.plddt_token.shape == (1, 6)
+    assert res_job.job is job
+    assert res_prep.job is prepared
     np.testing.assert_allclose(
         sm_pad["final_atom_positions"],
         res_job.result["structure_module"]["final_atom_positions"],
@@ -145,13 +148,16 @@ def test_pad_to_and_soft_multimer(multimer_model: Model) -> None:
     )
     res_hard = predict(multimer_model, job, key=0, recycling_steps=0, kernel="xla")
     assert res_hard.num_recycles == 0
-    assert res_hard.confidence["plddt"].shape == (8,)
+    assert res_hard.confidence is not None
+    assert res_hard.confidence.plddt_token.shape == (1, 8)
+    assert res_hard.job is job
 
     pad = PadTo(tokens=12, atoms=444)
     res_pad = predict(multimer_model, job, key=0, recycling_steps=0, pad_to=pad, kernel="xla")
     assert res_pad.result["structure_module"]["final_atom_positions"].shape[0] == 8
     assert res_pad.result["structure_module"]["final_atom14_positions"].shape[0] == 8
-    assert res_pad.confidence["plddt"].shape == (8,)
+    assert res_pad.confidence is not None
+    assert res_pad.confidence.plddt_token.shape == (1, 8)
     np.testing.assert_allclose(
         res_pad.result["structure_module"]["final_atom_positions"],
         res_hard.result["structure_module"]["final_atom_positions"],

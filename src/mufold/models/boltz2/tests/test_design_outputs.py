@@ -33,7 +33,7 @@ class TinyModel(eqx.Module):
     def trunk(self, feats, **kwargs):
         s = feats["res_type"] @ self.weights
         z = s[:, None, :] + s[None, :, :]
-        return TrunkOutput(s, s, z, z, z[:, :, None, :])
+        return TrunkOutput(s, s, z, z, z)
 
     def distogram_module(self, z):
         return z[:, :, None, :]
@@ -59,7 +59,7 @@ class BackboneProbe(OutputLoss):
     def __call__(self, sequence, output, *, key):
         assert output.backbone_coordinates is not None
         assert output.structure_coordinates is not None
-        assert output.plddt is None
+        assert output.plddt_token is None
         return sequence[:, 0].mean() + output.backbone_coordinates.mean(), {"backbone": output.backbone_coordinates}
 
 
@@ -72,7 +72,7 @@ class ConfidenceProbe(OutputLoss):
         assert output.pae_logits is not None
         assert output.pae_bins is not None
         assert output.pae is not None
-        return -output.plddt[output.binder_rows].mean(), {"pae_bins": output.pae_bins}
+        return -output.plddt_token[output.binder_rows].mean(), {"pae_bins": output.pae_bins}
 
 
 def prepared():
@@ -102,7 +102,7 @@ def test_trunk_precision_is_scoped_and_part_of_jit_cache(monkeypatch):
             x, w = cast(feats["res_type"], self.weights)
             s = x @ w
             z = s[:, None, :] + s[None, :, :]
-            return TrunkOutput(s, s, z, z, z[:, :, None, :])
+            return TrunkOutput(s, s, z, z, z)
 
         def distogram_module(self, z):
             assert compute_dtype() is None
@@ -177,9 +177,7 @@ def test_contacts_skip_sampling_and_batches_are_independent(monkeypatch):
 def test_unbound_binder_has_empty_target_for_shared_output_losses():
     model, feats = prepared()
     empty = np.array([], dtype=int)
-    loss = design.BoltzDesignLoss(
-        model, feats, np.array([2, 0]), output_loss=WithinBinderContact(), target_rows=empty
-    )
+    loss = design.BoltzDesignLoss(model, feats, np.array([2, 0]), output_loss=WithinBinderContact(), target_rows=empty)
     assert loss.target_rows.shape == (0,)
     seq = jax.nn.softmax(jax.random.normal(jax.random.key(0), (2, 2, 20)), axis=-1)
     (values, _), gradient = batch_value_and_grad(loss, seq, jax.random.split(jax.random.key(1), 2))
@@ -361,9 +359,7 @@ def test_ligand_recovery_and_other_losses_share_sampled_sugar_atoms(monkeypatch)
     recovery = InverseFoldingSequenceRecovery(
         MPNN("ligand_mpnn", {}), bias=jnp.zeros((2, 20)).at[:, 0].set(1), temp=0, num_samples=2, jacobi_iterations=2
     )
-    loss = design.BoltzDesignLoss(
-        model, feats, np.array([2, 0]), output_loss=recovery + SugarProbe(), num_samples=2
-    )
+    loss = design.BoltzDesignLoss(model, feats, np.array([2, 0]), output_loss=recovery + SugarProbe(), num_samples=2)
     p = jax.nn.one_hot(jnp.zeros((1, 2), jnp.int32), 20)
     (values, aux), grad = batch_value_and_grad(loss, p, jax.random.split(jax.random.key(0), 1))
     np.testing.assert_allclose(values, [-0.5])

@@ -114,7 +114,6 @@ def query_only(sequence: str, mol_type: MolType) -> Alignment:
     return Alignment(msa=msa, deletions=deletions)
 
 
-
 _POLYMERS = ("protein", "rna", "dna")
 MAX_MSA_SIZE = 16384
 MAX_PAIRED_PER_SPECIES = 600

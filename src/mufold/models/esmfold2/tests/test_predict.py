@@ -43,16 +43,17 @@ def test_predict_returns_a_scored_set_of_samples(kind, job):
         lm_hidden_states=random_lm_states(job.n_token),
     )
     assert result.coords.shape == (3, job.n_allocated_atom, 3)
-    assert result.distogram.shape[:2] == (job.n_token, job.n_token)
-    assert result.confidence.plddt.shape[:2] == (3, job.n_allocated_atom)
+    assert result.distogram_logits.shape[:2] == (job.n_token, job.n_token)
+    assert result.confidence.plddt_atom.shape == (3, job.n_atom)
+    assert result.confidence.plddt_token.shape == (3, job.n_token)
+    assert result.confidence.plddt_logits is None
     assert (result.confidence.pde is None) == (kind == "experimental")
     assert np.isfinite(np.asarray(result.coords)).all()
     assert len(result.summaries) == 3
     assert sorted(result.ranking.tolist()) == [0, 1, 2]
-    plddt = np.asarray(result.plddt())
-    assert plddt.shape == (3, job.n_allocated_atom)
+    plddt = np.asarray(result.confidence.plddt_atom)
     assert (plddt >= 0).all()
-    assert (plddt <= 100).all()
+    assert (plddt <= 1).all()
 
 
 def test_samples_are_the_summaries_and_the_written_structure_in_the_shared_form(job):
@@ -72,9 +73,12 @@ def test_samples_are_the_summaries_and_the_written_structure_in_the_shared_form(
         assert s.n_atom == job.n_atom
         assert s.n_token == job.n_token
         np.testing.assert_array_equal(s.atoms.coord, np.asarray(result.coords[s.index])[real])
-        np.testing.assert_allclose(s.atoms.b_factor, np.asarray(result.plddt()[s.index])[real], rtol=1e-5)
-        assert s.token_plddt is not None
-        np.testing.assert_allclose(s.token_plddt, 100 * summary.plddt, rtol=1e-6)
+        assert s.plddt_atom is not None
+        np.testing.assert_allclose(s.plddt_atom, result.confidence.plddt_atom[s.index], rtol=1e-6)
+        np.testing.assert_allclose(s.atoms.b_factor, 100.0 * result.confidence.plddt_atom[s.index], rtol=1e-5)
+        assert s.plddt_token is not None
+        np.testing.assert_allclose(s.plddt_token, summary.plddt, rtol=1e-6)
+        np.testing.assert_allclose(s.plddt_token, result.confidence.plddt_token[s.index], rtol=1e-6)
         np.testing.assert_array_equal(s.pae, summary.pae)
         assert (s.ptm, s.iptm) == (summary.ptm, summary.iptm)
     tokens = samples[0]
@@ -173,7 +177,7 @@ def test_real_alignments_reach_the_trunk(kind):
     a = predict(model, with_msa, key=jax.random.key(1), lm_hidden_states=random_lm_states(with_msa.n_token), **kwargs)
     b = predict(model, without, key=jax.random.key(1), lm_hidden_states=random_lm_states(without.n_token), **kwargs)
     assert np.isfinite(np.asarray(a.coords)).all()
-    assert not np.allclose(np.asarray(a.distogram), np.asarray(b.distogram))
+    assert not np.allclose(np.asarray(a.distogram_logits), np.asarray(b.distogram_logits))
 
 
 @pytest.mark.parametrize("kind", ["experimental", "release"])
@@ -186,6 +190,60 @@ def test_disable_msa_features_zeros_profile_and_deletion_mean(kind, job):
     }
     in_a = model.embed_inputs(f)
     in_b = model.embed_inputs(f_alt)
-    np.testing.assert_array_equal(np.asarray(in_a.x_inputs), np.asarray(in_b.x_inputs))
+    np.testing.assert_array_equal(np.asarray(in_a.s_inputs), np.asarray(in_b.s_inputs))
     np.testing.assert_array_equal(np.asarray(in_a.z_init), np.asarray(in_b.z_init))
-    np.testing.assert_array_equal(np.asarray(in_a.x_inputs)[:, -34:], 0.0)
+    np.testing.assert_array_equal(np.asarray(in_a.s_inputs)[:, -34:], 0.0)
+
+
+def test_non_prefix_padded_job_steering_samples_and_design_rejection():
+    from mufold.design import PairContacts
+    from mufold.models.esmfold2.data.pipeline import JobFeatures
+    from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures
+    from mufold.models.esmfold2.inference import steered_predict
+    from mufold.steering import SteeringConfig
+
+    base = features_for_job(Job("prep", [Protein("ACDE", ids="A")]), ccd=CCD_STORE)
+    f = dict(base.features)
+    # Prepend one padded token slot (non-prefix token_mask: [False, True, True, True, True]).
+    n_tok = base.n_token
+    padded = {}
+    for k, v in f.items():
+        arr = np.asarray(v)
+        if k == "token_bonds":
+            padded[k] = np.pad(arr, ((1, 0), (1, 0), (0, 0)))
+        elif k in ("msa", "has_deletion", "deletion_value", "msa_attention_mask"):
+            padded[k] = np.pad(arr, ((0, 0), (1, 0)))
+        elif k == "atom_to_token":
+            padded[k] = np.where(np.asarray(f["atom_attention_mask"], bool), arr + 1, 0)
+        elif arr.ndim >= 1 and arr.shape[0] == n_tok and not k.startswith(("ref_", "atom_")):
+            padded[k] = np.pad(arr, ((1, 0), *[(0, 0)] * (arr.ndim - 1)))
+        else:
+            padded[k] = arr
+    prep = JobFeatures(base.name, padded, base.atom_array, base.chains, base.tokens, components=base.components)
+    assert prep.token_mask.tolist() == [False, True, True, True, True]
+
+    with pytest.raises(ValueError, match="unpadded"):
+        ESMFold2DesignFeatures(prep, np.arange(n_tok))
+
+    pairs = prep.resolve_pairs([(("A", 1), ("A", 4))])
+    assert pairs.tolist() == [[1, 4]]
+    objective = PairContacts(pairs, cutoff=8.0)
+    model = tiny_model("release")
+    opts: dict[str, Any] = {
+        "precision": "fp32",
+        "trimul_kernel": "xla",
+        "sampler": SamplerConfig(num_steps=2, num_samples=1),
+        "recycling_steps": 0,
+        "lm_dropout": 0.0,
+        "lm_hidden_states": random_lm_states(prep.n_allocated_token),
+    }
+    for cfg in (SteeringConfig(steps=0), SteeringConfig(steps=1, rounds=1, lookahead=1)):
+        result, report = steered_predict(model, prep, objective=objective, key=0, config=cfg, **opts)
+        (sample,) = result.samples()
+        assert int(sample.atom_token.max()) == n_tok - 1
+        assert result.distogram_distribution.atom_token is not None
+        np.testing.assert_array_equal(result.distogram_distribution.atom_token, sample.atom_token)
+        assert report.sampled_pair_distances is not None
+        rep_atoms = prep.distogram_atom
+        expected = np.linalg.norm(sample.atoms.coord[rep_atoms[0]] - sample.atoms.coord[rep_atoms[3]])
+        np.testing.assert_allclose(report.sampled_pair_distances[0, 0], expected, atol=1e-5)

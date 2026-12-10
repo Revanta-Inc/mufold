@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from mufold.models.esmfold2.data import features_for_job
     from mufold.models.esmfold2.inference import (
+        FoldOptions,
         PadTo,
         Prediction,
         embed,
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 __version__ = "0.1.0.dev0"
 
 __all__ = [
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "__version__",
@@ -28,6 +30,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "FoldOptions": ("mufold.models.esmfold2.inference", "FoldOptions"),
     "PadTo": ("mufold.models.esmfold2.inference", "PadTo"),
     "Prediction": ("mufold.models.esmfold2.inference", "Prediction"),
     "embed": ("mufold.models.esmfold2.inference", "embed"),

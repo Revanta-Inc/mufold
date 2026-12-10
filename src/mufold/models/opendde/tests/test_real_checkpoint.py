@@ -22,7 +22,7 @@ pytestmark = [
 ]
 
 TRUNK = {"n_blocks": 48, "n_heads": 16, "c_z": 384, "c_s": 384, "hidden_scale_up": True}
-XLA = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
 @pytest.fixture(scope="module")

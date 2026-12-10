@@ -219,7 +219,7 @@ def _dummy_prediction(n_samples: int = 1) -> RankedPrediction:
             coords=np.full((4, 3), float(i + 1), np.float32),
             atom_token=np.array([0, 0, 1, 1], np.int64),
             token_mol_type=np.array(["protein", "protein"], dtype=object),
-            token_plddt=np.array([80.0 + i * 5.0, 82.0 + i * 5.0], np.float32),
+            plddt_token=np.array([0.80 + i * 0.05, 0.82 + i * 0.05], np.float32),
             pae=np.full((2, 2), 2.5 - 0.5 * i, np.float32),
             ptm=0.75 + 0.05 * i,
             ranking_score=0.75 + 0.05 * i,
@@ -229,6 +229,8 @@ def _dummy_prediction(n_samples: int = 1) -> RankedPrediction:
 
     class _Pred(RankedPrediction):
         distogram_distribution = None
+        confidence = None
+        job = None
 
         @property
         def ranking(self) -> np.ndarray:
@@ -323,7 +325,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     with np.load(pae_path, allow_pickle=False) as archive:
         assert archive["pae"].shape == (2, 2)
         np.testing.assert_allclose(archive["pae"], 2.5)
-        assert archive["token_plddt"].shape == (2,)
+        assert archive["plddt_token"].shape == (2,)
 
     # Multi-chain, multi-sample ranked export via CLI main() with --msa and --name override.
     code = main(

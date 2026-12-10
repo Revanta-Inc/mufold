@@ -46,7 +46,7 @@ from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import partition_params
 from mufold.options import RandomKey, random_seed
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.prepared import PreparedJob
 from mufold.progress import run_stage, step_callbacks_enabled
 from mufold.soft import (
@@ -256,14 +256,77 @@ def features_for_job(
     )
 
 
+def _build_confidence(
+    raw: Mapping[str, Any],
+    features: Mapping[str, Any],
+    result: Mapping[str, Any],
+    *,
+    colabfold_scores: Mapping[str, Any] | None = None,
+) -> ConfidenceOutputs:
+    plddt = np.asarray(raw["plddt"], np.float32)
+    plddt_token = (plddt / np.float32(100.0))[None]
+    pae = None if "predicted_aligned_error" not in raw else np.asarray(raw["predicted_aligned_error"], np.float32)[None]
+    ptm = None if "ptm" not in raw else np.array([raw["ptm"]], dtype=np.float32)
+    iptm = None if "iptm" not in raw else np.array([raw["iptm"]], dtype=np.float32)
+    ranking_score = None if "ranking_confidence" not in raw else np.array([raw["ranking_confidence"]], dtype=np.float32)
+    plddt_logits = None if "predicted_lddt" not in result else np.asarray(result["predicted_lddt"]["logits"])[None]
+    pae_head = result.get("predicted_aligned_error")
+    pae_logits = None if pae_head is None else np.asarray(pae_head["logits"])[None]
+    resolved_logits = (
+        None
+        if "experimentally_resolved" not in result
+        else np.asarray(result["experimentally_resolved"]["logits"])[None]
+    )
+    chain_ptm: np.ndarray | None = None
+    chain_pair_iptm: np.ndarray | None = None
+    if pae_head is not None:
+        chains = np.asarray(features.get("asym_id", np.ones(len(plddt), dtype=np.int64)))
+        unique_chains = np.unique(chains)
+        rows_by_chain = [np.flatnonzero(chains == c) for c in unique_chains]
+        n_chain = len(unique_chains)
+        logits, breaks = pae_head["logits"], pae_head["breaks"]
+        c_ptm = np.array(
+            [float(predicted_tm_score(logits[np.ix_(rows, rows)], breaks)) for rows in rows_by_chain],
+            dtype=np.float32,
+        )
+        pair_mat = np.zeros((n_chain, n_chain), dtype=np.float32)
+        np.fill_diagonal(pair_mat, c_ptm)
+        for a in range(n_chain):
+            for b in range(a + 1, n_chain):
+                ab = np.concatenate([rows_by_chain[a], rows_by_chain[b]])
+                val = float(predicted_tm_score(logits[np.ix_(ab, ab)], breaks, asym_id=chains[ab], interface=True))
+                pair_mat[a, b] = pair_mat[b, a] = val
+        chain_ptm = c_ptm[None]
+        chain_pair_iptm = pair_mat[None]
+    elif colabfold_scores and colabfold_scores.get("per_chain_ptm"):
+        per_chain = colabfold_scores["per_chain_ptm"]
+        chain_ptm = np.array([[float(v) for v in per_chain.values()]], dtype=np.float32)
+    mapped = {"plddt", "predicted_aligned_error", "ptm", "iptm", "ranking_confidence"}
+    extra = {k: v for k, v in raw.items() if k not in mapped}
+    return ConfidenceOutputs(
+        plddt_token=plddt_token,
+        plddt_logits=plddt_logits,
+        pae=pae,
+        pae_logits=pae_logits,
+        resolved_logits=resolved_logits,
+        ptm=ptm,
+        iptm=iptm,
+        ranking_score=ranking_score,
+        chain_ptm=chain_ptm,
+        chain_pair_iptm=chain_pair_iptm,
+        extra=extra,
+    )
+
+
 @dataclass
 class Prediction(RankedPrediction):
     model: str
     sequences: list[str]
     features: FeatureDict
     result: dict[str, Any]
-    confidence: dict[str, Any]
+    confidence: ConfidenceOutputs | None
     num_recycles: int
+    job: Any = None
     extra: dict[str, Any] = field(default_factory=dict)
     rounded_residues: tuple[RoundedResidue, ...] = ()
 
@@ -279,7 +342,6 @@ class Prediction(RankedPrediction):
         atoms = np.asarray(self.result["structure_module"]["final_atom_mask"]) >= 0.5
         return DistanceDistribution(
             head["logits"],
-            representation="logits",
             boundaries=head["bin_edges"],
             token_mask=atoms.any(axis=-1) & np.asarray(self.features.get("seq_mask", True), bool),
             atom_token=np.nonzero(atoms)[0],
@@ -287,7 +349,12 @@ class Prediction(RankedPrediction):
 
     def atoms(self) -> AtomArray:
         """The predicted structure, pLDDT in the B-factor column."""
-        return prediction_atoms(self.features, self.result, b_factors=self.confidence["plddt"])
+        b_factors = (
+            None
+            if self.confidence is None
+            else np.asarray(self.confidence.plddt_token[0], np.float32) * np.float32(100.0)
+        )
+        return prediction_atoms(self.features, self.result, b_factors=b_factors)
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -313,17 +380,21 @@ class Prediction(RankedPrediction):
     def summary(self) -> dict[str, Any]:
         """The prediction as plain data: mmCIF text, pLDDT, PAE, pTM, ipTM, per-chain pTM."""
         c = self.confidence
+        if c is None:
+            raise ValueError("this prediction carries no confidence outputs")
         out: dict[str, Any] = {
             "structure": str(cif_file(self.atoms(), name="prediction")),
-            "plddt": c["plddt"],
-            "ranking_confidence": float(c["ranking_confidence"]),
+            "plddt": np.asarray(c.plddt_token[0], np.float32) * np.float32(100.0),
+            "ranking_confidence": float(np.asarray(c.ranking_score)[0]),
         }
-        if "predicted_aligned_error" in c:
-            out["pae"] = c["predicted_aligned_error"]
-            out["ptm"] = float(c["ptm"])
-            out["chains_ptm"] = self.chain_ptm()
-        if "iptm" in c:
-            out["iptm"] = float(c["iptm"])
+        if c.pae is not None:
+            out["pae"] = np.asarray(c.pae[0])
+        if c.ptm is not None:
+            out["ptm"] = float(np.asarray(c.ptm)[0])
+            if "predicted_aligned_error" in self.result or (self.extra.get("scores") or {}).get("per_chain_ptm"):
+                out["chains_ptm"] = self.chain_ptm()
+        if c.iptm is not None:
+            out["iptm"] = float(np.asarray(c.iptm)[0])
         return out
 
     def samples(self) -> list[Sample]:
@@ -339,9 +410,15 @@ class Prediction(RankedPrediction):
         )
         tokens = np.unique(residues)
         c = self.confidence
-        pae = c.get("predicted_aligned_error")
-        summary: dict[str, Any] = {"ranking_confidence": float(c["ranking_confidence"])}
-        if pae is not None:
+        pae = None if c is None or c.pae is None else np.asarray(c.pae[0])
+        plddt_token = None if c is None else np.asarray(c.plddt_token[0], np.float32)[tokens]
+        ptm = None if c is None or c.ptm is None else float(np.asarray(c.ptm)[0])
+        iptm = None if c is None or c.iptm is None else float(np.asarray(c.iptm)[0])
+        ranking_score = None if c is None or c.ranking_score is None else float(np.asarray(c.ranking_score)[0])
+        summary: dict[str, Any] = {} if ranking_score is None else {"ranking_confidence": ranking_score}
+        if pae is not None and (
+            "predicted_aligned_error" in self.result or (self.extra.get("scores") or {}).get("per_chain_ptm")
+        ):
             summary["chains_ptm"] = self.chain_ptm()
         return [
             make_sample(
@@ -350,11 +427,11 @@ class Prediction(RankedPrediction):
                 coords=atoms.coord,
                 atom_token=np.repeat(np.searchsorted(tokens, residues), np.diff(starts)),
                 token_mol_type=["protein"] * len(tokens),
-                token_plddt=np.asarray(c["plddt"], np.float32)[tokens],
-                pae=None if pae is None else np.asarray(pae)[np.ix_(tokens, tokens)],
-                ptm=None if "ptm" not in c else float(c["ptm"]),
-                iptm=None if "iptm" not in c else float(c["iptm"]),
-                ranking_score=float(c["ranking_confidence"]),
+                plddt_token=plddt_token,
+                pae=None if pae is None else pae[np.ix_(tokens, tokens)],
+                ptm=ptm,
+                iptm=iptm,
+                ranking_score=ranking_score,
                 summary=summary,
             )
         ]
@@ -688,6 +765,7 @@ def _predict_monomer(
     prepared_batch: FeatureDict | None = None,
     msa_depth: int | None = None,
     cyclic: bool = False,
+    job: Any = None,
 ) -> Prediction:
     shape = model.shape if isinstance(model, Pending) else model
     cfg, steps = _config_with_recycling_steps(shape, recycling_steps)
@@ -738,17 +816,18 @@ def _predict_monomer(
     out = jax.device_get(run_out)
     if pad_to is not None and int(run_batch["aatype"].shape[1]) != n_res:
         out.pop("confidence", None)
-        out, confidence = _trim_af2_outputs(out, n_res, multimer=False)
+        out, raw_confidence = _trim_af2_outputs(out, n_res, multimer=False)
     else:
-        confidence = {k: np.asarray(v) for k, v in out.pop("confidence").items()}
+        raw_confidence = {k: np.asarray(v) for k, v in out.pop("confidence").items()}
     features = {k: np.asarray(batch[k][0]) for k in ("aatype", "residue_index")}
     return Prediction(
         model=loaded.name,
         sequences=[sequence],
         features=features,
         result=out,
-        confidence=confidence,
+        confidence=_build_confidence(raw_confidence, features, out),
         num_recycles=steps,
+        job=job,
         extra={"msa_depth": depth},
         rounded_residues=rounded_residues,
     )
@@ -770,6 +849,7 @@ def _predict_multimer(
     rounded_residues: tuple[RoundedResidue, ...] = (),
     prepared_batch: FeatureDict | None = None,
     msa_depth: int | None = None,
+    job: Any = None,
 ) -> Prediction:
     if prepared_batch is not None:
         batch = {k: v for k, v in prepared_batch.items() if k not in ("atom_to_token", "atom_mask")}
@@ -813,17 +893,18 @@ def _predict_multimer(
     num_recycles = int(out.pop("num_recycles"))
     if pad_to is not None and int(run_batch["aatype"].shape[0]) != n_res:
         out.pop("confidence", None)
-        out, confidence = _trim_af2_outputs(out, n_res, multimer=True)
+        out, raw_confidence = _trim_af2_outputs(out, n_res, multimer=True)
     else:
-        confidence = {k: np.asarray(v) for k, v in out.pop("confidence").items()}
+        raw_confidence = {k: np.asarray(v) for k, v in out.pop("confidence").items()}
     features = {k: np.asarray(batch[k]) for k in ("aatype", "residue_index", "asym_id")}
     return Prediction(
         model=loaded.name,
         sequences=sequences,
         features=features,
         result=out,
-        confidence=confidence,
+        confidence=_build_confidence(raw_confidence, features, out),
         num_recycles=num_recycles,
+        job=job,
         extra={"msa_depth": depth},
         rounded_residues=rounded_residues,
     )
@@ -897,6 +978,7 @@ def predict(
                 rounded_residues=rounded,
                 prepared_batch=prepared.features,
                 msa_depth=prepared.msa_depth,
+                job=prepared,
             )
         return _predict_monomer(
             model,
@@ -914,6 +996,7 @@ def predict(
             rounded_residues=rounded,
             prepared_batch=prepared.features,
             msa_depth=prepared.msa_depth,
+            job=prepared,
         )
 
     if isinstance(sequences, JobFeatures):
@@ -965,6 +1048,7 @@ def predict(
                 kernel=kernel,
                 recycling_steps=recycling_steps,
                 pad_to=pad_to,
+                job=job,
             )
         chain = job_chains[0]
         return _predict_monomer(
@@ -980,6 +1064,7 @@ def predict(
             recycling_steps=recycling_steps,
             pad_to=pad_to,
             cyclic=chain.cyclic,
+            job=job,
         )
     if soft_inputs is not None:
         raise TypeError("soft_inputs requires a mufold.Job or JobFeatures")

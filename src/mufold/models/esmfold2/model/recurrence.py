@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, PRNGKeyArray
 
 from mufold.models.esmfold2.config import ModelConfig, MsaEncoderConfig
-from mufold.models.esmfold2.model.common import Inputs, TrunkDraws
+from mufold.models.esmfold2.model.common import TrunkDraws
 from mufold.models.esmfold2.model.msa import (
     ExperimentalMSAEncoder,
     MSAEncoder,
@@ -17,7 +17,7 @@ from mufold.models.esmfold2.model.msa import (
     subsample_msa,
 )
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.recycling import RecyclingState, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, recycle
 
 __all__ = ["MsaLoop", "build_msa_encoder", "draw_msa", "msa_loop", "scan_loops", "starting_pair"]
 
@@ -78,7 +78,10 @@ class MsaLoop(NamedTuple):
     has_deletion: Array | None
     deletion_value: Array | None
 
-    def encode(self, rows: Array, pair: Array, inputs: Inputs, kernel: TriangleKernel, *, remat: bool = False) -> Array:
+    def encode(
+        self, rows: Array, pair: Array, inputs: EmbeddedInputs, kernel: TriangleKernel, *, remat: bool = False
+    ) -> Array:
+        assert inputs.token_mask is not None
         msa, mask, deletion, value = subsample_msa(rows, self.msa, self.mask, self.has_deletion, self.deletion_value)
         assert msa is not None
         if msa.ndim == 2:
@@ -93,12 +96,12 @@ class MsaLoop(NamedTuple):
             zeros = jnp.zeros(mask_t.shape, jnp.float32)
             hd = zeros if deletion is None else deletion.T.astype(jnp.float32)
             dv = zeros if value is None else value.T.astype(jnp.float32)
-            out = self.encoder(pair, inputs.x_inputs, msa.T, hd, dv, mask_t, kernel=kernel, remat=remat)
+            out = self.encoder(pair, inputs.s_inputs, msa.T, hd, dv, mask_t, kernel=kernel, remat=remat)
         else:
             mi = prepare_msa_inputs(msa, mask, deletion, value, inputs.token_mask)
             out = self.encoder(
                 pair,
-                inputs.x_inputs,
+                inputs.s_inputs,
                 mi.msa_oh,
                 mi.has_deletion,
                 mi.deletion_value,

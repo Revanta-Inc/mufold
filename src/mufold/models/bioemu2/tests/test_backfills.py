@@ -32,9 +32,10 @@ def _one_hot(seq: str) -> np.ndarray:
 
 def test_mufold_job_acceptance_and_capability_rejection(model) -> None:
     job = Job("fj_complex", [Protein("GW", ids="B"), Protein("DC", ids="T")])
-    result = predict(model, job, key=3, sampling_steps=2, num_samples=1, kernel="xla")
+    result = predict(model, job, key=3, sampling_steps=2, num_samples=1, trimul_kernel="xla", triattn_kernel="xla")
     assert result.n_sample == 1
-    assert result.prepared.token_chain_id.tolist() == ["B", "B", "T", "T"]
+    assert result.job.token_chain_id.tolist() == ["B", "B", "T", "T"]
+    assert result.job.token_mol_type.tolist() == ["protein"] * 4
     assert np.isfinite(result.coordinates).all()
 
     with pytest.raises(ValueError, match="ligand"):
@@ -111,12 +112,12 @@ def test_unknown_residue_x_predict_and_base_sequence_soft_inputs(model) -> None:
     x_job = Job("bioemu_x", [Protein("XX", ids="A"), Protein("GX", ids="B")])
     hard = predict(model, x_job, key=5, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
     assert np.isfinite(hard.coordinates).all()
-    assert hard.prepared.atom_array.res_name[hard.prepared.atom_array.chain_id == "A"].tolist() == ["UNK"] * 10
+    assert hard.job.atom_array.res_name[hard.job.atom_array.chain_id == "A"].tolist() == ["UNK"] * 10
 
     soft = SoftInputs(SoftSequence("A", _one_hot("GW")), atom_topology="base_sequence")
     out = predict(
         model, x_job, key=5, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla", soft_inputs=soft
     )
     assert np.isfinite(out.coordinates).all()
-    assert out.prepared.atom_array.res_name[out.prepared.atom_array.chain_id == "A"].tolist() == ["UNK"] * 10
+    assert out.job.atom_array.res_name[out.job.atom_array.chain_id == "A"].tolist() == ["UNK"] * 10
     assert out.rounded_residues == (RoundedResidue("A", 1, "G"), RoundedResidue("A", 2, "W"))

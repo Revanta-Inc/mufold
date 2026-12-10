@@ -20,7 +20,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
-from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
 __all__ = [
@@ -51,9 +51,7 @@ def subsample_msa(
 
     tail = rows[1:]
     tok_valid = (
-        (tail != gap_token).any(axis=-1)
-        if tail.ndim == 2
-        else (jnp.argmax(tail, axis=-1) != gap_token).any(axis=-1)
+        (tail != gap_token).any(axis=-1) if tail.ndim == 2 else (jnp.argmax(tail, axis=-1) != gap_token).any(axis=-1)
     )
     if msa_mask is None:
         row_valid = tok_valid
@@ -240,11 +238,11 @@ class OpenDDE(eqx.Module):
             self.msa_module.linear_no_bias_s,
         )
 
-    def embed_inputs(
-        self, batch: dict[str, Any], n_token: int
-    ) -> tuple[Float[Array, "... n c_s_inputs"], Float[Array, "... n c_s"]]:
+    def embed_inputs(self, batch: dict[str, Any], n_token: int) -> EmbeddedInputs:
         s_inputs = self.input_embedder(batch, n_token)
-        return s_inputs, self.linear_no_bias_sinit(s_inputs)
+        s_init = self.linear_no_bias_sinit(s_inputs)
+        z_init = self.initial_pair(s_init, batch)
+        return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def initial_pair(self, s_init: Float[Array, "... n c_s"], batch: dict[str, Any]) -> Float[Array, "... n n c_z"]:
         """Algorithm 1 lines 3-5: the pair representation before any recycling."""
@@ -275,11 +273,11 @@ class OpenDDE(eqx.Module):
         msa_depth: int | None = None,
         initial_state: RecyclingState | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         fp32_residuals: bool = False,
-        embedded: tuple[Array, Array, Array] | None = None,
+        embedded: EmbeddedInputs | None = None,
     ) -> TrunkOutputs:
         """Template multiplicity records how many identical template slots each stored slot represents."""
         n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
@@ -293,10 +291,9 @@ class OpenDDE(eqx.Module):
         )
         with autocast(None if fp32_residuals else compute_dtype()):
             if embedded is None:
-                s_inputs, s_init = self.embed_inputs(batch, n_token)
-                z_init = self.initial_pair(s_init, batch)
-            else:
-                s_inputs, s_init, z_init = embedded
+                embedded = self.embed_inputs(batch, n_token)
+            s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
+            assert s_init is not None
 
             msa_mask = None
             if msa is not None:
@@ -321,7 +318,7 @@ class OpenDDE(eqx.Module):
                     pairs,
                     multiplicity=template_multiplicity,
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     remat=remat,
                 )
             if msa is not None:
@@ -341,7 +338,7 @@ class OpenDDE(eqx.Module):
                     msa_mask=step_mask,
                     token_mask=token_mask,
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     remat=remat,
                 )
             s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
@@ -351,7 +348,7 @@ class OpenDDE(eqx.Module):
                 pairs,
                 extra_attn_bias=attn_bias,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 **({"remat": True} if remat else {}),
             )
             # The trunk stack is built with c_s > 0, so it always returns `s`.
@@ -370,7 +367,7 @@ class OpenDDE(eqx.Module):
         role_pairs: Sequence[int] | None = None,
         remat: bool = False,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
     ) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
         s_inputs, s, z, attn_bias = self.structural_token_expander(
             trunk.s_inputs, trunk.s, trunk.z, batch, role_pairs=role_pairs
@@ -386,7 +383,7 @@ class OpenDDE(eqx.Module):
                 z,
                 pair_mask,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 extra_attn_bias=attn_bias,
                 remat=remat,
             )

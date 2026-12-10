@@ -10,9 +10,10 @@ from mufold.models.opendde.config import ModelConfig, StageConfig
 from mufold.models.opendde.inference import load_model, prepare
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.nn.alphafold3.pairformer import PairformerStack
+from mufold.nn.recycling import EmbeddedInputs
 from mufold.nn.scan import Stacked, prestack
 
-XLA = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
 def looped_stack(stack, s, z, pair_mask=None, *, remat=False, **kwargs):
@@ -225,8 +226,11 @@ def test_load_prestacked_pairformers_from_checkpoint(tmp_path, trunk, n_blocks):
 
 @pytest.mark.parametrize("with_features", [False, True])
 def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
-    monkeypatch.setattr(OpenDDE, "embed_inputs", lambda self, b, n: (b["s_inputs"], b["s"]))
-    monkeypatch.setattr(OpenDDE, "initial_pair", lambda self, s, b: b["z"])
+    monkeypatch.setattr(
+        OpenDDE,
+        "embed_inputs",
+        lambda self, b, n: EmbeddedInputs(s_inputs=b["s_inputs"], s_init=b["s"], z_init=b["z"]),
+    )
     batch = {
         "s_inputs": jnp.linspace(-1, 1, 2 * 73).reshape(2, 73),
         "s": jnp.linspace(-1, 1, 2 * 32).reshape(2, 32),
@@ -270,8 +274,11 @@ def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, wit
     from mufold.nn.precision import autocast
 
     stream_dtype = jnp.float32 if fp32_residuals else jnp.bfloat16
-    monkeypatch.setattr(OpenDDE, "embed_inputs", lambda self, b, n: (b["s_inputs"], b["s"]))
-    monkeypatch.setattr(OpenDDE, "initial_pair", lambda self, s, b: b["z"])
+    monkeypatch.setattr(
+        OpenDDE,
+        "embed_inputs",
+        lambda self, b, n: EmbeddedInputs(s_inputs=b["s_inputs"], s_init=b["s"], z_init=b["z"]),
+    )
     batch = {
         "s_inputs": jnp.linspace(-1, 1, 2 * 73).reshape(2, 73),
         "s": jnp.linspace(-1, 1, 2 * 32).reshape(2, 32).astype(stream_dtype),

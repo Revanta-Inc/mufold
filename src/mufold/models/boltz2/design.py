@@ -19,8 +19,7 @@ from mufold.design.evaluation import (
     gradient_policy,
 )
 from mufold.design.inputs import design_target_rows, token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, SEQUENCE_INPUTS, sequence_input, straight_through_inputs
-from mufold.design.outputs import OutputCapabilities, OutputConventions, OutputRequirements
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.data import const
@@ -30,6 +29,14 @@ from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.soft import (
+    DEFAULT_STRAIGHT_THROUGH,
+    SEQUENCE_INPUTS,
+    SoftChannels,
+    inject_soft_sequence,
+    sequence_input,
+    straight_through_inputs,
+)
 from mufold.weights import resolve_model
 
 
@@ -39,18 +46,27 @@ def sequence_features(
     """Replace mutable query positions, retaining fixed MSA rows and gap counts."""
     rounded_inputs = straight_through_inputs(straight_through)
     columns = jnp.asarray([const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS])
-
-    def entry(name: str) -> jax.Array:
-        return sequence_input(probabilities, name, rounded_inputs, columns, const.num_tokens)
-
-    msa = jax.nn.one_hot(features["msa"], const.num_tokens, dtype=probabilities.dtype)
-    old_query = msa[0, rows]
-    msa = msa.at[0, rows].set(entry("alignment"))
+    channels = SoftChannels(
+        *(sequence_input(probabilities, name, rounded_inputs, columns, const.num_tokens) for name in SEQUENCE_INPUTS)
+    )
+    msa_mask = features.get("msa_mask")
+    denom = (
+        jnp.maximum(jnp.asarray(msa_mask, dtype=jnp.float32)[:, rows].sum(axis=0), 1.0)
+        if msa_mask is not None
+        else features["msa"].shape[0]
+    )
     # The featurizer averages all MSA rows (gaps included), not only hits.
-    profile = features["profile"].at[rows].add((entry("profile") - old_query) / msa.shape[0])
+    res_type, msa, profile = inject_soft_sequence(
+        features["res_type"].astype(probabilities.dtype),
+        features["msa"],
+        features["profile"],
+        rows,
+        channels,
+        denom=denom,
+    )
     return features | {
-        "res_type": features["res_type"].astype(probabilities.dtype).at[rows].set(entry("residues")),
-        "msa_probabilities": msa,
+        "res_type": res_type.astype(probabilities.dtype),
+        "msa_probabilities": msa.astype(probabilities.dtype) if msa is not None else None,
         "profile": profile,
     }
 
@@ -175,11 +191,10 @@ class BoltzDesignLoss(StructureDesignLoss):
                 coordinates=True,
                 ligand_context=True,
                 sidechain_context=True,
-                plddt=True,
+                plddt_token=True,
                 pae=True,
                 pae_logits=True,
             ),
-            OutputConventions(distogram_bins="representatives", plddt="token"),
         )
 
     def trunk(self, sequence: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutput]:
@@ -199,7 +214,7 @@ class BoltzDesignLoss(StructureDesignLoss):
             # Discard the autocast head; XLA removes that unused computation,
             # keeping the distogram head outside BF16.
             with autocast(None):
-                trunk = trunk._replace(pdistogram=self.model.distogram_module(trunk.z))
+                trunk = trunk._replace(pdistogram=self.model.distogram_module(trunk.z)[:, :, 0])
         return feats, trunk
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
@@ -239,7 +254,7 @@ class BoltzDesignLoss(StructureDesignLoss):
         self.capabilities.validate(required)
         columns = jnp.asarray([const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS])
         output = StructureOutput(
-            distogram_logits=trunk.pdistogram[:, :, 0],
+            distogram_logits=trunk.pdistogram,
             distogram_bins=jnp.linspace(2.0, 22.0, trunk.pdistogram.shape[-1]),
             distogram_boundaries=jnp.linspace(2.0, 22.0, trunk.pdistogram.shape[-1] - 1),
             full_sequence=feats["res_type"][:, columns],
@@ -248,7 +263,6 @@ class BoltzDesignLoss(StructureDesignLoss):
             token_mask=feats["token_pad_mask"],
             binder_rows=self.binder_rows,
             target_rows=self.target_rows,
-            conventions=self.capabilities.conventions,
         )
         if not required.structure:
             return output
@@ -294,7 +308,7 @@ class BoltzDesignLoss(StructureDesignLoss):
                     feats, trunk, coords[None], kernel=self.kernel, remat=self.remat, padded=self.padded
                 )
             output = eqx.tree_at(
-                lambda o: (o.plddt, o.pae, o.pae_logits, o.pae_bins),
+                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
                 output,
                 (conf["plddt"][0], conf["pae"][0], conf["pae_logits"][0], jnp.arange(0.25, 32.0, 0.5)),
                 is_leaf=lambda x: x is None,

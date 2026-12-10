@@ -214,7 +214,7 @@ def test_supplied_structures_average_inside_each_design_and_keep_direct_sequence
     state = loss.trunk(x, key=key)
     output = loss.output(state, coordinates[0], requirements=loss.terms.requirements)
     validate_output(output, loss.terms.requirements, check_values=True)
-    assert output.plddt is None
+    assert output.plddt_token is None
     assert output.pae is None
     assert output.sidechain_context is not None
     assert int(output.sidechain_context.mask.sum()) > 0

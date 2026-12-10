@@ -13,7 +13,7 @@ from .evaluation import StructureDesignLoss
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
 from .structure import PROTEIN_ATOM_NAMES, OutputLoss, StructureOutput
 
-_CONFIDENCE_FIELDS = ("plddt", "plddt_ca", "plddt_contact_rep", "pae", "pae_logits")
+_CONFIDENCE_FIELDS = ("plddt_token", "plddt_ca", "plddt_contact_rep", "pae", "pae_logits")
 
 
 def confidence_requirements(required: OutputRequirements) -> OutputRequirements:
@@ -197,12 +197,11 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
     def capabilities(self) -> OutputCapabilities:
         outputs = self.source.capabilities.outputs
         outputs = replace(
-            outputs, **{name: getattr(self.confidence.capabilities.outputs, name) for name in _CONFIDENCE_FIELDS}
+            outputs,
+            plddt_atom=False,
+            **{name: getattr(self.confidence.capabilities.outputs, name) for name in _CONFIDENCE_FIELDS},
         )
-        conventions = replace(
-            self.source.capabilities.conventions, plddt=self.confidence.capabilities.conventions.plddt
-        )
-        return OutputCapabilities(outputs, conventions)
+        return OutputCapabilities(outputs)
 
     def trunk(self, sequence: jax.Array, /, *, key: jax.Array) -> tuple[Any, Any]:
         states = []
@@ -222,10 +221,8 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
         required_confidence = confidence_requirements(requirements)
         native = replace(requirements, **dict.fromkeys(_CONFIDENCE_FIELDS, False))
         output = self.source.output(state[0], coordinates, requirements=native)
-        if output.conventions != self.source.capabilities.conventions:
-            raise ValueError("source output conventions do not match its declared capabilities")
         validate_output(output, native)
-        fields: dict[str, Any] = {"conventions": self.capabilities.conventions}
+        fields: dict[str, Any] = {}
         if required_confidence.confidence:
             if coordinates is None:
                 raise ValueError("transferred confidence requires supplied source coordinates")
@@ -237,8 +234,6 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
             precision = self.confidence.evaluation.matmul_precision
             with nullcontext() if precision is None else jax.default_matmul_precision(precision):
                 scored = self.confidence.output(state[1], mapped, requirements=required_confidence)
-            if scored.conventions != self.confidence.capabilities.conventions:
-                raise ValueError("confidence output conventions do not match its declared capabilities")
             validate_output(scored, required_confidence)
             valid = self.mapping.matching_outputs(output, scored)
             order = self.mapping.source_to_destination

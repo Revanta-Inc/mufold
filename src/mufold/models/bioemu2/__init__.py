@@ -1,7 +1,16 @@
 from mufold.models.bioemu2.config import BioEmu2Config
 from mufold.models.bioemu2.data import features_for_job
 from mufold.models.bioemu2.model import BioEmu2
-from mufold.models.bioemu2.predict import EmbeddedSystem, PadTo, Prediction, embed, load_model, precompile, predict
+from mufold.models.bioemu2.predict import (
+    EmbeddedSystem,
+    FoldOptions,
+    PadTo,
+    Prediction,
+    embed,
+    load_model,
+    precompile,
+    predict,
+)
 from mufold.models.bioemu2.propagation import (
     Trajectory,
     join_trajectory_steps,
@@ -16,6 +25,7 @@ __all__ = [
     "BioEmu2",
     "BioEmu2Config",
     "EmbeddedSystem",
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "SamplerConfig",

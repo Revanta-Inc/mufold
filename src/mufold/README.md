@@ -129,10 +129,10 @@ with ranking `[0]`; ranking across AF2 models remains separate. Native result
 fields and summaries stay available.
 
 `result.distogram_distribution` exposes a shared `DistanceDistribution` in all
-folding ports and Nesso: native `values`, an explicit `representation` (`logits`
-or `probabilities`), representative `bins`, training `boundaries`, `token_mask`,
-`token_index`, and the native `atom_token` map. `probabilities` converts logits
-and passes probabilities through; `pair_mask` is the outer product of the token mask. Original arrays and
+folding ports and Nesso: native `logits`, representative `bins`, training
+`boundaries`, `token_mask`, `token_index`, and the native `atom_token` map.
+`probabilities` applies softmax to `logits`; `pair_mask` is the outer product of
+the token mask. Original arrays and
 gradient paths remain intact, including on `StructureOutput` in design.
 Missing heads return None; unknown distance layouts retain None bins/boundaries
 (BioEmu2 preview). AF2 exposes its actual boundaries without inventing outer
@@ -155,8 +155,8 @@ manifest.samples[0].structure  # its sample_0.cif
 Pass `binary=True` to `write_prediction` to write the ranked structures as `sample_<rank>.bcif`.
 
 All folding ports use this exporter. Each rank gets a CIF, a compressed NPZ
-with atom/token pLDDT (0-100), token identity/mapping and available PAE/PDE in
-Angstroms, and a JSON summary. Native confidence tables stay under `native`;
+with atom/token pLDDT ([0, 1]), token identity/mapping and available PAE/PDE in
+Angstroms, and a JSON summary (whose `mean_plddt` and `chain_plddt` use 0-100). Native confidence tables stay under `native`;
 job-wide metadata includes Boltz affinity results. The manifest records ranks,
 original sample indices and relative artifact paths. NPZ arrays require no
 pickle. Coordinates include each port's native repairs, and CIFs retain bonds.

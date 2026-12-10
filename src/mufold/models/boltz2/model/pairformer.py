@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import AttentionPairBias
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
@@ -24,11 +24,11 @@ __all__ = [
 type PairUpdates = tuple[TriangleMultiplication, TriangleMultiplication, TriangleAttention, TriangleAttention]
 
 
-def _plan_pair_layer(sample: "PairformerLayer | PairformerNoSeqLayer", z: Array, kernel: TriangleKernel) -> Any:
+def _plan_pair_layer(sample: "PairformerLayer | PairformerNoSeqLayer", z: Array, kernel: TriangleKernelSpec) -> Any:
     if compute_dtype() != jnp.bfloat16:
         return None
-    infer = cuda_infer(kernel)
-    if infer is None:
+    tm_k, ta_k = split_triangle_kernels(kernel)
+    if (infer := cuda_infer(tm_k)) is None or cuda_infer(ta_k) is None:
         return None
     if sample.tri_att_start.mha.c_hidden != 32 or sample.tri_att_end.mha.c_hidden != 32:
         return None
@@ -106,21 +106,22 @@ def _pair_stack(
     layer: "PairformerLayer | PairformerNoSeqLayer",
     z: Float[Array, "n n c_z"],
     pair_mask: Float[Array, "n n"] | None,
-    kernel: TriangleKernel,
+    kernel: TriangleKernelSpec,
     pair_plan: Any = None,
     prepared_pair: Any = None,
 ) -> Float[Array, "n n c_z"]:
     if pair_plan is not None and prepared_pair is not None:
         return pair_plan.apply(z, pair_mask, prepared_pair)
+    tm_k, ta_k = split_triangle_kernels(kernel)
     if (plan := _plan_pair_layer(layer, z, kernel)) is not None:
-        infer = cuda_infer(kernel)
+        infer = cuda_infer(tm_k)
         assert infer is not None
         return plan.apply(z, pair_mask, _prepare_pair_layer(layer, plan, infer))
-    z = z + dropout_residual(layer.tri_mul_out(z, pair_mask, kernel=kernel))
-    z = z + dropout_residual(layer.tri_mul_in(z, pair_mask, kernel=kernel))
-    z = z + dropout_residual(layer.tri_att_start(z, pair_mask, kernel=kernel))
+    z = z + dropout_residual(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
+    z = z + dropout_residual(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
+    z = z + dropout_residual(layer.tri_att_start(z, pair_mask, kernel=ta_k))
     return layer.transition_z(
-        z, kernel=kernel, residual=True, update=dropout_residual(layer.tri_att_end(z, pair_mask, kernel=kernel))
+        z, kernel=tm_k, residual=True, update=dropout_residual(layer.tri_att_end(z, pair_mask, kernel=ta_k))
     )
 
 
@@ -164,7 +165,7 @@ class PairformerLayer(eqx.Module):
         mask: Float[Array, " n"],
         pair_mask: Float[Array, "n n"] | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
@@ -208,7 +209,7 @@ class PairformerModule(eqx.Module):
         mask: Float[Array, " n"],
         pair_mask: Float[Array, "n n"] | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
         carry = (s.astype(jnp.float32), z.astype(jnp.float32))
@@ -219,7 +220,7 @@ class PairformerModule(eqx.Module):
         plan = _plan_pair_layer(sample, carry[1], kernel)
         prepared = None
         if plan is not None:
-            infer = cuda_infer(kernel)
+            infer = cuda_infer(split_triangle_kernels(kernel)[0])
             assert infer is not None
             prepared = _prepare_pair_layer(stacked, plan, infer)
         else:
@@ -283,7 +284,7 @@ class PairformerNoSeqLayer(eqx.Module):
         z: Float[Array, "n n c_z"],
         pair_mask: Float[Array, "n n"] | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> Float[Array, "n n c_z"]:
@@ -312,7 +313,7 @@ class PairformerNoSeqModule(eqx.Module):
         z: Float[Array, "n n c_z"],
         pair_mask: Float[Array, "n n"] | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c_z"]:
         z32 = z.astype(jnp.float32)
@@ -332,7 +333,7 @@ class PairformerNoSeqModule(eqx.Module):
                 eqx.filter_checkpoint(apply) if remat else apply,
                 what="PairformerNoSeq",
             )
-        infer = cuda_infer(kernel)
+        infer = cuda_infer(split_triangle_kernels(kernel)[0])
         assert infer is not None
         prepared = _prepare_pair_layer(stacked, plan, infer)
 

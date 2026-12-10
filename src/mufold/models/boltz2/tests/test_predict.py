@@ -87,7 +87,7 @@ def test_mlx_fp16_padded_samples_match_fp32(result, padding):
     # Compare each sample's relative coordinate error; toy weights produce coordinates on a 1e3 scale.
     for sample, ref in zip(got.coords, result.coords, strict=True):
         assert np.linalg.norm(sample - ref) < 1e-3 * np.linalg.norm(ref)
-    np.testing.assert_allclose(got.confidence["plddt"], result.confidence["plddt"], atol=2e-3)
+    np.testing.assert_allclose(got.confidence.plddt_token, result.confidence.plddt_token, atol=2e-3)
 
 
 def test_samples_expose_native_coordinates_and_confidences(result, padding):
@@ -95,8 +95,9 @@ def test_samples_expose_native_coordinates_and_confidences(result, padding):
     n_token, n_atom = result.job.n_token, result.job.n_atom
     assert padding.tokens > n_token
     assert padding.atoms > int(np.asarray(feats["atom_pad_mask"]).sum()) == n_atom
-    assert conf["plddt"].shape == (3, n_token)
-    assert conf["pae"].shape == (3, n_token, n_token)
+    assert conf.plddt_token.shape == (3, n_token)
+    assert conf.pae.shape == (3, n_token, n_token)
+    assert conf.plddt_logits is None
     assert result.coords.shape == (3, n_atom, 3)
 
     samples = result.samples()
@@ -104,13 +105,13 @@ def test_samples_expose_native_coordinates_and_confidences(result, padding):
     chain_name = {c.asym_id: c.name for c in result.job.target.chains}
     for s in samples:
         assert (s.n_atom, s.n_token) == (n_atom, n_token)
-        plddt = conf["plddt"][s.index]
+        plddt = conf.plddt_token[s.index]
         np.testing.assert_array_equal(s.atoms.coord, result.coords[s.index])
-        np.testing.assert_allclose(s.atom_plddt, 100 * plddt[s.atom_token], rtol=1e-6)
-        np.testing.assert_allclose(s.token_plddt, 100 * plddt, rtol=1e-6)
-        np.testing.assert_array_equal(s.pae, conf["pae"][s.index])
-        assert s.ptm == float(conf["ptm"][s.index])
-        assert s.iptm == float(conf["iptm"][s.index])
+        np.testing.assert_allclose(s.plddt_atom, plddt[s.atom_token], rtol=1e-6)
+        np.testing.assert_allclose(s.plddt_token, plddt, rtol=1e-6)
+        np.testing.assert_array_equal(s.pae, conf.pae[s.index])
+        assert s.ptm == float(conf.ptm[s.index])
+        assert s.iptm == float(conf.iptm[s.index])
 
         np.testing.assert_array_equal(s.token_chain_id, [chain_name[a] for a in feats["asym_id"][:n_token]])
         np.testing.assert_array_equal(s.token_res_id, np.asarray(feats["residue_index"])[:n_token] + 1)

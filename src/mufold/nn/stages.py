@@ -13,7 +13,7 @@ import jax
 from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
-from mufold.nn.kernels import mlx_available
+from mufold.nn.kernels import fast_inference_state, mlx_available
 from mufold.progress import check_aborted, progress_observer, step_callbacks_enabled
 
 __all__ = [
@@ -206,7 +206,10 @@ def staged_executables(
         tuple(statics.items()),
         tuple(None if o is None else tuple(sorted(o.items())) for o in options),
         mlx_available(),
+        hpf_jax.active_backend(),
+        jax.config.jax_default_matmul_precision,
         step_callbacks_enabled(),
+        fast_inference_state(),
     )
     if signature not in cache._executables:
         started = perf_counter()

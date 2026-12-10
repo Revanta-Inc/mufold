@@ -151,9 +151,10 @@ def test_relative_position_encoding(trunk: Trunk, case: tuple[str, dict]) -> Non
 
 def test_trunk_inputs(trunk: Trunk, case: tuple[str, dict]) -> None:
     name, ref = case
-    s_init, z_init, _ = eqx.filter_jit(trunk_inputs)(trunk, jnp.asarray(ref["s_inputs"]), _feats(ref))
-    _check(f"{name}/s_init", s_init, ref["s_init"])
-    _check(f"{name}/z_init", z_init, ref["z_init"])
+    embedded = eqx.filter_jit(trunk_inputs)(trunk, jnp.asarray(ref["s_inputs"]), _feats(ref))
+    assert embedded.s_init is not None
+    _check(f"{name}/s_init", embedded.s_init, ref["s_init"])
+    _check(f"{name}/z_init", embedded.z_init, ref["z_init"])
 
 
 def test_first_recycle(trunk: Trunk, case: tuple[str, dict]) -> None:

@@ -57,19 +57,20 @@ def _ptm_iptm(
     mask_sum = np.float32(mask.sum())
     ptm_per_row = (row_sum * mask) / (mask * mask_sum + eps32)
 
-    n_chains = int(asym_id.max()) + 1
-    table = np.zeros((n_chains, n_chains), np.float32)
     present_chains = np.unique(asym_id)
-    if present_chains.size == 1:
-        c0 = int(present_chains[0])
+    n_chains = int(present_chains.size)
+    table = np.zeros((n_chains, n_chains), np.float32)
+    if n_chains == 0:
+        return 0.0, 0.0, table
+    if n_chains == 1:
         if mask_sum > 0:
             mean_over_c0 = row_sum / (mask_sum + eps32)
-            table[c0, c0] = max(mean_over_c0[token_mask].max(), np.float32(0))
+            table[0, 0] = max(mean_over_c0[token_mask].max(), np.float32(0))
         return float(ptm_per_row.max()), 0.0, table
 
     same_chain_sum = np.zeros_like(row_sum)
     same_chain_count = np.zeros_like(row_sum)
-    for c1 in present_chains:
+    for i1, c1 in enumerate(present_chains):
         c1_mask = asym_id == c1
         columns = c1_mask.astype(np.float32) * mask
         col_sum = np.float32(columns.sum())
@@ -79,10 +80,10 @@ def _ptm_iptm(
         same_chain_sum = np.where(c1_mask, tm_over_c1, same_chain_sum)
         same_chain_count = np.where(c1_mask, col_sum, same_chain_count)
         mean_over_c1 = tm_over_c1 / (col_sum + eps32)
-        for c2 in present_chains:
+        for i2, c2 in enumerate(present_chains):
             rows = (asym_id == c2) & token_mask
             if rows.any():
-                table[c1, c2] = max(mean_over_c1[rows].max(), np.float32(0))
+                table[i1, i2] = max(mean_over_c1[rows].max(), np.float32(0))
     iptm_per_row = ((row_sum - same_chain_sum) * mask) / ((mask_sum - same_chain_count) * mask + eps32)
     return float(ptm_per_row.max()), float(iptm_per_row.max()), table
 

@@ -186,7 +186,7 @@ def test_scores_and_both_pae_axes_match_direct_evaluation_without_confidence_sam
     order = np.asarray(mapping.source_to_destination)
     np.testing.assert_allclose(output.pae, np.asarray(direct.pae)[order][:, order], atol=1e-6)
     np.testing.assert_allclose(output.pae_logits, np.asarray(direct.pae_logits)[order][:, order], atol=1e-6)
-    np.testing.assert_allclose(output.plddt, np.asarray(direct.plddt)[order], atol=1e-6)
+    np.testing.assert_allclose(output.plddt_token, np.asarray(direct.plddt_token)[order], atol=1e-6)
     native = source.output(state[0], xyz, requirements=objective.requirements)
     np.testing.assert_array_equal(output.distogram_logits, native.distogram_logits)
     np.testing.assert_array_equal(output.structure_coordinates, xyz)

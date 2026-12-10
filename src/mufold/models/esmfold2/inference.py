@@ -16,14 +16,13 @@ from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
 from mufold.models.esmc.model import EsmcModel
-from mufold.models.esmc.tokenizer import amino_acid_probabilities
 from mufold.models.esmfold2.catalog import CATALOG
 from mufold.models.esmfold2.config import ModelConfig, esmfold2
 from mufold.models.esmfold2.data.features import pad_features
 from mufold.models.esmfold2.data.lm import lm_inputs
 from mufold.models.esmfold2.data.pipeline import JobFeatures, features_for_job
-from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESM_IDS, ESMC_VOCAB
-from mufold.models.esmfold2.model.common import NUM_RES_TYPES, atoms_of
+from mufold.models.esmfold2.design_features import AA_RES_TYPES, soft_lm_tokens
+from mufold.models.esmfold2.model.common import NUM_RES_TYPES, atoms_of, profile_from_msa, res_type_one_hot
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
 from mufold.models.esmfold2.model.heads import PAE_RANGE, distogram_bin_centers, distogram_boundaries, intra_token_index
 from mufold.models.esmfold2.model.lm import lm_hidden_states
@@ -37,22 +36,29 @@ from mufold.models.esmfold2.summary import (
     rank_samples,
     summarize_confidence,
 )
-from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.options import PredictionOptions, RandomKey, random_key, sampling_config
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    random_key,
+    resolve_triangle_kernels,
+    sampling_config,
+    should_keep_confidence_logits,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage, stage_scope
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
     encode_soft_channels,
+    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
-    update_profile_query,
 )
 from mufold.steering import (
     DEFAULT_STEERING_CONFIG,
@@ -67,7 +73,6 @@ from mufold.weights import checkpoint_path
 __all__ = [
     "DEFAULT_WEIGHTS",
     "FOLD_DEFAULTS",
-    "ConfidencePredictions",
     "FoldOptions",
     "PadTo",
     "Prediction",
@@ -110,17 +115,6 @@ class SamplerConfig:
 
 def _lm_bucket(length: int) -> int:
     return -(-length // LM_BUCKET) * LM_BUCKET
-
-
-@dataclass(frozen=True, slots=True)
-class ConfidencePredictions:
-    """The confidence head's logits, with a leading sample axis (``pde`` and ``resolved`` exist on the release only)."""
-
-    plddt: Float[Array, "num_samples n_atom bins"] | None
-    pae: Float[Array, "num_samples n_token n_token bins"] | None
-    plddt_per_atom: Float[Array, "num_samples n_atom"]
-    pde: Float[Array, "num_samples n_token n_token bins"] | None = None
-    resolved: Float[Array, "num_samples n_atom 2"] | None = None
 
 
 def load_model(
@@ -191,12 +185,20 @@ def prepare(model: Model, *, dtype: Any = None) -> Model:
     return prepare_model(model, blocks, dtype=dtype)
 
 
+def _compact_atom_token(job: JobFeatures) -> np.ndarray:
+    owners = job.atom_token[job.atom_mask]
+    if bool(job.token_mask.all()):
+        return owners
+    remap = np.cumsum(job.token_mask, dtype=np.int64) - 1
+    return remap[owners]
+
+
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
     name: str
     coords: Float[Array, "num_samples n_atom 3"]
-    confidence: ConfidencePredictions
-    distogram: Float[Array, "n_token n_token n_bins"]
+    confidence: ConfidenceOutputs
+    distogram_logits: Float[Array, "n_token n_token n_bins"]
     summaries: tuple[ConfidenceSummary, ...]
     job: JobFeatures | None = None
     distogram_bins: np.ndarray | None = None
@@ -210,14 +212,13 @@ class Prediction(RankedPrediction):
     @property
     def distogram_distribution(self) -> DistanceDistribution:
         return DistanceDistribution(
-            self.distogram,
-            representation="logits",
+            self.distogram_logits,
             bins=self.distogram_bins,
             boundaries=self.distogram_boundaries,
-            token_mask=None if self.job is None else self.job.token_mask,
-            token_index=None if self.job is None else self.job.features["token_index"],
-            atom_token=None if self.job is None else self.job.atom_token,
-            asym_id=None if self.job is None else self.job.features["asym_id"],
+            token_mask=None if self.job is None else self.job.token_mask[self.job.token_mask],
+            token_index=None if self.job is None else self.job.token_index,
+            atom_token=None if self.job is None else _compact_atom_token(self.job),
+            asym_id=None if self.job is None else self.job.asym_id,
         )
 
     @property
@@ -225,24 +226,22 @@ class Prediction(RankedPrediction):
         """Sample indices from best to worst ranking score."""
         return rank_samples(list(self.summaries))
 
-    def plddt(self) -> Float[Array, "num_samples n_atom"]:
-        return self.confidence.plddt_per_atom * 100.0
-
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
         if self.job is None:
             raise ValueError("this prediction carries no job: samples() needs the one `predict` was given")
         real = self.job.atom_mask
         coords = np.asarray(self.coords)[:, real]
+        atom_token = _compact_atom_token(self.job)
         return [
             make_sample(
                 index=i,
                 atoms=self.job.atom_array,
                 coords=coords[i],
-                atom_token=self.job.atom_token[real],
+                atom_token=atom_token,
                 token_mol_type=self.job.token_mol_type,
-                atom_plddt=100 * np.asarray(summary.plddt_per_atom)[real],
-                token_plddt=100 * np.asarray(summary.plddt),
+                plddt_atom=self.confidence.plddt_atom[i],
+                plddt_token=self.confidence.plddt_token[i],
                 pae=summary.pae,
                 ptm=summary.ptm,
                 iptm=summary.iptm,
@@ -293,11 +292,7 @@ class FoldOptions(PredictionOptions, total=False):
     msa_max_depth: int | None
     msa_column_mask_rate: float | None
     lm_hidden_states: Float[Array, "n_token layers d_model"] | None
-    trimul_kernel: TriangleKernel
     autotune_gemms: bool
-    keep_confidence_logits: bool
-    pad_to: PadTo | None
-    soft_inputs: SoftInputs | None
 
 
 def _resolve_job(
@@ -310,41 +305,32 @@ def _resolve_job(
 
 def _apply_soft_features(
     job: JobFeatures,
-    features: Mapping[str, np.ndarray],
     f: dict[str, Any],
     soft_inputs: SoftInputs,
     probs_by_pos: Mapping[tuple[str, int], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Mutate device dict `f` with soft ``res_type``, ``profile`` and (when present) 3D ``msa``."""
+    """Mutate device dict `f` with pure-JAX soft ``res_type``, ``profile`` and (when present) 3D ``msa``."""
     rows, probs = resolve_soft_rows(job, probs_by_pos)
-    res_enc, aln_enc, prof_enc = encode_soft_channels(probs, soft_inputs, AA_RES_TYPES, NUM_RES_TYPES)
-
-    tok_mask = np.asarray(features["token_attention_mask"], dtype=np.float32)
-    res_int = np.asarray(features["res_type"], dtype=np.int32)
-    res_oh = np.eye(NUM_RES_TYPES, dtype=np.float32)[res_int] * tok_mask[:, None]
-    res_soft = res_oh.copy()
-    res_soft[rows] = res_enc
-    f["res_type"] = jnp.asarray(res_soft)
-
-    if "msa" in features:
-        msa_int = np.asarray(features["msa"], dtype=np.int32)
-        msa_oh = np.eye(NUM_RES_TYPES, dtype=np.float32)[msa_int]
-        msa_mask = (
-            np.ones(msa_int.shape, dtype=np.float32)
-            if "msa_attention_mask" not in features
-            else np.asarray(features["msa_attention_mask"], dtype=np.float32)
+    channels = encode_soft_channels(probs, soft_inputs, AA_RES_TYPES, NUM_RES_TYPES)
+    res_oh = res_type_one_hot(f["res_type"], f["token_attention_mask"])
+    msa = f.get("msa")
+    if msa is not None:
+        msa_mask = f.get("msa_attention_mask")
+        base_profile = profile_from_msa(msa, msa_mask)
+        denom_all = (
+            jnp.full((msa.shape[1],), msa.shape[0], dtype=jnp.float32)
+            if msa_mask is None
+            else jnp.maximum(msa_mask.astype(jnp.float32).sum(axis=0), 1.0)
         )
-        denom_all = np.maximum(msa_mask.sum(axis=0), 1.0)
-        base_profile = (msa_oh * msa_mask[..., None]).sum(axis=0) / denom_all[:, None]
-        old_q = msa_oh[0, rows].copy()
-        msa_oh[0, rows] = aln_enc
-        profile = update_profile_query(base_profile, rows, old_q, prof_enc, denom_all[rows])
-        f["msa"] = jnp.asarray(msa_oh)
-        f["profile"] = jnp.asarray(profile)
+        denom: Any = denom_all[jnp.asarray(rows, dtype=jnp.int32)]
     else:
-        profile = res_oh.copy()
-        profile[rows] = prof_enc
-        f["profile"] = jnp.asarray(profile)
+        base_profile = res_oh
+        denom = 1.0
+    res_type, msa_oh, profile = inject_soft_sequence(res_oh, msa, base_profile, rows, channels, denom=denom)
+    f["res_type"] = res_type
+    f["profile"] = profile
+    if msa_oh is not None:
+        f["msa"] = msa_oh
     return rows, probs
 
 
@@ -354,6 +340,25 @@ def predict(
     """Input preparation and compilation can overlap pending weights. Zero recycling steps runs one trunk pass."""
     prepared, rounded, probs_by_pos = _resolve_job(job, options.get("soft_inputs"))
     return _predict(model, prepared, key=key, options=options, rounded=rounded, probs_by_pos=probs_by_pos)[0]
+
+
+def _bypass_distribution(prediction: Prediction, job: JobFeatures) -> DistanceDistribution:
+    if bool(job.token_mask.all()):
+        return prediction.distogram_distribution
+    n_alloc = job.n_allocated_token
+    logits = np.asarray(prediction.distogram_logits)
+    full = np.zeros((n_alloc, n_alloc, logits.shape[-1]), dtype=logits.dtype)
+    real = np.flatnonzero(job.token_mask)
+    full[np.ix_(real, real)] = logits
+    return DistanceDistribution(
+        full,
+        bins=prediction.distogram_bins,
+        boundaries=prediction.distogram_boundaries,
+        token_mask=job.token_mask,
+        token_index=np.asarray(job.features["token_index"]),
+        atom_token=job.atom_token[job.atom_mask],
+        asym_id=np.asarray(job.features["asym_id"]),
+    )
 
 
 def steered_predict(
@@ -368,7 +373,7 @@ def steered_predict(
     prepared, rounded, probs_by_pos = _resolve_job(job, options.get("soft_inputs"))
     if config.steps == 0:
         result = _predict(model, prepared, key=key, options=options, rounded=rounded, probs_by_pos=probs_by_pos)[0]
-        return result, sampled_report(result, bypass_report(objective, result.distogram_distribution))
+        return result, sampled_report(result, bypass_report(objective, _bypass_distribution(result, prepared)))
     result, report = _predict(
         model,
         prepared,
@@ -381,6 +386,46 @@ def steered_predict(
     )
     assert report is not None
     return result, sampled_report(result, report)
+
+
+def _slice_token_pair(x: Array | None, real_tokens: np.ndarray) -> Array | None:
+    if x is None or bool(real_tokens.all()):
+        return x
+    idx = jnp.asarray(np.flatnonzero(real_tokens))
+    return x[:, idx][:, :, idx]
+
+
+def _confidence_outputs(
+    job: JobFeatures,
+    confidence: Mapping[str, Array],
+    summaries: tuple[ConfidenceSummary, ...],
+) -> ConfidenceOutputs:
+    real_tokens = np.asarray(job.token_mask, dtype=bool)
+    real_atoms = np.asarray(job.atom_mask, dtype=bool)
+    chain_pair_iptm = np.stack([s.pair_chains_iptm for s in summaries])
+    chain_ptm = np.diagonal(chain_pair_iptm, axis1=-2, axis2=-1).copy()
+    plddt_logits = confidence.get("plddt_logits")
+    resolved_logits = confidence.get("resolved_logits")
+    return ConfidenceOutputs(
+        plddt_token=np.stack([s.plddt for s in summaries]),
+        plddt_atom=np.stack([s.plddt_per_atom[real_atoms] for s in summaries]),
+        plddt_logits=None if plddt_logits is None else plddt_logits[:, real_atoms],
+        pae=np.stack([s.pae for s in summaries]),
+        pae_logits=_slice_token_pair(confidence.get("pae_logits"), real_tokens),
+        pde=None if summaries[0].pde is None else np.stack([s.pde for s in summaries if s.pde is not None]),
+        pde_logits=_slice_token_pair(confidence.get("pde_logits"), real_tokens),
+        resolved_logits=None if resolved_logits is None else resolved_logits[:, real_atoms],
+        ptm=np.array([s.ptm for s in summaries], dtype=np.float32),
+        iptm=np.array([s.iptm for s in summaries], dtype=np.float32),
+        ranking_score=np.array([s.ranking_score for s in summaries], dtype=np.float32),
+        chain_ptm=chain_ptm,
+        chain_pair_iptm=chain_pair_iptm,
+        has_clash=np.array([s.has_clash for s in summaries], dtype=bool),
+        extra={
+            "complex_plddt": np.array([s.complex_plddt for s in summaries], dtype=np.float32),
+            "complex_iplddt": np.array([s.complex_iplddt for s in summaries], dtype=np.float32),
+        },
+    )
 
 
 def _predict(
@@ -412,18 +457,16 @@ def _predict(
     )
     if pad_to is not None:
         coords, confidence, distogram = _cut(coords, confidence, distogram, job.n_allocated_token, job.n_allocated_atom)
+    summaries = _summarize(shape, job, coords, confidence)
+    if not bool(job.token_mask.all()):
+        idx = jnp.asarray(np.flatnonzero(job.token_mask))
+        distogram = distogram[idx][:, idx]
     return Prediction(
         name=job.name,
         coords=coords,
-        confidence=ConfidencePredictions(
-            plddt=confidence.get("plddt_logits"),
-            pae=confidence.get("pae_logits"),
-            plddt_per_atom=confidence["plddt_per_atom"],
-            pde=confidence.get("pde_logits"),
-            resolved=confidence.get("resolved_logits"),
-        ),
-        distogram=distogram,
-        summaries=_summarize(shape, job, coords, confidence),
+        confidence=_confidence_outputs(job, confidence, summaries),
+        distogram_logits=distogram,
+        summaries=summaries,
         job=job,
         distogram_bins=distogram_bin_centers(shape.config.type, distogram.shape[-1]),
         distogram_boundaries=distogram_boundaries(shape.config.type, distogram.shape[-1]),
@@ -464,19 +507,18 @@ def _prepare_lm_args(
     token_lm_index = padded.token_lm_index
     if pad_tokens is not None:  # the padded tokens have no ESM-C position
         token_lm_index = np.concatenate([token_lm_index, np.full(pad_tokens - job.n_allocated_token, -1, np.int64)])
-    lm_ids = np.asarray(padded.lm_input_ids, dtype=np.int32).copy()
+    lm_ids = jnp.asarray(padded.lm_input_ids, dtype=jnp.int32)
     soft_tokens: jax.Array | None = None
     if soft_inputs is not None and soft_rows is not None and soft_probs is not None:
         lm_pos = padded.token_lm_index[soft_rows]
         if np.any(lm_pos < 0):
             raise ValueError("every soft sequence position must correspond to an ESM-C residue position")
+        probs_jnp = jnp.asarray(soft_probs, dtype=jnp.float32)
         if soft_inputs.lm_input == "soft":
-            weights = np.eye(ESMC_VOCAB, dtype=np.float32)[lm_ids]
-            weights[lm_pos] = np.asarray(amino_acid_probabilities(jnp.asarray(soft_probs)), dtype=np.float32)
-            soft_tokens = jnp.asarray(weights)
+            soft_tokens = soft_lm_tokens(lm_ids, lm_pos, probs_jnp, soft=True)
         else:
-            lm_ids[lm_pos] = np.asarray(ESM_IDS, dtype=np.int32)[np.argmax(soft_probs, axis=-1)]
-    return (jnp.asarray(lm_ids), jnp.asarray(padded.lm_sequence_id), jnp.asarray(token_lm_index), soft_tokens)
+            lm_ids = soft_lm_tokens(lm_ids, lm_pos, probs_jnp, soft=False)
+    return (lm_ids, jnp.asarray(padded.lm_sequence_id), jnp.asarray(token_lm_index), soft_tokens)
 
 
 def embed(
@@ -544,16 +586,14 @@ def _prepare(
     probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """The stages' array arguments and static arguments for one job (shared by `predict` and `precompile`)."""
-    unknown = options.keys() - FoldOptions.__annotations__.keys()
-    if unknown:
-        raise TypeError(f"unexpected prediction options: {', '.join(sorted(unknown))}")
+    validate_fold_options(options, FoldOptions)
     key = random_key(key)
     sampler = sampling_config(
         options.get("sampler") or SamplerConfig(),
         sampling_steps=options.get("sampling_steps"),
         num_samples=options.get("num_samples"),
     )
-    kernel = check_kernel(options.get("kernel", "auto"))
+    trimul_kernel, _ = resolve_triangle_kernels(options)
     precision = resolve_precision(options.get("precision"))
     recycling_steps = resolve_recycling_steps(options.get("recycling_steps"), default=FOLD_DEFAULTS["recycling_steps"])
     pad_to = options.get("pad_to")
@@ -568,7 +608,7 @@ def _prepare(
     soft_rows: np.ndarray | None = None
     soft_probs: np.ndarray | None = None
     if soft_inputs is not None and probs_by_pos is not None:
-        soft_rows, soft_probs = _apply_soft_features(job, features, f, soft_inputs, probs_by_pos)
+        soft_rows, soft_probs = _apply_soft_features(job, f, soft_inputs, probs_by_pos)
     lm_given = options.get("lm_hidden_states")
     if lm_given is None:
         if model.esmc is None:
@@ -596,17 +636,20 @@ def _prepare(
         intra = np.concatenate([intra, np.zeros(pad_to.atoms - n_atom, intra.dtype)])
     intra = jnp.asarray(intra)
     k_trunk, k_sample = jax.random.split(key)
+    pre_padded_msa = "msa_attention_mask" in job.features and not bool(
+        np.asarray(job.features["msa_attention_mask"], dtype=bool).any(axis=-1).all()
+    )
     statics = {
         "recycling_steps": recycling_steps,
         "lm_dropout": options.get("lm_dropout", FOLD_DEFAULTS["lm_dropout"]),
         "msa_max_depth": options.get("msa_max_depth"),
         "msa_column_mask_rate": options.get("msa_column_mask_rate"),
         "sampler": sampler,
-        "trimul_kernel": check_kernel(options.get("trimul_kernel", kernel)),
+        "trimul_kernel": trimul_kernel,
         "precision": precision,
         "autotune_gemms": options.get("autotune_gemms", False),
-        "keep_confidence_logits": options.get("keep_confidence_logits", True),
-        "padded_msa": pad_to is not None and pad_to.msa_rows is not None,
+        "keep_confidence_logits": should_keep_confidence_logits(options),
+        "padded_msa": pad_to is not None or pre_padded_msa,
     }
     return (lm, lm_given, f, intra, k_trunk, k_sample), statics
 
@@ -663,6 +706,21 @@ def _summarize(
     eps = EPS_RELEASE if isinstance(model, ESMFold2) else EPS_EXPERIMENTAL
     host = {k: np.asarray(confidence[k]) for k in _SUMMARY_KEYS if k in confidence}
     coords_host = np.asarray(coords)
+    real_tokens = np.asarray(job.token_mask, dtype=bool)
+    all_real = bool(real_tokens.all())
+    atom_mask = np.asarray(f["atom_attention_mask"], dtype=bool)
+    if all_real:
+        atom_to_token = f["atom_to_token"]
+        dist_atom_idx, tok_mask, mol_type = f["distogram_atom_idx"], real_tokens, f["mol_type"]
+    else:
+        remap = np.cumsum(real_tokens, dtype=np.int64) - 1
+        atom_to_token = np.where(atom_mask, remap[np.asarray(f["atom_to_token"], dtype=np.int64)], 0)
+        dist_atom_idx = np.asarray(f["distogram_atom_idx"])[real_tokens]
+        tok_mask = real_tokens[real_tokens]
+        mol_type = np.asarray(f["mol_type"])[real_tokens]
+        for k in ("pae", "pde", "tm_expected"):
+            if k in host:
+                host[k] = host[k][:, real_tokens][:, :, real_tokens]
     return tuple(
         summarize_confidence(
             plddt_per_atom=host["plddt_per_atom"][i],
@@ -670,12 +728,12 @@ def _summarize(
             pde=host["pde"][i] if "pde" in host else None,
             tm_expected=host["tm_expected"][i],
             x_pred=coords_host[i],
-            distogram_atom_idx=f["distogram_atom_idx"],
-            token_attention_mask=f["token_attention_mask"],
-            atom_to_token=f["atom_to_token"],
-            atom_attention_mask=f["atom_attention_mask"],
-            asym_id=f["asym_id"],
-            mol_type=f["mol_type"],
+            distogram_atom_idx=dist_atom_idx,
+            token_attention_mask=tok_mask,
+            atom_to_token=atom_to_token,
+            atom_attention_mask=atom_mask,
+            asym_id=job.asym_id,
+            mol_type=mol_type,
             eps=eps,
         )
         for i in range(coords.shape[0])
@@ -722,13 +780,14 @@ def _forward(
 
         states = lm_given if lm is None else lm_stage(params.esmc, *lm)
         inputs = steer_embed(model, f)
+        assert inputs.token_mask is not None
         n, bins = inputs.token_mask.shape[0], model.config.structure_head.distogram_bins
         distribution = DistanceDistribution(
             jnp.zeros((n, n, bins)),
-            representation="logits",
             bins=distogram_bin_centers(model.config.type, bins),
             boundaries=distogram_boundaries(model.config.type, bins),
             token_mask=inputs.token_mask,
+            token_index=f["token_index"],
             asym_id=f["asym_id"],
         )
         adapter = SteeringAdapter(
@@ -746,9 +805,9 @@ def _forward(
         )
         initial = initial_state(adapter, k_trunk, statics["recycling_steps"] + 1)
         released, report = steer(adapter, initial, objective, key=k_trunk, config=config)
-        z, distogram = released.output, jnp.asarray(released.distribution.values)
+        z, distogram = released.output, jnp.asarray(released.distribution.logits)
         conf_z = initial.output if config.confidence_trunk == "unsteered" else z
-        x_inputs, token_mask = inputs.x_inputs, inputs.token_mask
+        x_inputs, token_mask = inputs.s_inputs, inputs.token_mask
         del adapter, initial, released, distribution, inputs, states
     f_post = _post_trunk_features(f)
     n_tokens = int(f_post["token_index"].shape[0])
@@ -871,6 +930,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
     def trunk(params: Any, f: Any, states: Any, key: Any) -> Any:
         model = eqx.combine(params, fold_static)
         inputs = model.embed_inputs(f)
+        assert inputs.token_mask is not None
         n_tokens = inputs.token_mask.shape[0]
         msa_valid_rows = (
             f["msa_attention_mask"].any(axis=-1) if statics["padded_msa"] and "msa_attention_mask" in f else None
@@ -896,7 +956,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             kernel=kernel,
             precision=statics["precision"],
         )
-        return inputs.x_inputs, inputs.token_mask, z, model.distogram(z)
+        return inputs.s_inputs, inputs.token_mask, z, model.distogram(z)
 
     def sample(params: Any, f: Any, x_inputs: Any, token_mask: Any, z: Any, key: Any) -> Any:
         model = eqx.combine(params, fold_static)

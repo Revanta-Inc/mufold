@@ -15,11 +15,11 @@ def check_prediction(predict, steered_predict, model, job, **options):
         # Plain prediction runs the trunk on MLX GPU while steered_predict uses JAX autodiff on CPU.
         np.testing.assert_allclose(plain.coords, zero.coords, atol=1e-3, rtol=1e-3)
         np.testing.assert_allclose(
-            plain.distogram_distribution.values, zero.distogram_distribution.values, atol=1e-3, rtol=1e-3
+            plain.distogram_distribution.logits, zero.distogram_distribution.logits, atol=1e-3, rtol=1e-3
         )
     else:
         np.testing.assert_array_equal(plain.coords, zero.coords)
-        np.testing.assert_array_equal(plain.distogram_distribution.values, zero.distogram_distribution.values)
+        np.testing.assert_array_equal(plain.distogram_distribution.logits, zero.distogram_distribution.logits)
     np.testing.assert_array_equal(plain.ranking, zero.ranking)
     assert report.steps == 0
     result, report = steered_predict(
@@ -36,7 +36,7 @@ def check_prediction(predict, steered_predict, model, job, **options):
     assert report.sampled_pair_satisfied.shape == (result.n_sample, 2)
     assert np.isfinite(report.sampled_pair_distances).all()
     np.testing.assert_array_equal(result.distogram_distribution.boundaries, plain.distogram_distribution.boundaries)
-    n = result.distogram_distribution.values.shape[0]
+    n = result.distogram_distribution.logits.shape[0]
     np.testing.assert_array_equal(result.distogram_distribution.asym_id, result.job.features["asym_id"][:n])
     samples = result.samples()
     assert len(samples) == result.n_sample

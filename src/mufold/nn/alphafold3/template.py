@@ -107,12 +107,12 @@ class TemplateEmbedder(eqx.Module):
         pair_mask: Float[Array, "n n"] | None,
         *,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c"]:
         v = self.linear_no_bias_z(z_norm) + self.linear_no_bias_a(features)
         _, v = self.pairformer_stack(
-            None, v, pair_mask, trimul_kernel=trimul_kernel, triatt_kernel=triatt_kernel, remat=remat
+            None, v, pair_mask, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel, remat=remat
         )
         return self.layernorm_v(v)
 
@@ -124,7 +124,7 @@ class TemplateEmbedder(eqx.Module):
         *,
         multiplicity: Float[Array, " n_templ"] | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c_z"]:
         z_norm = self.layernorm_z(z)
@@ -174,7 +174,7 @@ class TemplateEmbedder(eqx.Module):
                     z_norm,
                     pair_mask,
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     remat=remat,
                 )
                 return acc + v.astype(acc.dtype), None
@@ -191,7 +191,7 @@ class TemplateEmbedder(eqx.Module):
                     z_norm,
                     pair_mask,
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     remat=remat,
                 )
                 return acc + v.astype(acc.dtype) * w, None

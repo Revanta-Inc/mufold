@@ -438,7 +438,7 @@ def predict(
     """Accepts protein chains. Monomer MSAs may be separate A3Ms. Multimer MSAs use the combined A3M with chain lengths
     and copy counts in its header.
     """
-    from mufold.models.alphafold2.inference import Prediction
+    from mufold.models.alphafold2.inference import Prediction, _build_confidence
 
     if isinstance(model, Pending):
         pending = model
@@ -446,12 +446,13 @@ def predict(
     else:
         pending = None
     job_chains = None
+    source_job: Job | None = None
     if isinstance(sequences, Job):
         if msas is not None or templates is not None:
             raise TypeError("pass MSAs and templates on Protein entries when folding a Job")
         validate_job(sequences, multimer=model.multimer, model_name=model.name, colabfold_ptm=not model.multimer)
-        job = fetch_job_msas(sequences) if fetch_msas else sequences
-        job_chains, _ = chains_from_job(job)
+        source_job = fetch_job_msas(sequences) if fetch_msas else sequences
+        job_chains, _ = chains_from_job(source_job)
         seqs = [c.sequence for c in job_chains]
     else:
         seqs = [sequences] if isinstance(sequences, str) else list(sequences)
@@ -569,9 +570,9 @@ def predict(
         "ranking_confidence",
         "tol",
     )
-    confidence = {k: np.asarray(result.pop(k)) for k in confidence_keys if k in result}
+    raw_confidence = {k: np.asarray(result.pop(k)) for k in confidence_keys if k in result}
     if not is_complex:
-        confidence.pop("iptm", None)
+        raw_confidence.pop("iptm", None)
     result.pop("aligned_confidence_probs", None)
     if head is not None:
         result["predicted_aligned_error"] = head
@@ -580,8 +581,9 @@ def predict(
         sequences=seqs,
         features=features,
         result=result,
-        confidence=confidence,
+        confidence=_build_confidence(raw_confidence, features, result, colabfold_scores=scores),
         num_recycles=recycles,
+        job=source_job,
         extra={
             "scores": scores,
             "passes": passes,

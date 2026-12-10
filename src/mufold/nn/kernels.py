@@ -10,15 +10,19 @@ from highpairformer import jax as hpf_jax
 
 __all__ = [
     "TriangleKernel",
+    "TriangleKernelSpec",
     "check_kernel",
     "cuda_dt",
     "cuda_infer",
     "fast_inference",
+    "fast_inference_state",
     "highpairformer_available",
+    "is_differentiating",
     "mlx_available",
     "resolve_kernel",
     "resolve_triattn_kernel",
     "resolve_trimul_kernel",
+    "split_triangle_kernels",
 ]
 
 _FAST_INFERENCE: ContextVar[bool | None] = ContextVar("mufold_fast_inference", default=None)
@@ -51,6 +55,25 @@ def _is_differentiating() -> bool:
     return False
 
 
+def is_differentiating() -> bool:
+    return _is_differentiating()
+
+
+def _has_fast_inference_backend() -> bool:
+    if jax.default_backend() != "gpu":
+        return False
+    hpf = load_highpairformer()
+    if hpf is None:
+        return False
+    mod = getattr(hpf, "infer", None)
+    return hasattr(hpf, "fast_inference") or (mod is not None and bool(mod.infer_available() or mod.dt_available()))
+
+
+def fast_inference_state() -> bool:
+    """Effective fast-inference flag for cache keying (False off CUDA)."""
+    return _has_fast_inference_backend() and _fast_inference_allowed()
+
+
 def _fast_inference_allowed() -> bool:
     override = _FAST_INFERENCE.get()
     if override is not None:
@@ -59,6 +82,7 @@ def _fast_inference_allowed() -> bool:
 
 
 type TriangleKernel = Literal["auto", "xla", "highpairformer"]
+type TriangleKernelSpec = TriangleKernel | tuple[TriangleKernel, TriangleKernel]
 
 
 def mlx_available() -> bool:
@@ -70,6 +94,14 @@ def check_kernel(kernel: TriangleKernel) -> TriangleKernel:
     if kernel not in ("auto", "xla", "highpairformer"):
         raise ValueError(f"unknown triangle kernel {kernel!r}")
     return kernel
+
+
+def split_triangle_kernels(kernel: TriangleKernelSpec) -> tuple[TriangleKernel, TriangleKernel]:
+    """Unpack a single kernel or ``(trimul_kernel, triattn_kernel)`` pair."""
+    if isinstance(kernel, tuple):
+        return check_kernel(kernel[0]), check_kernel(kernel[1])
+    k = check_kernel(kernel)
+    return k, k
 
 
 @functools.cache
@@ -146,8 +178,10 @@ def resolve_trimul_kernel(
     supported: bool = True,
 ) -> TriangleKernel:
     """Resolve the triangle-multiplication kernel for ``z`` across highpairformer (CUDA/cuEq/MLX) and XLA."""
-    can_fuse = supported and highpairformer_available() and hpf_jax.supports_trimul(
-        z, c_hidden=c_hidden, has_bias=has_bias, fast_variance=fast_variance
+    can_fuse = (
+        supported
+        and highpairformer_available()
+        and hpf_jax.supports_trimul(z, c_hidden=c_hidden, has_bias=has_bias, fast_variance=fast_variance)
     )
     return resolve_kernel(requested, supported=can_fuse)
 
@@ -162,12 +196,16 @@ def resolve_triattn_kernel(
     supported: bool = True,
 ) -> TriangleKernel:
     """Resolve the triangle-attention kernel for ``x`` across highpairformer (CUDA/cuEq/MLX) and XLA."""
-    can_fuse = supported and highpairformer_available() and hpf_jax.supports_triangle_attention(
-        x.dtype,
-        head_dim,
-        ndim=x.ndim,
-        square=x.shape[-3] == x.shape[-2],
-        masked=masked,
-        inf=inf,
+    can_fuse = (
+        supported
+        and highpairformer_available()
+        and hpf_jax.supports_triangle_attention(
+            x.dtype,
+            head_dim,
+            ndim=x.ndim,
+            square=x.shape[-3] == x.shape[-2],
+            masked=masked,
+            inf=inf,
+        )
     )
     return resolve_kernel(requested, supported=can_fuse)

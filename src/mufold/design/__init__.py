@@ -6,7 +6,7 @@ from .evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss
 from .inverse_folding import InverseFolding, SequenceSampler
 from .losses import BatchLoss, StraightThrough
 from .optimizers import batch_value_and_grad, batched_simplex_APGM, evaluation_keys, simplex_APGM
-from .outputs import OutputCapabilities, OutputConventions, OutputRequirements, validate_output
+from .outputs import OutputCapabilities, OutputRequirements, validate_output
 from .pooling import PooledDistogramLoss, pool_distograms
 from .recipes import optimize_then_sharpen
 from .search import (
@@ -89,7 +89,6 @@ __all__ = [
     "MAERadiusOfGyration",
     "OffTargetIPTM",
     "OutputCapabilities",
-    "OutputConventions",
     "OutputLoss",
     "OutputRequirements",
     "PLDDTLoss",

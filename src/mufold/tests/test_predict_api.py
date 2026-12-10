@@ -91,8 +91,8 @@ def test_boltz2_raw_and_prepared_job_components_and_msa_padding(tmp_path) -> Non
     assert prep_padded_res.distogram_distribution is not None
     assert prep_res.distogram_distribution is not None
     np.testing.assert_allclose(
-        np.asarray(prep_padded_res.distogram_distribution.values)[: prepared.n_token, : prepared.n_token],
-        np.asarray(prep_res.distogram_distribution.values),
+        np.asarray(prep_padded_res.distogram_distribution.logits)[: prepared.n_token, : prepared.n_token],
+        np.asarray(prep_res.distogram_distribution.logits),
         atol=1e-4,
         rtol=1e-4,
     )
@@ -138,7 +138,7 @@ def test_protenix2_and_mol1_raw_job_namespace_and_smiles_cif(tmp_path) -> None:
         "msa_sampling": False,
         "mc_dropout": False,
         "trimul_kernel": "xla",
-        "triatt_kernel": "xla",
+        "triattn_kernel": "xla",
     }
 
     res = protenix2.predict(model, job, **opts)
@@ -199,7 +199,7 @@ def test_opendde_raw_job_and_smiles_cif(tmp_path) -> None:
         recycling_steps=0,
         precision="fp32",
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     _assert_written_chem_comp(res, tmp_path / "opendde_raw", "LIG1", "C2 H6 O")
 

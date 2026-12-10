@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Unpack
 
 import equinox as eqx
 import jax
@@ -21,25 +21,32 @@ from mufold.models.promera.data.conditioning import DistanceConditioning
 from mufold.models.promera.data.features import JobFeatures, features_for_job, pad_features
 from mufold.models.promera.data.msa import Taxonomy
 from mufold.models.promera.metrics import Summary, rank_samples, summarize_sample
-from mufold.models.promera.model import PromeraModel
+from mufold.models.promera.model import PromeraModel, TrunkOutputs
 from mufold.models.promera.sampler import sample_diffusion
-from mufold.nn.alphafold3.confidence import reduce_pae_tm_on_device
-from mufold.nn.kernels import TriangleKernel, check_kernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.options import RandomKey, random_key, sampling_config
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    pack_triangle_kernel,
+    random_key,
+    sampling_config,
+    should_keep_confidence_logits,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
     encode_soft_channels,
+    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
-    update_profile_query,
 )
 from mufold.steering import (
     DEFAULT_STEERING_CONFIG,
@@ -52,6 +59,7 @@ from mufold.steering import (
 from mufold.weights import checkpoint_path
 
 __all__ = [
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "compilation_cache",
@@ -63,15 +71,24 @@ __all__ = [
 ]
 
 
+class FoldOptions(PredictionOptions, total=False):
+    """The keyword options `predict`, `steered_predict`, and `precompile` share."""
+
+    cfg: InferenceConfig | None
+    taxonomy: Taxonomy | None
+    epitopes: Mapping[str, Sequence[int]] | None
+    conditioning: DistanceConditioning | None
+    sampler_precision: Precision | None
+
+
 @dataclass
 class Prediction(RankedPrediction):
     name: str
     coords: np.ndarray  # [samples, n_atoms, 3], unpadded
+    confidence: ConfidenceOutputs
     summaries: tuple[Summary, ...]
     job: JobFeatures
-    distogram: np.ndarray
-    token_plddt: np.ndarray  # [samples, n_tokens], fractional confidence
-    pae: np.ndarray  # [samples, n_tokens, n_tokens], expected error in A
+    distogram_logits: np.ndarray  # [n_tokens, n_tokens, 64], float32
     rounded_residues: tuple[RoundedResidue, ...] = ()
 
     @property
@@ -82,22 +99,17 @@ class Prediction(RankedPrediction):
     def distogram_distribution(self) -> DistanceDistribution:
         n_tok = self.job.n_token
         return _distogram_distribution(
-            self.distogram,
-            representation="probabilities",
+            self.distogram_logits,
             token_mask=self.job.token_mask[:n_tok],
-            token_index=self.job.features["token_index"][:n_tok],
+            token_index=self.job.token_index,
             atom_token=self.job.atom_token[self.job.atom_mask],
-            asym_id=self.job.features["asym_id"][:n_tok],
+            asym_id=self.job.asym_id,
         )
 
     @property
     def ranking(self) -> np.ndarray:
         """Sample indices from best to worst ranking score."""
         return rank_samples(self.summaries)
-
-    def plddt(self) -> np.ndarray:
-        """Per-atom pLDDT of every sample, on the 0-100 scale: each atom's token."""
-        return 100 * self.token_plddt[:, self.job.atom_token[self.job.atom_mask]]
 
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
@@ -108,8 +120,9 @@ class Prediction(RankedPrediction):
                 coords=self.coords[i],
                 atom_token=self.job.atom_token[self.job.atom_mask],
                 token_mol_type=self.job.token_mol_type,
-                token_plddt=100 * self.token_plddt[i],
-                pae=self.pae[i],
+                plddt_token=self.confidence.plddt_token[i],
+                pae=self.confidence.pae[i],
+                pde=self.confidence.pde[i],
                 ptm=summary.ptm,
                 iptm=summary.iptm,
                 ranking_score=summary.ranking_score,
@@ -167,28 +180,30 @@ def _widen(tree: Any) -> Any:
 
 
 def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
-    cfg, kernel = statics["cfg"], statics["kernel"]
+    cfg = statics["cfg"]
+    kernel = statics["kernel"]
     network_dtype = precision_dtype(statics["precision"])
     sampler_dtype = precision_dtype(statics["sampler_precision"])
     masked_centering: bool = statics["masked_centering"]
     broadcast_window_bias: bool = statics["broadcast_window_bias"]
+    keep_logits: bool = statics["keep_confidence_logits"]
 
-    def trunk(params: Any, feats: dict, key: jax.Array) -> dict:
+    def trunk(params: Any, feats: dict, key: jax.Array) -> TrunkOutputs:
         model = eqx.combine(params, static)
         with autocast(network_dtype):
             out = model.pairformer_forward(feats, cfg.recycling_steps + 1, key=key, kernel=kernel)
         return _widen(out)
 
-    def sample(params: Any, feats: dict, trunk: dict, key: jax.Array) -> jax.Array:
+    def sample(params: Any, feats: dict, trunk: TrunkOutputs, key: jax.Array) -> jax.Array:
         model = eqx.combine(params, static)
         score = model.structure_module.score_model
         with autocast(sampler_dtype):
             ctx = score.context(
                 feats,
-                trunk["s_inputs"],
-                trunk["s"],
-                trunk["z"],
-                trunk["relpos"],
+                trunk.s_inputs,
+                trunk.s,
+                trunk.z,
+                trunk.relpos,
                 cfg.diffusion_samples,
                 broadcast_window_bias=broadcast_window_bias,
             )
@@ -203,15 +218,32 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
                 masked_centering=masked_centering,
             )
 
-    def score(params: Any, feats: dict, trunk: dict, coords: jax.Array) -> tuple[dict, dict]:
+    def score(params: Any, feats: dict, trunk: TrunkOutputs, coords: jax.Array) -> tuple[dict, dict]:
         model = eqx.combine(params, static)
+        pae_bins = jnp.arange(0.25, 32.0, 0.5, dtype=jnp.float32)
+        tok_mask = feats["token_pad_mask"].astype(jnp.float32)
+        n_res = jnp.sum(tok_mask)
+        aid = feats["asym_id"]
+        same_chain = (aid[:, None] == aid[None, :]) & ((tok_mask[:, None] * tok_mask[None, :]) > 0)
+        chain_len = jnp.sum(same_chain.astype(jnp.float32), axis=-1)
+        pair_sz = jnp.where(aid[:, None] == aid[None, :], chain_len[:, None], chain_len[:, None] + chain_len[None, :])
+
+        def _tm_mat(pae_probs: jax.Array, sz: jax.Array) -> jax.Array:
+            d0 = jnp.float32(1.24) * jnp.power(
+                jnp.maximum(sz, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
+            ) - jnp.float32(1.8)
+            w = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / d0[..., None]))
+            return jnp.sum(pae_probs * w, axis=-1)
 
         # Score samples sequentially to bound peak activation memory.
         def one(x: jax.Array) -> tuple[dict, dict]:
-            return (
-                model.sm_confidence_module(feats, trunk, x, kernel=kernel),
-                model.contact_module(feats, trunk, x, kernel=kernel),
-            )
+            conf = model.sm_confidence_module(feats, trunk, x, kernel=kernel)
+            pae_probs = jax.nn.softmax(conf["pae_logits"].astype(jnp.float32), axis=-1)
+            conf["ptm_arr"] = _tm_mat(pae_probs, n_res)
+            conf["pair_ptm_arr"] = _tm_mat(pae_probs, pair_sz)
+            if not keep_logits:
+                conf = {k: v for k, v in conf.items() if k not in ("plddt_logits", "pae_logits", "pde_logits")}
+            return conf, model.contact_module(feats, trunk, x, kernel=kernel)
 
         with autocast(network_dtype):
             return _widen(jax.lax.map(one, coords))
@@ -226,11 +258,12 @@ def _compiled(
     model: PromeraModel,
     feats: dict,
     cfg: InferenceConfig,
-    kernel: TriangleKernel,
+    kernel: TriangleKernelSpec,
     key: jax.Array,
     precision: Precision = "fp32",
     sampler_precision: Precision | None = None,
     *,
+    keep_confidence_logits: bool,
     masked_centering: bool = False,
     broadcast_window_bias: bool = False,
 ) -> tuple[Any, tuple]:
@@ -244,6 +277,7 @@ def _compiled(
         "sampler_precision": effective_sampler,
         "masked_centering": masked_centering,
         "broadcast_window_bias": broadcast_window_bias,
+        "keep_confidence_logits": keep_confidence_logits,
     }
     stages = staged_executables(
         compilation_cache,
@@ -267,13 +301,10 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
     )
 
 
-def _distogram_distribution(
-    values: Any, *, representation: Literal["logits", "probabilities"] = "logits", **metadata: Any
-) -> DistanceDistribution:
+def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistribution:
     k = values.shape[-1]
     return DistanceDistribution(
         values,
-        representation=representation,
         bins=np.linspace(2.0, 22.0, k, dtype=np.float32),
         boundaries=np.linspace(2.0, 22.0, k - 1, dtype=np.float32),
         **metadata,
@@ -285,26 +316,25 @@ _AA_COLUMNS = tuple(TOKEN_INDEX[letter_to_rname(a, PROTEIN)] for a in AMINO_ACID
 
 def _apply_soft_features(
     built: JobFeatures,
-    features_np: Mapping[str, np.ndarray],
+    features: Mapping[str, Any],
     soft_inputs: SoftInputs,
     probs_by_pos: Mapping[tuple[str, int], np.ndarray],
-) -> dict[str, np.ndarray]:
+) -> dict[str, jax.Array]:
     rows, probs = resolve_soft_rows(built, probs_by_pos)
-    res_enc, aln_enc, prof_enc = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, NUM_TOKENS)
-
-    out = dict(features_np)
-    restype_probs = np.eye(NUM_TOKENS, dtype=np.float32)[np.asarray(out["restype"], dtype=np.int32)]
-    restype_probs[rows] = res_enc
-    msa_int = np.asarray(out["msa"], dtype=np.int32)
-    msa_probs = np.eye(NUM_TOKENS, dtype=np.float32)[msa_int]
-    old_query = msa_probs[0, rows].copy()
-    msa_probs[0, rows] = aln_enc
+    channels = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, NUM_TOKENS)
+    msa_arr = jnp.asarray(features["msa"], dtype=jnp.int32)
     n_real_msa = max(int(built.features["msa"].shape[0]), 1)
     # Promera's per-chain profile averages over every non-<pad> (token != 0) row of that chain, including <gap> (1).
-    denom = np.sum(msa_int[:n_real_msa, rows] != 0, axis=0)
+    denom = jnp.sum(msa_arr[:n_real_msa, rows] != 0, axis=0)
+    restype_probs, msa_probs, profile = inject_soft_sequence(
+        features["restype"], msa_arr, features["profile"], rows, channels, denom=denom
+    )
+    assert msa_probs is not None
+    assert profile is not None
+    out = {k: jnp.asarray(v) for k, v in features.items()}
     out["restype_probabilities"] = restype_probs
     out["msa_probabilities"] = msa_probs
-    out["profile"] = update_profile_query(out["profile"], rows, old_query, prof_enc, denom)
+    out["profile"] = profile
     return out
 
 
@@ -337,12 +367,43 @@ def _prepare_job(
     else:
         built = _featurize(job)
 
-    features_np: Mapping[str, np.ndarray] = built.features
+    features: Mapping[str, Any] = built.features
     if pad_to is not None:
-        features_np = pad_features(features_np, tokens=pad_to.tokens, atoms=pad_to.atoms, msa_rows=pad_to.msa_rows)
+        features = pad_features(features, tokens=pad_to.tokens, atoms=pad_to.atoms, msa_rows=pad_to.msa_rows)
     if soft_inputs is not None and probs_by_pos is not None:
-        features_np = _apply_soft_features(built, features_np, soft_inputs, probs_by_pos)
-    return built, {k: jnp.asarray(v) for k, v in features_np.items()}, rounded
+        return built, _apply_soft_features(built, features, soft_inputs, probs_by_pos), rounded
+    return built, {k: jnp.asarray(v) for k, v in features.items()}, rounded
+
+
+def _parse_options(options: FoldOptions) -> dict[str, Any]:
+    validate_fold_options(options, FoldOptions)
+    cfg = sampling_config(
+        options.get("cfg") or InferenceConfig(),
+        sampling_steps=options.get("sampling_steps"),
+        num_samples=options.get("num_samples"),
+        steps="diffusion_steps",
+        samples="diffusion_samples",
+    )
+    cfg = replace(
+        cfg,
+        recycling_steps=resolve_recycling_steps(options.get("recycling_steps"), default=cfg.recycling_steps),
+    )
+    precision = resolve_precision(options.get("precision"))
+    sampler_precision = options.get("sampler_precision")
+    if sampler_precision is not None:
+        check_precision(sampler_precision)
+    return {
+        "cfg": cfg,
+        "kernel": pack_triangle_kernel(options),
+        "precision": precision,
+        "sampler_precision": sampler_precision,
+        "keep_confidence_logits": should_keep_confidence_logits(options),
+        "taxonomy": options.get("taxonomy"),
+        "epitopes": options.get("epitopes"),
+        "conditioning": options.get("conditioning"),
+        "pad_to": options.get("pad_to"),
+        "soft_inputs": options.get("soft_inputs"),
+    }
 
 
 def precompile(
@@ -350,52 +411,32 @@ def precompile(
     job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    taxonomy: Taxonomy | None = None,
-    epitopes: Mapping[str, Sequence[int]] | None = None,
-    conditioning: DistanceConditioning | None = None,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    sampler_precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> None:
     """Compile the three stages :func:`predict` will need for `job`, without running them."""
-    cfg = sampling_config(
-        cfg or InferenceConfig(),
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
-        steps="diffusion_steps",
-        samples="diffusion_samples",
-    )
-    cfg = replace(cfg, recycling_steps=resolve_recycling_steps(recycling_steps, default=cfg.recycling_steps))
+    opts = _parse_options(options)
     resolved_key = random_key(key)
-    kernel = check_kernel(kernel)
-    precision = resolve_precision(precision)
-    if sampler_precision is not None:
-        check_precision(sampler_precision)
     k_feat, k_trunk, _ = jax.random.split(resolved_key, 3)
+    pad_to = opts["pad_to"]
     built, feats, _ = _prepare_job(
         job,
         k_feat=k_feat,
-        taxonomy=taxonomy,
-        epitopes=epitopes,
-        conditioning=conditioning,
+        taxonomy=opts["taxonomy"],
+        epitopes=opts["epitopes"],
+        conditioning=opts["conditioning"],
         pad_to=pad_to,
-        soft_inputs=soft_inputs,
+        soft_inputs=opts["soft_inputs"],
     )
     shape = model.shape if isinstance(model, Pending) else model
     _compiled(
         shape,
         feats,
-        cfg,
-        kernel,
+        opts["cfg"],
+        opts["kernel"],
         k_trunk,
-        precision,
-        sampler_precision,
+        opts["precision"],
+        opts["sampler_precision"],
+        keep_confidence_logits=opts["keep_confidence_logits"],
         masked_centering=pad_to is not None and pad_to.masked_centering,
         broadcast_window_bias=pad_to is not None or not bool(built.token_mask.all()),
     )
@@ -406,39 +447,12 @@ def predict(
     job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    taxonomy: Taxonomy | None = None,
-    epitopes: Mapping[str, Sequence[int]] | None = None,
-    conditioning: DistanceConditioning | None = None,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    sampler_precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> Prediction:
     """The key controls featurization and sampling. Stages can compile against pending model shapes before weights
     arrive.
     """
-    return _predict(
-        model,
-        job,
-        key=key,
-        cfg=cfg,
-        recycling_steps=recycling_steps,
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
-        taxonomy=taxonomy,
-        epitopes=epitopes,
-        conditioning=conditioning,
-        kernel=kernel,
-        precision=precision,
-        sampler_precision=sampler_precision,
-        pad_to=pad_to,
-        soft_inputs=soft_inputs,
-    )[0]
+    return _predict(model, job, key=key, options=options)[0]
 
 
 def steered_predict(
@@ -448,57 +462,12 @@ def steered_predict(
     objective: OutputLoss,
     key: RandomKey = 0,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    taxonomy: Taxonomy | None = None,
-    epitopes: Mapping[str, Sequence[int]] | None = None,
-    conditioning: DistanceConditioning | None = None,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    sampler_precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport]:
     if config.steps == 0:
-        result = predict(
-            model,
-            job,
-            key=key,
-            cfg=cfg,
-            recycling_steps=recycling_steps,
-            sampling_steps=sampling_steps,
-            num_samples=num_samples,
-            taxonomy=taxonomy,
-            epitopes=epitopes,
-            conditioning=conditioning,
-            kernel=kernel,
-            precision=precision,
-            sampler_precision=sampler_precision,
-            pad_to=pad_to,
-            soft_inputs=soft_inputs,
-        )
+        result = predict(model, job, key=key, **options)
         return result, sampled_report(result, bypass_report(objective, result.distogram_distribution))
-    result, report = _predict(
-        model,
-        job,
-        key=key,
-        cfg=cfg,
-        recycling_steps=recycling_steps,
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
-        taxonomy=taxonomy,
-        epitopes=epitopes,
-        conditioning=conditioning,
-        kernel=kernel,
-        precision=precision,
-        sampler_precision=sampler_precision,
-        pad_to=pad_to,
-        soft_inputs=soft_inputs,
-        objective=objective,
-        config=config,
-    )
+    result, report = _predict(model, job, key=key, options=options, objective=objective, config=config)
     assert report is not None
     return result, sampled_report(result, report)
 
@@ -508,43 +477,28 @@ def _predict(
     job: Job | JobFeatures,
     *,
     key: RandomKey,
-    cfg: InferenceConfig | None,
-    recycling_steps: int | None,
-    sampling_steps: int | None,
-    num_samples: int | None,
-    taxonomy: Taxonomy | None,
-    epitopes: Mapping[str, Sequence[int]] | None,
-    conditioning: DistanceConditioning | None,
-    kernel: TriangleKernel,
-    precision: Precision | None,
-    sampler_precision: Precision | None,
-    pad_to: PadTo | None,
-    soft_inputs: SoftInputs | None = None,
+    options: FoldOptions,
     objective: OutputLoss | None = None,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
 ) -> tuple[Prediction, SteeringReport | None]:
-    cfg = sampling_config(
-        cfg or InferenceConfig(),
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
-        steps="diffusion_steps",
-        samples="diffusion_samples",
-    )
-    cfg = replace(cfg, recycling_steps=resolve_recycling_steps(recycling_steps, default=cfg.recycling_steps))
-    key = random_key(key)
-    kernel = check_kernel(kernel)
-    precision = resolve_precision(precision)
-    if sampler_precision is not None:
-        check_precision(sampler_precision)
-    k_feat, k_trunk, k_sample = jax.random.split(key, 3)
+    opts = _parse_options(options)
+    cfg: InferenceConfig = opts["cfg"]
+    kernel: TriangleKernelSpec = opts["kernel"]
+    precision: Precision = opts["precision"]
+    sampler_precision: Precision | None = opts["sampler_precision"]
+    keep_logits: bool = opts["keep_confidence_logits"]
+    pad_to: PadTo | None = opts["pad_to"]
+
+    resolved_key = random_key(key)
+    k_feat, k_trunk, k_sample = jax.random.split(resolved_key, 3)
     built, feats, rounded = _prepare_job(
         job,
         k_feat=k_feat,
-        taxonomy=taxonomy,
-        epitopes=epitopes,
-        conditioning=conditioning,
+        taxonomy=opts["taxonomy"],
+        epitopes=opts["epitopes"],
+        conditioning=opts["conditioning"],
         pad_to=pad_to,
-        soft_inputs=soft_inputs,
+        soft_inputs=opts["soft_inputs"],
     )
     host = built.host
     loading = isinstance(model, Pending)
@@ -556,12 +510,13 @@ def _predict(
         k_trunk,
         precision,
         sampler_precision,
+        keep_confidence_logits=keep_logits,
         masked_centering=pad_to is not None and pad_to.masked_centering,
         broadcast_window_bias=pad_to is not None or not bool(built.token_mask.all()),
     )
     network = model.result() if loading else model
     params, _ = partition_params(network)
-    trunk = run_stage(
+    trunk: TrunkOutputs = run_stage(
         "trunk", lambda: trunk_fn(params, feats, k_trunk), total=cfg.recycling_steps + 1, unit="passes"
     )
     conf_trunk = trunk
@@ -569,8 +524,9 @@ def _predict(
     if objective is not None:
         from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
 
+        assert trunk.distogram_logits is not None
         distribution = _distogram_distribution(
-            trunk["pdistogram"], token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
+            trunk.distogram_logits, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
         embedded = embed_from_trunk(trunk, precision, has_distogram_emb="distogram_emb" in feats)
         adapter = SteeringAdapter(
@@ -596,23 +552,39 @@ def _predict(
 
     n_tok = built.n_token
     asym_id = built.token_chain_id
-    tm_tables = reduce_pae_tm_on_device(conf_dev["pae_logits"][:, :n_tok, :n_tok], asym_id)
-    coords_np, pae, plddt, contact_logits, pred_dist, distogram = jax.device_get(
-        (
-            coords[:, : built.n_atom],
-            conf_dev["pae"][:, :n_tok, :n_tok],
-            conf_dev["plddt"][:, :n_tok],
-            contact_dev["contact_logits"][:, :n_tok, :n_tok],
-            contact_dev["pred_dist"][:, :n_tok, :n_tok],
-            jax.nn.softmax(trunk["pdistogram"][:n_tok, :n_tok], axis=-1),
+    assert trunk.distogram_logits is not None
+    fetch: list[Any] = [
+        coords[:, : built.n_atom],
+        conf_dev["pae"][:, :n_tok, :n_tok],
+        conf_dev["pde"][:, :n_tok, :n_tok],
+        conf_dev["plddt"][:, :n_tok],
+        conf_dev["ptm_arr"][:, :n_tok, :n_tok],
+        conf_dev["pair_ptm_arr"][:, :n_tok, :n_tok],
+        contact_dev["contact_logits"][:, :n_tok, :n_tok],
+        contact_dev["pred_dist"][:, :n_tok, :n_tok],
+        trunk.distogram_logits[:n_tok, :n_tok].astype(jnp.float32),
+    ]
+    if keep_logits:
+        fetch.extend(
+            (
+                conf_dev["plddt_logits"][:, :n_tok],
+                conf_dev["pae_logits"][:, :n_tok, :n_tok],
+                conf_dev["pde_logits"][:, :n_tok, :n_tok],
+            )
         )
-    )
-    pae_logits = (
-        None if tm_tables is not None else np.asarray(jax.device_get(conf_dev["pae_logits"][:, :n_tok, :n_tok]))
-    )
-    coords_np = np.asarray(coords_np)
-    pae, plddt = np.asarray(pae), np.asarray(plddt)
-    contact_logits, pred_dist, distogram = np.asarray(contact_logits), np.asarray(pred_dist), np.asarray(distogram)
+    fetched = jax.device_get(tuple(fetch))
+    coords_np = np.asarray(fetched[0])
+    pae = np.asarray(fetched[1], dtype=np.float32)
+    pde = np.asarray(fetched[2], dtype=np.float32)
+    plddt = np.asarray(fetched[3], dtype=np.float32)
+    ptm_arr = np.asarray(fetched[4], dtype=np.float32)
+    pair_ptm_arr = np.asarray(fetched[5], dtype=np.float32)
+    contact_logits = np.asarray(fetched[6])
+    pred_dist = np.asarray(fetched[7])
+    distogram_logits = np.asarray(fetched[8], dtype=np.float32)
+    plddt_logits = np.asarray(fetched[9]) if keep_logits else None
+    pae_logits = np.asarray(fetched[10]) if keep_logits else None
+    pde_logits = np.asarray(fetched[11]) if keep_logits else None
 
     frame_mask = np.asarray(host["frames_mask"], dtype=bool)[:n_tok]
     summaries = tuple(
@@ -625,17 +597,45 @@ def _predict(
             asym_id=asym_id,
             frame_mask=frame_mask,
             msa_depth=host["msa_depth"],
-            tm_tables=None if tm_tables is None else tm_tables[i],
+            ptm_arr=ptm_arr[i],
+            pair_ptm_arr=pair_ptm_arr[i],
         )
         for i in range(cfg.diffusion_samples)
+    )
+    chain_ids = tuple(dict.fromkeys(str(c) for c in asym_id))
+    chain_ptm = np.asarray(
+        [[summary.chain_ptm.get(cid, 0.0) for cid in chain_ids] for summary in summaries],
+        dtype=np.float32,
+    )
+    chain_pair_iptm = np.zeros((len(summaries), len(chain_ids), len(chain_ids)), dtype=np.float32)
+    for s_idx, summary in enumerate(summaries):
+        for a, ca in enumerate(chain_ids):
+            chain_pair_iptm[s_idx, a, a] = summary.chain_ptm.get(ca, 0.0)
+            for b in range(a + 1, len(chain_ids)):
+                cb = chain_ids[b]
+                val = summary.chain_pair_iptm.get((min(ca, cb), max(ca, cb)), 0.0)
+                chain_pair_iptm[s_idx, a, b] = chain_pair_iptm[s_idx, b, a] = val
+
+    confidence = ConfidenceOutputs(
+        plddt_token=plddt,
+        plddt_atom=None,
+        plddt_logits=plddt_logits,
+        pae=pae,
+        pae_logits=pae_logits,
+        pde=pde,
+        pde_logits=pde_logits,
+        ptm=np.asarray([s.ptm for s in summaries], dtype=np.float32),
+        iptm=None if summaries[0].iptm is None else np.asarray([s.iptm for s in summaries], dtype=np.float32),
+        ranking_score=np.asarray([s.ranking_score for s in summaries], dtype=np.float32),
+        chain_ptm=chain_ptm,
+        chain_pair_iptm=chain_pair_iptm,
     )
     return Prediction(
         name=built.name,
         coords=coords_np,
+        confidence=confidence,
         summaries=summaries,
         job=built,
-        distogram=distogram,
-        token_plddt=plddt,
-        pae=pae,
+        distogram_logits=distogram_logits,
         rounded_residues=rounded,
     ), report

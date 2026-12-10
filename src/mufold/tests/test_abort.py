@@ -320,7 +320,6 @@ def test_steering_aborts_between_steps() -> None:
             logits = jnp.stack([carry.z[..., 0], -carry.z[..., 0]], axis=-1)
             distribution = DistanceDistribution(
                 logits,
-                representation="logits",
                 bins=jnp.array([3.0, 8.0]),
                 boundaries=jnp.array([5.0]),
                 token_mask=self.mask,

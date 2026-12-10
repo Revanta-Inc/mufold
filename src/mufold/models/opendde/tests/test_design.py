@@ -162,7 +162,7 @@ def test_onehot_trunk_matches_native_with_padding(model, templates, target_msa):
             msa=msa,
             template_features=_template_block(f),
             trimul_kernel="xla",
-            triatt_kernel="xla",
+            triattn_kernel="xla",
         )
         return actual, expected
 
@@ -267,7 +267,7 @@ def test_fixed_binder_template_native_parity_and_gradients(model, templates, sco
             msa={k: f[k] for k in ("msa", "has_deletion", "deletion_value")},
             template_features=_template_block(f),
             trimul_kernel="xla",
-            triatt_kernel="xla",
+            triattn_kernel="xla",
         )
         return actual, expected
 
@@ -378,7 +378,7 @@ def test_ligand_atoms_match_native_and_stay_fixed(model, templates):
             msa=msa,
             template_features=_template_block(f),
             trimul_kernel="xla",
-            triatt_kernel="xla",
+            triattn_kernel="xla",
         )
         return features_out, trunk, expected
 
@@ -452,7 +452,7 @@ def test_design_rejects_nucleic_acids_modified_residues_and_binder_bonds(templat
 
 @pytest.mark.parametrize("target_msa", [None, TARGET_HOMOLOGS])
 def test_straight_through_inputs_read_the_rounded_sequence_with_the_soft_gradient(templates, target_msa):
-    from mufold.design.losses import rounded
+    from mufold.soft import rounded
 
     base = job(target_msa=target_msa)
     p = jax.nn.softmax(jax.random.normal(jax.random.key(0), (3, 20)), -1)

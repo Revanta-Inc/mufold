@@ -136,7 +136,7 @@ class ConfidenceHead(eqx.Module):
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         compute: Collection[str] | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
     ) -> ConfidencePredictions:
         s, z = self.condition(s_inputs, s_trunk, z_trunk)
         return self.score(
@@ -149,7 +149,7 @@ class ConfidenceHead(eqx.Module):
             extra_attn_bias=extra_attn_bias,
             compute=compute,
             trimul_kernel=trimul_kernel,
-            triatt_kernel=triatt_kernel,
+            triattn_kernel=triattn_kernel,
         )
 
     def score(
@@ -164,7 +164,7 @@ class ConfidenceHead(eqx.Module):
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         compute: Collection[str] | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
     ) -> ConfidencePredictions:
         wanted = {"plddt", "pae", "pde", "resolved"} if compute is None else set(compute)
@@ -182,7 +182,7 @@ class ConfidenceHead(eqx.Module):
             z_pair,
             pair_mask,
             trimul_kernel=trimul_kernel,
-            triatt_kernel=triatt_kernel,
+            triattn_kernel=triattn_kernel,
             extra_attn_bias=extra_attn_bias,
             remat=remat,
         )

@@ -91,7 +91,9 @@ def test_pairformer_with_chunked_transitions(monkeypatch):
     mask = jnp.ones((5, 5)).at[-1].set(0)
 
     def evaluate():
-        return jax.jit(lambda m, s, z, mask: m(s, z, mask, trimul_kernel="xla", triatt_kernel="xla"))(block, s, z, mask)
+        return jax.jit(lambda m, s, z, mask: m(s, z, mask, trimul_kernel="xla", triattn_kernel="xla"))(
+            block, s, z, mask
+        )
 
     expected = evaluate()
     monkeypatch.setattr(transition_module, "INTERMEDIATE_BUDGET", 2 * 32 * 4 * 4)

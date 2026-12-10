@@ -54,9 +54,7 @@ out multi-step trajectories:
 from mufold.models.bioemu2 import propagate, simulate_trajectory
 
 next_frame = propagate(model, job, x0=starting_atoms, lag_time_ns=10.0)
-trajectories = simulate_trajectory(
-    model, job, x0=starting_atoms, lag_time_ns=10.0, num_trajectory_steps=5
-)
+trajectories = simulate_trajectory(model, job, x0=starting_atoms, lag_time_ns=10.0, num_trajectory_steps=5)
 ```
 
 For repeated sampling on the same sequence, call `embed(model, job)` once and

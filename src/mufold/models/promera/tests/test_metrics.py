@@ -37,26 +37,42 @@ def test_a_single_chain_has_no_interface_scores():
     assert summary.ranking_score == summary.ptm
 
 
-def test_device_reduced_pae_tm_matches_host(monkeypatch):
+def test_device_reduced_pae_tm_matches_host():
+    import jax
     import jax.numpy as jnp
 
-    from mufold.nn.alphafold3 import confidence as af3_conf
+    from mufold.nn.alphafold3.confidence import contiguous_chain_ids, pae_tm_matrices
 
-    monkeypatch.setattr(af3_conf, "_on_gpu", lambda _: True)
     rng = np.random.default_rng(11)
-    chains = np.array(["A"] * 12 + ["B"] * 9 + ["L"] * 3)
-    framed = np.array([True] * 21 + [False] * 3)
+    chains = np.array(["A"] * 12 + ["B"] * 9 + ["C"] * 7 + ["D"] * 6 + ["E"] * 5 + ["F"] * 4 + ["L"] * 3)
+    framed = np.array([True] * 43 + [False] * 3)
     n = len(chains)
     pae = rng.uniform(0, 30, (n, n))
     plddt = rng.uniform(0, 1, n)
-    pae_logits = rng.normal(size=(1, n, n, 64)).astype(np.float32)
+    pae_logits = rng.normal(size=(n, n, 64)).astype(np.float32)
     contact_logits = rng.normal(size=(n, n))
     pred_dist = rng.uniform(2, 20, (n, n))
 
-    tm_tables = af3_conf.reduce_pae_tm_on_device(jnp.asarray(pae_logits), chains)
-    assert tm_tables is not None
-    got = summarize_sample(pae, plddt, None, contact_logits, pred_dist, chains, framed, tm_tables=tm_tables[0])
-    want = summarize_sample(pae, plddt, pae_logits[0], contact_logits, pred_dist, chains, framed)
+    # Pad with 4 trailing tokens (colliding asym_id=0) to verify token_mask handling too.
+    n_pad = n + 4
+    padded_logits = np.pad(pae_logits, ((0, 4), (0, 4), (0, 0)))
+    padded_aid = np.concatenate([contiguous_chain_ids(chains), np.zeros(4, np.int64)])
+    tok_mask = np.arange(n_pad) < n
+    pae_probs = jax.nn.softmax(jnp.asarray(padded_logits), axis=-1)
+    ptm_arr, pair_ptm_arr = pae_tm_matrices(pae_probs, jnp.asarray(padded_aid), jnp.asarray(tok_mask))
+
+    got = summarize_sample(
+        pae,
+        plddt,
+        None,
+        contact_logits,
+        pred_dist,
+        chains,
+        framed,
+        ptm_arr=np.asarray(ptm_arr[:n, :n]),
+        pair_ptm_arr=np.asarray(pair_ptm_arr[:n, :n]),
+    )
+    want = summarize_sample(pae, plddt, pae_logits, contact_logits, pred_dist, chains, framed)
     np.testing.assert_allclose(got.ptm, want.ptm, rtol=1e-5, atol=1e-5)
     assert got.iptm is not None
     assert want.iptm is not None

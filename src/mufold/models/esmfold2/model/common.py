@@ -17,13 +17,12 @@ from mufold.models.esmfold2.model.structure_head import AtomFeatures, DiffusionS
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.precision import Precision, autocast, precision_dtype
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.sampling import SamplerDraws, SamplerSchedule
 
 __all__ = [
     "NUM_RES_TYPES",
     "ESMFold2Common",
-    "Inputs",
     "InputsEmbedder",
     "TrunkDraws",
     "atoms_of",
@@ -92,15 +91,6 @@ def profile_from_msa(msa: Array, msa_attention_mask: Array | None) -> Float[Arra
         n_tokens = msa.shape[1]
         counts = jnp.zeros((n_tokens, NUM_RES_TYPES), jnp.float32).at[jnp.arange(n_tokens)[None, :], msa].add(weight)
     return counts / jnp.maximum(weight.sum(axis=0), 1.0)[:, None]
-
-
-class Inputs(eqx.Module):
-    x_inputs: Float[Array, "n d_inputs"]
-    z_init: Float[Array, "n n c"]
-    relative_position_encoding: Float[Array, "n n c"]
-    token_bonds_encoding: Float[Array, "n n c"]
-    token_mask: Float[Array, " n"]
-    pair_mask: Float[Array, "n n"]
 
 
 class TrunkDraws(NamedTuple):
@@ -185,7 +175,7 @@ class ESMFold2Common(eqx.Module):
     def token_bonds_encoding(self, f: Mapping[str, Any]) -> Float[Array, "n n c"]:
         return self.token_bonds(jnp.asarray(f["token_bonds"], jnp.float32))
 
-    def embed_inputs(self, f: Mapping[str, Any], *, windowed: bool = True) -> Inputs:
+    def embed_inputs(self, f: Mapping[str, Any], *, windowed: bool = True) -> EmbeddedInputs:
         token_mask = jnp.asarray(f["token_attention_mask"]).astype(jnp.float32)
         n_tokens = token_mask.shape[0]
         aatype = res_type_one_hot(jnp.asarray(f["res_type"]), token_mask)
@@ -206,13 +196,21 @@ class ESMFold2Common(eqx.Module):
         # and have untrained Kaiming-init weights on the profile/deletion_mean input columns.
         if self.config.disable_msa_features:
             profile, deletion_mean = jnp.zeros_like(profile), jnp.zeros_like(deletion_mean)
-        x_inputs = self.inputs_embedder(
+        s_inputs = self.inputs_embedder(
             aatype, profile.astype(jnp.float32), deletion_mean, atoms_of(f), n_tokens=n_tokens, windowed=windowed
         )
         rel = self.rel_pos_encoding(f)
         bonds = self.token_bonds_encoding(f)
-        z_init = self.z_init_1(x_inputs)[:, None, :] + self.z_init_2(x_inputs)[None, :, :] + rel + bonds
-        return Inputs(x_inputs, z_init, rel, bonds, token_mask, token_mask[:, None] * token_mask[None, :])
+        z_init = self.z_init_1(s_inputs)[:, None, :] + self.z_init_2(s_inputs)[None, :, :] + rel + bonds
+        return EmbeddedInputs(
+            s_inputs=s_inputs,
+            s_init=None,
+            z_init=z_init,
+            relpos=rel,
+            token_bonds=bonds,
+            token_mask=token_mask,
+            pair_mask=token_mask[:, None] * token_mask[None, :],
+        )
 
     # ------------------------------------------------------------------ draws
 
@@ -237,7 +235,7 @@ class ESMFold2Common(eqx.Module):
     def trunk(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         lm_hidden_states: Float[Array, "n layers d_model"] | None,
         draws: TrunkDraws,
         *,
@@ -269,7 +267,7 @@ class ESMFold2Common(eqx.Module):
     def trunk_with_state(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         lm_hidden_states: Float[Array, "n layers d_model"] | None,
         draws: TrunkDraws,
         *,
@@ -304,7 +302,7 @@ class ESMFold2Common(eqx.Module):
     def _trunk(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         lm_hidden_states: Float[Array, "n layers d_model"] | None,
         draws: TrunkDraws,
         *,
@@ -329,7 +327,7 @@ class ESMFold2Common(eqx.Module):
     def sample_structures(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         z: Float[Array, "n n c"],
         schedule: SamplerSchedule,
         draws: SamplerDraws,
@@ -338,10 +336,12 @@ class ESMFold2Common(eqx.Module):
         windowed: bool = True,
         remat: bool = False,
     ) -> Float[Array, "samples atoms 3"]:
+        assert inputs.relpos is not None
+        assert inputs.token_mask is not None
         return self.structure_head.sample(
             z.astype(jnp.float32),
-            inputs.x_inputs,
-            inputs.relative_position_encoding,
+            inputs.s_inputs,
+            inputs.relpos,
             atoms_of(f),
             inputs.token_mask,
             schedule,
@@ -354,7 +354,7 @@ class ESMFold2Common(eqx.Module):
     def score(
         self,
         f: Mapping[str, Any],
-        inputs: Inputs,
+        inputs: EmbeddedInputs,
         z: Float[Array, "n n c"],
         coords: Float[Array, "samples atoms 3"],
         intra_token_idx: Array,
@@ -367,23 +367,23 @@ class ESMFold2Common(eqx.Module):
         head = self.confidence_head
         if head is None:
             raise ValueError("this model has no confidence head: it samples structures but cannot score them")
+        assert inputs.token_mask is not None
+        token_mask = inputs.token_mask
         z = z.astype(jnp.float32)
         atom_to_token = atoms_of(f).atom_to_token
-        base_pair = head.initial_pair(
-            inputs.x_inputs, z, inputs.relative_position_encoding, inputs.token_bonds_encoding
-        )
+        base_pair = head.initial_pair(inputs.s_inputs, z, inputs.relpos, inputs.token_bonds)
 
         def one(x_pred: Array) -> dict[str, Array]:
             return head(
-                inputs.x_inputs,
+                inputs.s_inputs,
                 z,
                 x_pred,
                 jnp.asarray(f["distogram_atom_idx"]),
-                inputs.token_mask,
+                token_mask,
                 atom_to_token,
                 intra_token_idx,
-                inputs.relative_position_encoding,
-                inputs.token_bonds_encoding,
+                inputs.relpos,
+                inputs.token_bonds,
                 initial_pair=base_pair,
                 kernel=kernel,
                 remat=remat,

@@ -37,9 +37,9 @@ def test_epitopes_use_chain_local_one_based_positions(features):
     for key in baseline.keys() - {"is_epitope"}:
         np.testing.assert_array_equal(actual[key], baseline[key], err_msg=key)
     assert not baseline["is_epitope"].any()
-    assert not features(Protein("XX", ids="B"), Protein("AGEL", ids="T"), epitopes={"T": []}).features[
-        "is_epitope"
-    ].any()
+    assert (
+        not features(Protein("XX", ids="B"), Protein("AGEL", ids="T"), epitopes={"T": []}).features["is_epitope"].any()
+    )
 
 
 def test_atomized_residue_flags_all_its_tokens_without_changing_other_chains(features):

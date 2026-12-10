@@ -9,7 +9,7 @@ import numpy as np
 
 from .evaluation import EvaluationOptions, StructureDesignLoss
 from .losses import loss_weight
-from .outputs import OutputCapabilities, OutputConventions, OutputRequirements, validate_output
+from .outputs import OutputCapabilities, OutputRequirements, validate_output
 from .structure import (
     BinderTargetContact,
     DistogramCE,
@@ -385,7 +385,6 @@ def _laid_out(first: StructureOutput, logits: jax.Array, bins: jax.Array) -> Str
         token_mask=jnp.ones(len(rows), bool),
         binder_rows=jnp.arange(binder),
         target_rows=binder + jnp.arange(len(first.target_rows)),
-        conventions=OutputConventions(distogram_bins="centers"),
     )
 
 
@@ -614,11 +613,9 @@ class PooledDistogramLoss(StructureDesignLoss):
 
     @property
     def capabilities(self) -> OutputCapabilities:
-        return OutputCapabilities(DISTOGRAM, OutputConventions(distogram_bins="centers"))
+        return OutputCapabilities(DISTOGRAM)
 
-    def evaluate_one(
-        self, sequence: jax.Array, *, key: jax.Array, coordinates: jax.Array | None = None
-    ) -> tuple:
+    def evaluate_one(self, sequence: jax.Array, *, key: jax.Array, coordinates: jax.Array | None = None) -> tuple:
         if coordinates is not None:
             raise ValueError("a pooled loss takes no supplied coordinates")
         if sequence.shape != (self.design_length, 20):
@@ -630,8 +627,6 @@ class PooledDistogramLoss(StructureDesignLoss):
     def _member_distogram(self, member: StructureDesignLoss, state: object) -> StructureOutput:
         with jax.named_scope("design_output"):
             output = member.output(state, None, requirements=DISTOGRAM)
-        if output.conventions != member.capabilities.conventions:
-            raise ValueError("output conventions do not match the adapter's declared capabilities")
         validate_output(output, DISTOGRAM)
         return output
 

@@ -47,7 +47,6 @@ class ToyAdapter(eqx.Module):
         logits = jnp.stack([carry.z[..., 0], -carry.z[..., 0]], axis=-1)
         distribution = DistanceDistribution(
             logits,
-            representation="logits",
             bins=jnp.array([3.0, 8.0]),
             boundaries=jnp.array([5.0]),
             token_mask=self.mask,
@@ -186,7 +185,7 @@ def test_carry_gradient_matches_finite_difference(lookahead, jsd_w, reg_w):
     offset = jnp.zeros_like(initial.carry.z)
     key = jax.random.key(0)
     mask = jnp.ones((3, 3, 1), bool)
-    ref_probs = jax.nn.softmax(initial.distribution.values, axis=-1)
+    ref_probs = jax.nn.softmax(initial.distribution.logits, axis=-1)
     weights = _jsd_weights(initial.distribution, True, 0.25)
     loss = _RoundLoss(
         term, jnp.arange(3), mask, jnp.array(0.7), jnp.array(18.0), (ref_probs, weights), 0.25, jsd_w, reg_w
@@ -215,10 +214,7 @@ def test_repeatability_and_existing_objectives():
         np.testing.assert_array_equal(a.carry.z, b.carry.z)
         np.testing.assert_array_equal(ra.loss_curve, rb.loss_curve)
     assert ra.steps >= 0
-    probabilities = dataclasses.replace(
-        initial.distribution, values=initial.distribution.probabilities, representation="probabilities"
-    )
-    report = bypass_report(objectives[0], probabilities)
+    report = bypass_report(objectives[0], initial.distribution)
     assert report.steps == 0
     assert np.isfinite(report.loss_before)
 
@@ -313,7 +309,6 @@ def test_invalid_pairs_are_rejected_instead_of_clamped():
 def test_contacts_snap_training_boundaries_and_normalize_over_pairs():
     distribution = DistanceDistribution(
         jnp.broadcast_to(jnp.log(jnp.array([0.1, 0.2, 0.3, 0.4])), (3, 3, 4)),
-        representation="logits",
         bins=jnp.array([1.0, 2.0, 3.0, 99.0]),
         boundaries=jnp.array([4.0, 6.0, 8.0]),
     )
@@ -330,14 +325,14 @@ def test_contacts_snap_training_boundaries_and_normalize_over_pairs():
 def test_contact_log_likelihood_does_not_subtract_from_one():
     _, initial = fixture()
     logits = jnp.broadcast_to(jnp.array([1000.0, -1000.0]), (3, 3, 2))
-    distribution = dataclasses.replace(initial.distribution, values=logits)
+    distribution = dataclasses.replace(initial.distribution, logits=logits)
     objective = PairContacts([[0, 1]], cutoff=5.0, contact=False)
     loss, _ = objective(jnp.zeros((3, 20)), _output(distribution, jnp.arange(3)), key=jax.random.key(0))
     assert float(loss) == 2000.0
     grad = jax.grad(
         lambda values: objective(
             jnp.zeros((3, 20)),
-            _output(dataclasses.replace(distribution, values=values), jnp.arange(3)),
+            _output(dataclasses.replace(distribution, logits=values), jnp.arange(3)),
             key=jax.random.key(0),
         )[0]
     )(logits)
@@ -351,7 +346,7 @@ def test_contact_margin_drops_only_satisfied_pair_gradients():
     logits = jnp.zeros((3, 3, 2)).at[0, 1].set(jnp.array([-3.0, 3.0]))
 
     def loss(values):
-        output = _output(dataclasses.replace(initial.distribution, values=values), jnp.arange(3))
+        output = _output(dataclasses.replace(initial.distribution, logits=values), jnp.arange(3))
         return objective(jnp.zeros((3, 20)), output, key=jax.random.key(0))
 
     (value, metrics), grad = jax.value_and_grad(loss, has_aux=True)(logits)
@@ -375,9 +370,7 @@ def test_satisfied_round_advances_and_rechecks_after_the_carry_changes():
 
 def test_entropy_and_chain_weights_use_only_valid_pairs_and_preserve_scale():
     logits = jnp.broadcast_to(jnp.array([3.0, -3.0]), (4, 4, 2)).at[0, 1].set(0)
-    d = DistanceDistribution(
-        logits, representation="logits", asym_id=jnp.array([5, 5, 9, 0]), token_mask=jnp.arange(4) < 3
-    )
+    d = DistanceDistribution(logits, asym_id=jnp.array([5, 5, 9, 0]), token_mask=jnp.arange(4) < 3)
     w = np.asarray(_jsd_weights(d, True, 0.25))
     np.testing.assert_array_equal(_output(d, jnp.arange(3)).asym_id, d.asym_id)
     assert w.sum() == pytest.approx(1)
@@ -385,7 +378,7 @@ def test_entropy_and_chain_weights_use_only_valid_pairs_and_preserve_scale():
     assert w[1, 2] == pytest.approx(0.25 * w[1, 0])
     np.testing.assert_array_equal(w[3], 0)
     np.testing.assert_allclose(_jsd_weights(d, False, 1), d.pair_mask / 9)
-    np.testing.assert_array_equal(_jsd_weights(dataclasses.replace(d, values=jnp.zeros_like(logits)), True, 1), 0)
+    np.testing.assert_array_equal(_jsd_weights(dataclasses.replace(d, logits=jnp.zeros_like(logits)), True, 1), 0)
 
 
 def test_jsd_ignores_absent_bins_and_padding_in_the_forward_and_backward_pass():
@@ -413,7 +406,7 @@ def test_binder_target_contact_uses_cross_chain_partners_on_shared_steering_rows
     chains = jnp.array([8, 8, 3])
     same = chains[:, None] == chains[None, :]
     logits = jnp.where(same[..., None], jnp.array([10.0, -10.0]), jnp.array([-1.0, 1.0]))
-    distribution = dataclasses.replace(initial.distribution, values=logits, asym_id=chains)
+    distribution = dataclasses.replace(initial.distribution, logits=logits, asym_id=chains)
     wanted = float(-jax.nn.log_softmax(jnp.array([-1.0, 1.0]))[0])
     for target in (None, (2,)):
         objective = BinderTargetContact(contact_distance=4.0, epitope_idx=target)
@@ -424,9 +417,7 @@ def test_binder_target_contact_uses_cross_chain_partners_on_shared_steering_rows
 
 def test_interval_probability_uses_native_bins_and_rejects_empty_intervals():
     p = jnp.array([0.1, 0.2, 0.3, 0.4])
-    d = DistanceDistribution(
-        jnp.broadcast_to(jnp.log(p), (3, 3, 4)), representation="logits", boundaries=jnp.array([4.0, 6.0, 25.0])
-    )
+    d = DistanceDistribution(jnp.broadcast_to(jnp.log(p), (3, 3, 4)), boundaries=jnp.array([4.0, 6.0, 25.0]))
     objective = PairDistanceRange([[0, 1], [0, 2]], min_distance=[0, 5.8], max_distance=[6.1, 24.9])
     report = bypass_report(objective, d)
     assert report.probabilities_after is not None
@@ -479,7 +470,6 @@ def test_chain_pairs_and_sampled_intervals_use_native_atoms_across_padding(rep_k
     )
     d = DistanceDistribution(
         np.zeros((5, 5, 3), np.float32),
-        representation="logits",
         boundaries=np.array([6.0, 22.0]),
         token_mask=job.token_mask,
     )
@@ -508,7 +498,7 @@ def test_pair_distance_range_margin_and_validation():
     logits = jnp.zeros((3, 3, 2)).at[0, 1].set(jnp.array([3.0, -3.0]))
 
     def loss(values):
-        output = _output(dataclasses.replace(initial.distribution, values=values), jnp.arange(3))
+        output = _output(dataclasses.replace(initial.distribution, logits=values), jnp.arange(3))
         return objective(jnp.zeros((3, 20)), output, key=jax.random.key(0))
 
     (value, metrics), grad = jax.value_and_grad(loss, has_aux=True)(logits)
@@ -609,7 +599,7 @@ def test_opendde_steering_adapter_forwards_msa_options_and_determinism():
             return jnp.zeros((*z.shape[:2], 4), jnp.float32)
 
     msa = {"msa": jnp.zeros((10, 3), jnp.int8)}
-    dist = DistanceDistribution(jnp.zeros((3, 3, 4), jnp.float32), representation="logits")
+    dist = DistanceDistribution(jnp.zeros((3, 3, 4), jnp.float32))
     carry = RecyclingState(jnp.zeros((3, 4), jnp.float32), jnp.zeros((3, 3, 4), jnp.float32))
     model = FakeModel(SimpleNamespace(msa_depth=8))
     key = jax.random.key(7)
@@ -639,7 +629,7 @@ def test_model_steering_adapters_report_determinism():
     from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
     from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
 
-    dist = DistanceDistribution(jnp.zeros((3, 3, 2), jnp.float32), representation="logits")
+    dist = DistanceDistribution(jnp.zeros((3, 3, 2), jnp.float32))
     assert Boltz2Adapter(cast(Any, None), {}, dist, "xla", False, "fp32", False).deterministic
 
     promera_model = SimpleNamespace(msas_per_trunk_iter=4)
@@ -663,31 +653,38 @@ def test_steering_adapters_forward_precomputed_embeddings():
     from mufold.models.boltz2.steering import embed_inputs as boltz2_embed_inputs
     from mufold.models.opendde.steering import SteeringAdapter as OpenDDEAdapter
     from mufold.models.opendde.steering import embed_inputs as opendde_embed_inputs
+    from mufold.models.promera.model import TrunkOutputs as PromeraTrunkOutputs
     from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
     from mufold.models.promera.steering import embed_from_trunk
     from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
     from mufold.models.protenix2.steering import embed_inputs as protenix2_embed_inputs
+    from mufold.nn.recycling import EmbeddedInputs
 
-    dist = DistanceDistribution(jnp.zeros((3, 3, 2)), representation="logits", boundaries=jnp.array([4.0]))
+    dist = DistanceDistribution(jnp.zeros((3, 3, 2)), boundaries=jnp.array([4.0]))
     carry = RecyclingState(jnp.zeros((3, 2)), jnp.zeros((3, 3, 2)))
     emb3 = (jnp.ones((3, 2)), jnp.ones((3, 2)), jnp.ones((3, 3, 2)))
 
     b2_seen: dict[str, Any] = {}
-    emb_b2 = (emb3[0], emb3[1], emb3[2], emb3[2], jnp.ones((3, 3)))
+    emb_b2 = EmbeddedInputs(
+        s_inputs=emb3[0],
+        s_init=emb3[1],
+        z_init=emb3[2],
+        relpos=emb3[2],
+        msa_num_mask=jnp.ones((3, 3)),
+    )
 
     class FakeBoltz2:
         def trunk(self, feats, **kw):
             b2_seen.update(kw)
-            return TrunkOutput(emb3[0], carry.s, carry.z, emb3[2], jnp.empty((0,), carry.z.dtype))
+            return TrunkOutput(emb3[0], carry.s, carry.z, emb3[2], jnp.empty((0, 0, 0), carry.z.dtype))
 
         def distogram_module(self, z):
             return z[:, :, None, :]
 
-    Boltz2Adapter(
-        cast(Any, FakeBoltz2()), {}, dist, "xla", False, "bf16", False, embedded=emb_b2
-    ).advance(carry, key=jax.random.key(0))
-    assert b2_seen["embedded"] == emb_b2[:4]
-    assert b2_seen["msa_num_mask"] is emb_b2[4]
+    Boltz2Adapter(cast(Any, FakeBoltz2()), {}, dist, "xla", False, "bf16", False, embedded=emb_b2).advance(
+        carry, key=jax.random.key(0)
+    )
+    assert b2_seen["embedded"] is emb_b2
     assert b2_seen["compute_distogram"] is False
 
     # Verify boltz2 embed_inputs reuses anchor s_inputs without re-calling input_embedder.
@@ -727,9 +724,11 @@ def test_steering_adapters_forward_precomputed_embeddings():
     given_si = jnp.full((3, 2), 3.0, jnp.float32)
     out_reuse = boltz2_embed_inputs(cast(Any, FakeBoltz2Embed()), b2_feats, "fp32", s_inputs=given_si)
     assert embed_calls["n"] == 0
-    np.testing.assert_allclose(out_reuse[0], given_si)
-    np.testing.assert_allclose(out_reuse[1], given_si * 2.0)
-    np.testing.assert_allclose(out_reuse[4], jnp.full((3, 3), 2.0))
+    np.testing.assert_allclose(out_reuse.s_inputs, given_si)
+    assert out_reuse.s_init is not None
+    np.testing.assert_allclose(out_reuse.s_init, given_si * 2.0)
+    assert out_reuse.msa_num_mask is not None
+    np.testing.assert_allclose(out_reuse.msa_num_mask, jnp.full((3, 3), 2.0))
 
     od_seen: dict[str, Any] = {}
 
@@ -737,7 +736,11 @@ def test_steering_adapters_forward_precomputed_embeddings():
         config: Any = eqx.field(static=True, default_factory=lambda: SimpleNamespace(msa_depth=8))
 
         def embed_inputs(self, batch, n_token):
-            return jnp.ones((n_token, 2)), jnp.full((n_token, 2), 2.0)
+            return EmbeddedInputs(
+                s_inputs=jnp.ones((n_token, 2)),
+                s_init=jnp.full((n_token, 2), 2.0),
+                z_init=jnp.ones((n_token, n_token, 2)),
+            )
 
         def initial_pair(self, s_init, batch):
             return s_init[:, None] + s_init[None, :]
@@ -750,33 +753,37 @@ def test_steering_adapters_forward_precomputed_embeddings():
             return z
 
     od_emb = opendde_embed_inputs(cast(Any, FakeOpenDDE()), {}, 3)
-    assert od_emb[2].shape == (3, 3, 2)
-    OpenDDEAdapter(
-        cast(Any, FakeOpenDDE()), {}, None, None, dist, "xla", "xla", "fp32", embedded=od_emb
-    ).advance(carry, key=jax.random.key(0))
+    assert od_emb.z_init.shape == (3, 3, 2)
+    OpenDDEAdapter(cast(Any, FakeOpenDDE()), {}, None, None, dist, "xla", "xla", "fp32", embedded=od_emb).advance(
+        carry, key=jax.random.key(0)
+    )
     assert od_seen["embedded"] is od_emb
 
     pr_seen: dict[str, Any] = {}
-    widened_pr = {
-        "s_inputs": jnp.ones((3, 2), jnp.float32),
-        "s_init": jnp.ones((3, 2), jnp.float32),
-        "z_init": jnp.ones((3, 3, 2), jnp.float32),
-        "relpos": jnp.ones((3, 3, 2), jnp.float32),
-    }
+    widened_pr = PromeraTrunkOutputs(
+        s_inputs=jnp.ones((3, 2), jnp.float32),
+        s_init=jnp.ones((3, 2), jnp.float32),
+        z_init=jnp.ones((3, 3, 2), jnp.float32),
+        relpos=jnp.ones((3, 3, 2), jnp.float32),
+        s=carry.s,
+        z=carry.z,
+    )
     emb_pr_bf16 = embed_from_trunk(widened_pr, "bf16", has_distogram_emb=False)
-    assert emb_pr_bf16["s_inputs"].dtype == jnp.float32
-    assert emb_pr_bf16["s_init"].dtype == jnp.bfloat16
-    assert emb_pr_bf16["z_init"].dtype == jnp.bfloat16
-    assert emb_pr_bf16["relpos"].dtype == jnp.bfloat16
+    assert emb_pr_bf16.s_inputs.dtype == jnp.float32
+    assert emb_pr_bf16.s_init is not None
+    assert emb_pr_bf16.s_init.dtype == jnp.bfloat16
+    assert emb_pr_bf16.z_init.dtype == jnp.bfloat16
+    assert emb_pr_bf16.relpos is not None
+    assert emb_pr_bf16.relpos.dtype == jnp.bfloat16
     emb_pr_disto = embed_from_trunk(widened_pr, "bf16", has_distogram_emb=True)
-    assert emb_pr_disto["z_init"].dtype == jnp.float32
+    assert emb_pr_disto.z_init.dtype == jnp.float32
 
     class FakePromera:
         msas_per_trunk_iter = 4
 
         def pairformer_forward(self, feats, rec, **kw):
             pr_seen.update(kw)
-            return emb_pr_bf16 | {"s": carry.s, "z": carry.z}
+            return widened_pr
 
         def distogram_module(self, z):
             return z
@@ -792,13 +799,15 @@ def test_steering_adapters_forward_precomputed_embeddings():
     class FakeProtenix(eqx.Module):
         config: Any = eqx.field(
             static=True,
-            default_factory=lambda: SimpleNamespace(
-                n_cycle=1, msa_depth=4, mc_dropout_rate=0.0, msa_sampling=False
-            ),
+            default_factory=lambda: SimpleNamespace(n_cycle=1, msa_depth=4, mc_dropout_rate=0.0, msa_sampling=False),
         )
 
         def embed_inputs(self, batch):
-            return jnp.ones((3, 2)), jnp.full((3, 2), 2.0)
+            return EmbeddedInputs(
+                s_inputs=jnp.ones((3, 2)),
+                s_init=jnp.full((3, 2), 2.0),
+                z_init=jnp.ones((3, 3, 2)),
+            )
 
         def initial_pair(self, s_init, batch):
             return s_init[:, None] + s_init[None, :]
@@ -811,7 +820,7 @@ def test_steering_adapters_forward_precomputed_embeddings():
             return out.z
 
     px_emb = protenix2_embed_inputs(cast(Any, FakeProtenix()), {})
-    assert px_emb[2].shape == (3, 3, 2)
+    assert px_emb.z_init.shape == (3, 3, 2)
     Protenix2Adapter(
         cast(Any, FakeProtenix()),
         {"msa_row_mask": jnp.ones((2,), bool)},
@@ -856,7 +865,7 @@ def test_ordinal_distance_shaping_provides_long_range_gradients():
 
     def eval_logits(objective, bin_logits):
         logits = jnp.zeros((3, 3, 4), jnp.float32).at[0, 1].set(bin_logits)
-        dist = DistanceDistribution(logits, representation="logits", boundaries=boundaries)
+        dist = DistanceDistribution(logits, boundaries=boundaries)
         return objective(jnp.zeros((3, 20)), _output(dist, jnp.arange(3)), key=jax.random.key(0))
 
     # Moving mass from bin 3 (9 A) to bin 2 (7 A) drops loss when target is < 4 A.
@@ -981,7 +990,7 @@ def test_robust_max_loss_caps_outlier_restraint_and_reports_pair_diagnostics():
     logits = (
         jnp.zeros((3, 3, 2), jnp.float32).at[0, 1].set(jnp.array([-50.0, 50.0])).at[1, 2].set(jnp.array([0.0, 1.0]))
     )
-    dist = dataclasses.replace(initial.distribution, values=logits)
+    dist = dataclasses.replace(initial.distribution, logits=logits)
     out = _output(dist, jnp.arange(3))
 
     uncapped = PairContacts([[0, 1], [1, 2]], cutoff=5.0)
@@ -998,7 +1007,7 @@ def test_robust_max_loss_caps_outlier_restraint_and_reports_pair_diagnostics():
     grad_c = jax.grad(
         lambda v: capped(
             jnp.zeros((3, 20)),
-            _output(dataclasses.replace(dist, values=v), jnp.arange(3)),
+            _output(dataclasses.replace(dist, logits=v), jnp.arange(3)),
             key=jax.random.key(0),
         )[0]
     )(logits)
@@ -1028,7 +1037,7 @@ def test_sampled_pair_violation_diagnostics_and_restraint_ranking():
     # Sample 1: lower confidence (0.7) but satisfies both pairs.
     # Sample 2: moderate confidence (0.8) and violates pair (0,1) by 2 A.
     samples = [mk_sample(0, 12.0, 4.0, 0.9), mk_sample(1, 5.0, 4.0, 0.7), mk_sample(2, 8.0, 4.0, 0.8)]
-    d = DistanceDistribution(np.zeros((3, 3, 2), np.float32), representation="logits", boundaries=np.array([6.0]))
+    d = DistanceDistribution(np.zeros((3, 3, 2), np.float32), boundaries=np.array([6.0]))
     pred = cast(StructurePrediction, SimpleNamespace(job=None, distogram_distribution=d, samples=lambda: samples))
 
     report = sampled_report(pred, bypass_report(PairContacts([[0, 1], [0, 2]], cutoff=6.0), d))

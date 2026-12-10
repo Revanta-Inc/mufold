@@ -3,9 +3,18 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mufold.models.promera.data import features_for_job
-    from mufold.models.promera.inference import PadTo, Prediction, load_model, precompile, predict, steered_predict
+    from mufold.models.promera.inference import (
+        FoldOptions,
+        PadTo,
+        Prediction,
+        load_model,
+        precompile,
+        predict,
+        steered_predict,
+    )
 
 __all__ = [
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "features_for_job",
@@ -16,6 +25,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "FoldOptions": ("mufold.models.promera.inference", "FoldOptions"),
     "PadTo": ("mufold.models.promera.inference", "PadTo"),
     "Prediction": ("mufold.models.promera.inference", "Prediction"),
     "features_for_job": ("mufold.models.promera.data", "features_for_job"),

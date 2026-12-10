@@ -25,10 +25,10 @@ from mufold.models.boltz2.model.trunk import (
     trunk_inputs,
 )
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["Boltz2", "RecyclingState", "TrunkOutput", "block_lists"]
 
@@ -40,7 +40,7 @@ class TrunkOutput(NamedTuple):
     s: Float[Array, "n c_s"]
     z: Float[Array, "n n c_z"]
     relpos: Float[Array, "n n c_z"]
-    pdistogram: Float[Array, "n n 1 b"]
+    pdistogram: Float[Array, "n n b"]
 
     @property
     def recycling_state(self) -> RecyclingState:
@@ -138,31 +138,34 @@ class Boltz2(eqx.Module):
     def _fp32_subtrees(self) -> tuple[Any, ...]:
         return (self.input_embedder,) if self.affinity_module1 is not None else ()
 
+    def embed_inputs(self, feats: Feats, *, s_inputs: Float[Array, "n c_s"] | None = None) -> EmbeddedInputs:
+        if s_inputs is None:
+            s_inputs = self.input_embedder(feats)
+        return trunk_inputs(self, s_inputs, feats)
+
     def trunk(
         self,
         feats: Feats,
         *,
         recycling_steps: int,
         templates: bool,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         stop_recycling_gradient: bool = False,
         initial_state: RecyclingState | None = None,
         padded: bool = True,
-        embedded: tuple[Array, Array, Array, Array] | None = None,
+        embedded: EmbeddedInputs | None = None,
         msa_num_mask: Array | None = None,
         compute_distogram: bool = True,
     ) -> TrunkOutput:
-        if embedded is None:
-            s_inputs = self.input_embedder(feats)
-            s_init, z_init, relpos = trunk_inputs(self, s_inputs, feats)
-        else:
-            s_inputs, s_init, z_init, relpos = embedded
+        emb = self.embed_inputs(feats) if embedded is None else embedded
+        assert emb.s_init is not None
+        assert emb.relpos is not None
         s, z = trunk_forward(
             self,
-            s_inputs,
-            s_init,
-            z_init,
+            emb.s_inputs,
+            emb.s_init,
+            emb.z_init,
             feats,
             recycling_steps=recycling_steps,
             templates=templates and self.template_module is not None,
@@ -171,10 +174,10 @@ class Boltz2(eqx.Module):
             stop_recycling_gradient=stop_recycling_gradient,
             initial_state=initial_state,
             padded=padded,
-            msa_num_mask=msa_num_mask,
+            msa_num_mask=emb.msa_num_mask if msa_num_mask is None else msa_num_mask,
         )
-        pdistogram = self.distogram_module(z) if compute_distogram else jnp.empty((0,), z.dtype)
-        return TrunkOutput(s_inputs, s, z, relpos, pdistogram)
+        pdistogram = self.distogram_module(z)[:, :, 0] if compute_distogram else jnp.empty((0,), z.dtype)
+        return TrunkOutput(emb.s_inputs, s, z, emb.relpos, pdistogram)
 
     def bfactor(self, trunk: TrunkOutput) -> Array | None:
         return None if self.bfactor_module is None else self.bfactor_module(trunk.s)
@@ -191,7 +194,7 @@ class Boltz2(eqx.Module):
         trunk: TrunkOutput,
         coords: Float[Array, "S N 3"],
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
     ) -> dict[str, Array]:
@@ -201,7 +204,7 @@ class Boltz2(eqx.Module):
             trunk.z,
             coords,
             feats,
-            trunk.pdistogram[:, :, 0],
+            trunk.pdistogram,
             kernel=kernel,
             remat=remat,
             padded=padded,
@@ -214,7 +217,7 @@ class Boltz2(eqx.Module):
         coords: Float[Array, "S N 3"],
         iptm: Float[Array, " S"],
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
     ) -> dict[str, Array]:
         """The two-head affinity ensemble on the best-ipTM sample (``boltz2_aff`` only)."""
         if self.affinity_module1 is None or self.affinity_module2 is None:

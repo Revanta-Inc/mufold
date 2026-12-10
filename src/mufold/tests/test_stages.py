@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mufold.nn.kernels import fast_inference
 from mufold.nn.linear import Linear
 from mufold.nn.stages import StageCache, compile_stages, partition_params, staged_executables
 
@@ -97,3 +98,26 @@ def test_a_stage_may_be_skipped_and_a_trace_composes_the_bound_bodies_instead_of
 
     np.testing.assert_allclose(traced(model, x), model.second(model.first(x)) * 2.0 + 1.0, rtol=1e-6)
     assert not cache
+
+
+def test_stage_cache_keys_effective_fast_inference_and_matmul_precision(monkeypatch):
+    import mufold.nn.kernels as kernels
+
+    model, x, cache = net(), jax.random.normal(KEY, (5, 4)), StageCache()
+    base = executables(model, x, cache)
+    with fast_inference(False):
+        assert executables(model, x, cache) is base  # off CUDA, all fast_inference settings share one entry
+    with fast_inference(True):
+        assert executables(model, x, cache) is base
+    with jax.default_matmul_precision("highest"):
+        assert executables(model, x, cache) is not base
+    assert len(cache) == 2
+
+    cache.clear()
+    monkeypatch.setattr(kernels, "_has_fast_inference_backend", lambda: True)
+    cuda_default = executables(model, x, cache)
+    with fast_inference(True):
+        assert executables(model, x, cache) is cuda_default
+    with fast_inference(False):
+        assert executables(model, x, cache) is not cuda_default
+    assert len(cache) == 2

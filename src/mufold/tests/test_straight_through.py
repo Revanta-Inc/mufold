@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.design import BatchLoss, StraightThrough, batched_simplex_APGM
-from mufold.design.losses import rounded, straight_through
+from mufold.soft import rounded, straight_through
 
 
 class Quadratic(BatchLoss):

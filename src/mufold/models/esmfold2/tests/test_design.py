@@ -263,7 +263,7 @@ def test_forward_matches_the_models_own_path_at_one_hot_probabilities(request, t
     layout = np.flatnonzero(real)
     assert len(layout) == n_real
     errors = {
-        "x_inputs": check_native_parity(inputs.x_inputs, ninputs.x_inputs, rtol=1e-4, atol=5e-5),
+        "s_inputs": check_native_parity(inputs.s_inputs, ninputs.s_inputs, rtol=1e-4, atol=5e-5),
         "z_init": check_native_parity(inputs.z_init, ninputs.z_init, rtol=1e-4, atol=5e-5),
         "z": check_native_parity(z, nz, rtol=1e-4, atol=5e-5),
     }
@@ -312,7 +312,7 @@ def test_forward_matches_the_models_own_path_at_one_hot_probabilities(request, t
     atom_plddt = np.asarray(expected["plddt_per_atom"][0])
     rep = np.asarray(native.features["distogram_atom_idx"])
     errors["plddt_contact_rep"] = check_native_parity(output.plddt_contact_rep, atom_plddt[rep], rtol=1e-4, atol=5e-5)
-    np.testing.assert_array_equal(output.plddt, output.plddt_contact_rep)
+    np.testing.assert_array_equal(output.plddt_token, output.plddt_ca)
     names = np.asarray(native.atom_array.atom_name)
     token = np.asarray(native.features["atom_to_token"])[:n_real]
     ca = np.asarray(
@@ -399,8 +399,8 @@ def test_the_fast_experimental_variant_zeroes_the_profile_and_still_designs(feat
     p = interior("WARCK")
     _, inputs, _ = loss.trunk(p, key=jax.random.key(0))
     # Feature order is atoms, residue type (33), profile (33), deletion mean.
-    assert not np.asarray(inputs.x_inputs)[:, -34:].any()
-    assert np.asarray(inputs.x_inputs)[:, -67:-34].any()
+    assert not np.asarray(inputs.s_inputs)[:, -34:].any()
+    assert np.asarray(inputs.s_inputs)[:, -67:-34].any()
     (_, _), grad = batch_value_and_grad(loss, p[None], jax.random.split(jax.random.key(0), 1))
     assert np.isfinite(grad).all()
     assert float(jnp.linalg.norm(grad)) > 0
@@ -695,7 +695,7 @@ def test_only_requested_outputs_are_produced(experimental, features, term):
     output = evaluate(loss, interior("WARCK"))
     validate_output(output, term.requirements, check_values=True)
     assert output.distogram_logits is None
-    assert (output.plddt is not None) == term.requirements.plddt
+    assert (output.plddt_token is not None) == term.requirements.plddt_token
     assert output.plddt_ca is None
     assert (output.pae is not None) == term.requirements.pae
     assert (output.pae_logits is not None) == term.requirements.pae_logits
@@ -712,7 +712,8 @@ def test_output_structure_backbone_ligand_context_and_masks(templates, experimen
         coordinates=True,
         ligand_context=True,
         sidechain_context=True,
-        plddt=True,
+        plddt_token=True,
+        plddt_atom=True,
         plddt_ca=True,
         plddt_contact_rep=True,
         pae=True,
@@ -722,9 +723,8 @@ def test_output_structure_backbone_ligand_context_and_masks(templates, experimen
     state = loss.trunk(p, key=jax.random.key(0))
     output = loss.output(state, xyz, requirements=requirements)
     validate_output(output, requirements, check_values=True)
-    assert loss.capabilities.conventions == output.conventions
-    assert output.conventions.plddt == "contact_rep"
-    assert output.conventions.distogram_bins == "centers"
+    assert output.plddt_atom is not None
+    assert output.plddt_atom.shape == (features.atom_capacity,)
     np.testing.assert_allclose(output.full_sequence[np.asarray(features.binder_rows)], p)
     np.testing.assert_array_equal(output.binder_rows, features.binder_rows)
     np.testing.assert_array_equal(output.target_rows, np.setdiff1d(np.arange(13), features.binder_rows))
@@ -757,10 +757,11 @@ def test_output_structure_backbone_ligand_context_and_masks(templates, experimen
     assert (ca >= 0).all()
     assert (rep <= 1).all()
     np.testing.assert_array_equal(ca[~mask.any(-1)], rep[~mask.any(-1)])
-    ca_mode = ESMFold2DesignLoss(experimental, features, output_loss=PLDDTLoss(), plddt_atom="ca", kernel="xla")
-    other = ca_mode.output(state, xyz, requirements=requirements)
-    np.testing.assert_array_equal(other.plddt, other.plddt_ca)
-    assert other.conventions.plddt == "ca"
+    contact_mode = ESMFold2DesignLoss(
+        experimental, features, output_loss=PLDDTLoss(), plddt_token_atom="contact", kernel="xla"
+    )
+    other = contact_mode.output(state, xyz, requirements=requirements)
+    np.testing.assert_array_equal(other.plddt_token, other.plddt_contact_rep)
     np.testing.assert_array_equal(other.pae_bins, pae_bin_centers(8))
     assert other.pae_logits is not None
     assert other.pae_logits.shape == (13, 13, 8)
@@ -773,8 +774,8 @@ def test_output_structure_backbone_ligand_context_and_masks(templates, experimen
 
 
 def test_invalid_loss_options_are_refused(features, experimental):
-    with pytest.raises(ValueError, match="plddt_atom"):
-        ESMFold2DesignLoss(experimental, features, output_loss=PLDDTLoss(), plddt_atom="token")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="plddt_token_atom"):
+        ESMFold2DesignLoss(experimental, features, output_loss=PLDDTLoss(), plddt_token_atom="token")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="lm_input"):
         ESMFold2DesignLoss(experimental, features, output_loss=PLDDTLoss(), lm_input="argmax")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="lm_dropout"):
@@ -828,8 +829,9 @@ def test_a_protein_only_complex_and_a_modified_target_residue_are_supported(temp
     loss = ESMFold2DesignLoss(experimental, features, output_loss=PLDDTLoss(), kernel="xla")
     state = loss.trunk(interior("WARCK"), key=jax.random.key(0))
     xyz = 5.0 * jax.random.normal(jax.random.key(0), (features.atom_capacity, 3))
-    output = loss.output(state, xyz, requirements=OutputRequirements(backbone=True, ligand_context=True, plddt=True))
-    validate_output(output, OutputRequirements(backbone=True, ligand_context=True, plddt=True), check_values=True)
+    reqs = OutputRequirements(backbone=True, ligand_context=True, plddt_token=True)
+    output = loss.output(state, xyz, requirements=reqs)
+    validate_output(output, reqs, check_values=True)
 
 
 def assert_recycles(actual, expected):

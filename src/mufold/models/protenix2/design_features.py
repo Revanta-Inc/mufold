@@ -7,7 +7,6 @@ import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.inputs import token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, SEQUENCE_INPUTS, sequence_input, straight_through_inputs
 from mufold.job import Job, Protein
 from mufold.models.protenix2.data import features_for_job
 from mufold.models.protenix2.data.constants import PROTEIN_ONE_TO_CCD, STD_RESIDUES
@@ -15,6 +14,13 @@ from mufold.models.protenix2.data.pipeline import JobFeatures
 from mufold.nn.alphafold3.sampler import uniform_random_rotation
 from mufold.nn.alphafold3.template import fold_template_slots
 from mufold.nn.alphafold3.utils import block_qk
+from mufold.soft import (
+    DEFAULT_STRAIGHT_THROUGH,
+    SEQUENCE_INPUTS,
+    encode_soft_channels,
+    inject_soft_sequence,
+    straight_through_inputs,
+)
 
 __all__ = ["AA_COLUMNS", "AtomTemplates", "ProtenixDesignFeatures", "build_atom_templates"]
 
@@ -117,8 +123,10 @@ class ProtenixDesignFeatures(eqx.Module):
         rows = token_rows(rows, n, "binder_rows")
         if not np.all(f["token_mask"]) or not np.all(f["atom_mask"]):
             raise ValueError("design features are built from an unpadded job")
-        chain = f["asym_id"][rows[0]]
-        if not np.array_equal(rows, np.flatnonzero(f["asym_id"] == chain)):
+        asym_id = job.asym_id
+        entity_id = job.entity_id
+        chain = asym_id[rows[0]]
+        if not np.array_equal(rows, np.flatnonzero(asym_id == chain)):
             raise ValueError("design currently requires one complete chain in residue order")
         if np.any(f["is_dna"]) or np.any(f["is_rna"]):
             raise ValueError("design does not support nucleic-acid chains")
@@ -133,7 +141,7 @@ class ProtenixDesignFeatures(eqx.Module):
             raise ValueError("fixed residues must be canonical amino acids or ligand atoms")
         if np.any(f["token_bonds"][rows]):
             raise ValueError("covalent bonds must not touch the designed chain")
-        if np.any(np.isin(f["entity_id"][fixed], f["entity_id"][rows])):
+        if np.any(np.isin(entity_id[fixed], entity_id[rows])):
             raise ValueError("the designed chain must have an entity distinct from fixed chains")
         ids = f["msa"][:, rows]
         query_rows = np.all(ids == identity[rows], axis=-1)
@@ -169,6 +177,11 @@ class ProtenixDesignFeatures(eqx.Module):
             build_atom_templates(conformer_namespace=job.conformer_namespace) if templates is None else templates
         )
         features = {k: jnp.asarray(v) for k, v in f.items() if k in _RESIDUE_KEYS}
+        features |= {
+            "asym_id": jnp.asarray(asym_id),
+            "entity_id": jnp.asarray(entity_id),
+            "residue_index": jnp.asarray(job.residue_index),
+        }
         # The template slots stay fixed as the sequence changes, so identical ones are folded once, here.
         slots, multiplicity = fold_template_slots(f)
         features |= {k: jnp.asarray(v) for k, v in slots.items()}
@@ -190,15 +203,19 @@ class ProtenixDesignFeatures(eqx.Module):
             raise ValueError("expected [L_design, 20] sequence probabilities")
         f, rows = self.features, self.binder_rows
 
-        def entry(name: str) -> jax.Array:
-            return sequence_input(probabilities, name, self.straight_through, AA_COLUMNS, 32)
-
-        residues, alignment = entry("residues"), entry("alignment")
-        return f | {
-            "restype": f["restype"].astype(probabilities.dtype).at[rows].set(residues),
-            "msa": f["msa"].at[:, rows].set(jnp.where(self.query_entries[..., None], alignment, f["msa"][:, rows])),
-            "profile": f["profile"].at[rows].set(entry("profile")),
-        }
+        channels = encode_soft_channels(probabilities, self.straight_through, AA_COLUMNS, 32)
+        restype, msa, profile = inject_soft_sequence(
+            f["restype"],
+            f["msa"],
+            f["profile"],
+            rows,
+            channels,
+            query_entries=self.query_entries,
+            replace_profile=True,
+        )
+        assert msa is not None
+        assert profile is not None
+        return f | {"restype": restype, "msa": msa, "profile": profile}
 
     def __call__(self, probabilities: jax.Array, *, key: jax.Array | None = None) -> dict[str, jax.Array]:
         """The network's batch for `probabilities`; `key=None` keeps the conformers centered."""

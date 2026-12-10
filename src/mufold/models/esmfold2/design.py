@@ -19,7 +19,7 @@ from mufold.design.evaluation import (
     gradient_policy,
 )
 from mufold.design.inputs import design_target_rows
-from mufold.design.outputs import OutputCapabilities, OutputConventions, OutputRequirements
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESMC_VOCAB, ESMFold2DesignFeatures
 from mufold.models.esmfold2.model.common import TrunkDraws
@@ -64,7 +64,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
     distogram_boundaries: jax.Array
     lm_dropout: float | None = eqx.field(static=True)
     lm_input: Literal["soft", "hard"] = eqx.field(static=True)
-    plddt_atom: Literal["ca", "contact"] = eqx.field(static=True)
+    plddt_token_atom: Literal["ca", "contact"] = eqx.field(static=True)
     kernel: TriangleKernel = eqx.field(static=True)
     trunk_precision: Precision = eqx.field(static=True)
 
@@ -82,7 +82,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         sampling_steps: int | Unset = Unset.DEFAULT,
         num_samples: int | Unset = Unset.DEFAULT,
         coordinate_gradients: bool | None = None,
-        plddt_atom: Literal["ca", "contact"] = "contact",
+        plddt_token_atom: Literal["ca", "contact"] = "ca",
         kernel: TriangleKernel = "auto",
         trunk_precision: Precision | None = None,
         lm_dropout: float | None = 0.5,
@@ -99,13 +99,18 @@ class ESMFold2DesignLoss(StructureDesignLoss):
             raise ValueError(f"design expects an ESM-C with a {ESMC_VOCAB}-token vocabulary")
         check_kernel(kernel)
         trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
-        if plddt_atom not in ("ca", "contact"):
-            raise ValueError("invalid plddt_atom")
+        if plddt_token_atom not in ("ca", "contact"):
+            raise ValueError("invalid plddt_token_atom")
         if lm_input not in ("soft", "hard"):
             raise ValueError("lm_input must be 'soft' or 'hard'")
         if lm_dropout is not None and not 0.0 <= lm_dropout < 1.0:
             raise ValueError("lm_dropout must be None or in [0, 1)")
-        self.kernel, self.plddt_atom, self.lm_input, self.lm_dropout = kernel, plddt_atom, lm_input, lm_dropout
+        self.kernel, self.plddt_token_atom, self.lm_input, self.lm_dropout = (
+            kernel,
+            plddt_token_atom,
+            lm_input,
+            lm_dropout,
+        )
         self.trunk_precision = trunk_precision
         self.evaluation = evaluation_options(
             evaluation,
@@ -170,13 +175,13 @@ class ESMFold2DesignLoss(StructureDesignLoss):
                 coordinates=True,
                 ligand_context=True,
                 sidechain_context=True,
-                plddt=confidence,
+                plddt_token=confidence,
+                plddt_atom=confidence,
                 plddt_ca=confidence,
                 plddt_contact_rep=confidence,
                 pae=confidence,
                 pae_logits=confidence,
-            ),
-            OutputConventions(distogram_bins="centers", plddt="ca" if self.plddt_atom == "ca" else "contact_rep"),
+            )
         )
 
     @property
@@ -265,7 +270,6 @@ class ESMFold2DesignLoss(StructureDesignLoss):
             "token_mask": f["token_attention_mask"],
             "binder_rows": self.features.binder_rows,
             "target_rows": self.target_rows,
-            "conventions": self.capabilities.conventions,
         }
         if requirements.structure:
             if coordinates is None:
@@ -316,17 +320,25 @@ class ESMFold2DesignLoss(StructureDesignLoss):
             trunk_dtype=precision_dtype(self.trunk_precision),
         )
         fields: dict[str, Any] = {}
-        if requirements.plddt or requirements.plddt_ca or requirements.plddt_contact_rep:
+        if (
+            requirements.plddt_token
+            or requirements.plddt_atom
+            or requirements.plddt_ca
+            or requirements.plddt_contact_rep
+        ):
             atom_plddt = confidence["plddt_per_atom"][0]
-            # A token without a CA (a ligand atom, a nucleotide) reads its representative atom.
-            ca_atom = jnp.where(feats.backbone_mask[:, 1], feats.backbone_indices[:, 1], f["distogram_atom_idx"])
-            ca, contact = atom_plddt[ca_atom], atom_plddt[f["distogram_atom_idx"]]
-            if requirements.plddt:
-                fields["plddt"] = ca if self.plddt_atom == "ca" else contact
-            if requirements.plddt_ca:
-                fields["plddt_ca"] = ca
-            if requirements.plddt_contact_rep:
-                fields["plddt_contact_rep"] = contact
+            if requirements.plddt_atom:
+                fields["plddt_atom"] = atom_plddt
+            if requirements.plddt_token or requirements.plddt_ca or requirements.plddt_contact_rep:
+                # A token without a CA (a ligand atom, a nucleotide) reads its representative atom.
+                ca_atom = jnp.where(feats.backbone_mask[:, 1], feats.backbone_indices[:, 1], f["distogram_atom_idx"])
+                ca, contact = atom_plddt[ca_atom], atom_plddt[f["distogram_atom_idx"]]
+                if requirements.plddt_token:
+                    fields["plddt_token"] = ca if self.plddt_token_atom == "ca" else contact
+                if requirements.plddt_ca:
+                    fields["plddt_ca"] = ca
+                if requirements.plddt_contact_rep:
+                    fields["plddt_contact_rep"] = contact
         if requirements.pae:
             fields["pae"] = confidence["pae"][0]
         if requirements.pae_logits:

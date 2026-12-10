@@ -22,7 +22,7 @@ def _plan_pair_block(
     sample: "PairformerBlock",
     z: Array,
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
+    triattn_kernel: TriangleKernel,
 ) -> Any:
     """Return a CUDA ``PairBlockPlan`` when this pair block can run on accelerated inference kernels."""
     if compute_dtype() != jnp.bfloat16 or z.dtype not in (jnp.bfloat16, jnp.float32):
@@ -43,7 +43,7 @@ def _plan_pair_block(
         ):
             return None
     n_heads: int | None = None
-    allow_triattn = sample.tri_att_start is not None and cuda_infer(triatt_kernel) is not None
+    allow_triattn = sample.tri_att_start is not None and cuda_infer(triattn_kernel) is not None
     if allow_triattn:
         for ta in (sample.tri_att_start, sample.tri_att_end):
             if (
@@ -153,15 +153,15 @@ def _apply_pair_block(
     pair_mask: Array | None,
     *,
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
+    triattn_kernel: TriangleKernel,
 ) -> Array:
     fallback_triattn = None
     if block.tri_att_start is not None and block.tri_att_end is not None and not plan.use_triattn:
         ta_s, ta_e = block.tri_att_start, block.tri_att_end
 
         def fallback_triattn(x: Array) -> Array:
-            x = ta_s(x, pair_mask, kernel=triatt_kernel, residual=True)
-            return ta_e(x, pair_mask, kernel=triatt_kernel, transpose=True, residual=True)
+            x = ta_s(x, pair_mask, kernel=triattn_kernel, residual=True)
+            return ta_e(x, pair_mask, kernel=triattn_kernel, transpose=True, residual=True)
 
     fallback_swiglu = None
     if not plan.use_swiglu:
@@ -241,16 +241,16 @@ class PairformerBlock(eqx.Module):
         pair_mask: Float[Array, "... n n"] | None = None,
         *,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Float[Array, "... n c_s"] | None, Float[Array, "... n n c_z"]]:
         if pair_plan is not None and prepared_pair is not None:
             z = _apply_pair_block(
-                self, pair_plan, prepared_pair, z, pair_mask, trimul_kernel=trimul_kernel, triatt_kernel=triatt_kernel
+                self, pair_plan, prepared_pair, z, pair_mask, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
             )
-        elif (plan := _plan_pair_block(self, z, trimul_kernel, triatt_kernel)) is not None:
+        elif (plan := _plan_pair_block(self, z, trimul_kernel, triattn_kernel)) is not None:
             infer = cuda_infer(trimul_kernel)
             assert infer is not None
             z = _apply_pair_block(
@@ -260,14 +260,14 @@ class PairformerBlock(eqx.Module):
                 z,
                 pair_mask,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
             )
         else:
             z = z + self.tri_mul_out(z, pair_mask, kernel=trimul_kernel)
             z = z + self.tri_mul_in(z, pair_mask, kernel=trimul_kernel)
             if self.tri_att_start is not None and self.tri_att_end is not None:
-                z = self.tri_att_start(z, pair_mask, kernel=triatt_kernel, residual=True)
-                z = self.tri_att_end(z, pair_mask, kernel=triatt_kernel, transpose=True, residual=True)
+                z = self.tri_att_start(z, pair_mask, kernel=triattn_kernel, residual=True)
+                z = self.tri_att_end(z, pair_mask, kernel=triattn_kernel, transpose=True, residual=True)
 
             z = self.pair_transition(z, kernel=trimul_kernel, residual=True)
 
@@ -408,7 +408,7 @@ class PairformerStack(eqx.Module):
         pair_mask: Float[Array, "... n n"] | None = None,
         *,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         remat: bool = False,
     ) -> tuple[Float[Array, "... n c_s"] | None, Float[Array, "... n n c_z"]]:
@@ -432,7 +432,7 @@ class PairformerStack(eqx.Module):
                 z,
                 pair_mask,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 extra_attn_bias=extra_attn_bias,
                 remat=remat,
                 progress_offset=offset,
@@ -450,7 +450,7 @@ class PairformerStack(eqx.Module):
         pair_mask: Array | None,
         *,
         trimul_kernel: TriangleKernel,
-        triatt_kernel: TriangleKernel,
+        triattn_kernel: TriangleKernel,
         extra_attn_bias: Array | None,
         remat: bool,
         progress_offset: int = 0,
@@ -459,7 +459,7 @@ class PairformerStack(eqx.Module):
         stacked, static = stack_blocks(blocks, "Pairformer")
         stacked = stacked.with_stacked_weights()
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_block(sample, z, trimul_kernel, triatt_kernel)
+        plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
         # Prepare stacked block weights once before the scan (XLA LICM hoists out of recycles).
         prepared = None
         if plan is not None:
@@ -483,7 +483,7 @@ class PairformerStack(eqx.Module):
                     z_,
                     pair_mask,
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     extra_attn_bias=extra_attn_bias,
                     pair_plan=plan,
                     prepared_pair=q_params,
@@ -508,7 +508,7 @@ class PairformerStack(eqx.Module):
                 z,
                 pair_mask,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 extra_attn_bias=extra_attn_bias,
                 pair_plan=plan,
                 prepared_pair=q_params,

@@ -32,7 +32,7 @@ def test_a_stacked_esmc_predicts_what_the_unrolled_one_does(kind, job):
     }
     a = predict(model, job, key=jax.random.key(1), **kwargs)
     b = predict(prepare(model), job, key=jax.random.key(1), **kwargs)
-    np.testing.assert_allclose(np.asarray(b.distogram), np.asarray(a.distogram), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(np.asarray(b.distogram_logits), np.asarray(a.distogram_logits), atol=1e-4, rtol=1e-4)
     deviation = float(jnp.abs(b.coords - a.coords).max() / jnp.abs(a.coords).max())
     assert deviation < 5e-4, deviation
 
@@ -87,7 +87,8 @@ def test_bf16_leaves_the_structure_head_and_confidence_readouts_float32(job):
         precision="bf16",
     )
     assert result.coords.dtype == jnp.float32
-    assert result.confidence.plddt.dtype == jnp.float32
+    assert result.confidence.plddt_atom.dtype == jnp.float32
+    assert result.confidence.plddt_token.dtype == jnp.float32
     assert np.isfinite(np.asarray(result.coords)).all()
 
 

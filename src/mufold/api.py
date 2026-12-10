@@ -18,7 +18,7 @@ import numpy as np
 from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
 from mufold.job import DNA, RNA, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
-from mufold.output import write_confidence, write_distogram
+from mufold.output import sample_mean_plddt, write_confidence, write_distogram
 from mufold.prediction import StructurePrediction
 from mufold.soft import SoftInputs, SoftSequence
 from mufold.templates import Template
@@ -209,13 +209,13 @@ def write_result(
         structure = directory / f"{prefix}{'.bcif' if binary else '.cif'}"
         write_structure(sample.atoms, structure, name=f"{name}_{prefix}", components=sample.components or None)
         entry: dict[str, Any] = {"rank": rank}
-        if sample.atom_plddt is not None and (mean_plddt := _bounded(sample.atom_plddt.mean(), 100.0)) is not None:
+        if (mean_plddt := _bounded(sample_mean_plddt(sample), 100.0)) is not None:
             entry["mean_plddt"] = mean_plddt
         if sample.chain_plddt is not None:
             chain_plddt = {
                 str(chain): value
                 for chain, raw in sample.chain_plddt.items()
-                if (value := _bounded(raw, 100.0)) is not None
+                if (value := _bounded(100.0 * raw, 100.0)) is not None
             }
             if chain_plddt:
                 entry["chain_plddt"] = chain_plddt
@@ -231,7 +231,7 @@ def write_result(
             if pair_pae := {c1: row for c1, row in pair_pae.items() if row}:
                 entry["chain_pair_min_pae"] = pair_pae
         entry["structure"] = {"url": file_uri(structure)}
-        if include_confidence and any(a is not None for a in (sample.pae, sample.token_plddt, sample.atom_plddt)):
+        if include_confidence and any(a is not None for a in (sample.pae, sample.plddt_token, sample.plddt_atom)):
             confidence = directory / f"{prefix}_pae.npz"
             write_confidence(sample, confidence)
             entry["confidence"] = {"url": file_uri(confidence)}

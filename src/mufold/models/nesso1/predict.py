@@ -294,6 +294,11 @@ def predict(
     def scalar(name: str) -> float:
         return float(np.asarray(out[name]).ravel()[0])
 
+    atom_mask = np.asarray(built["atom_pad_mask"], bool)
+    atom_to_token = np.asarray(built["atom_to_token"])
+    if atom_to_token.ndim == 2:
+        atom_to_token = atom_to_token.argmax(-1)
+
     return Prediction(
         affinity_pred_value=scalar("affinity_pred_value"),
         affinity_probability_binary=scalar("affinity_probability_binary"),
@@ -308,12 +313,12 @@ def predict(
         compilation=record,
         distogram_distribution=DistanceDistribution(
             distogram,
-            representation="logits",
             bins=np.asarray(distogram_bin_centers(distogram.shape[-1], max_dist=max_dist)),
             boundaries=np.linspace(2.0, max_dist, distogram.shape[-1] - 1, dtype=np.float32),
             token_mask=np.asarray(built["token_pad_mask"], bool) & np.asarray(built["token_disto_mask"], bool),
             token_index=built.get("token_index"),
-            atom_token=np.where(built["atom_pad_mask"], np.asarray(built["atom_to_token"]).argmax(-1), -1),
+            atom_token=atom_to_token[atom_mask],
+            asym_id=built.get("asym_id"),
         ),
     )
 

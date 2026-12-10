@@ -118,8 +118,7 @@ class TrunkState(eqx.Module):
 
 
 class SteeringAdapter(Protocol):
-    def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState:
-        ...
+    def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState: ...
 
 
 @dataclass(frozen=True)
@@ -179,9 +178,14 @@ def sampled_report(prediction: StructurePrediction, report: SteeringReport) -> S
     if distribution is None:
         raise ValueError("sampled contact checks require the prediction's native token mask")
     # Samples omit padding rows; objective indices refer to the prepared axis.
-    compact = np.cumsum(np.asarray(distribution.token_mask, bool)) - 1
+    token_mask = (
+        prediction.job.token_mask
+        if prediction.job is not None and hasattr(prediction.job, "token_mask")
+        else distribution.token_mask
+    )
+    compact = np.cumsum(np.asarray(token_mask, bool)) - 1
     sample_pairs = compact[pairs]
-    indices = getattr(getattr(prediction, "job", None), "distogram_atom", None)
+    indices = prediction.job.distogram_atom if prediction.job is not None else None
     distances = []
     for sample in prediction.samples():
         if indices is not None:
@@ -290,24 +294,16 @@ def bypass_report(objective: OutputLoss, distribution: DistanceDistribution) -> 
     """Describe a zero-step prediction without running another trunk pass."""
     _validate_objective(objective, distribution)
     rows = jnp.asarray(np.flatnonzero(distribution.token_mask))
-    if distribution.representation == "probabilities":
-        probabilities = jnp.asarray(distribution.values, jnp.float32)
-        distribution = replace(
-            distribution,
-            values=jnp.log(jnp.maximum(probabilities, jnp.finfo(jnp.float32).tiny)),
-            representation="logits",
-        )
     loss, metrics = objective(jnp.zeros((rows.size, 20)), _output(distribution, rows), key=jax.random.key(0))
     value, metrics = float(loss), jax.device_get(metrics)
     return SteeringReport(value, value, value, value, np.empty(0), 0, 0.0, 0.0, None, metrics, metrics, metrics)
 
 
 def _output(distribution: DistanceDistribution, rows: jax.Array) -> StructureOutput:
-    n = distribution.values.shape[0]
-    if distribution.representation != "logits":
-        raise ValueError("steering adapters must supply distogram logits")
+    logits = jnp.asarray(distribution.logits, jnp.float32)
+    n = logits.shape[0]
     return StructureOutput(
-        distogram_logits=jnp.asarray(distribution.values),
+        distogram_logits=logits,
         distogram_bins=None if distribution.bins is None else jnp.asarray(distribution.bins),
         distogram_boundaries=None if distribution.boundaries is None else jnp.asarray(distribution.boundaries),
         full_sequence=jnp.zeros((n, 20)),
@@ -519,7 +515,7 @@ class _RoundLoss(eqx.Module):
         total = task_loss
         if self.reference is not None:
             p, weights = self.reference
-            total = total + self.jsd_weight * _jsd_distogram(p, last.distribution.values, weights)
+            total = total + self.jsd_weight * _jsd_distogram(p, last.distribution.logits, weights)
         if self.reg_weight > 0:
             total = total + self.reg_weight * (0.5 * jnp.square(masked).sum() / self.elem_count)
         return _RoundEvaluation(first, last, total, task_loss, satisfied)
@@ -731,7 +727,7 @@ def steer(
         distogram_jsd = float(
             _jsd_distogram(
                 jnp.asarray(zero_state.distribution.probabilities),
-                released.distribution.values,
+                released.distribution.logits,
                 valid_pair_mask[..., 0] / valid_pair_count,
             )
         )

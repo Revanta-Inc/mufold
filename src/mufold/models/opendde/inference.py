@@ -32,24 +32,41 @@ from mufold.models.opendde.summary import (
     rank_samples,
     summarize_sample,
 )
-from mufold.nn.alphafold3.confidence import prepare_summary_inputs
+from mufold.nn.alphafold3.confidence import (
+    ReducedAf3Confidence,
+    build_af3_confidence_outputs,
+    concat_af3_confidence,
+    cut_af3_confidence,
+    prepare_af3_summary_inputs,
+    reduce_af3_confidence,
+)
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.alphafold3.template import fold_template_slots, template_pair_features
 from mufold.nn.atoms import token_atom_table
-from mufold.nn.kernels import TriangleKernel, check_kernel
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision, autocast, default_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.options import PredictionOptions, RandomKey, random_key, random_seed, sampling_config
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    random_key,
+    random_seed,
+    resolve_triangle_kernels,
+    sampling_config,
+    should_keep_confidence_logits,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage, stage_scope
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
     apply_af3_soft_msa,
     encode_soft_channels,
+    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
@@ -128,9 +145,8 @@ def prepare(model: OpenDDE, *, dtype: Any = None) -> OpenDDE:
 class Prediction(RankedPrediction):
     name: str
     coords: Float[Array, "n_sample n_atom 3"]
-    # Logits with a leading sample axis, on the residue token axis.
-    confidence: ConfidencePredictions
-    distogram: Float[Array, "n_token n_token n_bins"]
+    confidence: ConfidenceOutputs
+    distogram_logits: Float[Array, "n_token n_token K"]
     summaries: tuple[SummaryConfidence, ...]
     job: JobFeatures | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
@@ -142,14 +158,13 @@ class Prediction(RankedPrediction):
     @property
     def distogram_distribution(self) -> DistanceDistribution:
         if self.job is None:
-            return _distogram_distribution(self.distogram)
-        n_tok = self.job.n_token
+            return _distogram_distribution(self.distogram_logits)
         return _distogram_distribution(
-            self.distogram,
-            token_mask=self.job.token_mask[:n_tok],
-            token_index=self.job.features["token_index"][:n_tok],
+            self.distogram_logits,
+            token_mask=self.job.token_mask[self.job.token_mask],
+            token_index=self.job.token_index,
             atom_token=self.job.atom_token[self.job.atom_mask],
-            asym_id=self.job.features["asym_id"][:n_tok],
+            asym_id=self.job.asym_id,
         )
 
     @property
@@ -157,22 +172,14 @@ class Prediction(RankedPrediction):
         """Sample indices from best to worst ranking score."""
         return rank_samples(list(self.summaries))
 
-    def plddt(self) -> Float[Array, "n_sample n_atom"]:
-        """Per-atom pLDDT of every sample, on the usual 0-100 scale."""
-        if self.confidence.plddt is None:
-            raise ValueError("this prediction did not compute pLDDT")
-        n_bins = self.confidence.plddt.shape[-1]
-        centers = (jnp.arange(n_bins) + 0.5) * (100.0 / n_bins)
-        return jax.nn.softmax(self.confidence.plddt, axis=-1) @ centers
-
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
         from mufold.models.opendde.postprocess import repair_terminal_oxt
 
         if self.job is None:
             raise ValueError("this prediction carries no job: samples() needs the one `predict` was given")
-        if self.confidence.plddt is None:
-            raise ValueError("samples() needs the pLDDT head, which this prediction did not compute")
+        if self.confidence.plddt_atom is None and self.confidence.plddt_token is None:
+            raise ValueError("samples() needs pLDDT, which this prediction did not compute")
         atoms, coords = self.job.atom_array.copy(), []
         for sample in np.asarray(self.coords, np.float32):
             atoms.coord = sample.copy()
@@ -185,11 +192,20 @@ class Prediction(RankedPrediction):
                 coords=coords[i],
                 atom_token=self.job.atom_token[self.job.atom_mask],
                 token_mol_type=self.job.token_mol_type,
-                atom_plddt=100 * summary.plddt_per_atom,
-                pae=None if self.confidence.pae is None else summary.pae,
+                plddt_token=(
+                    None
+                    if self.confidence.plddt_token is None
+                    else np.asarray(self.confidence.plddt_token[i], np.float32)
+                ),
+                plddt_atom=(
+                    None
+                    if self.confidence.plddt_atom is None
+                    else np.asarray(self.confidence.plddt_atom[i], np.float32)
+                ),
+                pae=None if self.confidence.pae is None else np.asarray(self.confidence.pae[i], np.float32),
                 ptm=summary.ptm,
                 iptm=summary.iptm,
-                pde=None if self.confidence.pde is None else summary.pde,
+                pde=None if self.confidence.pde is None else np.asarray(self.confidence.pde[i], np.float32),
                 ranking_score=summary.ranking_score,
                 summary=summary.to_json(),
                 components=self.job.components,
@@ -346,7 +362,6 @@ def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistributio
     spec = BinSpec(DISTOGRAM_BINS.min_bin, DISTOGRAM_BINS.max_bin, values.shape[-1])
     return DistanceDistribution(
         values,
-        representation="logits",
         bins=spec.centers(),
         boundaries=np.linspace(spec.min_bin, spec.max_bin, spec.no_bins - 1, dtype=np.float32),
         **metadata,
@@ -361,11 +376,7 @@ class FoldOptions(PredictionOptions, total=False):
     """Common prediction controls plus the native sampler, padding, constraint, and compiler settings."""
 
     sampler: SamplerConfig | None
-    trimul_kernel: TriangleKernel | None
-    triatt_kernel: TriangleKernel | None
     autotune_gemms: bool
-    pad_to: PadTo | None
-    soft_inputs: SoftInputs | None
     distance_constraint: DistanceConstraintLike | None
     msa_sampling: bool
     msa_depth: int | None
@@ -428,62 +439,45 @@ def _apply_soft_inputs(
     probs_by_pos: Mapping[tuple[str, int], np.ndarray],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     rows, probs = resolve_soft_rows(job, probs_by_pos)
-    res_enc, aln_enc, prof_enc = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, _NUM_RESTYPES)
+    channels = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, _NUM_RESTYPES)
 
     res_out = dict(residue_batch)
-    restype = np.asarray(res_out["restype"], dtype=np.float32).copy()
-    restype[rows] = res_enc
-    res_out["restype"] = jnp.asarray(restype)
+    restype, _, _ = inject_soft_sequence(res_out["restype"], None, None, rows, channels)
+    res_out["restype"] = restype
 
     if msa_block is None:
         # Native OpenDDE keeps profile all-zero when no MSA is supplied (matches OpenDDEDesignFeatures).
         return res_out, None
 
     msa_out = dict(msa_block)
+    n_real_msa = (
+        int(np.asarray(job.features["msa_row_mask"], dtype=bool).sum())
+        if "msa_row_mask" in job.features
+        else int(job.features["msa"].shape[0])
+    )
     msa_oh, profile = apply_af3_soft_msa(
         job,
-        np.asarray(msa_out["msa"], dtype=np.int32),
-        np.asarray(res_out["profile"], dtype=np.float32),
+        msa_out["msa"],
+        res_out["profile"],
         rows,
-        aln_enc,
-        prof_enc,
-        n_real_msa=max(int(job.features["msa"].shape[0]), 1),
+        channels.alignment,
+        channels.profile,
+        n_real_msa=max(n_real_msa, 1),
         gap_token=GAP_RESTYPE,
         vocab_size=_NUM_RESTYPES,
     )
-    msa_out["msa"] = jnp.asarray(msa_oh)
-    res_out["profile"] = jnp.asarray(profile)
+    msa_out["msa"] = msa_oh
+    res_out["profile"] = profile
     return res_out, msa_out
 
 
-def _cut_confidence(confidence: ConfidencePredictions, n_token: int, n_atom: int) -> ConfidencePredictions:
-    """Trim padded confidence outputs back to ``(n_token, n_atom)``, skipping already-trimmed arrays."""
-
-    def pairs(x: Array | None) -> Array | None:
-        if x is None or (x.shape[1] == n_token and x.shape[2] == n_token):
-            return x
-        return x[:, :n_token, :n_token]
-
-    def atoms(x: Array | None) -> Array | None:
-        if x is None or x.shape[1] == n_atom:
-            return x
-        return x[:, :n_atom]
-
-    return ConfidencePredictions(
-        plddt=atoms(confidence.plddt),
-        pae=pairs(confidence.pae),
-        pde=pairs(confidence.pde),
-        resolved=atoms(confidence.resolved),
-    )
-
-
 def _cut(
-    coords: Array, confidence: ConfidencePredictions, distogram: Array, n_token: int, n_atom: int
-) -> tuple[Array, ConfidencePredictions, Array]:
+    coords: Array, confidence: ConfidencePredictions | ReducedAf3Confidence, distogram: Array, n_token: int, n_atom: int
+) -> tuple[Array, ConfidencePredictions | ReducedAf3Confidence, Array]:
     """Trim padded outputs back to the job's real tokens and atoms (a no-op when unpadded)."""
     return (
         coords if coords.shape[1] == n_atom else coords[:, :n_atom],
-        _cut_confidence(confidence, n_token, n_atom),
+        cut_af3_confidence(confidence, n_token, n_atom),
         distogram
         if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
         else distogram[:n_token, :n_token],
@@ -552,7 +546,7 @@ def _predict(
     if loading:
         _executables(shape, arrays, statics, autotune_gemms)  # while the weights arrive
     network = model.result() if loading else model
-    coords, confidence, distogram, report = _forward(
+    coords, confidence, distogram_logits, report = _forward(
         network,
         *arrays,
         **statics,
@@ -562,13 +556,14 @@ def _predict(
         objective=objective,
         config=config,
     )
-    coords, confidence, distogram = _cut(coords, confidence, distogram, job.n_token, job.n_atom)
+    coords, confidence, distogram_logits = _cut(coords, confidence, distogram_logits, job.n_token, job.n_atom)
+    summaries = _summarize(job, coords, confidence, distogram_logits, statics["n_cycle"])
     return Prediction(
         name=job.name,
         coords=coords,
-        confidence=confidence,
-        distogram=distogram,
-        summaries=_summarize(job, coords, confidence, distogram, statics["n_cycle"]),
+        confidence=build_af3_confidence_outputs(summaries, job.atom_token[job.atom_mask], job.n_token, confidence),
+        distogram_logits=distogram_logits,
+        summaries=summaries,
         job=job,
         rounded_residues=rounded,
     ), report
@@ -599,9 +594,7 @@ def _prepare(
     abstract: bool = False,
     **options: Unpack[FoldOptions],
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    unknown = options.keys() - FoldOptions.__annotations__.keys()
-    if unknown:
-        raise TypeError(f"unexpected prediction options: {', '.join(sorted(unknown))}")
+    validate_fold_options(options, FoldOptions)
     n_cycle = resolve_recycling_steps(options.get("recycling_steps"), default=model.config.n_cycle - 1) + 1
     key_arr = random_key(key)
     sampler = sampling_config(
@@ -609,11 +602,8 @@ def _prepare(
         sampling_steps=options.get("sampling_steps"),
         num_samples=options.get("num_samples"),
     )
-    kernel = check_kernel(options.get("kernel", "auto"))
-    trimul_kernel = options.get("trimul_kernel")
-    triatt_kernel = options.get("triatt_kernel")
-    trimul_kernel = check_kernel(kernel if trimul_kernel is None else trimul_kernel)
-    triatt_kernel = check_kernel(kernel if triatt_kernel is None else triatt_kernel)
+    trimul_kernel, triattn_kernel = resolve_triangle_kernels(options)
+    keep_logits = should_keep_confidence_logits(options)
     precision = resolve_precision(options.get("precision"))
     pad_to = options.get("pad_to")
     f = job.features
@@ -643,9 +633,7 @@ def _prepare(
     residue_index = _to_stage_array(f["residue_index"], abstract=abstract)
     entity_id = _to_stage_array(f["entity_id"], abstract=abstract)
     sym_id = _to_stage_array(f["sym_id"], abstract=abstract)
-    cyclic_period = (
-        _to_stage_array(f["cyclic_period"], jnp.int32, abstract=abstract) if "cyclic_period" in f else None
-    )
+    cyclic_period = _to_stage_array(f["cyclic_period"], jnp.int32, abstract=abstract) if "cyclic_period" in f else None
     parent_idx = _to_stage_array(f["parent_residue_idx"], abstract=abstract)
     atom_mask = np.asarray(f["atom_mask"], dtype=bool) if "atom_mask" in f else np.ones(n_atom, dtype=bool)
     width = model.config.max_atoms_per_token if padded else None
@@ -752,10 +740,11 @@ def _prepare(
         "sampler": sampler,
         "role_pairs": role_pairs,
         "trimul_kernel": trimul_kernel,
-        "triatt_kernel": triatt_kernel,
+        "triattn_kernel": triattn_kernel,
         "precision": precision,
         "msa_sampling": options.get("msa_sampling", True),
         "msa_depth": msa_depth,
+        "keep_logits": keep_logits,
     }
     return arrays, statics
 
@@ -763,34 +752,34 @@ def _prepare(
 def _summarize(
     job: JobFeatures,
     coords: Float[Array, "n_sample n_atom 3"],
-    confidence: ConfidencePredictions,
-    distogram: Float[Array, "n_token n_token n_bins"],
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+    distogram_logits: Float[Array, "n_token n_token K"],
     n_cycle: int,
 ) -> tuple[SummaryConfidence, ...]:
     """Score each sample on the host, where the chain layout is plain data."""
-    if confidence.plddt is None or confidence.pae is None or confidence.pde is None:
-        raise ValueError("summaries need the pLDDT, PAE and PDE heads")
     f = job.features
-    n_tok, n_atom = job.n_token, job.n_atom
+    asym_id = job.asym_id
+    atom_token = job.atom_token[job.atom_mask]
+    has_frame = np.asarray(f["has_frame"])[job.token_mask]
+    is_ligand = np.asarray(f["is_ligand"])[job.atom_mask]
     breaks = np.linspace(DISTOGRAM_BINS.min_bin, DISTOGRAM_BINS.max_bin, DISTOGRAM_BINS.no_bins - 1, dtype=np.float32)
-    contact, coords_host, sample_scores = prepare_summary_inputs(
-        distogram=distogram,
-        plddt=confidence.plddt,
-        pae=confidence.pae,
-        pde=confidence.pde,
+    contact_mask = np.concatenate([breaks, np.array([np.inf], np.float32)]) <= CONTACT_THRESHOLD
+    contact, coords_host, sample_scores = prepare_af3_summary_inputs(
+        distogram=distogram_logits,
+        confidence=confidence,
         coords=coords,
-        asym_id=f["asym_id"][:n_tok],
-        contact_mask=np.concatenate([breaks, np.array([np.inf], np.float32)]) <= CONTACT_THRESHOLD,
+        asym_id=asym_id,
+        contact_mask=contact_mask,
     )
     return tuple(
         summarize_sample(
             **sample_scores[i],
             contact_probs=contact,
             coords=coords_host[i],
-            asym_id=f["asym_id"][:n_tok],
-            has_frame=f["has_frame"][:n_tok],
-            atom_to_token_idx=f["atom_to_token_idx"][:n_atom],
-            is_ligand=f["is_ligand"][:n_atom],
+            asym_id=asym_id,
+            has_frame=has_frame,
+            atom_to_token_idx=atom_token,
+            is_ligand=is_ligand,
             num_recycles=n_cycle,
         )
         for i in range(coords_host.shape[0])
@@ -813,10 +802,11 @@ def _forward(
     sampler: SamplerConfig,
     role_pairs: tuple[int, ...],
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
+    triattn_kernel: TriangleKernel,
     precision: Precision = "fp32",
     msa_sampling: bool = True,
     msa_depth: int | None = None,
+    keep_logits: bool = True,
     n_real_token: int | None = None,
     n_real_atom: int | None = None,
     autotune_gemms: bool = False,
@@ -824,7 +814,7 @@ def _forward(
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
 ) -> tuple[
     Float[Array, "n_sample n_atom 3"],
-    ConfidencePredictions,
+    ConfidencePredictions | ReducedAf3Confidence,
     Float[Array, "n_token n_token n_bins"],
     SteeringReport | None,
 ]:
@@ -844,10 +834,11 @@ def _forward(
         "sampler": sampler,
         "role_pairs": role_pairs,
         "trimul_kernel": trimul_kernel,
-        "triatt_kernel": triatt_kernel,
+        "triattn_kernel": triattn_kernel,
         "precision": precision,
         "msa_sampling": msa_sampling,
         "msa_depth": msa_depth,
+        "keep_logits": keep_logits,
     }
     params, _ = partition_params(model)
     trunk_stage, expand_stage, sample_stage, confidence_stage = _executables(model, arrays, statics, autotune_gemms)
@@ -874,17 +865,20 @@ def _forward(
             msa,
             template_features,
             _distogram_distribution(
-                distogram, token_mask=residue_batch.get("token_mask"), asym_id=structural["asym_id"]
+                distogram,
+                token_mask=residue_batch.get("token_mask"),
+                token_index=residue_batch.get("token_index"),
+                asym_id=structural["asym_id"],
             ),
             trimul_kernel,
-            triatt_kernel,
+            triattn_kernel,
             precision,
             msa_sampling=msa_sampling,
             msa_depth=msa_depth,
             embedded=embedded,
         )
         released, report = steer(adapter, adapter.state(trunk, distogram), objective, key=key, config=config)
-        trunk, distogram = released.sampling_output_like(trunk), jnp.asarray(released.distribution.values)
+        trunk, distogram = released.sampling_output_like(trunk), jnp.asarray(released.distribution.logits)
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
         del adapter, embedded, released
@@ -901,6 +895,7 @@ def _forward(
     del structural, structural_batch
     token_mask = residue_batch.get("token_mask")
     atom_to_token_idx = residue_batch["atom_to_token_idx"]
+    asym_id = residue_batch["asym_id"]
     del residue_batch
     n_out = int(coords.shape[0])
     if _stream_confidence(n_token, n_out):
@@ -908,32 +903,25 @@ def _forward(
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
                 part = confidence_stage(
-                    params, conf_trunk, coords[i : i + 1], rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
+                    params,
+                    conf_trunk,
+                    coords[i : i + 1],
+                    rep_atoms,
+                    atom_to_token_idx,
+                    atom_to_tokatom_idx,
+                    token_mask,
+                    asym_id,
                 )
                 if n_real_token is not None and n_real_atom is not None:
-                    part = _cut_confidence(part, n_real_token, n_real_atom)
+                    part = cut_af3_confidence(part, n_real_token, n_real_atom)
                 parts.append(jax.device_get(part))
                 step(i + 1)
-
-        def _cat_host(name: str) -> Array | None:
-            vals = [getattr(p, name) for p in parts]
-            if vals[0] is None:
-                return None
-            cat = np.concatenate([np.asarray(v) for v in vals], axis=0)
-            cpus = jax.devices("cpu")
-            return jax.device_put(cat, cpus[0]) if cpus else jnp.asarray(cat)
-
-        confidence = ConfidencePredictions(
-            plddt=_cat_host("plddt"),
-            pae=_cat_host("pae"),
-            pde=_cat_host("pde"),
-            resolved=_cat_host("resolved"),
-        )
+        confidence = concat_af3_confidence(parts)
     else:
         confidence = run_stage(
             "confidence",
             lambda: confidence_stage(
-                params, conf_trunk, coords, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask
+                params, conf_trunk, coords, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask, asym_id
             ),
             total=n_out,
             unit="samples",
@@ -993,18 +981,20 @@ def _stage_args(params: Any, arrays: tuple[Any, ...], *, n_token: int) -> tuple[
             batch["atom_to_token_idx"],
             tokatom,
             token_mask,
+            batch["asym_id"],
         ),
     )
 
 
 def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[..., Any], ...]:
-    kernels = {"trimul_kernel": statics["trimul_kernel"], "triatt_kernel": statics["triatt_kernel"]}
+    kernels = {"trimul_kernel": statics["trimul_kernel"], "triattn_kernel": statics["triattn_kernel"]}
     dtype = precision_dtype(statics.get("precision", "fp32"))
     n_token = statics["n_token"]
     sampler_dtype = dtype if n_token > BF16_SAMPLER_ABOVE else None
     confidence_dtype = dtype if n_token > BF16_CONFIDENCE_ABOVE else None
     msa_sampling: bool = statics.get("msa_sampling", True)
     msa_depth: int | None = statics.get("msa_depth")
+    keep_logits: bool = statics.get("keep_logits", True)
 
     def trunk(params: Any, batch: Any, msa: Any, templates: Any, key: Any = None) -> Any:
         model = eqx.combine(params, static)
@@ -1045,7 +1035,14 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
         if confidence_dtype is None:
             trunk = _float32(trunk)
         with autocast(confidence_dtype):
-            return _confidence_stage(eqx.combine(params, static), trunk, coords, *atom_maps, **kernels)
+            return _confidence_stage(
+                eqx.combine(params, static),
+                trunk,
+                coords,
+                *atom_maps,
+                keep_logits=keep_logits,
+                **kernels,
+            )
 
     return trunk, expand, sample, confidence
 
@@ -1059,7 +1056,7 @@ def _trunk_stage(
     n_token: int,
     n_cycle: int | None,
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
+    triattn_kernel: TriangleKernel,
     msa_key: PRNGKeyArray | None = None,
     msa_depth: int | None = None,
     dtype: Any = None,
@@ -1077,7 +1074,7 @@ def _trunk_stage(
             msa_key=msa_key,
             msa_depth=msa_depth,
             trimul_kernel=trimul_kernel,
-            triatt_kernel=triatt_kernel,
+            triattn_kernel=triattn_kernel,
         )
     return trunk, model.distogram_head(trunk.z.astype(jnp.float32))
 
@@ -1089,14 +1086,14 @@ def _expand_stage(
     *,
     role_pairs: tuple[int, ...],
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
+    triattn_kernel: TriangleKernel,
 ) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
     return model.expand_structural_tokens(
         trunk,
         structural,
         role_pairs=role_pairs,
         trimul_kernel=trimul_kernel,
-        triatt_kernel=triatt_kernel,
+        triattn_kernel=triattn_kernel,
     )
 
 
@@ -1120,10 +1117,12 @@ def _confidence_stage(
     atom_to_token_idx: Int[Array, " n_atom"],
     atom_to_tokatom_idx: Int[Array, " n_atom"],
     token_mask: Array | None = None,
+    asym_id: Int[Array, " n_token"] | None = None,
     *,
+    keep_logits: bool = True,
     trimul_kernel: TriangleKernel,
-    triatt_kernel: TriangleKernel,
-) -> ConfidencePredictions:
+    triattn_kernel: TriangleKernel,
+) -> ConfidencePredictions | ReducedAf3Confidence:
     head = model.confidence_head
     s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
     pair_mask = None if token_mask is None else (token_mask[:, None] & token_mask[None, :]).astype(z.dtype)
@@ -1132,9 +1131,10 @@ def _confidence_stage(
         if token_mask is None
         else jnp.broadcast_to(jnp.where(token_mask, 0.0, -1e9)[None, :], (token_mask.shape[0],) * 2)
     )
+    compute = None if keep_logits else {"plddt", "pae", "pde"}
 
-    def score(sample: Float[Array, "n_atom 3"]) -> ConfidencePredictions:
-        return head.score(
+    def score(sample: Float[Array, "n_atom 3"]) -> ConfidencePredictions | ReducedAf3Confidence:
+        preds = head.score(
             s,
             z,
             sample[rep_atoms],
@@ -1142,8 +1142,13 @@ def _confidence_stage(
             atom_to_tokatom_idx,
             pair_mask,
             extra_attn_bias=extra_attn_bias,
+            compute=compute,
             trimul_kernel=trimul_kernel,
-            triatt_kernel=triatt_kernel,
+            triattn_kernel=triattn_kernel,
         )
+        if keep_logits:
+            return preds
+        assert asym_id is not None
+        return reduce_af3_confidence(preds, asym_id, token_mask)
 
     return jax.lax.map(score, coords)

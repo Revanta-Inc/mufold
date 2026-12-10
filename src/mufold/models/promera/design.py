@@ -12,7 +12,6 @@ from mufold.design import (
     GradientPolicy,
     LigandContext,
     OutputCapabilities,
-    OutputConventions,
     OutputLoss,
     OutputRequirements,
     SidechainContext,
@@ -23,7 +22,7 @@ from mufold.design.bias import ResidueProximityBias as ResidueProximityBias
 from mufold.design.inputs import check_windows, design_target_rows
 from mufold.models.promera.config import DiffusionConfig
 from mufold.models.promera.design_features import AA_COLUMNS, PromeraDesignFeatures
-from mufold.models.promera.model.promera import PromeraModel
+from mufold.models.promera.model.promera import PromeraModel, TrunkOutputs
 from mufold.models.promera.sampler import sample_diffusion
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
@@ -95,14 +94,13 @@ class PromeraDesignLoss(StructureDesignLoss):
                 coordinates=True,
                 ligand_context=True,
                 sidechain_context=True,
-                plddt=True,
+                plddt_token=True,
                 pae=True,
                 pae_logits=True,
             ),
-            OutputConventions(distogram_bins="representatives", plddt="token"),
         )
 
-    def trunk(self, sequence: jax.Array, *, key: jax.Array) -> tuple[dict, dict]:
+    def trunk(self, sequence: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutputs]:
         geometry, msa = jax.random.split(key)
         f = self.features(sequence, key=geometry if self.augment_geometry else None)
         with autocast(precision_dtype(self.trunk_precision)):
@@ -122,7 +120,7 @@ class PromeraDesignLoss(StructureDesignLoss):
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
         f, trunk = self.gradients.sampling_inputs(state)
         ctx = self.model.structure_module.score_model.context(
-            f, trunk["s_inputs"], trunk["s"], trunk["z"], trunk["relpos"], self.num_samples
+            f, trunk.s_inputs, trunk.s, trunk.z, trunk.relpos, self.num_samples
         )
         coords = sample_diffusion(
             self.model.structure_module,
@@ -141,19 +139,19 @@ class PromeraDesignLoss(StructureDesignLoss):
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
         self.capabilities.validate(requirements)
         f, trunk = state
+        assert trunk.distogram_logits is not None
         output = StructureOutput(
-            distogram_logits=trunk["pdistogram"],
+            distogram_logits=trunk.distogram_logits,
             # Same Boltz-lineage representative convention as the
             # contact losses; native training thresholds are linspace(2,22,K-1).
-            distogram_bins=jnp.linspace(2.0, 22.0, trunk["pdistogram"].shape[-1]),
-            distogram_boundaries=jnp.linspace(2.0, 22.0, trunk["pdistogram"].shape[-1] - 1),
+            distogram_bins=jnp.linspace(2.0, 22.0, trunk.distogram_logits.shape[-1]),
+            distogram_boundaries=jnp.linspace(2.0, 22.0, trunk.distogram_logits.shape[-1] - 1),
             full_sequence=f["restype_probabilities"][:, jnp.asarray(AA_COLUMNS)],
             residue_idx=f["residue_index"],
             asym_id=f["asym_id"],
             token_mask=f["token_pad_mask"],
             binder_rows=self.features.binder_rows,
             target_rows=self.target_rows,
-            conventions=self.capabilities.conventions,
             ligand_context=(
                 LigandContext(
                     self.gradients.coordinates(self.ligand_context.coordinates),
@@ -193,7 +191,7 @@ class PromeraDesignLoss(StructureDesignLoss):
                     f, trunk, coords, kernel=self.kernel, remat=self.remat, padded=False
                 )
             output = eqx.tree_at(
-                lambda o: (o.plddt, o.pae, o.pae_logits, o.pae_bins),
+                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
                 output,
                 (conf["plddt"], conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5)),
                 is_leaf=lambda x: x is None,

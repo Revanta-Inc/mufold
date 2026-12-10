@@ -465,8 +465,10 @@ def test_distance_constraint_pad_to_invariance_and_v1_rejection() -> None:
         kernel="xla",
         pad_to=PadTo(tokens=16, atoms=128),
     )
-    assert np.abs(np.asarray(constrained.distogram) - np.asarray(plain.distogram)).max() > 1e-3
-    np.testing.assert_allclose(np.asarray(padded.distogram), np.asarray(constrained.distogram), atol=1e-4, rtol=1e-4)
+    assert np.abs(np.asarray(constrained.distogram_logits) - np.asarray(plain.distogram_logits)).max() > 1e-3
+    np.testing.assert_allclose(
+        np.asarray(padded.distogram_logits), np.asarray(constrained.distogram_logits), atol=1e-4, rtol=1e-4
+    )
     np.testing.assert_allclose(np.asarray(padded.coords), np.asarray(constrained.coords), atol=1e-4, rtol=1e-4)
 
 
@@ -673,7 +675,7 @@ def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(factory) -> None:
         "sampler": None,
         "role_pairs": (),
         "trimul_kernel": "auto",
-        "triatt_kernel": "auto",
+        "triattn_kernel": "auto",
         "precision": "bf16",
         "msa_sampling": False,
         "msa_depth": None,

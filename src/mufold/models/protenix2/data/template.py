@@ -110,9 +110,7 @@ def _dense(templates: Sequence[Template | EncodedTemplate], sequence: str) -> tu
             np.zeros((1, n_res, _DENSE_ATOMS, 3), np.float32),
             np.zeros((1, n_res, _DENSE_ATOMS), np.int32),
         )
-    encoded = [
-        t if isinstance(t, EncodedTemplate) else encode_template(t, sequence) for t in templates[:MAX_TEMPLATES]
-    ]
+    encoded = [t if isinstance(t, EncodedTemplate) else encode_template(t, sequence) for t in templates[:MAX_TEMPLATES]]
     aatype = np.stack([t.aatype for t in encoded])
     dense = np.take(np.asarray(DENSE_ATOM_TO_ATOM37), aatype, axis=0)
     mask = np.take_along_axis(np.stack([t.atom_mask for t in encoded]), dense, axis=2)

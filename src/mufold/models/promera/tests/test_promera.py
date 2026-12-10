@@ -89,10 +89,13 @@ def test_pipeline_matches_reference_features(tag, monkeypatch):
 
 @needs_weights
 @pytest.mark.parametrize("n", [1, 2])
-@pytest.mark.parametrize("key", ["s_inputs", "s_init", "z_init", "relpos", "s", "z", "pdistogram"])
-def test_trunk_matches_reference(case, n, key):
+@pytest.mark.parametrize(
+    ("attr", "ref_key"),
+    [(k, k) for k in ("s_inputs", "s_init", "z_init", "relpos", "s", "z")] + [("distogram_logits", "pdistogram")],
+)
+def test_trunk_matches_reference(case, n, attr, ref_key):
     ref, _, trunks = case
-    assert_close(trunks[n][key], ref[f"trunk{n}.{key}"])
+    assert_close(getattr(trunks[n], attr), ref[f"trunk{n}.{ref_key}"])
 
 
 @needs_weights
@@ -103,7 +106,7 @@ def test_denoiser_at_multiplicity_two_matches_reference(case, model):
 
     @eqx.filter_jit
     def denoise(sm, feats, trunk, noisy, sigma):
-        ctx = sm.score_model.context(feats, trunk["s_inputs"], trunk["s"], trunk["z"], trunk["relpos"], 2)
+        ctx = sm.score_model.context(feats, trunk.s_inputs, trunk.s, trunk.z, trunk.relpos, 2)
         return sm.denoise(feats, ctx, noisy, sigma)
 
     out = denoise(sm, feats, trunk, jnp.asarray(ref["denoise.noisy"]), jnp.asarray(ref["denoise.sigma"]))
@@ -146,11 +149,11 @@ def test_atom_bias_sample_window_interleave_matches_reference():
 def test_trunk_with_highpairformer_kernels_matches_reference(case, model):
     ref, feats, _ = case
     with jax.default_matmul_precision(None):
-        out = eqx.filter_jit(
-            lambda m, f: m.pairformer_forward(f, 1, key=jax.random.key(0), kernel="highpairformer")
-        )(model, feats)
-    for key in ("s", "z", "pdistogram"):
-        assert_close(out[key], ref[f"trunk1.{key}"], rel=2e-2)
+        out = eqx.filter_jit(lambda m, f: m.pairformer_forward(f, 1, key=jax.random.key(0), kernel="highpairformer"))(
+            model, feats
+        )
+    for attr, ref_key in (("s", "s"), ("z", "z"), ("distogram_logits", "pdistogram")):
+        assert_close(getattr(out, attr), ref[f"trunk1.{ref_key}"], rel=2e-2)
 
 
 def test_autocast_keeps_the_pair_residual_float32_like_the_reference():
@@ -177,7 +180,7 @@ def test_bf16_trunk_agrees_with_fp32_as_closely_as_the_references_does(case, mod
     for name, dtype in (("fp32", None), ("bf16", jnp.bfloat16)):
         with jax.default_matmul_precision(None), autocast(dtype):
             f = eqx.filter_jit(lambda m, f: m.pairformer_forward(f, 4, key=jax.random.key(0)))
-            outs[name] = np.asarray(f(model, feats)["pdistogram"].astype(jnp.float32))
+            outs[name] = np.asarray(f(model, feats).distogram_logits.astype(jnp.float32))
     assert np.isfinite(outs["bf16"]).all()
     agree = (outs["bf16"].argmax(-1) == outs["fp32"].argmax(-1)).mean()
     assert agree > 0.65, agree
