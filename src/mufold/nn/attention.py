@@ -7,10 +7,17 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
-from mufold.nn.kernels import TriangleKernel, cuda_dt, mlx_available, resolve_kernel
+from mufold.nn.kernels import (
+    TriangleKernel,
+    cuda_dt,
+    cuda_rt_available,
+    mlx_available,
+    resolve_kernel,
+    stage_backend_available,
+)
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, cast, compute_dtype
+from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, cast, compute_dtype, env_threshold
 
 __all__ = [
     "Attention",
@@ -54,8 +61,8 @@ def dot_product_attention(
 
     bias_flat = None
     if bias is not None:
-        # Keep large padding penalties finite when FP16 projections feed Metal attention.
-        bias_dtype = jnp.float32 if work == jnp.float16 and mlx_available() else work
+        # Keep large padding penalties finite when FP16 projections feed fused attention.
+        bias_dtype = jnp.float32 if work == jnp.float16 and stage_backend_available() else work
         bias_lead = bias.shape[:-3]
         if all(d == 1 for d in bias_lead):
             # Shared across every batch row (e.g. one pair bias for all
@@ -75,9 +82,11 @@ def dot_product_attention(
     out = None
     if (
         bias_flat is not None
-        and mlx_available()
+        and (
+            (mlx_available() and head_dim <= 128)
+            or (cuda_rt_available() and hpf_jax.supports_triangle_attention(work, head_dim))
+        )
         and jax.config.jax_default_matmul_precision is None
-        and head_dim <= 128
         and (mask_flat is None or (mask_flat.shape[-3] == 1 and mask_flat.shape[-2] == 1))
     ):
         out = hpf_jax.biased_attention(*args, bias_flat, mask_flat, scale=1.0)
@@ -236,6 +245,54 @@ class Attention(eqx.Module):
         inf: float = 1e10,
     ) -> Float[Array, "... q c_q"]:
         """An additive logit bias must include a head axis. Use size one to broadcast across heads."""
+        work = compute_dtype()
+        if (
+            n_queries
+            and n_keys
+            and attn_bias is None
+            and trunked_attn_bias is not None
+            and self.c_hidden == 32
+            and stage_backend_available()
+            and work in (jnp.bfloat16, jnp.float16)
+            and jax.config.jax_default_matmul_precision is None
+            and n_queries % 2 == 0
+            and n_keys % 2 == 0
+            and n_keys >= n_queries
+        ):
+            n = q_x.shape[-2]
+            q_pad = (-n) % n_queries
+            n_pad = n + q_pad
+            q = self.split_heads(self.linear_q(q_x)).astype(work)
+            k = self.split_heads(self.linear_k(kv_x)).astype(work)
+            v = self.split_heads(self.linear_v(kv_x)).astype(work)
+            g = None if self.linear_g is None else self.split_heads(self.linear_g(q_x)).astype(work)
+            if q_pad:
+                pad_cfg = [(0, 0)] * q.ndim
+                pad_cfg[-3] = (0, q_pad)
+                q = jnp.pad(q, pad_cfg)
+                k = jnp.pad(k, pad_cfg)
+                v = jnp.pad(v, pad_cfg)
+                if g is not None:
+                    g = jnp.pad(g, pad_cfg)
+            bias = jnp.swapaxes(trunked_attn_bias, -4, -3)
+            if bias.ndim == 5 and bias.shape[0] == 1 and q.ndim == 4:
+                bias = bias[0]
+            mask = jnp.arange(n_pad) < n
+            out = hpf_jax.windowed_biased_attention(
+                q,
+                k,
+                v,
+                bias,
+                mask,
+                window_queries=n_queries,
+                window_keys=n_keys,
+                scale=self.c_hidden**-0.5,
+                gate=g,
+            )
+            if q_pad:
+                out = out[..., :n, :, :]
+            return self.linear_o(out.reshape(*out.shape[:-2], -1))
+
         q = self.split_heads(self.linear_q(q_x)) / math.sqrt(self.c_hidden)
         k = self.split_heads(self.linear_k(kv_x))
         v = self.split_heads(self.linear_v(kv_x))
@@ -253,6 +310,37 @@ class Attention(eqx.Module):
 def _heads_first(x: Array) -> Array:
     """`Rearrange("b ... h -> b h ...")` for an unbatched tensor."""
     return jnp.moveaxis(x, -1, -3)
+
+
+def _pair_bias_row_chunked(
+    z: Array,
+    norm_z: LayerNorm,
+    lin_z: Linear,
+    *,
+    heads_first: bool = True,
+    row_chunk: int = 256,
+) -> Array:
+    """Compute ``lin_z(norm_z(z))`` (optionally moving heads to axis -3), row-chunking large N."""
+    if z.ndim >= 3 and z.shape[-3] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+        n = int(z.shape[-3])
+        rc = min(n, row_chunk)
+        full = (n // rc) * rc
+        starts = jnp.arange(0, full, rc, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, rc, axis=-3))),
+            prevent_cse=False,
+        )
+        slabs = jax.lax.map(body, starts)
+        lead = z.shape[:-3]
+        if lead:
+            slabs = jnp.moveaxis(slabs, 0, -4)
+        out = slabs.reshape(*lead, full, z.shape[-2], -1)
+        if full != n:
+            tail = lin_z(norm_z(z[..., full:, :, :]))
+            out = jnp.concatenate((out, tail), axis=-3)
+    else:
+        out = lin_z(norm_z(z))
+    return jnp.moveaxis(out, -1, -3) if heads_first else out
 
 
 class AttentionPairBias(eqx.Module):
@@ -329,7 +417,7 @@ class AttentionPairBias(eqx.Module):
                 eps=norm_z.eps,
                 out_dtype=out_dtype,
             )
-        return self.proj_z[2](lin_z(norm_z(z)))
+        return _pair_bias_row_chunked(z, norm_z, lin_z, heads_first=True)
 
     def __call__(
         self,
@@ -375,7 +463,10 @@ class AttentionPairBias(eqx.Module):
         if self.fp32_core and not (
             to_keys is not None
             and compute_dtype() == jnp.bfloat16
-            and _cudnn_attention_enabled(head_dim)
+            and (
+                _cudnn_attention_enabled(head_dim)
+                or (cuda_rt_available() and hpf_jax.supports_triangle_attention(jnp.bfloat16, head_dim))
+            )
             and jax.config.jax_default_matmul_precision is None
         ):
             f32 = jnp.float32

@@ -6,20 +6,30 @@ from mufold.distributions import DistanceDistribution
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
 from mufold.models.boltz2.model.trunk import trunk_inputs
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.precision import Precision, autocast, precision_dtype
+from mufold.nn.precision import BF16_PAIR_ABOVE, Precision, autocast, env_threshold, precision_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
 @_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed_inputs(
-    model: Boltz2, features: dict, precision: Precision, *, s_inputs: jax.Array | None = None
+    model: Boltz2,
+    features: dict,
+    precision: Precision,
+    *,
+    s_inputs: jax.Array | None = None,
+    return_relpos: bool | None = None,
 ) -> EmbeddedInputs:
     """Precompute constant trunk-init tensors once before steering (reusing anchor `s_inputs` when available)."""
     with autocast(precision_dtype(precision)):
         if s_inputs is None:
             s_inputs = model.input_embedder(features)
-        return trunk_inputs(model, s_inputs, features)
+        keep_relpos = (
+            int(s_inputs.shape[0]) <= env_threshold("MUFOLD_DROP_RELPOS_ABOVE", BF16_PAIR_ABOVE)
+            if return_relpos is None
+            else return_relpos
+        )
+        return trunk_inputs(model, s_inputs, features, return_relpos=keep_relpos)
 
 
 class SteeringAdapter(eqx.Module):

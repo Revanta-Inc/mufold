@@ -1,3 +1,4 @@
+import os
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -10,21 +11,46 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, DTypeLike
 
-from mufold.nn.kernels import mlx_available
+from mufold.nn.kernels import cuda_rt_available, mlx_available
 
 __all__ = [
+    "BF16_PAIR_ABOVE",
     "Precision",
     "autocast",
+    "bf16_pair_carry",
     "cast",
     "check_precision",
     "compute_dtype",
     "default_precision",
     "dropout_residual",
+    "env_threshold",
     "precision_dtype",
     "precision_jit",
     "resolve_precision",
+    "threshold_cache_key",
     "with_precision",
 ]
+
+# Above this token count under precision='bf16', pair representations stay in bf16 instead of widening to fp32.
+BF16_PAIR_ABOVE: int = 2048
+
+
+def env_threshold(env_var: str, default: int) -> int:
+    """Read an integer threshold from ``env_var``, falling back to ``default``."""
+    raw = os.environ.get(env_var)
+    return default if raw is None else int(raw)
+
+
+def threshold_cache_key() -> tuple[tuple[str, str], ...]:
+    """Snapshot of active ``MUFOLD_*_ABOVE`` environment overrides for compilation-cache keying."""
+    return tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("MUFOLD_") and k.endswith("_ABOVE")))
+
+
+def bf16_pair_carry(n: int, *, precision: "Precision | None" = None) -> bool:
+    """True when large-N pair tensors should stay in bf16 (never for fp32 or N <= 2048 by default)."""
+    is_bf16 = (compute_dtype() == jnp.bfloat16) if precision is None else (precision == "bf16")
+    return is_bf16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+
 
 type Precision = Literal["fp32", "fp16", "bf16"]
 
@@ -50,8 +76,8 @@ def precision_dtype(precision: Precision) -> DTypeLike | None:
 
 
 def default_precision(*, non_mlx: Precision | None = None) -> Precision:
-    """Default model precision, preserving any model-specific default outside MLX."""
-    if mlx_available():
+    """Default model precision, preserving any model-specific default outside MLX / CUDA RT."""
+    if mlx_available() or cuda_rt_available():
         return "bf16"
     return non_mlx or ("fp32" if jax.default_backend() == "cpu" else "bf16")
 
@@ -59,9 +85,14 @@ def default_precision(*, non_mlx: Precision | None = None) -> Precision:
 def check_precision(precision: Precision, *, allow_cpu_bf16: bool = False) -> None:
     """Validate `precision` for the active backend (refusing bf16 on XLA CPU unless `allow_cpu_bf16`)."""
     dtype = precision_dtype(precision)
-    if precision == "fp16" and not mlx_available():
-        raise ValueError("precision='fp16' requires the MLX backend")
-    if not allow_cpu_bf16 and dtype is not None and jax.default_backend() == "cpu" and not mlx_available():
+    if precision == "fp16" and not (mlx_available() or cuda_rt_available()):
+        raise ValueError("precision='fp16' requires the MLX or CUDA RT backend")
+    if (
+        not allow_cpu_bf16
+        and dtype is not None
+        and jax.default_backend() == "cpu"
+        and not (mlx_available() or cuda_rt_available())
+    ):
         raise ValueError("precision='bf16' produces NaN on XLA's CPU backend; use 'fp32' on the CPU")
 
 

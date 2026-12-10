@@ -21,7 +21,7 @@ from mufold.models.nesso1.data.job import Protein
 from mufold.models.nesso1.distogram import compute_distogram_entropy, distogram_bin_centers
 from mufold.models.nesso1.model.crop import refine_crop_size
 from mufold.models.nesso1.model.nesso1 import Nesso1
-from mufold.nn.kernels import TriangleKernel, check_kernel, mlx_available
+from mufold.nn.kernels import TriangleKernel, check_kernel, stage_backend_available
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision, with_precision
 from mufold.nn.stages import (
     CompilationRecord,
@@ -86,7 +86,7 @@ def load_model(
 ) -> Pending[Model]:
     config = config or nesso1()
     shaped = eqx.filter_eval_shape(lambda k: Nesso1(config, key=k), jax.random.key(0))
-    default_prec: Precision | None = None if mlx_available() else "fp32"
+    default_prec: Precision | None = None if stage_backend_available() else "fp32"
     prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec)
     network = load_weights_async(
         shaped,
@@ -248,7 +248,7 @@ def predict(
     **featurize_kwargs: Any,
 ) -> Prediction:
     """Supplied features bypass featurization. The optional key controls conformer augmentation."""
-    precision = resolve_precision(precision, default=None if mlx_available() else "fp32")
+    precision = resolve_precision(precision, default=None if stage_backend_available() else "fp32")
     kernel = check_kernel(kernel)
     if key is not None:
         if "augment_rng" in featurize_kwargs:
@@ -258,7 +258,7 @@ def predict(
     built = (
         feats
         if feats is not None
-        else featurize(resolved, job, precision=precision if mlx_available() else None, **featurize_kwargs)
+        else featurize(resolved, job, precision=precision if stage_backend_available() else None, **featurize_kwargs)
     )
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
     size = crop_size(resolved.network.config, built)
@@ -339,7 +339,9 @@ def affinity_of_sequence(
     atom geometry stays fixed.
     """
     resolved = resolve_model(model)
-    check_weight_precision(resolved.network, resolve_precision(precision, default=None if mlx_available() else "fp32"))
+    check_weight_precision(
+        resolved.network, resolve_precision(precision, default=None if stage_backend_available() else "fp32")
+    )
     built = feats if feats is not None else featurize(resolved, job)
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
 

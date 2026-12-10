@@ -16,7 +16,8 @@ from mufold.nn.scan import Stacked, prestack
 XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
-def looped_stack(stack, s, z, pair_mask=None, *, remat=False, **kwargs):
+def looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=None, **kwargs):
+    del prepared_groups
     for block in stack.blocks:
         s, z = block(s, z, pair_mask, **kwargs)
     return s, z

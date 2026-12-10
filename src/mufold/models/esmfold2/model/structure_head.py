@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import NamedTuple
 
 import equinox as eqx
@@ -15,11 +16,16 @@ from mufold.models.esmfold2.model.diffusion import (
     edm_input,
 )
 from mufold.models.esmfold2.model.sampler import sample, sampler_schedule
+from mufold.nn.kernels import cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import env_threshold
 from mufold.sampling import SamplerDraws, SamplerSchedule
 
-__all__ = ["AtomFeatures", "DiffusionModule", "DiffusionStructureHead", "Prepared"]
+__all__ = ["HOIST_TOKEN_BIASES_ABOVE", "AtomFeatures", "DiffusionModule", "DiffusionStructureHead", "Prepared"]
+
+# Above this token count, keep conditioned pair_z instead of hoisting [12, 16, N, N] fp32 biases.
+HOIST_TOKEN_BIASES_ABOVE: int = 3072
 
 
 class AtomFeatures(NamedTuple):
@@ -33,13 +39,17 @@ class AtomFeatures(NamedTuple):
 
 
 class Prepared(NamedTuple):
-    pair_biases: Float[Array, "blocks heads n n"]
+    pair_biases: Float[Array, "blocks heads n n"] | None
     atom_base: AtomBase
     dt_bundle: DtWeights | None = None
     pair_biases_bf16: Float[Array, "blocks heads n_pad n_pad"] | None = None
     enc_modulations: Float[Array, "blocks atoms m"] | None = None
     dec_modulations: Float[Array, "blocks atoms m"] | None = None
     s_base: Float[Array, "n c_s"] | None = None
+    enc_w_qkvg: Float[Array, "blocks 4c c"] | None = None
+    dec_w_qkvg: Float[Array, "blocks 4c c"] | None = None
+    pair_z: Float[Array, "n n c_z"] | None = None
+    pair_biases_masked: bool = False
 
 
 class DiffusionModule(eqx.Module):
@@ -86,13 +96,14 @@ class DiffusionModule(eqx.Module):
         self,
         atoms: AtomFeatures,
         z_trunk: Float[Array, "n n c_z"],
-        relative_position_encoding: Float[Array, "n n c_z"],
+        relative_position_encoding: Float[Array, "n n c_z"] | None = None,
         *,
         token_mask: Float[Array, " n"] | None = None,
         s_inputs: Float[Array, "n c_s_inputs"] | None = None,
         windowed: bool = True,
+        rel_pos_slice: Callable[[Array | int, int], Array] | None = None,
     ) -> Prepared:
-        z = self.conditioning.pair(z_trunk, relative_position_encoding)
+        z = self.conditioning.pair(z_trunk, relative_position_encoding, rel_pos_slice=rel_pos_slice)
         base = self.atom_encoder.embed_features(
             atoms.ref_pos,
             atoms.ref_mask,
@@ -102,17 +113,52 @@ class DiffusionModule(eqx.Module):
             atoms.ref_atom_name_chars,
             windowed=windowed,
         )
-        pair_biases = self.token_transformer.pair_biases(z)
-        dt_bundle = self.token_transformer.prepare_dt_weights()
-        pair_biases_bf16 = (
-            self.token_transformer.prepare_biases_bf16(pair_biases, token_mask)
-            if (dt_bundle is not None and token_mask is not None)
-            else None
+        n_tokens = int(z.shape[0])
+        hoist = n_tokens <= env_threshold("MUFOLD_HOIST_TOKEN_BIASES_ABOVE", HOIST_TOKEN_BIASES_ABOVE)
+        pair_biases_masked = False
+        if hoist:
+            pair_biases: Array | None = self.token_transformer.pair_biases(z)
+            dt_bundle = self.token_transformer.prepare_dt_weights()
+            if dt_bundle is not None and token_mask is not None and cuda_rt_available():
+                pair_biases = jnp.where(
+                    token_mask.astype(bool)[None, None, None, :], pair_biases.astype(jnp.float32), jnp.float32(-1e9)
+                )
+                pair_biases_bf16 = None
+                pair_biases_masked = True
+            else:
+                pair_biases_bf16 = (
+                    self.token_transformer.prepare_biases_bf16(pair_biases, token_mask)
+                    if (dt_bundle is not None and token_mask is not None)
+                    else None
+                )
+            pair_z: Array | None = None
+        else:
+            pair_biases = None
+            dt_bundle = None
+            pair_biases_bf16 = None
+            pair_z = z
+        enc_mods = self.atom_encoder.atom_transformer.precompute_modulations(
+            base.c, window_index=base.params.window_index
         )
-        enc_mods = self.atom_encoder.atom_transformer.precompute_modulations(base.c)
-        dec_mods = self.atom_decoder.atom_transformer.precompute_modulations(base.c)
+        dec_mods = self.atom_decoder.atom_transformer.precompute_modulations(
+            base.c, window_index=base.params.window_index
+        )
         s_base = None if s_inputs is None else self.conditioning.single_base(s_inputs)
-        return Prepared(pair_biases, base, dt_bundle, pair_biases_bf16, enc_mods, dec_mods, s_base)
+        enc_w_qkvg = self.atom_encoder.atom_transformer.precompute_w_qkvg()
+        dec_w_qkvg = self.atom_decoder.atom_transformer.precompute_w_qkvg()
+        return Prepared(
+            pair_biases,
+            base,
+            dt_bundle,
+            pair_biases_bf16,
+            enc_mods,
+            dec_mods,
+            s_base,
+            enc_w_qkvg,
+            dec_w_qkvg,
+            pair_z,
+            pair_biases_masked,
+        )
 
     def denoise(
         self,
@@ -134,16 +180,18 @@ class DiffusionModule(eqx.Module):
             n_tokens=n_tokens,
             windowed=windowed,
             modulations=prepared.enc_modulations,
+            w_qkvgs=prepared.enc_w_qkvg,
         )
         a = enc.a + self.s_to_token(self.s_step_norm(s))
         a = self.token_transformer(
             a,
             s,
-            None,
+            prepared.pair_z,
             token_mask,
             pair_biases=prepared.pair_biases,
             pair_biases_bf16=prepared.pair_biases_bf16,
             dt_bundle=prepared.dt_bundle,
+            biases_padded=prepared.pair_biases_masked,
         )
         a = self.token_norm(a)
         r_update, _ = self.atom_decoder(
@@ -154,6 +202,7 @@ class DiffusionModule(eqx.Module):
             atoms.atom_to_token,
             windowed=windowed,
             modulations=prepared.dec_modulations,
+            w_qkvgs=prepared.dec_w_qkvg,
         )
         return edm_denoised(x_noisy, r_update, t_hat, self.sigma_data)
 
@@ -193,7 +242,7 @@ class DiffusionStructureHead(eqx.Module):
         self,
         z_trunk: Float[Array, "n n c_z"],
         s_inputs: Float[Array, "n c_s_inputs"],
-        relative_position_encoding: Float[Array, "n n c_z"],
+        relative_position_encoding: Float[Array, "n n c_z"] | None,
         atoms: AtomFeatures,
         token_mask: Float[Array, " n"],
         schedule: SamplerSchedule,
@@ -202,10 +251,17 @@ class DiffusionStructureHead(eqx.Module):
         batch_size: int | None = None,
         windowed: bool = True,
         remat: bool = False,
+        rel_pos_slice: Callable[[Array | int, int], Array] | None = None,
     ) -> Float[Array, "samples atoms 3"]:
         module = self.diffusion_module
         prepared = module.prepare(
-            atoms, z_trunk, relative_position_encoding, token_mask=token_mask, s_inputs=s_inputs, windowed=windowed
+            atoms,
+            z_trunk,
+            relative_position_encoding,
+            token_mask=token_mask,
+            s_inputs=s_inputs,
+            windowed=windowed,
+            rel_pos_slice=rel_pos_slice,
         )
         atom_mask = atoms.ref_mask.astype(jnp.float32)
 

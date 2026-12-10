@@ -20,7 +20,7 @@ from mufold.models.promera.model.transformers import (
 from mufold.models.promera.nn import linear
 from mufold.nn.attention import _cudnn_attention_enabled
 from mufold.nn.diffusion_transformer import DtWeights
-from mufold.nn.kernels import cuda_dt
+from mufold.nn.kernels import cuda_dt, cuda_rt_available
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
 
@@ -127,14 +127,15 @@ class DiffusionModule(eqx.Module):
             self.token_transformer.prepare_dt_weights()
             if compute_dtype() == jnp.bfloat16
             and dt is not None
-            and _cudnn_attention_enabled(48)
+            and (_cudnn_attention_enabled(48) or cuda_rt_available())
             and n_samples * n_tok <= dt.MAX_DT_TOKENS
             else None
         )
         token_biases_masked = None
         if token_dt is not None:
             pad = (1.0 - feats["token_pad_mask"][None, None, None, :].astype(jnp.float32)) * -1e6
-            token_biases_masked = (token_biases.astype(jnp.float32) + pad).astype(jnp.bfloat16)
+            bias_dt = jnp.float32 if cuda_rt_available() else jnp.bfloat16
+            token_biases_masked = (token_biases.astype(jnp.float32) + pad).astype(bias_dt)
         return ScoreContext(
             s_trunk=s_trunk,
             s_inputs=s_inputs,
@@ -165,7 +166,7 @@ class DiffusionModule(eqx.Module):
             and ctx.token_biases_masked is not None
             and compute_dtype() == jnp.bfloat16
             and (dt := cuda_dt()) is not None
-            and _cudnn_attention_enabled(48)
+            and (_cudnn_attention_enabled(48) or cuda_rt_available())
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
         )
         a = self.token_transformer(

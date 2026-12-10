@@ -9,7 +9,8 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.pairformer import PairformerBlock, _plan_pair_block, _prepare_pair_block
 from mufold.nn.alphafold3.transition import INTERMEDIATE_BUDGET, Transition
-from mufold.nn.kernels import TriangleKernel, cuda_dt, cuda_infer
+from mufold.nn.attention import _pair_bias_row_chunked
+from mufold.nn.kernels import TriangleKernel, cuda_dt, cuda_dt_op, cuda_infer, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -135,7 +136,36 @@ class OuterProductMean(eqx.Module):
             return (x.astype(lin.precision) @ lin.weight.astype(lin.precision).T).astype(x.dtype)
 
         def outer_for_ab(a_s: Array, b_s: Array, *, normalize: bool) -> Array:
+            opm_fn = (
+                cuda_dt_op(
+                    "supports_outer_product_mean",
+                    "outer_product_mean",
+                    fallback_flag="has_opm_outer_bf16",
+                    fallback_op="opm_outer_bf16",
+                )
+                if (
+                    not lead
+                    and c_hidden == 32
+                    and a_s.dtype == jnp.bfloat16
+                    and b_s.dtype == jnp.bfloat16
+                    and self.linear_out.precision is None
+                    and jax.config.jax_default_matmul_precision is None
+                )
+                else None
+            )
+
             def outer_slab(a_i: Array, norm_i: Array | None) -> Array:
+                if opm_fn is not None:
+                    if normalize:
+                        assert norm_i is not None
+                        denom = norm_i[..., 0].astype(jnp.float32) + jnp.float32(self.eps)
+                        flat = opm_fn(a_i, b_s, denom)
+                        out = proj_out_linear(flat)
+                        if self.linear_out.bias is not None:
+                            out = out + (self.linear_out.bias.astype(jnp.float32) / denom[..., None]).astype(out.dtype)
+                        return out
+                    ones = jnp.ones((a_i.shape[1], n_tok), jnp.float32)
+                    return proj_out_linear(opm_fn(a_i, b_s, ones))
                 outer_i = jnp.einsum("...sic,...sje->...ijce", a_i, b_s)
                 flat = outer_i.reshape(*outer_i.shape[:-2], -1)
                 if normalize:
@@ -143,7 +173,8 @@ class OuterProductMean(eqx.Module):
                     return self.linear_out(flat) / (norm_i + self.eps)
                 return proj_out_linear(flat)
 
-            i_chunk = _pow2_chunk(n_tok, math.prod(lead) * n_tok * c_hidden * c_hidden * a_s.dtype.itemsize, chunk_size)
+            elem_bytes = 2 if opm_fn is not None else a_s.dtype.itemsize
+            i_chunk = _pow2_chunk(n_tok, math.prod(lead) * n_tok * c_hidden * c_hidden * elem_bytes, chunk_size)
             if n_tok <= i_chunk:
                 return outer_slab(a_s, norm if normalize else None)
             full = (n_tok // i_chunk) * i_chunk
@@ -165,9 +196,17 @@ class OuterProductMean(eqx.Module):
                 out = jnp.concatenate((out, tail), axis=-3)
             return out
 
+        ab_dtype = (
+            m.dtype
+            if self.linear_1.precision is not None
+            else (compute_dtype() or jnp.result_type(m.dtype, self.linear_1.weight.dtype))
+        )
+
         def slab_for_seq(m_s: Array, mask_s: Array, *, normalize: bool) -> Array:
             ln = self.layer_norm(m_s)
-            gate = mask_s[..., None]
+            if self.linear_1.precision is None and self.linear_2.precision is None and ln.dtype != ab_dtype:
+                ln = ln.astype(ab_dtype)
+            gate = mask_s[..., None].astype(ab_dtype)
             return outer_for_ab(self.linear_1(ln) * gate, self.linear_2(ln) * gate, normalize=normalize)
 
         per_seq = math.prod(lead) * n_tok * (c_m + 2 * c_hidden) * m.dtype.itemsize
@@ -288,7 +327,7 @@ class MSAPairWeightedAveraging(eqx.Module):
             if token_mask is not None:
                 b = jnp.where(token_mask, b, -1e9)
             return jax.nn.softmax(b, axis=-1), "...hij,...mjhc->...mihc"
-        b = self.linear_no_bias_z(self.layernorm_z(z))
+        b = _pair_bias_row_chunked(z, self.layernorm_z, self.linear_no_bias_z, heads_first=False)
         if token_mask is not None:
             b = jnp.where(token_mask[:, None], b, -1e9)
         return jax.nn.softmax(b, axis=-2), "...ijh,...mjhc->...mihc"
@@ -296,8 +335,20 @@ class MSAPairWeightedAveraging(eqx.Module):
     def apply_with_weights(self, m_c: Array, w: Array, eqn: str) -> Array:
         heads = (self.n_heads, self.c)
         m_c = self.layernorm_m(m_c)
-        v = self.linear_no_bias_mv(m_c).reshape(*m_c.shape[:-1], *heads)
-        g = jax.nn.sigmoid(self.linear_no_bias_mg(m_c)).reshape(*m_c.shape[:-1], *heads)
+        if (
+            self.linear_no_bias_mv.bias is None
+            and self.linear_no_bias_mg.bias is None
+            and self.linear_no_bias_mv.precision is None
+            and self.linear_no_bias_mg.precision is None
+        ):
+            w_vg = jnp.concatenate([self.linear_no_bias_mv.weight, self.linear_no_bias_mg.weight], axis=0)
+            m_cast, w_cast = cast(m_c, w_vg)
+            v_flat, g_flat = jnp.split(m_cast @ w_cast.T, 2, axis=-1)
+            v = v_flat.reshape(*m_c.shape[:-1], *heads)
+            g = jax.nn.sigmoid(g_flat).reshape(*m_c.shape[:-1], *heads)
+        else:
+            v = self.linear_no_bias_mv(m_c).reshape(*m_c.shape[:-1], *heads)
+            g = jax.nn.sigmoid(self.linear_no_bias_mg(m_c)).reshape(*m_c.shape[:-1], *heads)
         wv = jnp.einsum(eqn, w, v)
         o = (g * wv).reshape(*m_c.shape[:-1], self.n_heads * self.c)
         return self.linear_no_bias_out(o)
@@ -363,7 +414,8 @@ class MSAStack(eqx.Module):
             * n_tok
             * (max(3 * inner, 2 * hidden) * jnp.dtype(v_dtype).itemsize + 2 * c_m * m.dtype.itemsize)
         )
-        s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size)
+        budget = (512 << 20) if cuda_rt_available() else INTERMEDIATE_BUDGET
+        s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size, budget=budget)
         return _map_seq_chunks(update_chunk, m, (), s_chunk, active_seqs=active_seqs)
 
 
@@ -527,6 +579,40 @@ class MSAModule(eqx.Module):
         features = jnp.concatenate([msa, has_deletion, deletion_value], axis=-1)
         return self.linear_no_bias_m(features) + self.linear_no_bias_s(s_inputs)
 
+    def prepare_pair(
+        self,
+        z: Float[Array, "... n_token n_token c_z"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+    ) -> tuple[Any, Any]:
+        """Pre-stack and optionally prepare MSA pair-stack weights once outside a recycle loop."""
+        if not self.blocks:
+            return None, None
+        *scanned, last = self.blocks
+        infer = cuda_infer(trimul_kernel)
+        plan = None
+        scanned_prep = None
+        if scanned:
+            stacked, static = stack_blocks(scanned, "MSA module")
+            stacked = eqx.tree_at(lambda b: b.pair_stack, stacked, stacked.pair_stack.with_stacked_weights())
+            sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pair_stack
+            plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
+            prepared = None
+            if plan is not None:
+                assert infer is not None
+                prepared = _prepare_pair_block(stacked.pair_stack, plan, infer)
+            scanned_prep = (stacked, static, plan, prepared)
+        last_pair = last.pair_stack.with_stacked_weights()
+        if plan is None:
+            plan = _plan_pair_block(last_pair, z, trimul_kernel, triattn_kernel)
+        q_last = None
+        if plan is not None:
+            assert infer is not None
+            q_last = _prepare_pair_block(last_pair, plan, infer)
+        last_stacked = eqx.tree_at(lambda b: b.pair_stack, last, last_pair)
+        return scanned_prep, (last_stacked, plan, q_last)
+
     def __call__(
         self,
         m: Float[Array, "... n_seq n_token c_m"],
@@ -539,11 +625,12 @@ class MSAModule(eqx.Module):
         trimul_kernel: TriangleKernel = "auto",
         triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
+        prepared_pair: tuple[Any, Any] | None = None,
     ) -> Float[Array, "... n_token n_token c_z"]:
         """Returns the updated pair representation; the MSA itself is discarded."""
         if not self.blocks:
             return z
-        *scanned, last = self.blocks
+        *scanned, _last = self.blocks
         # Only the final block may drop the MSA; anything earlier doing so
         # means `is_last_block` was set on the wrong block.
         if any(block.is_last_block for block in scanned):
@@ -565,17 +652,13 @@ class MSAModule(eqx.Module):
                 prepared_pair=prepared_pair,
             )
 
-        plan = None
-        infer = cuda_infer(trimul_kernel)
-        if scanned:
-            stacked, static = stack_blocks(scanned, "MSA module")
-            stacked = eqx.tree_at(lambda b: b.pair_stack, stacked, stacked.pair_stack.with_stacked_weights())
-            sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pair_stack
-            plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
-            prepared = None
-            if plan is not None:
-                assert infer is not None
-                prepared = _prepare_pair_block(stacked.pair_stack, plan, infer)
+        if prepared_pair is None:
+            scanned_prep, last_prep = self.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
+        else:
+            scanned_prep, last_prep = prepared_pair
+
+        if scanned_prep is not None:
+            stacked, static, plan, prepared = scanned_prep
 
             def scan_step(carry: tuple[Array, Array], xs: tuple[MSABlock, Any]) -> tuple[tuple[Array, Array], None]:
                 params, q_params = xs
@@ -584,13 +667,6 @@ class MSAModule(eqx.Module):
                 return (m, z), None
 
             (m, z), _ = jax.lax.scan(jax.checkpoint(scan_step) if remat else scan_step, (m, z), (stacked, prepared))
-        last_pair = last.pair_stack.with_stacked_weights()
-        if plan is None:
-            plan = _plan_pair_block(last_pair, z, trimul_kernel, triattn_kernel)
-        q_last = None
-        if plan is not None:
-            assert infer is not None
-            q_last = _prepare_pair_block(last_pair, plan, infer)
-        last_stacked = eqx.tree_at(lambda b: b.pair_stack, last, last_pair)
-        _, z = (eqx.filter_checkpoint(step) if remat else step)(last_stacked, m, z, plan, q_last)
+        last_stacked, last_plan, q_last = last_prep
+        _, z = (eqx.filter_checkpoint(step) if remat else step)(last_stacked, m, z, last_plan, q_last)
         return z

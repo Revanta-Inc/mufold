@@ -8,6 +8,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.nn.alphafold3.heads import ConfidencePredictions
+from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
+from mufold.nn.stages import to_host_numpy
 from mufold.prediction import ConfidenceOutputs
 
 __all__ = [
@@ -268,6 +270,12 @@ def _on_gpu(arr: Any) -> bool:
     return jax.default_backend() == "gpu" and isinstance(arr, jax.Array) and next(iter(arr.devices())).platform == "gpu"
 
 
+def _d0_jax(sz: jax.Array) -> jax.Array:
+    return jnp.float32(1.24) * jnp.power(
+        jnp.maximum(sz, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1 / 3)
+    ) - jnp.float32(1.8)
+
+
 def pae_tm_matrices(
     pae_probs: jax.Array, asym_id: jax.Array, token_mask: jax.Array | None = None
 ) -> tuple[jax.Array, jax.Array]:
@@ -280,22 +288,81 @@ def pae_tm_matrices(
     pair_sz = jnp.where(
         asym_id[:, None] == asym_id[None, :], chain_len[:, None], chain_len[:, None] + chain_len[None, :]
     )
-
-    def _d0(sz: jax.Array) -> jax.Array:
-        return jnp.float32(1.24) * jnp.power(
-            jnp.maximum(sz, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1 / 3)
-        ) - jnp.float32(1.8)
-
-    w_all = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0(n_res)))
+    w_all = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0_jax(n_res)))
     ptm_arr = jnp.matmul(pae_probs, w_all, precision=jax.lax.Precision.HIGHEST)
-    w_pair = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0(pair_sz)[..., None]))
+    w_pair = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0_jax(pair_sz)[..., None]))
     pair_ptm_arr = jnp.sum(pae_probs * w_pair, axis=-1)
     return ptm_arr, pair_ptm_arr
 
 
+def _pae_summary_body(
+    pae_logits: jax.Array, asym_id: jax.Array, token_mask: jax.Array | None = None
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Row-chunked PAE expectation plus complex and per-chain/pair TM matrices from ``[N, N, 64]`` logits."""
+    pae_bins = jnp.asarray(PAE_BINS.centers(), jnp.float32)
+    hi = jax.lax.Precision.HIGHEST
+    tok_mask = jnp.ones(asym_id.shape, dtype=jnp.bool_) if token_mask is None else token_mask.astype(jnp.bool_)
+    n_res = jnp.sum(tok_mask.astype(jnp.float32))
+    same_chain = (asym_id[:, None] == asym_id[None, :]) & (tok_mask[:, None] & tok_mask[None, :])
+    chain_len = jnp.sum(same_chain.astype(jnp.float32), axis=-1)
+    w_all = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0_jax(n_res)))
+
+    def slab(x: jax.Array, aid_row: jax.Array, clen_row: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        probs = jax.nn.softmax(x.astype(jnp.float32), axis=-1)
+        pae = jnp.matmul(probs, pae_bins, precision=hi)
+        ptm = jnp.matmul(probs, w_all, precision=hi)
+        pair_sz = jnp.where(
+            aid_row[:, None] == asym_id[None, :], clen_row[:, None], clen_row[:, None] + chain_len[None, :]
+        )
+        w_pair = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / _d0_jax(pair_sz)[..., None]))
+        pair_ptm = jnp.sum(probs * w_pair, axis=-1)
+        return pae, ptm, pair_ptm
+
+    n = pae_logits.shape[0]
+    if n <= 256:
+        return slab(pae_logits, asym_id, chain_len)
+    chunk = 256
+    full = (n // chunk) * chunk
+    starts = jnp.arange(0, full, chunk, dtype=jnp.int32)
+    pae_c, ptm_c, pair_c = jax.lax.map(
+        lambda i0: slab(
+            jax.lax.dynamic_slice_in_dim(pae_logits, i0, chunk, axis=0),
+            jax.lax.dynamic_slice_in_dim(asym_id, i0, chunk, axis=0),
+            jax.lax.dynamic_slice_in_dim(chain_len, i0, chunk, axis=0),
+        ),
+        starts,
+    )
+    pae_out = pae_c.reshape(full, n)
+    ptm_out = ptm_c.reshape(full, n)
+    pair_out = pair_c.reshape(full, n)
+    if full != n:
+        pae_t, ptm_t, pair_t = slab(pae_logits[full:], asym_id[full:], chain_len[full:])
+        pae_out = jnp.concatenate((pae_out, pae_t), axis=0)
+        ptm_out = jnp.concatenate((ptm_out, ptm_t), axis=0)
+        pair_out = jnp.concatenate((pair_out, pair_t), axis=0)
+    return pae_out, ptm_out, pair_out
+
+
+def _softmax_proj_body(logits: jax.Array, proj: jax.Array) -> jax.Array:
+    def slab(x: jax.Array) -> jax.Array:
+        return jnp.matmul(jax.nn.softmax(x.astype(jnp.float32), axis=-1), proj, precision=jax.lax.Precision.HIGHEST)
+
+    if logits.ndim != 3 or logits.shape[0] <= 256:
+        return slab(logits)
+    n = logits.shape[0]
+    chunk = 256
+    full = (n // chunk) * chunk
+    starts = jnp.arange(0, full, chunk, dtype=jnp.int32)
+    out = jax.lax.map(lambda i0: slab(jax.lax.dynamic_slice_in_dim(logits, i0, chunk, axis=0)), starts)
+    out = out.reshape(full, *out.shape[2:])
+    if full != n:
+        out = jnp.concatenate((out, slab(logits[full:])), axis=0)
+    return out
+
+
 @jax.jit
 def _softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
-    return jnp.matmul(jax.nn.softmax(logits.astype(jnp.float32), axis=-1), proj, precision=jax.lax.Precision.HIGHEST)
+    return _softmax_proj_body(logits, proj)
 
 
 @jax.jit
@@ -305,15 +372,19 @@ def _map_softmax_proj(logits: jax.Array, proj: jax.Array) -> jax.Array:
 
 @jax.jit
 def _map_pae_summary(logits: jax.Array, asym_id: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    centers = jnp.asarray(PAE_BINS.centers(), jnp.float32)
+    return jax.lax.map(lambda x: _pae_summary_body(x, asym_id), logits)
 
-    def one(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        probs = jax.nn.softmax(x.astype(jnp.float32), axis=-1)
-        pae = jnp.matmul(probs, centers, precision=jax.lax.Precision.HIGHEST)
-        ptm_arr, pair_ptm_arr = pae_tm_matrices(probs, asym_id)
-        return pae, ptm_arr, pair_ptm_arr
 
-    return jax.lax.map(one, logits)
+def _host_distogram_contact(distogram: Any, mask_f32: np.ndarray, *, row_chunk: int = 256) -> np.ndarray:
+    """Compute ``softmax(distogram) @ mask_f32`` on host, row-chunking large N to avoid 65 GiB FP32 spikes."""
+    arr = np.asarray(to_host_numpy(distogram))
+    if arr.ndim == 3 and arr.shape[0] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+        n = arr.shape[0]
+        out = np.empty((n, arr.shape[1]), dtype=np.float32)
+        for i0 in range(0, n, row_chunk):
+            out[i0 : i0 + row_chunk] = softmax(arr[i0 : i0 + row_chunk]) @ mask_f32
+        return out
+    return softmax(arr) @ mask_f32
 
 
 def prepare_summary_inputs(
@@ -330,9 +401,11 @@ def prepare_summary_inputs(
     mask_f32 = np.asarray(contact_mask, np.float32)
     if _on_gpu(pae):
         aid = jnp.asarray(contiguous_chain_ids(np.asarray(asym_id)), jnp.int32)
-        contact, atom_plddts, pdes, (pae_mats, ptm_arrs, pair_ptm_arrs), coords_host = jax.device_get(
+        contact, atom_plddts, pdes, (pae_mats, ptm_arrs, pair_ptm_arrs), coords_host = to_host_numpy(
             (
-                _softmax_proj(distogram, jnp.asarray(mask_f32)),
+                _softmax_proj(distogram, jnp.asarray(mask_f32))
+                if _on_gpu(distogram)
+                else _host_distogram_contact(distogram, mask_f32),
                 _map_softmax_proj(plddt, jnp.asarray(PLDDT_BINS.centers())),
                 _map_softmax_proj(pde, jnp.asarray(PDE_BINS.centers())),
                 _map_pae_summary(pae, aid),
@@ -347,9 +420,8 @@ def prepare_summary_inputs(
                 for i in range(coords_host.shape[0])
             ],
         )
-    contact = softmax(np.asarray(distogram)) @ mask_f32
-    coords_host = np.asarray(coords)
-    plddt_np, pae_np, pde_np = (np.asarray(x) for x in (plddt, pae, pde))
+    contact = _host_distogram_contact(distogram, mask_f32)
+    coords_host, plddt_np, pae_np, pde_np = (np.asarray(x) for x in to_host_numpy((coords, plddt, pae, pde)))
     return (
         contact,
         coords_host,
@@ -377,16 +449,15 @@ def _reduce_one_af3(
     assert preds.pae is not None
     assert preds.pde is not None
     hi = jax.lax.Precision.HIGHEST
-    pae_probs = jax.nn.softmax(preds.pae.astype(jnp.float32), axis=-1)
-    ptm_arr, pair_ptm_arr = pae_tm_matrices(pae_probs, asym_id, token_mask)
+    plddt_atom = jnp.matmul(
+        jax.nn.softmax(preds.plddt.astype(jnp.float32), axis=-1), jnp.asarray(PLDDT_BINS.centers()), precision=hi
+    )
+    pde = _softmax_proj_body(preds.pde, jnp.asarray(PDE_BINS.centers()))
+    pae, ptm_arr, pair_ptm_arr = _pae_summary_body(preds.pae, asym_id, token_mask)
     return ReducedAf3Confidence(
-        plddt_atom=jnp.matmul(
-            jax.nn.softmax(preds.plddt.astype(jnp.float32), axis=-1), jnp.asarray(PLDDT_BINS.centers()), precision=hi
-        ),
-        pae=jnp.matmul(pae_probs, jnp.asarray(PAE_BINS.centers()), precision=hi),
-        pde=jnp.matmul(
-            jax.nn.softmax(preds.pde.astype(jnp.float32), axis=-1), jnp.asarray(PDE_BINS.centers()), precision=hi
-        ),
+        plddt_atom=plddt_atom,
+        pae=pae,
+        pde=pde,
         ptm_arr=ptm_arr,
         pair_ptm_arr=pair_ptm_arr,
     )
@@ -436,7 +507,7 @@ def concat_af3_confidence[T](parts: Sequence[T]) -> T:
     cpus = jax.devices("cpu")
 
     def cat(*xs: Any) -> Any:
-        arr = np.concatenate([np.asarray(x) for x in xs], axis=0)
+        arr = np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
         return jax.device_put(arr, cpus[0]) if cpus else jnp.asarray(arr)
 
     return jax.tree.map(cat, *parts)
@@ -467,9 +538,9 @@ def prepare_af3_summary_inputs(
     contact_in = (
         _softmax_proj(distogram, jnp.asarray(mask_f32))
         if _on_gpu(distogram)
-        else softmax(np.asarray(distogram)) @ mask_f32
+        else _host_distogram_contact(distogram, mask_f32)
     )
-    contact, coords_host, atom_plddts, pae_mats, pdes, ptm_arrs, pair_ptm_arrs = jax.device_get(
+    contact, coords_host, atom_plddts, pae_mats, pdes, ptm_arrs, pair_ptm_arrs = to_host_numpy(
         (
             contact_in,
             coords,

@@ -13,7 +13,7 @@ from tensorferry.cache import CacheLike
 from tensorferry.jax import state_dict_key
 from tensorferry.plan import Ignore
 
-from mufold.nn.kernels import mlx_available
+from mufold.nn.kernels import is_stage_array, mlx_available
 
 __all__ = [
     "CheckpointMismatchError",
@@ -36,7 +36,7 @@ __all__ = [
 
 
 def is_parameter(leaf: Any) -> bool:
-    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_mlx_array(leaf)
+    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf)
 
 
 def default_backend() -> Any | None:
@@ -49,13 +49,16 @@ def default_backend() -> Any | None:
 
 
 def to_numpy(value: Any) -> np.ndarray:
-    """Convert a JAX, MLX (including bfloat16), or NumPy array leaf to a host NumPy array."""
+    """Convert a JAX, MLX (including bfloat16), CUDA RT, or NumPy array leaf to a host NumPy array."""
     if hpf_jax.is_mlx_array(value):
         import ml_dtypes
         import mlx.core as mx
 
         if value.dtype == mx.bfloat16:
             return np.asarray(value.view(mx.uint16)).view(ml_dtypes.bfloat16)
+    is_cuda = getattr(hpf_jax, "is_cuda_array", None)
+    if is_cuda is not None and is_cuda(value):
+        return value.to_numpy()
     return np.asarray(value)
 
 
@@ -171,8 +174,8 @@ def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | No
 
     def _apply(sub: Any, skip_ids: frozenset[int]) -> Any:
         def _is_skipped(node: Any) -> bool:
-            return id(node) in skip_ids or bool(getattr(node, "fp32_weights", False)) or (
-                skip is not None and skip(node)
+            return (
+                id(node) in skip_ids or bool(getattr(node, "fp32_weights", False)) or (skip is not None and skip(node))
             )
 
         def _is_leaf(node: Any) -> bool:
@@ -274,8 +277,10 @@ def load_prepare[T](
 
     weight_dtype = projection_dtype(precision, default=default) if cast else None
     if stacked:
-        return partial(prepare_fn, dtype=weight_dtype, skip=skip) if skip is not None else partial(
-            prepare_fn, dtype=weight_dtype
+        return (
+            partial(prepare_fn, dtype=weight_dtype, skip=skip)
+            if skip is not None
+            else partial(prepare_fn, dtype=weight_dtype)
         )
     if weight_dtype is not None:
         return partial(cast_projections, dtype=weight_dtype, skip=skip)

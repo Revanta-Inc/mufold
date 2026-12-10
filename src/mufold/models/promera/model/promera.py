@@ -133,6 +133,7 @@ class PromeraModel(eqx.Module):
     ) -> TrunkOutputs:
         emb = self.embed_inputs(feats, padded=padded) if embedded is None else embedded
         assert emb.s_init is not None
+        assert emb.z_init is not None
         assert emb.relpos is not None
         s_init, z_init, s_inputs, relpos = emb.s_init, emb.z_init, emb.s_inputs, emb.relpos
         mask = feats["token_pad_mask"].astype(jnp.float32)

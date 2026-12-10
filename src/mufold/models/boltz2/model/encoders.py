@@ -207,13 +207,35 @@ class AtomEncoder(eqx.Module):
                 tok, valid = index.atom_to_token, index.atom_in_token
                 s_to_c = _run(self.s_to_c_trans, s_trunk.astype(jnp.float32))
                 c = c + broadcast_to_atoms(s_to_c, tok, valid)
-                # "bijd,bwki,bwlj->bwkld" with one-hot maps: each (query atom,
-                # key atom) pair reads its (token, token) entry, zero where
-                # either atom has no token or the key falls off the sequence.
-                z_to_p = _run(self.z_to_p_trans, z.astype(jnp.float32))
-                tok_k = to_keys(tok[:, None]).reshape(k, 1, H)
+                # "bijd,bwki,bwlj->bwkld" with one-hot maps: gather only the windowed
+                # (token, token) pairs and project in window chunks so large N never
+                # materializes a full [M, M, token_z] float32 buffer.
+                tok_q = tok.reshape(k, W)
+                tok_k = to_keys(tok[:, None]).reshape(k, H)
                 valid_k = to_keys(valid[:, None]).reshape(k, 1, H, 1)
-                pair = z_to_p[tok.reshape(k, W, 1), tok_k]
+                z_to_p_trans = self.z_to_p_trans
+
+                def _proj_win(tq_sl: Array, tk_sl: Array) -> Array:
+                    return _run(z_to_p_trans, z[tq_sl[:, :, None], tk_sl[:, None, :]].astype(jnp.float32))
+
+                per_win = W * H * int(z.shape[-1]) * 4
+                raw_w = max(1, (64 << 20) // max(1, per_win))
+                w_chunk = min(k, 1 << (raw_w.bit_length() - 1))
+                if k <= w_chunk:
+                    pair = _proj_win(tok_q, tok_k)
+                else:
+                    full_w = (k // w_chunk) * w_chunk
+                    starts_w = jnp.arange(0, full_w, w_chunk, dtype=jnp.int32)
+                    body_w = jax.checkpoint(
+                        lambda w0: _proj_win(
+                            jax.lax.dynamic_slice_in_dim(tok_q, w0, w_chunk, axis=0),
+                            jax.lax.dynamic_slice_in_dim(tok_k, w0, w_chunk, axis=0),
+                        ),
+                        prevent_cse=False,
+                    )
+                    pair = jax.lax.map(body_w, starts_w).reshape(full_w, W, H, -1)
+                    if full_w != k:
+                        pair = jnp.concatenate((pair, _proj_win(tok_q[full_w:], tok_k[full_w:])), axis=0)
                 p = p + pair * (valid.reshape(k, W, 1, 1) * valid_k)
 
             p = p + _run(self.c_to_p_trans_q, c.reshape(k, W, 1, -1))
@@ -266,13 +288,22 @@ class AtomAttentionEncoder(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
+        atom_dt_bundle: Any = None,
     ) -> tuple[Array, Array]:
         """Returns the token aggregate `a` and the atom queries `q` (`[S, ...]` with `r`, unbatched without)."""
         if self.structure_prediction:
             assert r is not None
             assert self.r_to_q_trans is not None
             q = q[None] + self.r_to_q_trans(r)
-        q = self.atom_encoder(q, c, biases, index.atom_pad_mask, conditions, bias_includes_mask=bias_includes_mask)
+        q = self.atom_encoder(
+            q,
+            c,
+            biases,
+            index.atom_pad_mask,
+            conditions,
+            bias_includes_mask=bias_includes_mask,
+            atom_dt_bundle=atom_dt_bundle,
+        )
         q_to_a = _run(self.atom_to_token_trans, q).astype(jnp.float32)
         with autocast(None):
             if index.token_atoms is not None and index.token_atoms_mask is not None:
@@ -328,12 +359,21 @@ class AtomAttentionDecoder(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
+        atom_dt_bundle: Any = None,
     ) -> Float[Array, "S N 3"]:
         with autocast(None):
             a_to_q = self.a_to_q_trans(a.astype(jnp.float32))
             a_to_q = broadcast_to_atoms(a_to_q, index.atom_to_token, index.atom_in_token)
         q = q + a_to_q.astype(q.dtype)
-        q = self.atom_decoder(q, c, biases, index.atom_pad_mask, conditions, bias_includes_mask=bias_includes_mask)
+        q = self.atom_decoder(
+            q,
+            c,
+            biases,
+            index.atom_pad_mask,
+            conditions,
+            bias_includes_mask=bias_includes_mask,
+            atom_dt_bundle=atom_dt_bundle,
+        )
         with autocast(None):
             return _run(self.atom_feat_to_atom_pos_update, q.astype(jnp.float32))
 

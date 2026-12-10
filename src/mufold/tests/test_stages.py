@@ -6,9 +6,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, prepare_af3_summary_inputs
 from mufold.nn.kernels import fast_inference
 from mufold.nn.linear import Linear
-from mufold.nn.stages import StageCache, compile_stages, partition_params, staged_executables
+from mufold.nn.stages import (
+    StageCache,
+    compile_stages,
+    partition_params,
+    staged_executables,
+    to_host_numpy,
+    to_jax_arrays,
+)
 
 KEY = jax.random.key(0)
 
@@ -121,3 +129,63 @@ def test_stage_cache_keys_effective_fast_inference_and_matmul_precision(monkeypa
     with fast_inference(False):
         assert executables(model, x, cache) is not cuda_default
     assert len(cache) == 2
+
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "512")
+    assert executables(model, x, cache) is not cuda_default
+    assert len(cache) == 3
+
+
+def test_to_host_numpy_and_to_jax_arrays_convert_foreign_cuda_arrays():
+    class FakeCudaArray:
+        def __init__(self, data: np.ndarray) -> None:
+            self._data = data
+            self.shape = data.shape
+            self.dtype = data.dtype
+
+        def to_numpy(self) -> np.ndarray:
+            return self._data.copy()
+
+    raw = np.arange(12, dtype=np.float32).reshape(3, 4)
+    jax_arr = jnp.asarray(raw)
+    tree = {"cuda": FakeCudaArray(raw), "jax": jax_arr, "none": None, "scalar": 3}
+
+    host = to_host_numpy(tree)
+    assert isinstance(host["cuda"], np.ndarray)
+    assert isinstance(host["jax"], np.ndarray)
+    assert host["none"] is None
+    assert host["scalar"] == 3
+    np.testing.assert_array_equal(host["cuda"], raw)
+    np.testing.assert_array_equal(host["jax"], raw)
+
+    as_jax = to_jax_arrays(tree)
+    assert isinstance(as_jax["cuda"], jax.Array)
+    assert as_jax["jax"] is jax_arr  # existing JAX arrays are left untouched
+    assert as_jax["none"] is None
+    assert as_jax["scalar"] == 3
+    np.testing.assert_array_equal(np.asarray(as_jax["cuda"]), raw)
+
+    # prepare_af3_summary_inputs converts FakeCudaArray leaves cleanly to host NumPy arrays.
+    n_tok, n_atom = 4, 6
+    disto = FakeCudaArray(np.zeros((n_tok, n_tok, 8), dtype=np.float32))
+    coords = FakeCudaArray(np.ones((2, n_atom, 3), dtype=np.float32))
+    reduced: Any = ReducedAf3Confidence(
+        plddt_atom=FakeCudaArray(np.full((2, n_atom), 0.8, dtype=np.float32)),  # type: ignore[arg-type]
+        pae=FakeCudaArray(np.full((2, n_tok, n_tok), 2.0, dtype=np.float32)),  # type: ignore[arg-type]
+        pde=FakeCudaArray(np.full((2, n_tok, n_tok), 1.5, dtype=np.float32)),  # type: ignore[arg-type]
+        ptm_arr=FakeCudaArray(np.full((2, n_tok, n_tok), 0.9, dtype=np.float32)),  # type: ignore[arg-type]
+        pair_ptm_arr=FakeCudaArray(np.full((2, n_tok, n_tok), 0.85, dtype=np.float32)),  # type: ignore[arg-type]
+    )
+    contact, coords_host, sample_scores = prepare_af3_summary_inputs(
+        distogram=disto,
+        confidence=reduced,
+        coords=coords,
+        asym_id=np.zeros(n_tok, dtype=np.int32),
+        contact_mask=np.array([True, True, False, False, False, False, False, False]),
+    )
+    assert isinstance(contact, np.ndarray)
+    assert contact.shape == (n_tok, n_tok)
+    assert isinstance(coords_host, np.ndarray)
+    assert coords_host.shape == (2, n_atom, 3)
+    assert len(sample_scores) == 2
+    plddt_s, pde_s, pae_s, (ptm_s, pair_ptm_s) = sample_scores[0]["reduced"]
+    assert all(isinstance(a, np.ndarray) for a in (plddt_s, pde_s, pae_s, ptm_s, pair_ptm_s))

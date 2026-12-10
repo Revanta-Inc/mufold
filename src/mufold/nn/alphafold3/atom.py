@@ -10,9 +10,11 @@ from mufold.nn.alphafold3.utils import (
     broadcast_token_to_atom,
     gather_pair_in_trunks,
 )
+from mufold.nn.atoms import mean_over_token_atoms
 from mufold.nn.attention import trunk_pad_mask
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
 
 __all__ = ["AtomAttentionDecoder", "AtomAttentionEncoder", "AtomConditioning"]
 
@@ -138,6 +140,8 @@ class AtomAttentionEncoder(eqx.Module):
         v_lm: Float[Array, "... t q k 1"],
         atom_to_token_idx: Int[Array, " n_atom"],
         z: Float[Array, "... n_token n_token c_z"] | None = None,
+        *,
+        window_chunk: int | None = None,
     ) -> tuple[Float[Array, "... t q k c_atompair"], Float[Array, "... n_atom c_atom"]]:
         """Build the noise-independent atom and atom-pair features."""
         n_atom = ref_pos.shape[-2]
@@ -163,8 +167,44 @@ class AtomAttentionEncoder(eqx.Module):
             if self.layernorm_z is None or self.linear_no_bias_z is None:
                 raise ValueError("z was supplied but this encoder was built without coords")
             idx_q, idx_k = block_qk(atom_to_token_idx, self.n_queries, self.n_keys, axis=-1)
-            z_pair = gather_pair_in_trunks(z, idx_q, idx_k)
-            p_lm = p_lm + self.linear_no_bias_z(self.layernorm_z(z_pair))
+            n_trunks = int(idx_q.shape[0])
+            layernorm_z, linear_z = self.layernorm_z, self.linear_no_bias_z
+
+            def _proj_win(iq_sl: Array, ik_sl: Array) -> Array:
+                return linear_z(layernorm_z(gather_pair_in_trunks(z, iq_sl, ik_sl)))
+
+            if window_chunk is None:
+                if z.shape[-2] <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                    w_chunk = n_trunks
+                else:
+                    lead_size = 1
+                    for d in z.shape[:-3]:
+                        lead_size *= d
+                    per_win = lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4
+                    raw_w = max(1, (64 << 20) // max(1, per_win))
+                    w_chunk = min(n_trunks, 1 << (raw_w.bit_length() - 1))
+            else:
+                w_chunk = min(n_trunks, window_chunk)
+            if n_trunks <= w_chunk:
+                pair = _proj_win(idx_q, idx_k)
+            else:
+                full_w = (n_trunks // w_chunk) * w_chunk
+                starts_w = jnp.arange(0, full_w, w_chunk, dtype=jnp.int32)
+                body_w = jax.checkpoint(
+                    lambda w0: _proj_win(
+                        jax.lax.dynamic_slice_in_dim(idx_q, w0, w_chunk, axis=0),
+                        jax.lax.dynamic_slice_in_dim(idx_k, w0, w_chunk, axis=0),
+                    ),
+                    prevent_cse=False,
+                )
+                slabs = jax.lax.map(body_w, starts_w)
+                lead = z.shape[:-3]
+                if lead:
+                    slabs = jnp.moveaxis(slabs, 0, -5)
+                pair = slabs.reshape(*lead, full_w, self.n_queries, self.n_keys, linear_z.out_features)
+                if full_w != n_trunks:
+                    pair = jnp.concatenate((pair, _proj_win(idx_q[full_w:], idx_k[full_w:])), axis=-4)
+            p_lm = p_lm + pair
         return p_lm, c_l
 
     def _condition_on_trunk(self, c_l: Array, s: Float[Array, "... n_token c_s"], atom_to_token_idx: Array) -> Array:
@@ -213,9 +253,7 @@ class AtomAttentionEncoder(eqx.Module):
         q_l = self.atom_transformer(q_l, None, None, prepared=conditioning.encoder, atom_mask=atom_mask)
         q_proj = jax.nn.relu(self.linear_no_bias_q(q_l))
         if token_atom_index is not None and token_atom_mask is not None:
-            gathered = jnp.take(q_proj.astype(jnp.float32), token_atom_index, axis=-2)
-            summed = jnp.sum(gathered * token_atom_mask[..., None], axis=-2)
-            a = (summed / jnp.maximum(token_atom_mask.sum(-1)[:, None], 1.0)).astype(q_proj.dtype)
+            a = mean_over_token_atoms(q_proj, token_atom_index, token_atom_mask)
         else:
             owner = atom_to_token_idx if atom_mask is None else jnp.where(atom_mask, atom_to_token_idx, n_token)
             a = aggregate_atom_to_token(q_proj, owner, n_token, reduce="mean")

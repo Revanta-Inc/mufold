@@ -26,7 +26,15 @@ from mufold.models.promera.sampler import sample_diffusion
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    StageArgs,
+    StageCache,
+    partition_params,
+    stage_compiler_options,
+    staged_executables,
+    to_host_numpy,
+    to_jax_arrays,
+)
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -524,6 +532,7 @@ def _predict(
     if objective is not None:
         from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
 
+        trunk = to_jax_arrays(trunk)
         assert trunk.distogram_logits is not None
         distribution = _distogram_distribution(
             trunk.distogram_logits, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
@@ -562,7 +571,7 @@ def _predict(
         conf_dev["pair_ptm_arr"][:, :n_tok, :n_tok],
         contact_dev["contact_logits"][:, :n_tok, :n_tok],
         contact_dev["pred_dist"][:, :n_tok, :n_tok],
-        trunk.distogram_logits[:n_tok, :n_tok].astype(jnp.float32),
+        trunk.distogram_logits[:n_tok, :n_tok],
     ]
     if keep_logits:
         fetch.extend(
@@ -572,7 +581,7 @@ def _predict(
                 conf_dev["pde_logits"][:, :n_tok, :n_tok],
             )
         )
-    fetched = jax.device_get(tuple(fetch))
+    fetched = to_host_numpy(tuple(fetch))
     coords_np = np.asarray(fetched[0])
     pae = np.asarray(fetched[1], dtype=np.float32)
     pde = np.asarray(fetched[2], dtype=np.float32)

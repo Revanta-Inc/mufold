@@ -7,7 +7,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from highpairformer import jax as hpf_jax
 from tensorferry import Pending, join
 from tensorferry.cache import CacheLike
 
@@ -16,6 +15,30 @@ from mufold.convert import check_weight_precision, load_prepare, load_weights_as
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
+from mufold.models.boltz2._inference_stages import (
+    OFFLOAD_DISTOGRAM_ABOVE as OFFLOAD_DISTOGRAM_ABOVE,
+)
+from mufold.models.boltz2._inference_stages import (
+    OFFLOAD_TRUNK_Z_ABOVE as OFFLOAD_TRUNK_Z_ABOVE,
+)
+from mufold.models.boltz2._inference_stages import (
+    STREAM_CONFIDENCE_ABOVE as STREAM_CONFIDENCE_ABOVE,
+)
+from mufold.models.boltz2._inference_stages import (
+    STREAM_SINGLE_CONFIDENCE_ABOVE as STREAM_SINGLE_CONFIDENCE_ABOVE,
+)
+from mufold.models.boltz2._inference_stages import (
+    _bfactor,
+    _compact_index_matrices,
+    _compiled,
+    _device_feats,
+    _offload_distogram,
+    _offload_trunk_z,
+    _Plan,
+    _stream_confidence,
+    _trim,
+    compilation_cache,
+)
 from mufold.models.boltz2.config import (
     AFFINITY_INFERENCE,
     InferenceConfig,
@@ -26,16 +49,21 @@ from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.constraints import Affinity, Constraint
 from mufold.models.boltz2.data.features import JobFeatures, affinity_features, features_for_job, pad_features
 from mufold.models.boltz2.data.templates import Template as BoltzTemplate
-from mufold.models.boltz2.metrics import confidence_features, confidence_score, confidence_summary, rank_samples
-from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput, block_lists
+from mufold.models.boltz2.metrics import (
+    confidence_features,
+    confidence_score,
+    confidence_summary,
+    distogram_contact_probs,
+    rank_samples,
+)
+from mufold.models.boltz2.model.boltz2 import Boltz2, block_lists
 from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.potentials.steering import build_steering
-from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import partition_params, to_host_numpy, to_jax_arrays
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -185,290 +213,6 @@ def _unused_by_affinity(key: str) -> bool:
 def prepare(model: Boltz2, *, dtype: Any = None) -> Boltz2:
     """Every scanned block list held as one stacked view, optionally pre-casting bf16 projections."""
     return prepare_model(model, block_lists, pack=True, dtype=dtype)
-
-
-def _widen(tree: Any) -> Any:
-    return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
-
-
-@hpf_jax.filter_jit
-def _bfactor(model: Boltz2, trunk: TrunkOutput, precision: Precision) -> jax.Array | None:
-    with autocast(precision_dtype(precision)):
-        return _widen(model.bfactor(trunk))
-
-
-@dataclass(frozen=True)
-class _Plan:
-    """Everything static about one pass: part of the executable cache key."""
-
-    recycling_steps: int
-    sampling_steps: int
-    num_samples: int
-    templates: bool
-    kernel: TriangleKernelSpec
-    precision: Precision
-    keep_confidence_logits: bool = False
-    masked_centering: bool = False
-    padded: bool = True
-
-
-def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:
-    static, steering_static = bundle
-    plan, cfg = statics["plan"], statics["cfg"]
-    network_dtype = precision_dtype(plan.precision)
-
-    def trunk(params: Any, feats: dict) -> tuple[TrunkOutput, Any]:
-        model = eqx.combine(params, static)
-        with autocast(network_dtype):
-            out = model.trunk(
-                feats,
-                recycling_steps=plan.recycling_steps,
-                templates=plan.templates,
-                kernel=plan.kernel,
-                padded=plan.padded,
-            )
-            return _widen(out), _bfactor(model, out, plan.precision)
-
-    def sampler(params: Any, feats: dict, trunk: TrunkOutput, key: jax.Array, steering: Any) -> jax.Array:
-        model = eqx.combine(params, static)
-        steering = eqx.combine(steering, steering_static)
-        with autocast(network_dtype):
-            ctx = model.score_context(feats, trunk)
-            return sample(
-                model.structure_module,
-                ctx,
-                cfg.diffusion,
-                num_samples=plan.num_samples,
-                num_steps=plan.sampling_steps,
-                key=key,
-                steering=steering,
-                masked_centering=plan.masked_centering,
-            )
-
-    def confidence(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array) -> dict:
-        model = eqx.combine(params, static)
-        with autocast(network_dtype):
-            out = model.confidence(feats, trunk, coords, kernel=plan.kernel, padded=plan.padded)
-            if not plan.keep_confidence_logits:
-                for name in ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits"):
-                    out.pop(name, None)
-            return _widen(out)
-
-    def affinity(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array, iptm: jax.Array) -> dict:
-        model = eqx.combine(params, static)
-        return model.affinity(feats, trunk, coords, iptm, kernel=plan.kernel)
-
-    return trunk, sampler, confidence, affinity
-
-
-compilation_cache = StageCache()
-
-
-def _compiled(
-    model: Boltz2,
-    feats: dict,
-    steering: Any,
-    plan: _Plan,
-    cfg: InferenceConfig,
-    key: jax.Array,
-    *,
-    with_affinity: bool,
-) -> tuple[Any, Any, tuple]:
-    stages = staged_executables(
-        compilation_cache,
-        (model, steering),
-        (feats, key),
-        {"plan": plan, "cfg": cfg, "with_affinity": with_affinity},
-        bind=_stages,
-        options=stage_compiler_options(4),
-        plan=lambda params, arrays: _stage_args(params, arrays, with_affinity=with_affinity),
-        token_count=feats["token_pad_mask"].shape[0],
-    )
-    params, steering_params = partition_params((model, steering))[0]
-    return params, steering_params, stages
-
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample (avoids S x 2 x N^2 x 256 B peak).
-STREAM_CONFIDENCE_ABOVE = 1536
-
-
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return num_samples > 1 and n_tokens > STREAM_CONFIDENCE_ABOVE
-
-
-def _stage_args(params: Any, arrays: tuple[Any, ...], *, with_affinity: bool) -> tuple[StageArgs, ...]:
-    params, steering_params = params
-    feats, key = arrays
-    n_tokens = int(feats["token_pad_mask"].shape[0])
-
-    def conf_args(outs: Sequence[Any]) -> tuple[Any, ...]:
-        coords_s = outs[1]
-        if _stream_confidence(n_tokens, int(coords_s.shape[0])):
-            coords_s = jax.ShapeDtypeStruct((1, *coords_s.shape[1:]), coords_s.dtype)
-        return (params, feats, outs[0][0], coords_s)
-
-    def aff_args(outs: Sequence[Any]) -> tuple[Any, ...] | None:
-        if not with_affinity:
-            return None
-        iptm = outs[2]["iptm"]
-        if _stream_confidence(n_tokens, int(outs[1].shape[0])):
-            iptm = jax.ShapeDtypeStruct((int(outs[1].shape[0]), *iptm.shape[1:]), iptm.dtype)
-        return (params, feats, outs[0][0], outs[1], iptm)
-
-    return (
-        lambda outs: (params, feats),
-        lambda outs: (params, feats, outs[0][0], key, steering_params),
-        conf_args,
-        aff_args,
-    )
-
-
-# Feature keys read by the compiled JAX stages (trunk, sampler, confidence, affinity).
-# Host-only steering constraint tables (variable length per job) and unused features such as
-# ``r_set_to_rep_atom`` stay on the host so ``PadTo`` jobs share one ``StageCache`` signature.
-_DEVICE_KEYS: frozenset[str] = frozenset(
-    {
-        "affinity_mw",
-        "affinity_token_mask",
-        "asym_id",
-        "atom_pad_mask",
-        "atom_to_token",
-        "conf_chain_ids",
-        "conf_frame_atom",
-        "conf_frame_index",
-        "conf_frame_key",
-        "contact_conditioning",
-        "contact_threshold",
-        "cyclic_period",
-        "deletion_mean",
-        "deletion_mean_affinity",
-        "deletion_value",
-        "entity_id",
-        "frames_idx",
-        "has_deletion",
-        "method_feature",
-        "modified",
-        "mol_type",
-        "msa",
-        "msa_mask",
-        "msa_paired",
-        "msa_probabilities",
-        "profile",
-        "profile_affinity",
-        "ref_atom_name_chars",
-        "ref_charge",
-        "ref_element",
-        "ref_pos",
-        "ref_space_uid",
-        "res_type",
-        "residue_index",
-        "sym_id",
-        "template_ca",
-        "template_cb",
-        "template_frame_rot",
-        "template_frame_t",
-        "template_mask",
-        "template_mask_cb",
-        "template_mask_frame",
-        "template_restype",
-        "token_atom_index",
-        "token_atom_mask",
-        "token_bonds",
-        "token_index",
-        "token_pad_mask",
-        "token_to_rep_atom",
-        "type_bonds",
-        "visibility_ids",
-    }
-)
-
-
-_NARROW_DEVICE_DTYPES: dict[str, np.dtype] = {
-    "contact_conditioning": np.dtype(np.uint8),
-    "msa": np.dtype(np.int8),
-    "msa_mask": np.dtype(np.uint8),
-    "ref_atom_name_chars": np.dtype(np.uint8),
-    "ref_element": np.dtype(np.uint8),
-}
-
-# Host-only 2D atom<->token matrices that neither inference nor steering reads.
-_UNUSED_INFERENCE_KEYS = frozenset({"r_set_to_rep_atom", "token_to_center_atom"})
-
-
-def _compact_index_matrices(feats: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop unused host-only 2D matrices and compact one-hot atom/token maps to 1D int32 indices."""
-    out = {k: v for k, v in feats.items() if k not in _UNUSED_INFERENCE_KEYS}
-    a2t = out.get("atom_to_token")
-    if a2t is not None:
-        arr = np.asarray(a2t)
-        if arr.ndim == 2 and "atom_pad_mask" in out:
-            pad = np.asarray(out["atom_pad_mask"]) > 0
-            if np.array_equal(arr.any(axis=-1), pad):
-                out["atom_to_token"] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
-    rep = out.get("token_to_rep_atom")
-    if rep is not None:
-        arr = np.asarray(rep)
-        if arr.ndim == 2 and "token_pad_mask" in out:
-            pad = np.asarray(out["token_pad_mask"]) > 0
-            if np.array_equal(arr.any(axis=-1), pad):
-                out["token_to_rep_atom"] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
-    return out
-
-
-def _device_feats(feats: Mapping[str, Any], *, abstract: bool = False) -> dict[str, Any]:
-    compact = _compact_index_matrices(feats)
-    out: dict[str, Any] = {}
-    for name, value in compact.items():
-        if name not in _DEVICE_KEYS:
-            continue
-        is_jax = isinstance(value, (jax.Array, jax.ShapeDtypeStruct))
-        dtype = np.dtype(value.dtype) if is_jax else np.asarray(value).dtype
-        if dtype.kind not in "biuf":
-            continue
-        target_dtype = _NARROW_DEVICE_DTYPES.get(name)
-        if target_dtype is None:
-            if dtype == np.int64 and not jax.config.jax_enable_x64:
-                target_dtype = np.dtype(np.int32)
-            elif dtype == np.float64 and not jax.config.jax_enable_x64:
-                target_dtype = np.dtype(np.float32)
-            else:
-                target_dtype = dtype
-        if abstract:
-            shape = value.shape if is_jax else np.asarray(value).shape
-            out[name] = jax.ShapeDtypeStruct(shape, target_dtype)
-        elif is_jax:
-            out[name] = value if value.dtype == target_dtype else value.astype(target_dtype)
-        else:
-            array = np.asarray(value)
-            if array.dtype != target_dtype:
-                array = array.astype(target_dtype, copy=False)
-            out[name] = jnp.asarray(array)
-    return out
-
-
-# The confidence outputs with a token axis (after the leading sample axis); the
-# rest are per-sample scalars or the [S, C, C] chain-pair table.
-_TOKEN_AXES: dict[str, int] = {
-    "pae": 2,
-    "pae_logits": 2,
-    "pde": 2,
-    "pde_logits": 2,
-    "plddt": 1,
-    "plddt_logits": 1,
-    "resolved_logits": 1,
-}
-
-
-def _trim(conf: dict[str, Any], n_tokens: int) -> dict[str, Any]:
-    """Drop the padded tokens from the confidence outputs (a no-op without padding)."""
-    out = dict(conf)
-    for name, axes in _TOKEN_AXES.items():
-        value = out.get(name)
-        if value is None or all(value.shape[a + 1] == n_tokens for a in range(axes)):
-            continue
-        out[name] = value[(slice(None), *(slice(0, n_tokens),) * axes)]
-    return out
 
 
 _AA_COLUMNS = tuple(const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS)
@@ -689,16 +433,23 @@ def _run_pass(
     network = model.result() if loading else model
     params = partition_params(network)[0]
     trunk_fn, sampler_fn, conf_fn = stages[:3]
-    trunk, pbfactor = run_stage("trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes")
+    n_tokens = int(feats["token_pad_mask"].shape[0])
+    offload_disto = _offload_distogram(n_tokens)
+    trunk, pbfactor, contact_probs = run_stage(
+        "trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes"
+    )
     conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 
+        trunk = to_jax_arrays(trunk)
         distribution = _distogram_distribution(
             trunk.pdistogram, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
-        embedded = embed_inputs(network, feats, precision, s_inputs=trunk.s_inputs)
+        embedded = embed_inputs(
+            network, feats, precision, s_inputs=trunk.s_inputs, return_relpos=trunk.relpos is not None
+        )
         adapter = SteeringAdapter(
             network, feats, distribution, plan.kernel, plan.templates, precision, plan.padded, embedded=embedded
         )
@@ -706,48 +457,117 @@ def _run_pass(
         trunk = released.sampling_output_like(trunk)
         if steering_config.confidence_trunk == "steered":
             conf_trunk = trunk
+            if offload_disto:
+                contact_probs = distogram_contact_probs(conf_trunk.pdistogram)
         del adapter, embedded, released, distribution
         pbfactor = _bfactor(network, trunk, precision)
+    distogram_host: np.ndarray | None = None
+    if offload_disto:
+        disto = trunk.pdistogram
+        if n_token is not None:
+            disto = disto[:n_token, :n_token]
+        distogram_host = np.asarray(to_host_numpy(disto), dtype=np.float32)
+        empty_disto = jnp.empty((0,), trunk.pdistogram.dtype)
+        if conf_trunk is trunk:
+            trunk = trunk._replace(pdistogram=empty_disto)
+            conf_trunk = trunk
+        else:
+            trunk = trunk._replace(pdistogram=empty_disto)
+            conf_trunk = conf_trunk._replace(pdistogram=empty_disto)
+    pdistogram_ref = None if distogram_host is not None else trunk.pdistogram
+    offload_z = not with_affinity and _offload_trunk_z(n_tokens)
+    conf_z_host: np.ndarray | None = None
+    conf_shell: Any = None
+    if offload_z:
+        conf_z_host = np.asarray(to_host_numpy(conf_trunk.z))
+        conf_shell = conf_trunk._replace(z=jnp.empty((0,), conf_trunk.z.dtype))
+        conf_trunk = None
+
+    def _run_diffusion() -> jax.Array:
+        nonlocal trunk
+        consume = getattr(sampler_fn, "call_consuming", None)
+        if offload_z and consume is not None:
+            sampler_args = [params, feats, trunk, key, s_params]
+            trunk = None
+            return consume(sampler_args)
+        out = sampler_fn(params, feats, trunk, key, s_params)
+        if offload_z:
+            trunk = None
+        return out
+
     coords = run_stage(
         "diffusion",
-        lambda: sampler_fn(params, feats, trunk, key, s_params),
+        _run_diffusion,
         total=plan.sampling_steps,
         unit="steps",
     )
+    if conf_z_host is not None:
+        assert conf_shell is not None
+        conf_trunk = conf_shell._replace(z=jnp.asarray(conf_z_host))
+        conf_shell = None
+        del conf_z_host
     n_out = int(coords.shape[0])
     # Trim padded axes on-device before D2H so padded host arrays are never allocated or pinned by views.
-    if _stream_confidence(int(feats["token_pad_mask"].shape[0]), n_out):
+    if _stream_confidence(n_tokens, n_out):
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = conf_fn(params, feats, conf_trunk, coords[i : i + 1])
+                coords_i = coords[i : i + 1]
+                consume = getattr(conf_fn, "call_consuming", None)
+                if not with_affinity and i == n_out - 1 and consume is not None:
+                    conf_trunk_i = conf_trunk
+                    conf_args = [params, feats, conf_trunk_i, coords_i, contact_probs]
+                    trunk = conf_trunk = conf_trunk_i = None
+                    part = consume(conf_args)
+                else:
+                    part = conf_fn(params, feats, conf_trunk, coords_i, contact_probs)
                 if n_token is not None:
                     part = _trim(part, n_token)
-                parts.append(jax.device_get(part))
+                parts.append(to_host_numpy(part))
                 step(i + 1)
         conf_np = {k: np.concatenate([np.asarray(p[k]) for p in parts], axis=0) for k in parts[0]}
         conf_iptm = jnp.asarray(conf_np["iptm"])
     else:
-        conf = run_stage("confidence", lambda: conf_fn(params, feats, conf_trunk, coords), total=n_out, unit="samples")
+
+        def _run_confidence() -> dict[str, Any]:
+            nonlocal trunk, conf_trunk
+            consume = getattr(conf_fn, "call_consuming", None)
+            if not with_affinity and consume is not None:
+                conf_trunk_i = conf_trunk
+                conf_args = [params, feats, conf_trunk_i, coords, contact_probs]
+                trunk = conf_trunk = conf_trunk_i = None
+                return consume(conf_args)
+            return conf_fn(params, feats, conf_trunk, coords, contact_probs)
+
+        conf = run_stage(
+            "confidence",
+            _run_confidence,
+            total=n_out,
+            unit="samples",
+        )
         conf_iptm = conf["iptm"]
         if n_token is not None:
             conf = _trim(conf, n_token)
-        conf_np = {k: np.asarray(v) for k, v in jax.device_get(conf).items()}
+        conf_np = {k: np.asarray(v) for k, v in to_host_numpy(conf).items()}
     aff = None
     if with_affinity:
         aff = run_stage("affinity", stages[3], params, feats, trunk, coords, conf_iptm)
-        aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in jax.device_get(aff).items()}
+        aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in to_host_numpy(aff).items()}
     coords_out = coords if n_atom is None else coords[:, :n_atom]
     pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else pbfactor[:n_token]
-    distogram = trunk.pdistogram
-    if n_token is not None:
-        distogram = distogram[:n_token, :n_token]
+    if distogram_host is None:
+        assert pdistogram_ref is not None
+        distogram = pdistogram_ref
+        if n_token is not None:
+            distogram = distogram[:n_token, :n_token]
+        distogram_host = np.asarray(to_host_numpy(distogram), dtype=np.float32)
+    pdistogram_ref = None
     return (
         conf_np,
-        np.asarray(jax.device_get(coords_out)),
-        None if pbfactor_out is None else np.asarray(jax.device_get(pbfactor_out)),
+        np.asarray(to_host_numpy(coords_out)),
+        None if pbfactor_out is None else np.asarray(to_host_numpy(pbfactor_out)),
         aff,
-        np.asarray(jax.device_get(distogram), dtype=np.float32),
+        distogram_host,
         report,
     )
 

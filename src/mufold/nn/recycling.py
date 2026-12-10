@@ -23,7 +23,7 @@ class EmbeddedInputs(eqx.Module):
 
     s_inputs: Array
     s_init: Array | None
-    z_init: Array
+    z_init: Array | None
     relpos: Array | None = None
     token_bonds: Array | None = None
     token_mask: Array | None = None
@@ -39,12 +39,18 @@ class RecyclingState[T: Array | jax.ShapeDtypeStruct](eqx.Module):
 
 
 def initial_carry(
-    initial: RecyclingState | None, s_like: Array, z_like: Array, dtype: DTypeLike | None = None
+    initial: RecyclingState | None,
+    s_like: Array,
+    z_like: Array,
+    dtype: DTypeLike | None = None,
+    *,
+    z_dtype: DTypeLike | None = None,
 ) -> tuple[Array, Array]:
     """The `(s, z)` a recycling loop starts from: zeros, or `initial` checked against the trunk's shapes."""
-    s_dtype, z_dtype = (s_like.dtype, z_like.dtype) if dtype is None else (dtype, dtype)
+    s_dt = s_like.dtype if dtype is None else dtype
+    z_dt = z_dtype if z_dtype is not None else (z_like.dtype if dtype is None else dtype)
     if initial is None:
-        return jnp.zeros(s_like.shape, s_dtype), jnp.zeros(z_like.shape, z_dtype)
+        return jnp.zeros(s_like.shape, s_dt), jnp.zeros(z_like.shape, z_dt)
     if initial.s is None:
         raise ValueError("this trunk carries a single representation; the initial_state has none")
     if initial.s.shape != s_like.shape or initial.z.shape != z_like.shape:
@@ -52,7 +58,7 @@ def initial_carry(
             f"initial_state has shapes {initial.s.shape}, {initial.z.shape}; "
             f"the trunk carries {s_like.shape}, {z_like.shape}"
         )
-    return initial.s.astype(s_dtype), initial.z.astype(z_dtype)
+    return initial.s.astype(s_dt), initial.z.astype(z_dt)
 
 
 def recycle[T](step: Callable[[T, Any], T], carry: T, steps: int, xs: Any = None, *, stop_gradient: bool = False) -> T:

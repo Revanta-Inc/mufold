@@ -40,9 +40,17 @@ from mufold.nn.alphafold3.confidence import (
 )
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    StageArgs,
+    StageCache,
+    partition_params,
+    stage_compiler_options,
+    staged_executables,
+    to_host_numpy,
+    to_jax_arrays,
+)
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -521,6 +529,7 @@ def _forward(
     if objective is not None:
         from mufold.models.protenix2.steering import SteeringAdapter, embed_inputs
 
+        trunk, distogram = to_jax_arrays((trunk, distogram))
         distribution = _distogram_distribution(distogram, token_mask=batch["token_mask"], asym_id=batch["asym_id"])
         embedded = embed_inputs(model, batch)
         adapter = SteeringAdapter(
@@ -554,7 +563,7 @@ def _forward(
                 part = confidence_stage(params, batch, conf_trunk, coords[i : i + 1])
                 if n_token is not None and n_atom is not None:
                     part = cut_af3_confidence(part, n_token, n_atom)
-                parts.append(jax.device_get(part))
+                parts.append(to_host_numpy(part))
                 step(i + 1)
         confidence: ConfidencePredictions | ReducedAf3Confidence = concat_af3_confidence(parts)
     else:
@@ -638,7 +647,15 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
 
     def sample(params: Any, batch: Any, trunk: TrunkOutputs, key: Any) -> Array:
         model = eqx.combine(params, static)
-        trunk = jax.tree.map(lambda a: a.astype(jnp.float32), trunk)
+        n_tokens = int(batch["asym_id"].shape[0])
+        if bf16_pair_carry(n_tokens, precision=statics["precision"]):
+            trunk = TrunkOutputs(
+                s_inputs=trunk.s_inputs.astype(jnp.float32),
+                s=trunk.s.astype(jnp.float32),
+                z=trunk.z,
+            )
+        else:
+            trunk = jax.tree.map(lambda a: a.astype(jnp.float32), trunk)
         with autocast(dtype):
             return model.sample_coordinates(batch, trunk, key=key, config=sampler, padded=padded)
 

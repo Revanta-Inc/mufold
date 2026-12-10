@@ -1,4 +1,5 @@
 import math
+from collections.abc import Callable
 
 import equinox as eqx
 import jax
@@ -7,7 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast
+from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, env_threshold
 from mufold.nn.transition import Transition
 
 __all__ = ["FourierEmbedding", "PairwiseConditioning", "SingleConditioning"]
@@ -86,10 +87,59 @@ class PairwiseConditioning(eqx.Module):
         self.dim_pairwise_init_proj = [LayerNorm(c_in), linear(c_in, token_z, keys[0])]
         self.transitions = [Transition(token_z, transition_expansion_factor * token_z, key=k) for k in keys[1:]]
 
-    def __call__(self, z_trunk: Array, relpos: Array) -> Array:
-        z = jnp.concatenate([z_trunk, relpos], axis=-1)
-        for layer in self.dim_pairwise_init_proj:
-            z = layer(z)
-        for transition in self.transitions:
-            z = transition(z) + z
-        return z
+    def __call__(
+        self,
+        z_trunk: Array,
+        relpos: Array | None,
+        *,
+        relpos_slice: Callable[[Array | int, int], Array] | None = None,
+        row_chunk: int | None = None,
+    ) -> Array:
+        if relpos is None and relpos_slice is None:
+            raise ValueError("either relpos or relpos_slice must be provided")
+
+        def slab(z_sl: Array, rel_sl: Array) -> Array:
+            z = jnp.concatenate([z_sl, rel_sl], axis=-1)
+            for layer in self.dim_pairwise_init_proj:
+                z = layer(z)
+            for transition in self.transitions:
+                z = transition(z) + z
+            return z
+
+        if z_trunk.ndim != 3:
+            assert relpos is not None
+            return slab(z_trunk, relpos)
+
+        n, _, c_z = z_trunk.shape
+        c_in = self.dim_pairwise_init_proj[1].in_features
+        if row_chunk is None:
+            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+                row_chunk = n
+            else:
+                per_row = n * max(c_in, 4 * c_z) * 4
+                raw = max(1, (64 << 20) // max(1, per_row))
+                row_chunk = min(n, 1 << (raw.bit_length() - 1))
+        if relpos is not None:
+            get_rel: Callable[[Array | int, int], Array] = lambda i0, sz: jax.lax.dynamic_slice_in_dim(  # noqa: E731
+                relpos, i0, sz, axis=0
+            )
+        else:
+            assert relpos_slice is not None
+            get_rel = relpos_slice
+
+        if n <= row_chunk:
+            rel = relpos if relpos is not None else get_rel(0, n)
+            return slab(z_trunk, rel)
+
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+
+        def body(i0: Array) -> Array:
+            z_sl = jax.lax.dynamic_slice_in_dim(z_trunk, i0, row_chunk, axis=0)
+            return slab(z_sl, get_rel(i0, row_chunk))
+
+        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, -1)
+        if full != n:
+            rel_tail = relpos[full:] if relpos is not None else get_rel(full, n - full)
+            out = jnp.concatenate((out, slab(z_trunk[full:], rel_tail)), axis=0)
+        return out

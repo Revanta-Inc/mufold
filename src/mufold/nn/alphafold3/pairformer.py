@@ -401,6 +401,29 @@ class PairformerStack(eqx.Module):
     def n_blocks(self) -> int:
         return len(self.blocks)
 
+    def prepare_pair(
+        self,
+        z: Float[Array, "... n n c_z"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+    ) -> tuple[tuple[Any, Any, Any, Any], ...]:
+        """Pre-stack and optionally prepare pair-block weights once outside a recycle loop."""
+        if not self.blocks:
+            return ()
+        grouped = group_blocks(self.blocks)
+        groups = grouped.groups if isinstance(grouped, Grouped) else (grouped,)
+        prepared_groups: list[tuple[Any, Any, Any, Any]] = []
+        cur_c = int(z.shape[-1])
+        for group in groups:
+            index = group.checkpoint_indices[0] if group.checkpoint_indices is not None else 0
+            adapter = self.adapters.get(f"before_block_{index}")
+            if adapter is not None:
+                cur_c = int(adapter.pair_adapter.out_features)
+            z_spec = jax.ShapeDtypeStruct((*z.shape[:-1], cur_c), z.dtype)
+            prepared_groups.append(self._prepare_group(group, z_spec, trimul_kernel, triattn_kernel))
+        return tuple(prepared_groups)
+
     def __call__(
         self,
         s: Float[Array, "... n c_s"] | None,
@@ -411,6 +434,7 @@ class PairformerStack(eqx.Module):
         triattn_kernel: TriangleKernel = "auto",
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         remat: bool = False,
+        prepared_groups: tuple[tuple[Any, Any, Any, Any], ...] | None = None,
     ) -> tuple[Float[Array, "... n c_s"] | None, Float[Array, "... n n c_z"]]:
         if not self.blocks:
             return s, z
@@ -421,7 +445,7 @@ class PairformerStack(eqx.Module):
         track_blocks = s is not None and active_recycle() is not None
         total_blocks = self.n_blocks if track_blocks else 0
         offset = 0
-        for group in groups:
+        for gi, group in enumerate(groups):
             index = group.checkpoint_indices[0] if group.checkpoint_indices is not None else 0
             adapter = self.adapters.get(f"before_block_{index}")
             if adapter is not None:
@@ -437,10 +461,34 @@ class PairformerStack(eqx.Module):
                 remat=remat,
                 progress_offset=offset,
                 progress_total=total_blocks,
+                prepared_group=None if prepared_groups is None else prepared_groups[gi],
             )
             offset += len(group)
         adapter = self.adapters.get("after_blocks")
         return s, z if adapter is None else adapter(z)
+
+    @staticmethod
+    def _prepare_group(
+        blocks: Stacked,
+        z: Any,
+        trimul_kernel: TriangleKernel,
+        triattn_kernel: TriangleKernel,
+    ) -> tuple[Any, Any, Any, Any]:
+        stacked, static = stack_blocks(blocks, "Pairformer")
+        stacked = stacked.with_stacked_weights()
+        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
+        plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(trimul_kernel)
+            assert infer is not None
+            prepared = _prepare_pair_block(stacked, plan, infer)
+        else:
+            targets = ("tri_mul_out", "tri_mul_in", "pair_transition") + (
+                ("tri_att_start", "tri_att_end") if sample.tri_att_start is not None else ()
+            )
+            stacked = cast_stacked_bf16(stacked, *targets)
+        return stacked, static, plan, prepared
 
     @staticmethod
     def _scan(
@@ -455,22 +503,12 @@ class PairformerStack(eqx.Module):
         remat: bool,
         progress_offset: int = 0,
         progress_total: int = 0,
+        prepared_group: tuple[Any, Any, Any, Any] | None = None,
     ) -> tuple[Array | None, Array]:
-        stacked, static = stack_blocks(blocks, "Pairformer")
-        stacked = stacked.with_stacked_weights()
-        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
-        # Prepare stacked block weights once before the scan (XLA LICM hoists out of recycles).
-        prepared = None
-        if plan is not None:
-            infer = cuda_infer(trimul_kernel)
-            assert infer is not None
-            prepared = _prepare_pair_block(stacked, plan, infer)
+        if prepared_group is not None:
+            stacked, static, plan, prepared = prepared_group
         else:
-            targets = ("tri_mul_out", "tri_mul_in", "pair_transition") + (
-                ("tri_att_start", "tri_att_end") if sample.tri_att_start is not None else ()
-            )
-            stacked = cast_stacked_bf16(stacked, *targets)
+            stacked, static, plan, prepared = PairformerStack._prepare_group(blocks, z, trimul_kernel, triattn_kernel)
 
         if progress_total > 0:
 

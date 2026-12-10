@@ -1,4 +1,5 @@
 import abc
+from collections.abc import Callable
 from typing import Any, Literal
 
 import equinox as eqx
@@ -7,12 +8,18 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
 
+from mufold.models.esmfold2.model._host_stash import (
+    alloc_host_stash,
+    load_host_slab,
+    release_host_state,
+    stash_pair_to_host,
+)
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernel, is_differentiating, mlx_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, compute_dtype, env_threshold
 
 __all__ = [
     "MAX_ATOMS_PER_TOKEN",
@@ -75,11 +82,122 @@ class RowAttentionPooling(eqx.Module):
         self.attn_proj = Linear(d_pair, 1, key=k_attn, use_bias=False)
         self.out_proj = Linear(d_pair, d_single, key=k_out, use_bias=False)
 
-    def __call__(self, z: Float[Array, "n n c"], mask: Float[Array, " n"]) -> Float[Array, "n d_single"]:
-        scores = self.attn_proj(z)[..., 0]
-        scores = scores + jnp.where(mask.astype(bool)[None, :], 0.0, -1e9).astype(scores.dtype)
-        weights = jax.nn.softmax(scores, axis=-1)
-        return self.out_proj(jnp.einsum("nm,nmd->nd", weights, z))
+    def __call__(
+        self, z: Float[Array, "n n c"], mask: Float[Array, " n"], *, row_chunk: int | None = None
+    ) -> Float[Array, "n d_single"]:
+        n, _, c = z.shape
+        mask_bias = jnp.where(mask.astype(bool)[None, :], 0.0, -1e9).astype(jnp.float32)
+
+        def slab(z_sl: Array) -> Array:
+            z32 = z_sl.astype(jnp.float32)
+            scores = self.attn_proj(z32)[..., 0]
+            scores = scores + mask_bias.astype(scores.dtype)
+            weights = jax.nn.softmax(scores, axis=-1)
+            return self.out_proj(jnp.einsum("rm,rmd->rd", weights, z32))
+
+        if row_chunk is None:
+            per_row = n * c * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return slab(z)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: slab(jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0)),
+            prevent_cse=False,
+        )
+        out = jax.lax.map(body, starts).reshape(full, -1)
+        if full != n:
+            out = jnp.concatenate((out, slab(z[full:])), axis=0)
+        return out
+
+
+def _tm_per_bin(n_bins: int, token_attention_mask: Array) -> Float[Array, " bins"]:
+    bin_width = np.float32(PAE_RANGE[1] / n_bins)
+    centers = jnp.asarray((np.arange(n_bins, dtype=np.float32) + np.float32(0.5)) * bin_width)
+    n_res = jnp.sum(token_attention_mask.astype(jnp.float32))
+    d0 = jnp.float32(1.24) * jnp.power(
+        jnp.maximum(n_res, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
+    ) - jnp.float32(1.8)
+    return jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(centers / d0))
+
+
+def _add_stashed_pair_inplace(delta: Array, tok: Array, row_chunk: int = 256) -> Array:
+    n, _, c = delta.shape
+    rc = min(n, row_chunk)
+
+    if n <= rc:
+        out = load_host_slab(tok, 0, n, n, c, delta.dtype, "pair") + delta
+    else:
+        full = (n // rc) * rc
+
+        def step(d_acc: Array, i0: Array) -> tuple[Array, None]:
+            d_sl = jax.lax.dynamic_slice_in_dim(d_acc, i0, rc, axis=0)
+            upd = load_host_slab(tok, i0, rc, n, c, delta.dtype, "pair") + d_sl
+            return jax.lax.dynamic_update_slice_in_dim(d_acc, upd, i0, axis=0), None
+
+        out, _ = jax.lax.scan(step, delta, jnp.arange(0, full, rc, dtype=jnp.int32))
+        if full != n:
+            upd_tail = load_host_slab(tok, full, n - full, n, c, delta.dtype, "pair") + out[full:]
+            out = jax.lax.dynamic_update_slice_in_dim(out, upd_tail, full, axis=0)
+
+    return release_host_state(out, tok)
+
+
+def _project_pair_head(
+    pair: Float[Array, "n n c"],
+    ln: LayerNorm | None,
+    head: Linear,
+    *,
+    mean_centers: Float[Array, " bins"],
+    tm_per_bin: Float[Array, " bins"] | None = None,
+    keep_logits: bool = True,
+    row_chunk: int | None = None,
+) -> tuple[Float[Array, "n n bins"] | None, Float[Array, "n n"], Float[Array, "n n"] | None]:
+    """Row-chunked pair head projection + streaming softmax expectation (and optional TM expectation)."""
+    n, _, c = pair.shape
+    n_bins = head.out_features
+    compact_logits = (
+        keep_logits and pair.dtype == jnp.bfloat16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+    )
+
+    def slab(p_sl: Array) -> tuple[Array | None, Array, Array | None]:
+        x = p_sl.astype(jnp.float32)
+        if ln is not None:
+            x = ln(x)
+        logits_sl = head(x).astype(jnp.float32)
+        probs_sl = jax.nn.softmax(logits_sl, axis=-1)
+        mean_sl = probs_sl @ mean_centers
+        tm_sl = None if tm_per_bin is None else (probs_sl @ tm_per_bin)
+        kept = (logits_sl.astype(jnp.bfloat16) if compact_logits else logits_sl) if keep_logits else None
+        return kept, mean_sl, tm_sl
+
+    if row_chunk is None:
+        per_row = n * (c + 2 * n_bins) * 4
+        budget = (256 << 20) if pair.dtype == jnp.bfloat16 else (64 << 20)
+        raw = max(1, budget // max(1, per_row))
+        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+    if n <= row_chunk:
+        return slab(pair)
+    full = (n // row_chunk) * row_chunk
+    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+    body = jax.checkpoint(
+        lambda i0: slab(jax.lax.dynamic_slice_in_dim(pair, i0, row_chunk, axis=0)),
+        prevent_cse=False,
+    )
+    logits_slabs, mean_slabs, tm_slabs = jax.lax.map(body, starts)
+    logits = None if logits_slabs is None else logits_slabs.reshape(full, n, n_bins)
+    mean = mean_slabs.reshape(full, n)
+    tm = None if tm_slabs is None else tm_slabs.reshape(full, n)
+    if full != n:
+        t_logits, t_mean, t_tm = slab(pair[full:])
+        if logits is not None and t_logits is not None:
+            logits = jnp.concatenate((logits, t_logits), axis=0)
+        mean = jnp.concatenate((mean, t_mean), axis=0)
+        if tm is not None and t_tm is not None:
+            tm = jnp.concatenate((tm, t_tm), axis=0)
+    return logits, mean, tm
 
 
 def _slot_logits(
@@ -160,6 +278,11 @@ class _ConfidenceHeadBase(eqx.Module):
         relative_position_encoding: Float[Array, "n n c"] | None = None,
         token_bonds_encoding: Float[Array, "n n c"] | None = None,
         *,
+        rel_pos_slice: Callable[[Array | int, int], Array] | None = None,
+        bonds_slice: Callable[[Array | int, int], Array] | None = None,
+        x_pred: Float[Array, "atoms 3"] | None = None,
+        distogram_atom_idx: Int[Array, " n"] | None = None,
+        out_dtype: DTypeLike | None = None,
         row_chunk: int | None = None,
     ) -> Float[Array, "n n c"]:
         """The sample-independent pair features: the normed trunk pair plus the single inputs' pair terms."""
@@ -168,37 +291,54 @@ class _ConfidenceHeadBase(eqx.Module):
         sz2 = self.s_to_z_transpose(s)
         p1 = self.s_to_z_prod_in1(s)
         p2 = self.s_to_z_prod_in2(s)
+        rep = x_pred[distogram_atom_idx] if (x_pred is not None and distogram_atom_idx is not None) else None
+        target_dtype = jnp.dtype(out_dtype) if out_dtype is not None else jnp.float32
 
         def slab(
+            i0: Array | int,
+            size: int,
             z_sl: Array,
             sz1_sl: Array,
             p1_sl: Array,
             rel_sl: Array | None,
             bonds_sl: Array | None,
+            rep_sl: Array | None,
         ) -> Array:
-            pair = self.z_norm(z_sl)
+            pair = self.z_norm(z_sl.astype(jnp.float32))
             if rel_sl is not None:
-                pair = pair + rel_sl
+                pair = pair + rel_sl.astype(jnp.float32)
+            elif rel_pos_slice is not None:
+                pair = pair + rel_pos_slice(i0, size).astype(jnp.float32)
             if bonds_sl is not None:
-                pair = pair + bonds_sl
+                pair = pair + bonds_sl.astype(jnp.float32)
+            elif bonds_slice is not None:
+                pair = pair + bonds_slice(i0, size).astype(jnp.float32)
             pair = pair + sz1_sl[:, None, :]
             pair = pair + sz2[None, :, :]
-            return pair + self.s_to_z_prod_out(p1_sl[:, None, :] * p2[None, :, :])
+            pair = pair + self.s_to_z_prod_out(p1_sl[:, None, :] * p2[None, :, :])
+            if rep_sl is not None:
+                assert rep is not None
+                pair = pair + self._distance_embedding_slab(rep_sl, rep, jnp.float32)
+            return pair.astype(target_dtype)
 
         n, c = z.shape[0], z.shape[-1]
+        in_place = z.dtype == jnp.bfloat16 and target_dtype == jnp.bfloat16
         if row_chunk is None:
-            per_row = n * c * max(z.dtype.itemsize, 4)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
+            per_row = n * (2 * c) * 4
+            budget = (512 << 20) if in_place else (64 << 20)
+            raw = max(1, budget // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
         if n <= row_chunk:
-            return slab(z, sz1, p1, relative_position_encoding, token_bonds_encoding)
+            return slab(0, n, z, sz1, p1, relative_position_encoding, token_bonds_encoding, rep)
 
         full = (n // row_chunk) * row_chunk
         starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
 
-        def body(i0: Array) -> Array:
+        def slab_at(z_src: Array, i0: Array) -> Array:
             return slab(
-                jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0),
+                i0,
+                row_chunk,
+                jax.lax.dynamic_slice_in_dim(z_src, i0, row_chunk, axis=0),
                 jax.lax.dynamic_slice_in_dim(sz1, i0, row_chunk, axis=0),
                 jax.lax.dynamic_slice_in_dim(p1, i0, row_chunk, axis=0),
                 None
@@ -207,16 +347,40 @@ class _ConfidenceHeadBase(eqx.Module):
                 None
                 if token_bonds_encoding is None
                 else jax.lax.dynamic_slice_in_dim(token_bonds_encoding, i0, row_chunk, axis=0),
+                None if rep is None else jax.lax.dynamic_slice_in_dim(rep, i0, row_chunk, axis=0),
             )
 
-        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, c)
+        if in_place:
+
+            def step(z_acc: Array, i0: Array) -> tuple[Array, None]:
+                return jax.lax.dynamic_update_slice_in_dim(z_acc, slab_at(z_acc, i0), i0, axis=0), None
+
+            out, _ = jax.lax.scan(step, z, starts)
+            if full != n:
+                tail = slab(
+                    full,
+                    n - full,
+                    out[full:],
+                    sz1[full:],
+                    p1[full:],
+                    None if relative_position_encoding is None else relative_position_encoding[full:],
+                    None if token_bonds_encoding is None else token_bonds_encoding[full:],
+                    None if rep is None else rep[full:],
+                )
+                out = jax.lax.dynamic_update_slice_in_dim(out, tail, full, axis=0)
+            return out
+
+        out = jax.lax.map(jax.checkpoint(lambda i0: slab_at(z, i0), prevent_cse=False), starts).reshape(full, n, c)
         if full != n:
             tail = slab(
+                full,
+                n - full,
                 z[full:],
                 sz1[full:],
                 p1[full:],
                 None if relative_position_encoding is None else relative_position_encoding[full:],
                 None if token_bonds_encoding is None else token_bonds_encoding[full:],
+                None if rep is None else rep[full:],
             )
             out = jnp.concatenate((out, tail), axis=0)
         return out
@@ -253,6 +417,19 @@ class _ConfidenceHeadBase(eqx.Module):
 
         full = (n // row_chunk) * row_chunk
         starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        if dtype == jnp.bfloat16:
+
+            def dist_step(p_acc: Array, i0: Array) -> tuple[Array, None]:
+                p_sl = jax.lax.dynamic_slice_in_dim(p_acc, i0, row_chunk, axis=0)
+                r_sl = jax.lax.dynamic_slice_in_dim(rep, i0, row_chunk, axis=0)
+                upd = p_sl + self._distance_embedding_slab(r_sl, rep, dtype)
+                return jax.lax.dynamic_update_slice_in_dim(p_acc, upd, i0, axis=0), None
+
+            out, _ = jax.lax.scan(dist_step, pair, starts)
+            if full != n:
+                tail = out[full:] + self._distance_embedding_slab(rep[full:], rep, dtype)
+                out = jax.lax.dynamic_update_slice_in_dim(out, tail, full, axis=0)
+            return out
 
         def body(i0: Array) -> Array:
             p_sl = jax.lax.dynamic_slice_in_dim(pair, i0, row_chunk, axis=0)
@@ -271,7 +448,15 @@ class _ConfidenceHeadBase(eqx.Module):
         return _slot_logits(self.plddt_ln(single_at_atoms), self.plddt_weight, intra_token_idx)
 
     @abc.abstractmethod
-    def _other_outputs(self, pair: Array, single_at_atoms: Array, intra_token_idx: Array) -> dict[str, Array]:
+    def _other_outputs(
+        self,
+        pair: Array,
+        single_at_atoms: Array,
+        intra_token_idx: Array,
+        *,
+        token_attention_mask: Array | None = None,
+        keep_logits: bool = True,
+    ) -> dict[str, Array]:
         """What the variant adds to the pLDDT outputs: PAE, and for the release head PDE and resolved logits."""
 
     def __call__(
@@ -287,26 +472,62 @@ class _ConfidenceHeadBase(eqx.Module):
         token_bonds_encoding: Float[Array, "n n c"] | None = None,
         *,
         initial_pair: Float[Array, "n n c"] | None = None,
+        rel_pos_slice: Callable[[Array | int, int], Array] | None = None,
+        bonds_slice: Callable[[Array | int, int], Array] | None = None,
         kernel: TriangleKernel = "auto",
         remat: bool = False,
         trunk_dtype: DTypeLike | None = None,
+        keep_logits: bool = True,
+        compute_tm_expected: bool = False,
     ) -> dict[str, Array]:
-        pair = (
-            self.initial_pair(s_inputs, z, relative_position_encoding, token_bonds_encoding)
-            if initial_pair is None
-            else initial_pair
-        )
-        pair = self._add_distance_embedding(pair, x_pred, distogram_atom_idx)
-        with autocast(trunk_dtype):
-            delta = self.folding_trunk(pair, _pair_mask(token_attention_mask), kernel=kernel, remat=remat)
-        pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
+        n = int(z.shape[0])
+        use_bf16_pair = trunk_dtype == jnp.bfloat16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+        if initial_pair is None:
+            pair = self.initial_pair(
+                s_inputs,
+                z,
+                relative_position_encoding,
+                token_bonds_encoding,
+                rel_pos_slice=rel_pos_slice,
+                bonds_slice=bonds_slice,
+                x_pred=x_pred,
+                distogram_atom_idx=distogram_atom_idx,
+                out_dtype=jnp.bfloat16 if use_bf16_pair else jnp.float32,
+            )
+        else:
+            pair = self._add_distance_embedding(initial_pair, x_pred, distogram_atom_idx)
+        pmask = _pair_mask(token_attention_mask)
+        if (
+            use_bf16_pair
+            and not is_differentiating()
+            and not mlx_available()
+            and n > env_threshold("MUFOLD_HOST_PARCAE_CARRY_ABOVE", 6144)
+        ):
+            stash_id = alloc_host_stash(pair[0, 0, 0])
+            tok = stash_pair_to_host(pair, stash_id, "pair")
+            tok, pmask = jax.lax.optimization_barrier((tok, pmask))
+            with autocast(trunk_dtype):
+                delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
+            pair = _add_stashed_pair_inplace(delta, tok)
+        else:
+            with autocast(trunk_dtype):
+                delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
+            pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
         single_at_atoms = self.row_attention_pooling(pair, token_attention_mask)[atom_to_token]
         plddt_logits = self.plddt_logits(single_at_atoms, intra_token_idx)
-        return {
-            "plddt_logits": plddt_logits,
+        out: dict[str, Array] = {
             "plddt_per_atom": categorical_mean(plddt_logits, *PLDDT_RANGE),
-            **self._other_outputs(pair, single_at_atoms, intra_token_idx),
+            **self._other_outputs(
+                pair,
+                single_at_atoms,
+                intra_token_idx,
+                token_attention_mask=token_attention_mask if compute_tm_expected else None,
+                keep_logits=keep_logits,
+            ),
         }
+        if keep_logits:
+            out["plddt_logits"] = plddt_logits
+        return out
 
 
 class ConfidenceHead(_ConfidenceHeadBase):
@@ -353,16 +574,47 @@ class ConfidenceHead(_ConfidenceHeadBase):
     def _fp32_subtrees(self) -> tuple[Any, ...]:
         return (*super()._fp32_subtrees(), self.pde_head)
 
-    def _other_outputs(self, pair: Array, single_at_atoms: Array, intra_token_idx: Array) -> dict[str, Array]:
-        pae_logits = self.pae_head(self.pae_ln(pair))
-        pde_logits = self.pde_head(self.pde_ln(pair))
-        return {
-            "pae_logits": pae_logits,
-            "pae": categorical_mean(pae_logits, *PAE_RANGE),
-            "pde_logits": pde_logits,
-            "pde": categorical_mean(pde_logits, *PAE_RANGE),
-            "resolved_logits": _slot_logits(self.resolved_ln(single_at_atoms), self.resolved_weight, intra_token_idx),
-        }
+    def _other_outputs(
+        self,
+        pair: Array,
+        single_at_atoms: Array,
+        intra_token_idx: Array,
+        *,
+        token_attention_mask: Array | None = None,
+        keep_logits: bool = True,
+    ) -> dict[str, Array]:
+        pae_centers = jnp.asarray(bin_centers(self.pae_head.out_features, *PAE_RANGE))
+        tm_bins = (
+            None if token_attention_mask is None else _tm_per_bin(self.pae_head.out_features, token_attention_mask)
+        )
+        pae_logits, pae, tm_expected = _project_pair_head(
+            pair,
+            self.pae_ln,
+            self.pae_head,
+            mean_centers=pae_centers,
+            tm_per_bin=tm_bins,
+            keep_logits=keep_logits,
+        )
+        pde_centers = jnp.asarray(bin_centers(self.pde_head.out_features, *PAE_RANGE))
+        pde_logits, pde, _ = _project_pair_head(
+            pair,
+            self.pde_ln,
+            self.pde_head,
+            mean_centers=pde_centers,
+            keep_logits=keep_logits,
+        )
+        out: dict[str, Array] = {"pae": pae, "pde": pde}
+        if pae_logits is not None:
+            out["pae_logits"] = pae_logits
+        if pde_logits is not None:
+            out["pde_logits"] = pde_logits
+        if tm_expected is not None:
+            out["tm_expected"] = tm_expected
+        if keep_logits:
+            out["resolved_logits"] = _slot_logits(
+                self.resolved_ln(single_at_atoms), self.resolved_weight, intra_token_idx
+            )
+        return out
 
 
 class ExperimentalConfidenceHead(_ConfidenceHeadBase):
@@ -393,6 +645,30 @@ class ExperimentalConfidenceHead(_ConfidenceHeadBase):
             key=key,
         )
 
-    def _other_outputs(self, pair: Array, single_at_atoms: Array, intra_token_idx: Array) -> dict[str, Array]:
-        pae_logits = self.pae_head(pair)
-        return {"pae_logits": pae_logits, "pae": categorical_mean(pae_logits, *PAE_RANGE)}
+    def _other_outputs(
+        self,
+        pair: Array,
+        single_at_atoms: Array,
+        intra_token_idx: Array,
+        *,
+        token_attention_mask: Array | None = None,
+        keep_logits: bool = True,
+    ) -> dict[str, Array]:
+        pae_centers = jnp.asarray(bin_centers(self.pae_head.out_features, *PAE_RANGE))
+        tm_bins = (
+            None if token_attention_mask is None else _tm_per_bin(self.pae_head.out_features, token_attention_mask)
+        )
+        pae_logits, pae, tm_expected = _project_pair_head(
+            pair,
+            None,
+            self.pae_head,
+            mean_centers=pae_centers,
+            tm_per_bin=tm_bins,
+            keep_logits=keep_logits,
+        )
+        out: dict[str, Array] = {"pae": pae}
+        if pae_logits is not None:
+            out["pae_logits"] = pae_logits
+        if tm_expected is not None:
+            out["tm_expected"] = tm_expected
+        return out

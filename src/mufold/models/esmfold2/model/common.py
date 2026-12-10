@@ -16,7 +16,7 @@ from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.models.esmfold2.model.structure_head import AtomFeatures, DiffusionStructureHead
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
-from mufold.nn.precision import Precision, autocast, precision_dtype
+from mufold.nn.precision import Precision, autocast, compute_dtype, precision_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.sampling import SamplerDraws, SamplerSchedule
 
@@ -161,6 +161,18 @@ class ESMFold2Common(eqx.Module):
             jnp.asarray(f["token_index"]),
         )
 
+    def rel_pos_encoding_slice(self, f: Mapping[str, Any], start: Array | int, size: int) -> Float[Array, "r n c"]:
+        """Row slab ``[start : start + size]`` of :meth:`rel_pos_encoding`."""
+        return self.rel_pos.row_slice(
+            jnp.asarray(f["residue_index"]),
+            jnp.asarray(f["asym_id"]),
+            jnp.asarray(f["sym_id"]),
+            jnp.asarray(f["entity_id"]),
+            jnp.asarray(f["token_index"]),
+            start,
+            size,
+        )
+
     def _fp32_subtrees(self) -> tuple[Any, ...]:
         return (
             self.esmc,
@@ -175,7 +187,75 @@ class ESMFold2Common(eqx.Module):
     def token_bonds_encoding(self, f: Mapping[str, Any]) -> Float[Array, "n n c"]:
         return self.token_bonds(jnp.asarray(f["token_bonds"], jnp.float32))
 
-    def embed_inputs(self, f: Mapping[str, Any], *, windowed: bool = True) -> EmbeddedInputs:
+    def token_bonds_encoding_slice(self, f: Mapping[str, Any], start: Array | int, size: int) -> Float[Array, "r n c"]:
+        tb = jax.lax.dynamic_slice_in_dim(jnp.asarray(f["token_bonds"]), start, size, axis=0)
+        return self.token_bonds(tb.astype(jnp.float32))
+
+    def embed_pair_init_slab(
+        self,
+        z1: Float[Array, "n c"],
+        z2: Float[Array, "n c"],
+        f: Mapping[str, Any],
+        start: Array | int,
+        size: int,
+        *,
+        out_dtype: DTypeLike | None = None,
+    ) -> Float[Array, "r n c"]:
+        z1_sl = jax.lax.dynamic_slice_in_dim(z1, start, size, axis=0)
+        with autocast(None):
+            rel_sl = self.rel_pos_encoding_slice(f, start, size)
+            bonds_sl = self.token_bonds_encoding_slice(f, start, size)
+        acc = (
+            z1_sl[:, None, :].astype(jnp.float32)
+            + z2[None, :, :].astype(jnp.float32)
+            + rel_sl.astype(jnp.float32)
+            + bonds_sl.astype(jnp.float32)
+        )
+        return acc if out_dtype is None else acc.astype(out_dtype)
+
+    def embed_pair_init(
+        self,
+        s_inputs: Float[Array, "n d_inputs"],
+        f: Mapping[str, Any],
+        *,
+        out_dtype: DTypeLike | None = None,
+        row_chunk: int | None = None,
+    ) -> Float[Array, "n n c"]:
+        """Row-chunked ``z_init_1(x)[:, None] + z_init_2(x)[None, :] + rel_pos + token_bonds``."""
+        with autocast(None):
+            z1 = self.z_init_1(s_inputs)
+            z2 = self.z_init_2(s_inputs)
+        target_dtype = (
+            out_dtype if out_dtype is not None else (jnp.bfloat16 if compute_dtype() == jnp.bfloat16 else jnp.float32)
+        )
+        n, c = int(z1.shape[0]), int(z1.shape[-1])
+        if row_chunk is None:
+            per_row = n * (3 * c) * 4
+            raw = max(1, (64 << 20) // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return self.embed_pair_init_slab(z1, z2, f, 0, n, out_dtype=target_dtype)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(
+            lambda i0: self.embed_pair_init_slab(z1, z2, f, i0, row_chunk, out_dtype=target_dtype),
+            prevent_cse=False,
+        )
+        out = jax.lax.map(body, starts).reshape(full, n, c)
+        if full != n:
+            tail = self.embed_pair_init_slab(z1, z2, f, full, n - full, out_dtype=target_dtype)
+            out = jnp.concatenate((out, tail), axis=0)
+        return out
+
+    def embed_inputs(
+        self,
+        f: Mapping[str, Any],
+        *,
+        windowed: bool = True,
+        retain_encodings: bool = True,
+        retain_z_init: bool = True,
+        pair_dtype: DTypeLike | None = None,
+    ) -> EmbeddedInputs:
         token_mask = jnp.asarray(f["token_attention_mask"]).astype(jnp.float32)
         n_tokens = token_mask.shape[0]
         aatype = res_type_one_hot(jnp.asarray(f["res_type"]), token_mask)
@@ -199,9 +279,23 @@ class ESMFold2Common(eqx.Module):
         s_inputs = self.inputs_embedder(
             aatype, profile.astype(jnp.float32), deletion_mean, atoms_of(f), n_tokens=n_tokens, windowed=windowed
         )
+        pair_mask = token_mask[:, None] * token_mask[None, :]
+        if not retain_encodings:
+            z_init = self.embed_pair_init(s_inputs, f, out_dtype=pair_dtype) if retain_z_init else None
+            return EmbeddedInputs(
+                s_inputs=s_inputs,
+                s_init=None,
+                z_init=z_init,
+                relpos=None,
+                token_bonds=None,
+                token_mask=token_mask,
+                pair_mask=pair_mask,
+            )
         rel = self.rel_pos_encoding(f)
         bonds = self.token_bonds_encoding(f)
         z_init = self.z_init_1(s_inputs)[:, None, :] + self.z_init_2(s_inputs)[None, :, :] + rel + bonds
+        if pair_dtype is not None:
+            z_init = z_init.astype(pair_dtype)
         return EmbeddedInputs(
             s_inputs=s_inputs,
             s_init=None,
@@ -209,7 +303,7 @@ class ESMFold2Common(eqx.Module):
             relpos=rel,
             token_bonds=bonds,
             token_mask=token_mask,
-            pair_mask=token_mask[:, None] * token_mask[None, :],
+            pair_mask=pair_mask,
         )
 
     # ------------------------------------------------------------------ draws
@@ -248,21 +342,24 @@ class ESMFold2Common(eqx.Module):
         initial_state: RecyclingState | None = None,
         fp32_residuals: bool = False,
     ) -> Float[Array, "n n c"]:
-        """The model's recurrence over the pair stream; returns the final pair stream (float32)."""
-        return self.trunk_with_state(
-            f,
-            inputs,
-            lm_hidden_states,
-            draws,
-            num_loops=num_loops,
-            lm_dropout=lm_dropout,
-            kernel=kernel,
-            remat=remat,
-            stop_recycling_gradient=stop_recycling_gradient,
-            precision=precision,
-            initial_state=initial_state,
-            fp32_residuals=fp32_residuals,
-        )[0]
+        """The model's recurrence over the pair stream; returns the final pair stream (float32, or bf16 at large N)."""
+        compute = precision_dtype(precision)
+        with autocast(compute):
+            return self._trunk(
+                f,
+                inputs,
+                lm_hidden_states,
+                draws,
+                compute=compute,
+                num_loops=num_loops,
+                lm_dropout=lm_dropout,
+                kernel=kernel,
+                remat=remat,
+                stop_recycling_gradient=stop_recycling_gradient,
+                initial_state=initial_state,
+                fp32_residuals=fp32_residuals,
+                return_state=False,
+            )[0]
 
     def trunk_with_state(
         self,
@@ -280,10 +377,10 @@ class ESMFold2Common(eqx.Module):
         initial_state: RecyclingState | None = None,
         fp32_residuals: bool = False,
     ) -> tuple[Float[Array, "n n c"], RecyclingState]:
-        """`trunk` and the carry it ends on, `RecyclingState(s=None, z=...)` (float32)."""
+        """`trunk` and the carry it ends on, `RecyclingState(s=None, z=...)`."""
         compute = precision_dtype(precision)
         with autocast(compute):
-            return self._trunk(
+            z, state = self._trunk(
                 f,
                 inputs,
                 lm_hidden_states,
@@ -296,7 +393,10 @@ class ESMFold2Common(eqx.Module):
                 stop_recycling_gradient=stop_recycling_gradient,
                 initial_state=initial_state,
                 fp32_residuals=fp32_residuals,
+                return_state=True,
             )
+            assert state is not None
+            return z, state
 
     @abc.abstractmethod
     def _trunk(
@@ -314,13 +414,35 @@ class ESMFold2Common(eqx.Module):
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
         fp32_residuals: bool = False,
-    ) -> tuple[Float[Array, "n n c"], RecyclingState]:
+        return_state: bool = True,
+    ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         """The recurrence under `autocast` (`compute`: its dtype, or None)."""
 
     # ------------------------------------------------------------ distogram
 
-    def distogram(self, z: Float[Array, "n n c"]) -> Float[Array, "n n bins"]:
-        return self.distogram_head(z + jnp.swapaxes(z, 0, 1))
+    def distogram(self, z: Float[Array, "n n c"], *, row_chunk: int | None = None) -> Float[Array, "n n bins"]:
+        n, _, c = z.shape
+        bins = self.distogram_head.out_features
+
+        def slab(i0: Array | int, size: int) -> Array:
+            z_row = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=0).astype(jnp.float32)
+            z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=1).astype(jnp.float32)
+            return self.distogram_head(z_row + jnp.swapaxes(z_col, 0, 1))
+
+        if row_chunk is None:
+            per_row = n * (c + bins) * 4
+            budget = (256 << 20) if z.dtype == jnp.bfloat16 else (64 << 20)
+            raw = max(1, budget // max(1, per_row))
+            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        if n <= row_chunk:
+            return slab(0, n)
+        full = (n // row_chunk) * row_chunk
+        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
+        out = jax.lax.map(body, starts).reshape(full, n, bins)
+        if full != n:
+            out = jnp.concatenate((out, slab(full, n - full)), axis=0)
+        return out
 
     # ------------------------------------------------------------ structure
 
@@ -336,7 +458,6 @@ class ESMFold2Common(eqx.Module):
         windowed: bool = True,
         remat: bool = False,
     ) -> Float[Array, "samples atoms 3"]:
-        assert inputs.relpos is not None
         assert inputs.token_mask is not None
         return self.structure_head.sample(
             z.astype(jnp.float32),
@@ -349,6 +470,9 @@ class ESMFold2Common(eqx.Module):
             batch_size=batch_size,
             windowed=windowed,
             remat=remat,
+            rel_pos_slice=(
+                (lambda i0, size: self.rel_pos_encoding_slice(f, i0, size)) if inputs.relpos is None else None
+            ),
         )
 
     def score(

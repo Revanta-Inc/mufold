@@ -8,8 +8,8 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.norm import AdaptiveLayerNorm
-from mufold.nn.attention import Attention, _cudnn_attention_enabled
-from mufold.nn.kernels import cuda_dt
+from mufold.nn.attention import Attention, _cudnn_attention_enabled, _pair_bias_row_chunked
+from mufold.nn.kernels import cuda_dt, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -197,10 +197,10 @@ class AttentionPairBias(eqx.Module):
                 eps=self.layernorm_z.eps,
                 out_dtype=out_dtype,
             )
+        elif local:
+            bias = jnp.moveaxis(self.linear_nobias_z(self.layernorm_z(z)), -1, -4)
         else:
-            bias = self.linear_nobias_z(self.layernorm_z(z))
-            # Move the per-head axis in front of the pair axes.
-            bias = jnp.moveaxis(bias, -1, -4 if local else -3)
+            bias = _pair_bias_row_chunked(z, self.layernorm_z, self.linear_nobias_z, heads_first=True)
         if extra_attn_bias is not None:
             if local:
                 raise ValueError("extra_attn_bias is not supported on the local path")
@@ -545,7 +545,7 @@ class DiffusionTransformer(eqx.Module):
             and s is not None
             and not (n_queries and n_keys)
             and (dt := cuda_dt()) is not None
-            and _cudnn_attention_enabled(48)
+            and (_cudnn_attention_enabled(48) or cuda_rt_available())
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
             and (prepared.bias.ndim == 4 or (prepared.bias.ndim == 5 and prepared.bias.shape[1] in (1, s_batch)))
             and math.prod(s.shape[:-2]) in (1, s_batch)

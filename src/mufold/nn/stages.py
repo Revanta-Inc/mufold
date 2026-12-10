@@ -2,6 +2,7 @@ import contextlib
 import ctypes
 import gc
 import sys
+import weakref
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -10,10 +11,13 @@ from typing import Any
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
+import numpy as np
 from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
-from mufold.nn.kernels import fast_inference_state, mlx_available
+from mufold.nn.kernels import fast_inference_state, is_stage_array, stage_backend_available
+from mufold.nn.precision import threshold_cache_key
 from mufold.progress import check_aborted, progress_observer, step_callbacks_enabled
 
 __all__ = [
@@ -24,6 +28,8 @@ __all__ = [
     "partition_params",
     "stage_compiler_options",
     "staged_executables",
+    "to_host_numpy",
+    "to_jax_arrays",
     "trim_host_memory",
 ]
 
@@ -46,6 +52,44 @@ def trim_host_memory() -> None:
     gc.collect()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+def _leaf_to_host_numpy(leaf: Any) -> Any:
+    if leaf is None or isinstance(leaf, (bool, int, float, str, bytes, np.ndarray, np.generic)):
+        return leaf
+    to_numpy = getattr(leaf, "to_numpy", None)
+    if callable(to_numpy):
+        return np.asarray(to_numpy())
+    if isinstance(leaf, jax.Array) or eqx.is_array(leaf) or is_stage_array(leaf):
+        return np.asarray(jax.device_get(leaf))
+    return leaf
+
+
+def to_host_numpy[T](tree: T) -> T:
+    """Copy a pytree of JAX, MLX, or CUDA-runtime stage arrays onto host NumPy arrays."""
+    return jax.tree.map(_leaf_to_host_numpy, tree)
+
+
+def _is_foreign_stage_array(leaf: Any) -> bool:
+    if leaf is None or isinstance(leaf, (jax.Array, bool, int, float, str, bytes, np.ndarray, np.generic)):
+        return False
+    return callable(getattr(leaf, "to_numpy", None)) or is_stage_array(leaf)
+
+
+def _leaf_to_jax_array(leaf: Any) -> Any:
+    if not _is_foreign_stage_array(leaf):
+        return leaf
+    to_numpy = getattr(leaf, "to_numpy", None)
+    if callable(to_numpy):
+        return jnp.asarray(to_numpy())
+    return jnp.asarray(np.asarray(leaf))
+
+
+def to_jax_arrays[T](tree: T) -> T:
+    """Convert foreign stage-runtime arrays (e.g. ``CudaArray``) into JAX arrays, leaving JAX trees untouched."""
+    if not any(_is_foreign_stage_array(leaf) for leaf in jax.tree.leaves(tree)):
+        return tree
+    return jax.tree.map(_leaf_to_jax_array, tree)
 
 
 type Options = dict[str, Any] | None
@@ -74,6 +118,7 @@ class StageCache:
     def clear(self) -> None:
         self._executables.clear()
         self._records.clear()
+        _PARTITION_CACHE.clear()
         trim_host_memory()
 
     def history(self) -> tuple[CompilationRecord, ...]:
@@ -85,11 +130,56 @@ class StageCache:
         return self._records.get(executables)
 
 
-def partition_params(model: Any) -> tuple[Any, Any]:
-    return eqx.partition(
-        model,
-        lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_mlx_array(leaf),
+_PARTITION_CACHE: dict[
+    int, tuple[weakref.ref[Any], Any, Any, tuple[Any, ...], Any, Any, tuple[tuple[Any, Any], ...]]
+] = {}
+
+
+def _partition_cached_elem(obj: Any) -> tuple[Any, Any, tuple[Any, ...], Any, Any, tuple[tuple[Any, Any], ...]]:
+    """Cache immutable Equinox module partitioning and signature metadata via weak references."""
+    if isinstance(obj, eqx.Module):
+        key = id(obj)
+        hit = _PARTITION_CACHE.get(key)
+        if hit is not None and hit[0]() is obj:
+            return hit[1], hit[2], hit[3], hit[4], hit[5], hit[6]
+        params, static = eqx.partition(
+            obj,
+            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
+        )
+        p_leaves, p_def = jax.tree.flatten(params)
+        if any(isinstance(leaf, Tracer) for leaf in p_leaves):
+            s_leaves, s_def = jax.tree.flatten(static)
+            return params, static, tuple(s_leaves), s_def, p_def, ()
+        s_leaves, s_def = jax.tree.flatten(static)
+        p_abs = tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(p_leaves))
+        if len(_PARTITION_CACHE) >= 32:
+            _PARTITION_CACHE.clear()
+        try:
+            ref = weakref.ref(obj, lambda _r, k=key: _PARTITION_CACHE.pop(k, None))
+        except TypeError:
+            return params, static, tuple(s_leaves), s_def, p_def, p_abs
+        _PARTITION_CACHE[key] = (ref, params, static, tuple(s_leaves), s_def, p_def, p_abs)
+        return params, static, tuple(s_leaves), s_def, p_def, p_abs
+    params, static = eqx.partition(
+        obj,
+        lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
     )
+    p_leaves, p_def = jax.tree.flatten(params)
+    s_leaves, s_def = jax.tree.flatten(static)
+    p_abs = (
+        ()
+        if any(isinstance(leaf, Tracer) for leaf in p_leaves)
+        else tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(p_leaves))
+    )
+    return params, static, tuple(s_leaves), s_def, p_def, p_abs
+
+
+def partition_params(model: Any) -> tuple[Any, Any]:
+    if isinstance(model, tuple):
+        parts = [_partition_cached_elem(m) for m in model]
+        return tuple(p[0] for p in parts), tuple(p[1] for p in parts)
+    p = _partition_cached_elem(model)
+    return p[0], p[1]
 
 
 def stage_compiler_options(
@@ -119,7 +209,7 @@ def compile_stages(
     obs = progress_observer()
     check_aborted()
     stage_names = tuple(getattr(stage, "__name__", f"stage_{i}") for i, stage in enumerate(stages))
-    if mlx_available():
+    if stage_backend_available():
         results: list[tuple[Any, float | None]] = []
         outs_mlx: list[Any] = []
         obs.on_compile_start(stage_names, cached=False, lazy=True)
@@ -192,24 +282,36 @@ def staged_executables(
 ) -> tuple[Any, ...]:
     """The stages for these inputs, compiled once per signature into `cache` (or the bound bodies under a trace)."""
     check_aborted()
-    params, static = partition_params(model)
-    flat = (params, *arrays)
-    leaves = jax.tree.leaves(flat)
-    if any(isinstance(leaf, Tracer) for leaf in leaves):
+    if isinstance(model, tuple):
+        parts = [_partition_cached_elem(m) for m in model]
+        params = tuple(p[0] for p in parts)
+        static = tuple(p[1] for p in parts)
+        static_sig = tuple((p[3], p[2]) for p in parts)
+        params_sig = tuple((p[4], p[5]) for p in parts)
+        has_param_tracer = any(p[5] == () and jax.tree.leaves(p[0]) for p in parts)
+    else:
+        p = _partition_cached_elem(model)
+        params, static = p[0], p[1]
+        static_sig = (p[3], p[2])
+        params_sig = (p[4], p[5])
+        has_param_tracer = p[5] == () and bool(jax.tree.leaves(p[0]))
+    arr_leaves, arr_def = jax.tree.flatten(arrays)
+    if has_param_tracer or any(isinstance(leaf, Tracer) for leaf in arr_leaves):
         return bind(static, statics)
-    static_leaves, static_def = jax.tree.flatten(static)
+    arr_abs = tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(arr_leaves))
     signature = (
-        static_def,
-        tuple(static_leaves),
-        jax.tree.structure(flat),
-        tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(leaves)),
+        static_sig,
+        params_sig,
+        arr_def,
+        arr_abs,
         tuple(statics.items()),
         tuple(None if o is None else tuple(sorted(o.items())) for o in options),
-        mlx_available(),
+        stage_backend_available(),
         hpf_jax.active_backend(),
         jax.config.jax_default_matmul_precision,
         step_callbacks_enabled(),
         fast_inference_state(),
+        threshold_cache_key(),
     )
     if signature not in cache._executables:
         started = perf_counter()
@@ -219,6 +321,6 @@ def staged_executables(
         cache._records[executables] = CompilationRecord(tuple(timings), perf_counter() - started, token_count)
     else:
         obs = progress_observer()
-        obs.on_compile_start((), cached=True, lazy=mlx_available())
+        obs.on_compile_start((), cached=True, lazy=stage_backend_available())
         obs.on_compile_done(cached=True)
     return cache._executables[signature]

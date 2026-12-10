@@ -23,7 +23,7 @@ from mufold.models.bioemu2.distogram import distogram_bin_centers
 from mufold.models.bioemu2.distogram import distogram_boundaries as default_distogram_boundaries
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures
-from mufold.nn.kernels import TriangleKernel, check_kernel, mlx_available
+from mufold.nn.kernels import TriangleKernel, check_kernel, stage_backend_available
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.weights import resolve_model
 
@@ -68,7 +68,7 @@ class BioEmu2DesignLoss(StructureDesignLoss):
         check_kernel(kernel)
         self.trunk_precision = resolve_precision(trunk_precision)
         self.sampler_precision = resolve_precision(
-            sampler_precision, default=self.trunk_precision if mlx_available() else "fp32"
+            sampler_precision, default=self.trunk_precision if stage_backend_available() else "fp32"
         )
         resolved = resolve_model(model)
         check_weight_precision(resolved.sequence_embedder, self.trunk_precision)

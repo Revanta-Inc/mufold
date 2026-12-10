@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 from mufold.models.esmc import EsmcConfig, EsmcModel, load_model
+from mufold.models.esmc import layers as esmc_layers
+from mufold.models.esmc.layers import EsmcMultiHeadAttention, _cuda_attn_inputs
 from mufold.nn.kernels import mlx_available
+from mufold.nn.precision import autocast
 
 CONFIG = EsmcConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=5)
 IDS = jnp.array([[0, 5, 6, 7, 8, 2, 0, 9, 10, 2, 1, 1]])
@@ -84,3 +87,61 @@ def test_a_stacked_checkpoint_loads_and_runs_like_the_plain_one(models, tmp_path
         return model(IDS, sequence_id=SEQUENCE_ID).last_hidden_state
 
     np.testing.assert_allclose(hidden(loaded), hidden(plain), atol=1e-5, rtol=1e-5)
+
+
+def test_head_broadcast_attn_bias_matches_per_head_and_cuda_bias_keeps_h_one(monkeypatch):
+    attn = EsmcMultiHeadAttention(32, 4, key=jax.random.key(0))
+    x = jax.random.normal(jax.random.key(2), (2, 7, 32))
+    seq_mask = SEQUENCE_ID[:, :7][:, None, :, None] == SEQUENCE_ID[:, :7][:, None, None, :]
+    seq_mask = jnp.broadcast_to(seq_mask, (2, 1, 7, 7))
+    bias_1h = jnp.where(seq_mask, jnp.float32(0.0), jnp.float32(-1e9))
+    bias_nh = jnp.broadcast_to(bias_1h, (2, 4, 7, 7))
+    any_valid = jnp.any(seq_mask, axis=-1)[:, 0, :, None, None]
+    out_1h, _ = attn(x, None, attn_bias=bias_1h, any_valid=any_valid)
+    out_nh, _ = attn(x, None, attn_bias=bias_nh, any_valid=any_valid)
+    np.testing.assert_allclose(np.asarray(out_1h), np.asarray(out_nh), atol=1e-6, rtol=1e-6)
+
+    monkeypatch.setattr(esmc_layers, "cuda_rt_available", lambda: True)
+    monkeypatch.setattr(esmc_layers.hpf_jax, "supports_unbiased_attention", lambda: False, raising=False)
+    cuda_bias, cuda_valid = _cuda_attn_inputs(x.astype(jnp.bfloat16), seq_mask, output_attentions=False)
+    assert cuda_bias is not None
+    assert cuda_bias.shape == (2, 1, 7, 7)
+    assert cuda_valid is not None
+    assert cuda_valid.shape == (2, 7, 1, 1)
+
+
+def test_hoisted_rotary_and_cuda_attn_stay_bf16_under_autocast_with_fp32_x(models, monkeypatch):
+    plain, scanned = models
+    x_fp32 = plain.embed(IDS).astype(jnp.float32)
+    seen_rotary_dtypes: list[jnp.dtype] = []
+    seen_q_dtypes: list[jnp.dtype] = []
+    orig_rotary = esmc_layers.EsmcRotaryEmbedding.__call__
+
+    def spy_rotary(self, q, k, *, seqlen_offset=0, cos_sin=None):
+        assert cos_sin is not None
+        seen_rotary_dtypes.append(cos_sin[0].dtype)
+        q_rot, k_rot = orig_rotary(self, q, k, seqlen_offset=seqlen_offset, cos_sin=cos_sin)
+        seen_q_dtypes.append(q_rot.dtype)
+        return q_rot, k_rot
+
+    monkeypatch.setattr(esmc_layers.EsmcRotaryEmbedding, "__call__", spy_rotary)
+    for model in (plain, scanned):
+        seen_rotary_dtypes.clear()
+        seen_q_dtypes.clear()
+        with autocast(jnp.bfloat16):
+            model.transformer(x_fp32, None)
+        assert seen_rotary_dtypes
+        assert all(d == jnp.bfloat16 for d in seen_rotary_dtypes)
+        assert seen_q_dtypes
+        assert all(d == jnp.bfloat16 for d in seen_q_dtypes)
+
+    # _cuda_attn_inputs respects attn_dtype and supports_triangle_attention before allocating bias.
+    monkeypatch.setattr(esmc_layers, "cuda_rt_available", lambda: True)
+    monkeypatch.setattr(esmc_layers.hpf_jax, "supports_unbiased_attention", lambda: False, raising=False)
+    monkeypatch.setattr(
+        esmc_layers.hpf_jax, "supports_triangle_attention", lambda dt, hd: dt == jnp.bfloat16 and hd == 64
+    )
+    bias_ok, _ = _cuda_attn_inputs(x_fp32, None, output_attentions=False, attn_dtype=jnp.bfloat16, head_dim=64)
+    assert bias_ok is not None
+    bias_unsupported, _ = _cuda_attn_inputs(x_fp32, None, output_attentions=False, attn_dtype=jnp.bfloat16, head_dim=8)
+    assert bias_unsupported is None

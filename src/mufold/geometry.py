@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.kernels import mlx_available
+from mufold.nn.kernels import cuda_dt_op, is_differentiating, mlx_available
 
 __all__ = [
     "augment_coordinates",
@@ -214,15 +214,37 @@ def weighted_rigid_align(
     min_weight: float = 0.0,
     precision: jax.lax.Precision | None = None,
 ) -> Float[Array, "... N 3"]:
-    w = (mask * weights)[..., None]
-    denom = jnp.maximum(w.sum(axis=-2, keepdims=True), min_weight)
-    true_centroid = (true_coords * w).sum(axis=-2, keepdims=True) / denom
-    pred_centroid = (pred_coords * w).sum(axis=-2, keepdims=True) / denom
-    true_c = true_coords - true_centroid
-    pred_c = pred_coords - pred_centroid
-    cov = jnp.einsum("...ni,...nj->...ij", w * pred_c, true_c, precision=precision).astype(jnp.float32)
-    rot = _kabsch_rotation(cov)
-    if stop_alignment_gradient:
-        rot = jax.lax.stop_gradient(rot)
-        pred_centroid = jax.lax.stop_gradient(pred_centroid)
-    return jnp.einsum("...ni,...ji->...nj", true_c, rot, precision=precision) + pred_centroid
+    def _ref(tc: Array, pc: Array, wt: Array, mk: Array) -> Array:
+        w = (mk * wt)[..., None]
+        denom = jnp.maximum(w.sum(axis=-2, keepdims=True), min_weight)
+        true_centroid = (tc * w).sum(axis=-2, keepdims=True) / denom
+        pred_centroid = (pc * w).sum(axis=-2, keepdims=True) / denom
+        true_c = tc - true_centroid
+        pred_c = pc - pred_centroid
+        cov = jnp.einsum("...ni,...nj->...ij", w * pred_c, true_c, precision=precision).astype(jnp.float32)
+        rot = _kabsch_rotation(cov)
+        if stop_alignment_gradient:
+            rot = jax.lax.stop_gradient(rot)
+            pred_centroid = jax.lax.stop_gradient(pred_centroid)
+        return jnp.einsum("...ni,...ji->...nj", true_c, rot, precision=precision) + pred_centroid
+
+    if (
+        precision is None
+        and stop_alignment_gradient
+        and not is_differentiating()
+        and true_coords.ndim >= 2
+        and true_coords.shape[-1] == 3
+        and true_coords.shape == pred_coords.shape
+        and (
+            align_fn := cuda_dt_op(
+                "supports_weighted_rigid_align",
+                "weighted_rigid_align",
+                fallback_flag="has_weighted_rigid_align",
+                fallback_op="weighted_rigid_align_f32",
+            )
+        )
+        is not None
+    ):
+        out = align_fn(true_coords, pred_coords, weights, mask, min_weight=min_weight, fallback=_ref)
+        return out.astype(true_coords.dtype)
+    return _ref(true_coords, pred_coords, weights, mask)

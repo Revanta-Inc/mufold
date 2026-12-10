@@ -269,6 +269,7 @@ class Protenix(eqx.Module):
                 embedded = self.embed_inputs(batch)
             s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
             assert s_init is not None
+            assert z_init is not None
         # Match the residual stream dtype to avoid widening bfloat16 activations.
         pairs = None if pairs is None else pairs.astype(z_init.dtype)
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
@@ -282,6 +283,10 @@ class Protenix(eqx.Module):
         s, z = initial_carry(initial_state, s_init, z_init, dtype=jnp.float32 if fp32_residuals else None)
         msa = batch["msa"]
         msa_in = msa.astype(s_inputs.dtype) if msa.ndim == 3 else msa
+        msa_prepared = self.msa_module.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
+        pairformer_prepared = self.pairformer_stack.prepare_pair(
+            z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
+        )
 
         def cycle(carry: tuple[Array, Array], drawn: tuple) -> tuple[Array, Array]:
             s, z = carry
@@ -338,6 +343,7 @@ class Protenix(eqx.Module):
                 trimul_kernel=trimul_kernel,
                 triattn_kernel=triattn_kernel,
                 remat=remat,
+                prepared_pair=msa_prepared,
             )
             with autocast(None if self.config.fp32_single else compute_dtype()):
                 s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
@@ -349,6 +355,7 @@ class Protenix(eqx.Module):
                 trimul_kernel=trimul_kernel,
                 triattn_kernel=triattn_kernel,
                 remat=remat,
+                prepared_groups=pairformer_prepared,
             )
             assert s_next is not None  # the trunk stack is built with c_s > 0
             return s_next, z

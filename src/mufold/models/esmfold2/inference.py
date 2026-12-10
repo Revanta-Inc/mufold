@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Unpack
@@ -11,23 +11,49 @@ from jaxtyping import Array, Float
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
-from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
+from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
 from mufold.models.esmc.model import EsmcModel
+from mufold.models.esmfold2._inference_stages import (
+    _SUMMARY_KEYS,
+    STREAM_CONFIDENCE_ABOVE,
+    Model,
+    _cut,
+    _cut_confidence,
+    _esmc_eviction_needed_bytes,
+    _executables,
+    _post_trunk_features,
+    _release_device_weights,
+    _stream_confidence,
+    _without_esmc,
+    compilation_cache,
+)
+from mufold.models.esmfold2._inference_stages import (
+    STREAM_SINGLE_CONFIDENCE_ABOVE as STREAM_SINGLE_CONFIDENCE_ABOVE,
+)
+from mufold.models.esmfold2._inference_stages import (
+    _bind_stages as _bind_stages,
+)
+from mufold.models.esmfold2._inference_stages import (
+    _stage_args as _stage_args,
+)
+from mufold.models.esmfold2._inference_stages import (
+    _tm_expected_jax as _tm_expected_jax,
+)
 from mufold.models.esmfold2.catalog import CATALOG
 from mufold.models.esmfold2.config import ModelConfig, esmfold2
 from mufold.models.esmfold2.data.features import pad_features
 from mufold.models.esmfold2.data.lm import lm_inputs
 from mufold.models.esmfold2.data.pipeline import JobFeatures, features_for_job
 from mufold.models.esmfold2.design_features import AA_RES_TYPES, soft_lm_tokens
-from mufold.models.esmfold2.model.common import NUM_RES_TYPES, atoms_of, profile_from_msa, res_type_one_hot
+from mufold.models.esmfold2.model._host_stash import host_stash_scope
+from mufold.models.esmfold2.model.common import NUM_RES_TYPES, profile_from_msa, res_type_one_hot
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
-from mufold.models.esmfold2.model.heads import PAE_RANGE, distogram_bin_centers, distogram_boundaries, intra_token_index
+from mufold.models.esmfold2.model.heads import distogram_bin_centers, distogram_boundaries, intra_token_index
 from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.esmfold2.model.release import ESMFold2
-from mufold.models.esmfold2.model.sampler import draw_sampler_noise
 from mufold.models.esmfold2.model.structure_head import resolve_sample_batch_size
 from mufold.models.esmfold2.summary import (
     EPS_EXPERIMENTAL,
@@ -36,9 +62,16 @@ from mufold.models.esmfold2.summary import (
     rank_samples,
     summarize_confidence,
 )
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.kernels import load_highpairformer as load_highpairformer
+from mufold.nn.precision import BF16_PAIR_ABOVE, Precision, bf16_pair_carry, env_threshold, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    partition_params,
+    stage_compiler_options,
+    staged_executables,
+    to_host_numpy,
+    to_jax_arrays,
+)
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -85,8 +118,6 @@ __all__ = [
     "prepare",
     "steered_predict",
 ]
-
-type Model = ESMFold2 | ESMFold2Experimental
 
 DEFAULT_WEIGHTS = "esmfold2"
 
@@ -488,10 +519,6 @@ def precompile(
     _executables(shape, arrays, statics)
 
 
-def _without_esmc(tree: Any) -> Any:
-    return eqx.tree_at(lambda m: m.esmc, tree, None, is_leaf=lambda x: x is None)
-
-
 def _prepare_lm_args(
     job: JobFeatures,
     *,
@@ -654,51 +681,6 @@ def _prepare(
     return (lm, lm_given, f, intra, k_trunk, k_sample), statics
 
 
-# The confidence outputs by the axes that follow the sample axis: atoms, or a pair of tokens.
-_ATOM_OUTPUTS = ("plddt_logits", "plddt_per_atom", "resolved_logits")
-_PAIR_OUTPUTS = ("pae", "pae_logits", "pde", "pde_logits", "tm_expected")
-_SUMMARY_KEYS = ("plddt_per_atom", "pae", "pde", "tm_expected")
-
-
-def _tm_expected_jax(pae_logits: Array, token_mask: Array) -> Array:
-    """Device-side expected TM-score term per residue pair, matching ``summary._tm_expected``."""
-    n_bins = pae_logits.shape[-1]
-    bin_width = np.float32(PAE_RANGE[1] / n_bins)
-    centers = jnp.asarray((np.arange(n_bins, dtype=np.float32) + np.float32(0.5)) * bin_width)
-    n_res = jnp.sum(token_mask.astype(jnp.float32))
-    d0 = jnp.float32(1.24) * jnp.power(
-        jnp.maximum(n_res, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
-    ) - jnp.float32(1.8)
-    per_bin = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(centers / d0))
-    return jnp.sum(jax.nn.softmax(pae_logits.astype(jnp.float32), axis=-1) * per_bin, axis=-1)
-
-
-def _cut_confidence(confidence: Mapping[str, Array], n_token: int, n_atom: int) -> dict[str, Array]:
-    """Trim padded confidence outputs to ``(n_token, n_atom)``, skipping already-trimmed arrays."""
-
-    def one(name: str, value: Array) -> Array:
-        if name in _ATOM_OUTPUTS:
-            return value if value.shape[1] == n_atom else value[:, :n_atom]
-        if name in _PAIR_OUTPUTS:
-            return value if (value.shape[1] == n_token and value.shape[2] == n_token) else value[:, :n_token, :n_token]
-        return value
-
-    return {name: one(name, value) for name, value in confidence.items()}
-
-
-def _cut(
-    coords: Array, confidence: Mapping[str, Array], distogram: Array, n_token: int, n_atom: int
-) -> tuple[Array, dict[str, Array], Array]:
-    """The outputs of a padded run at the job's own sizes (a no-op when already trimmed)."""
-    return (
-        coords if coords.shape[1] == n_atom else coords[:, :n_atom],
-        _cut_confidence(confidence, n_token, n_atom),
-        distogram
-        if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
-        else distogram[:n_token, :n_token],
-    )
-
-
 def _summarize(
     model: Model, job: JobFeatures, coords: Array, confidence: Mapping[str, Array]
 ) -> tuple[ConfidenceSummary, ...]:
@@ -740,12 +722,13 @@ def _summarize(
     )
 
 
-# MSA arrays are consumed only by the trunk; strip them before sample/confidence so they don't hold GPU RAM.
-_TRUNK_ONLY_KEYS = frozenset({"msa", "msa_attention_mask", "has_deletion", "deletion_value"})
-
-
-def _post_trunk_features(f: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in f.items() if k not in _TRUNK_ONLY_KEYS}
+def _call_stage_consuming(stage_fn: Any, args_list: list[Any]) -> Any:
+    consume = getattr(stage_fn, "call_consuming", None)
+    if callable(consume):
+        return consume(args_list)
+    args = tuple(args_list)
+    args_list.clear()
+    return stage_fn(*args)
 
 
 def _forward(
@@ -763,22 +746,44 @@ def _forward(
     params, _ = partition_params(model)
     fold_params = _without_esmc(params)
     lm_stage, trunk_stage, sample_stage, confidence_stage = _executables(model, arrays, statics)
+    n_tokens_in = int(f["token_index"].shape[0])
+    needed_vram = _esmc_eviction_needed_bytes(model, n_tokens_in, statics["precision"])
+    large_n = n_tokens_in > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
     report = None
+    conf_z_host: np.ndarray | None = None
+    conf_z: Any = None
     if objective is None:
 
         def _run_trunk(lm_in: Any, lm_pre: Any, feats_in: Any) -> Any:
-            states = lm_pre if lm_in is None else lm_stage(params.esmc, *lm_in)
+            if lm_in is None:
+                states = lm_pre
+            else:
+                states = lm_stage(params.esmc, *lm_in)
+                _release_device_weights(params.esmc, needed_bytes=needed_vram, n_tokens=n_tokens_in)
+            if large_n and lm_in is not None:
+                trunk_args = [fold_params, feats_in, states, k_trunk]
+                del states
+                return _call_stage_consuming(trunk_stage, trunk_args)
             return trunk_stage(fold_params, feats_in, states, k_trunk)
 
-        x_inputs, token_mask, z, distogram = run_stage(
-            "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
-        )
-        conf_z = z
+        with host_stash_scope():
+            x_inputs, token_mask, z, distogram = run_stage(
+                "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
+            )
+        if large_n:
+            conf_z_host = np.asarray(to_host_numpy(z))
+        else:
+            conf_z = z
     else:
         from mufold.models.esmfold2.steering import SteeringAdapter, initial_state
         from mufold.models.esmfold2.steering import embed as steer_embed
 
-        states = lm_given if lm is None else lm_stage(params.esmc, *lm)
+        if lm is None:
+            states = lm_given
+        else:
+            states = lm_stage(params.esmc, *lm)
+            _release_device_weights(params.esmc, needed_bytes=needed_vram, n_tokens=n_tokens_in)
+        states = to_jax_arrays(states)
         inputs = steer_embed(model, f)
         assert inputs.token_mask is not None
         n, bins = inputs.token_mask.shape[0], model.config.structure_head.distogram_bins
@@ -807,6 +812,9 @@ def _forward(
         released, report = steer(adapter, initial, objective, key=k_trunk, config=config)
         z, distogram = released.output, jnp.asarray(released.distribution.logits)
         conf_z = initial.output if config.confidence_trunk == "unsteered" else z
+        if bf16_pair_carry(n_tokens_in, precision=statics["precision"]):
+            z = z.astype(jnp.bfloat16)
+            conf_z = conf_z.astype(jnp.bfloat16)
         x_inputs, token_mask = inputs.s_inputs, inputs.token_mask
         del adapter, initial, released, distribution, inputs, states
     f_post = _post_trunk_features(f)
@@ -815,7 +823,7 @@ def _forward(
     # Distogram is unused by sample/confidence; offload at large N so it doesn't sit in GPU RAM.
     if n_tokens > STREAM_CONFIDENCE_ABOVE:
         cpus = jax.devices("cpu")
-        disto_host = np.asarray(jax.device_get(distogram))
+        disto_host = np.asarray(to_host_numpy(distogram))
         if n_real_token is not None and disto_host.shape[0] != n_real_token:
             disto_host = disto_host[:n_real_token, :n_real_token]
         distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
@@ -828,190 +836,68 @@ def _forward(
     ).num_steps
     batch_size = resolve_sample_batch_size(n_tokens, sampler.num_samples, sampler.batch_size)
     n_batches = 1 if batch_size is None else -(-sampler.num_samples // batch_size)
-    coords = run_stage(
-        "diffusion",
-        lambda: sample_stage(fold_params, f_post, x_inputs, token_mask, z, k_sample),
-        total=eff_steps * n_batches,
-        unit="steps",
-    )
+    if large_n and objective is None:
+        sample_args = [fold_params, f_post, x_inputs, token_mask, z, k_sample]
+        del z
+        coords = run_stage(
+            "diffusion",
+            lambda: _call_stage_consuming(sample_stage, sample_args),
+            total=eff_steps * n_batches,
+            unit="steps",
+        )
+    else:
+        coords = run_stage(
+            "diffusion",
+            sample_stage,
+            fold_params,
+            f_post,
+            x_inputs,
+            token_mask,
+            z,
+            k_sample,
+            total=eff_steps * n_batches,
+            unit="steps",
+        )
+        del z
     n_out = int(coords.shape[0])
     if _stream_confidence(n_tokens, n_out):
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = confidence_stage(fold_params, f_post, x_inputs, token_mask, conf_z, coords[i : i + 1], intra)
+                if conf_z_host is not None:
+                    z_for_conf: Any = jnp.asarray(conf_z_host)
+                    if i == n_out - 1:
+                        conf_z_host = None
+                else:
+                    z_for_conf = conf_z
+                    if i == n_out - 1:
+                        conf_z = None
+                conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords[i : i + 1], intra]
+                del z_for_conf
+                with host_stash_scope():
+                    part = _call_stage_consuming(confidence_stage, conf_args)
                 if n_real_token is not None and n_real_atom is not None:
                     part = _cut_confidence(part, n_real_token, n_real_atom)
-                parts.append(jax.device_get(part))
+                parts.append(to_host_numpy(part))
                 step(i + 1)
+        conf_z = None
+        conf_z_host = None
         cpus = jax.devices("cpu")
         confidence = {}
         for name in parts[0]:
             cat = np.concatenate([np.asarray(p[name]) for p in parts], axis=0)
             confidence[name] = jax.device_put(cat, cpus[0]) if cpus else jnp.asarray(cat)
     else:
-        confidence = run_stage(
-            "confidence",
-            lambda: confidence_stage(fold_params, f_post, x_inputs, token_mask, conf_z, coords, intra),
-            total=n_out,
-            unit="samples",
-        )
+        z_for_conf = jnp.asarray(conf_z_host) if conf_z_host is not None else conf_z
+        conf_z_host = None
+        conf_z = None
+        conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords, intra]
+        del z_for_conf
+        with host_stash_scope():
+            confidence = run_stage(
+                "confidence",
+                lambda: _call_stage_consuming(confidence_stage, conf_args),
+                total=n_out,
+                unit="samples",
+            )
     return coords, confidence, distogram, report
-
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample.
-STREAM_CONFIDENCE_ABOVE = 1536
-
-
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return num_samples > 1 and (
-        n_tokens > STREAM_CONFIDENCE_ABOVE
-        or num_samples * n_tokens * n_tokens > 5 * STREAM_CONFIDENCE_ABOVE * STREAM_CONFIDENCE_ABOVE
-    )
-
-
-# Compiled stages by input signature. Shapes are job-specific, so a new job compiles; a repeat reuses these.
-compilation_cache = StageCache()
-
-
-def _executables(model: Model, arrays: tuple[Any, ...], statics: dict[str, Any]) -> tuple[Any, ...]:
-    """The four stages (ESM-C, trunk, sampler, confidence) for these inputs, compiled once per signature."""
-    check_weight_precision(model.folding_trunk, statics["precision"])
-    return staged_executables(
-        compilation_cache,
-        model,
-        arrays,
-        statics,
-        bind=_bind_stages,
-        options=stage_compiler_options(4, autotune_all=statics["autotune_gemms"]),
-        plan=_stage_args,
-        token_count=arrays[2]["token_index"].shape[0],
-    )
-
-
-def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
-    """Each stage's arguments from the output shapes of the stages before it (``mufold.nn.stages.compile_stages``)."""
-    lm, lm_given, f, intra, k_trunk, k_sample = arrays
-    f_post = _post_trunk_features(f)
-    n_tokens = int(f_post["token_index"].shape[0])
-
-    def trunk_outputs(outs: Sequence[Any]) -> tuple[Any, Any, Any]:
-        x_inputs, token_mask, z, _ = outs[1]
-        return x_inputs, token_mask, z
-
-    def conf_coords(coords_out: Any) -> Any:
-        if _stream_confidence(n_tokens, coords_out.shape[0]):
-            return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
-        return coords_out
-
-    fold_params = _without_esmc(params)
-    return (
-        lambda outs: None if lm is None else (params.esmc, *lm),
-        lambda outs: (fold_params, f, jax.eval_shape(lambda x: x, lm_given) if lm is None else outs[0], k_trunk),
-        lambda outs: (fold_params, f_post, *trunk_outputs(outs), k_sample),
-        lambda outs: (fold_params, f_post, *trunk_outputs(outs), conf_coords(outs[2]), intra),
-    )
-
-
-def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..., Any], ...]:
-    sampler: SamplerConfig = statics["sampler"]
-    kernel = statics["trimul_kernel"]
-    trunk_dtype = precision_dtype(statics["precision"])
-    fold_static = _without_esmc(static)
-
-    def lm(esmc_params: Any, ids: Any, sequence_id: Any, token_index: Any, soft_tokens: Any) -> Any:
-        assert static.esmc is not None
-        esmc = eqx.combine(esmc_params, static.esmc)
-        return lm_hidden_states(
-            esmc, ids, sequence_id, token_index, soft_tokens=soft_tokens, precision=statics["precision"]
-        )
-
-    def trunk(params: Any, f: Any, states: Any, key: Any) -> Any:
-        model = eqx.combine(params, fold_static)
-        inputs = model.embed_inputs(f)
-        assert inputs.token_mask is not None
-        n_tokens = inputs.token_mask.shape[0]
-        msa_valid_rows = (
-            f["msa_attention_mask"].any(axis=-1) if statics["padded_msa"] and "msa_attention_mask" in f else None
-        )
-        draws = model.draw_trunk(
-            key,
-            n_tokens,
-            msa_depth=f["msa"].shape[0] if "msa" in f else None,
-            msa_valid_rows=msa_valid_rows,
-            num_loops=statics["recycling_steps"],
-            msa_max_depth=statics["msa_max_depth"],
-            msa_column_mask_rate=statics["msa_column_mask_rate"],
-            lm_dropout=statics["lm_dropout"],
-            init_dtype=trunk_dtype,
-        )
-        z = model.trunk(
-            f,
-            inputs,
-            states,
-            draws,
-            num_loops=statics["recycling_steps"],
-            lm_dropout=statics["lm_dropout"],
-            kernel=kernel,
-            precision=statics["precision"],
-        )
-        return inputs.s_inputs, inputs.token_mask, z, model.distogram(z)
-
-    def sample(params: Any, f: Any, x_inputs: Any, token_mask: Any, z: Any, key: Any) -> Any:
-        model = eqx.combine(params, fold_static)
-        schedule = model.structure_head.schedule(
-            sampler.num_steps,
-            noise_scale=sampler.noise_scale,
-            step_scale=sampler.step_scale,
-            max_inference_sigma=sampler.max_inference_sigma,
-        )
-        n_atoms = f["ref_pos"].shape[0]
-        draws = draw_sampler_noise(key, schedule.num_steps, n_atoms, sampler.num_samples)
-        rel = model.rel_pos_encoding(f)
-        with autocast(trunk_dtype):
-            return model.structure_head.sample(
-                z.astype(jnp.float32),
-                x_inputs,
-                rel,
-                atoms_of(f),
-                token_mask,
-                schedule,
-                draws,
-                batch_size=sampler.batch_size,
-            )
-
-    def confidence(params: Any, f: Any, x_inputs: Any, token_mask: Any, z: Any, coords: Any, intra: Any) -> Any:
-        model = eqx.combine(params, fold_static)
-        head = model.confidence_head
-        if head is None:
-            raise ValueError("this model has no confidence head: it samples structures but cannot score them")
-        z32 = z.astype(jnp.float32)
-        rel = model.rel_pos_encoding(f)
-        bonds = model.token_bonds_encoding(f)
-        atom_to_token = atoms_of(f).atom_to_token
-        base_pair = head.initial_pair(x_inputs, z32, rel, bonds)
-
-        def one(x_pred: Array) -> dict[str, Array]:
-            return head(
-                x_inputs,
-                z32,
-                x_pred,
-                jnp.asarray(f["distogram_atom_idx"]),
-                token_mask,
-                atom_to_token,
-                intra,
-                rel,
-                bonds,
-                initial_pair=base_pair,
-                kernel=kernel,
-                trunk_dtype=trunk_dtype,
-            )
-
-        out = jax.lax.map(one, coords)
-        result = {**out, "tm_expected": _tm_expected_jax(out["pae_logits"], token_mask)}
-        if not statics["keep_confidence_logits"]:
-            return {k: result[k] for k in _SUMMARY_KEYS if k in result}
-        return result
-
-    return lm, trunk, sample, confidence

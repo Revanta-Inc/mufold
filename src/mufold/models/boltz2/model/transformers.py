@@ -101,6 +101,7 @@ class AtomTransformer(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
+        atom_dt_bundle: object | None = None,
     ) -> Float[Array, "*S N D"]:
         """`q` may carry leading sample axes; `c` and `mask` are shared by all samples. `conditions` (`conditions`)
         replaces `c`, which is then unused.
@@ -120,6 +121,8 @@ class AtomTransformer(eqx.Module):
             mask.reshape(k, W).astype(jnp.float32),
             to_keys,
             conditions,
+            atom_dt_bundle=atom_dt_bundle,
+            atom_window=(W, H),
             bias_includes_mask=bias_includes_mask,
         )
         return out.reshape(*lead, n, d)
