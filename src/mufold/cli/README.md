@@ -55,6 +55,8 @@ mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
 | `--kernel BACKEND` | `auto` | Triangle kernel backend: `auto`, `highpairformer`, or `xla`. |
 | `--no-progress` | off | Disable interactive progress bars (also disabled automatically when `stderr` is not a TTY). |
 | `-q, --quiet` | off | Suppress progress bars and summary tables; emit errors only. |
+| `--remote` | off | Run on the Mu API instead of this machine (see [Remote runs](#remote-runs)). |
+| `--api-url URL` | `$MU_API_URL` | Mu API URL for `--remote` (defaults to `https://mu.revanta.bio`). |
 
 **Examples**
 
@@ -73,6 +75,51 @@ mufold predict pdb:1UBQ:A:1-70 uniprot:P0CG48:1-76 --msa
 
 # Fast single-sequence prediction with ESMFold2 Fast
 mufold predict AAAAAAAA -m esmfold2:fast
+
+# Run on the Mu API (after `mufold login`)
+mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLE --remote
+```
+
+#### Remote runs
+
+With `--remote`, `mufold predict` writes the same `run.yaml` and sends it to
+the Mu fold jobs API, which checks the model against its own catalog.
+`result.yaml` holds the job document exactly as the API returns it, including
+the URLs of the organization's files, and is rewritten whenever the job
+changes. The finished samples are downloaded next to it under the names a
+local run uses (`a0001.bcif`, `a0001_pae.npz`, ...).
+
+- Rerunning with `--name <run folder>` within 24 hours returns the same job
+  instead of starting a new one, as long as the folder has its default name.
+- Ctrl-C cancels the job.
+- A failed or canceled job writes `result.yaml`, then exits with an error.
+- With `--msa`, `run.yaml` refers to the MSAs by organization file ID. They
+  are kept in the organization's files under `mufold/msa/`, named by the same
+  keys and folders as the local MSA cache: `<uu>/<unpaired key>.a3m` for a
+  chain's unpaired MSA, and `<pp>/<paired key>/<unpaired key>.a3m` for its
+  part of the paired search over the complex, where `<uu>` and `<pp>` are the
+  key's first two characters. The CLI looks there first. It searches only for
+  MSAs that are missing, with the same server and disk cache as a local run,
+  and uploads them. MSAs that anyone in the organization searched before are
+  reused.
+- The CLI asks the API which kinds of MSA (unpaired, paired) the model takes,
+  and refuses `--msa` before searching for a model that takes none.
+- `--weights`, `--precision`, and `--kernel` only apply to local runs.
+- Progress is shown like a local run's, with Job and Download rows in place
+  of Weights and Compile. The MSA row covers looking the MSAs up in the
+  organization's files, searching, and uploading. The CLI follows the job's
+  event stream, so the Predict rows show the job's stages as it runs.
+
+```text
+mufold predict · boltz2 · 2 chains · 132 residues · r-01m9f3fxc4y45cd3q6jdkenkrc
+Job job-01m9f3fym7drcg10bn66mepq4c on mu.revanta.xyz
+  MSA              ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4 found         0:00:01
+  Job              ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ running         0:00:01
+  Predict          ━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━━━━━ 1/3 · diffusion 0:00:00
+    ├─ trunk       ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4/4 passes      0:00:00
+    ├─ diffusion   ━━━━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━ 137/200 steps   0:00:00
+    └─ confidence  ────────────────────────────────── pending
+  Download         ────────────────────────────────── pending
 ```
 
 ### `mufold login`, `logout`, `whoami`
@@ -246,7 +293,7 @@ MuFold overlaps I/O and compilation rather than running everything serially; the
 | Variable | Effect |
 | --- | --- |
 | `MU_TOKEN` | API token used instead of the `mufold login` session (for CI). |
-| `MU_API_URL` | Mu API URL for `login`, `logout`, and `whoami` (default `https://mu.revanta.bio`). |
+| `MU_API_URL` | Mu API URL for `login`, `logout`, `whoami`, and `predict --remote` (default `https://mu.revanta.bio`). |
 | `MUFOLD_WEIGHTS` | Checkpoint root directory or URL (default `https://mufold.revanta.bio/v1/weights/`). |
 | `TENSORFERRY_CACHE` | Set to `1` or a directory path to cache downloaded checkpoints on disk. |
 | `MUFOLD_MSA_CACHE` | Directory for cached ColabFold MSAs (default `$XDG_CACHE_HOME/mufold/msa` or `~/.cache/mufold/msa`; set to `0` to disable). |

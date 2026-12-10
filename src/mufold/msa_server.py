@@ -32,6 +32,7 @@ __all__ = [
     "fetch_msas",
     "key_paired_rows",
     "msa_cache_paths",
+    "msa_keys",
     "paired_row_key",
     "resolve_msa_cache",
     "run_mmseqs2",
@@ -316,9 +317,8 @@ class ChainAlignments:
     paired: str | None
 
 
-def _cache_path(cache_dir: Path, payload: dict[str, Any], suffix: str) -> Path:
-    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return cache_dir / digest[:2] / f"{digest}{suffix}"
+def _digest(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _read_zst(path: Path) -> str | None:
@@ -354,6 +354,24 @@ def _count_a3m_sequences(alignments: Collection[ChainAlignments]) -> int:
     return total
 
 
+def msa_keys(
+    seqs: Sequence[str], *, pairing: bool = True, host_url: str | None = None
+) -> dict[str, tuple[str, str | None]]:
+    """Return ``{seq: (unpaired_key, paired_key)}``: digests of the MSA searches for ``seqs`` on ``host_url``.
+
+    The unpaired key identifies one sequence's search; the paired key, shared by every chain, identifies the paired
+    search over all distinct ``seqs`` (``None`` without pairing or with a single distinct sequence).
+    """
+    distinct = sorted(set(seqs))
+    host_key = (default_host_url() if host_url is None else host_url).rstrip("/")
+    paired = (
+        _digest({"v": 1, "kind": "paired", "host": host_key, "seqs": distinct})
+        if pairing and len(distinct) > 1
+        else None
+    )
+    return {seq: (_digest({"v": 1, "kind": "unpaired", "host": host_key, "seq": seq}), paired) for seq in distinct}
+
+
 def msa_cache_paths(
     seqs: Sequence[str],
     *,
@@ -362,22 +380,16 @@ def msa_cache_paths(
     cache: MsaCacheLike = None,
 ) -> dict[str, tuple[Path | None, Path | None]]:
     """Return ``{seq: (unpaired_cache_path, paired_cache_path)}`` for ``seqs``, or ``(None, None)`` if uncached."""
-    distinct = sorted(set(seqs))
+    keys = msa_keys(seqs, pairing=pairing, host_url=host_url)
     cache_dir = resolve_msa_cache(cache)
     if cache_dir is None:
-        return dict.fromkeys(distinct, (None, None))
-    host_key = (default_host_url() if host_url is None else host_url).rstrip("/")
-    pair_path = (
-        _cache_path(cache_dir, {"v": 1, "kind": "paired", "host": host_key, "seqs": distinct}, ".json.zst")
-        if pairing and len(distinct) > 1
-        else None
-    )
+        return dict.fromkeys(keys, (None, None))
     return {
         seq: (
-            _cache_path(cache_dir, {"v": 1, "kind": "unpaired", "host": host_key, "seq": seq}, ".a3m.zst"),
-            pair_path,
+            cache_dir / unpaired[:2] / f"{unpaired}.a3m.zst",
+            cache_dir / paired[:2] / f"{paired}.json.zst" if paired else None,
         )
-        for seq in distinct
+        for seq, (unpaired, paired) in keys.items()
     }
 
 
