@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 __all__ = ["build_parser", "main"]
 
+_API_URL_HELP = "Mu API URL (defaults to $MU_API_URL or https://mu.revanta.bio)."
+
 
 def _int_range(lo: int, hi: int | None = None) -> Callable[[str], int]:
     def parse(value: str) -> int:
@@ -104,10 +106,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     predict.add_argument("--no-progress", action="store_true", help="Disable interactive progress bars.")
     predict.add_argument("-q", "--quiet", action="store_true", help="Suppress progress bars and summary output.")
+    predict.add_argument(
+        "--remote",
+        action="store_true",
+        help="Run on the Mu API instead of this machine (sign in with `mufold login` or set $MU_TOKEN).",
+    )
+    predict.add_argument("--api-url", default=None, help=_API_URL_HELP)
     predict.set_defaults(run=_run_predict)
 
     api = argparse.ArgumentParser(add_help=False)
-    api.add_argument("--api-url", default=None, help="Mu API URL (defaults to $MU_API_URL or https://mu.revanta.bio).")
+    api.add_argument("--api-url", default=None, help=_API_URL_HELP)
     login = subparsers.add_parser(
         "login", parents=[api], help="Sign in to the Mu API by approving a code in the browser."
     )
@@ -141,6 +149,8 @@ def _run_predict(args: argparse.Namespace, console: "Console") -> None:
         kernel=cast("TriangleKernel", args.kernel),
         no_progress=args.no_progress,
         quiet=args.quiet,
+        remote=args.remote,
+        api_url=args.api_url,
     )
     run_predict_command(request, console=console)
 

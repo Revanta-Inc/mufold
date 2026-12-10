@@ -1,9 +1,13 @@
 """Pydantic v2 schemas for CLI ``run.yaml`` and ``result.yaml``: the fold API's ``PredictionJobInput`` and
-``PredictionJob`` (the subset the CLI writes), so either document is valid as the API's request or response.
+``PredictionJob`` (the subset the CLI uses), so either document is valid as the API's request or response.
 
-Local files are referenced by ``file://`` URIs where the API uses artifact file IDs and URLs.
+Local files are referenced by ``file://`` URIs where the API uses artifact file IDs and URLs. Job inputs are strict;
+job documents ignore fields the CLI does not know, so a newer API keeps working with this CLI.
 """
 
+import os
+import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -19,6 +23,24 @@ JobMetadata = Annotated[
 ]
 
 
+def write_document(document: Mapping[str, Any], path: Path) -> None:
+    """Write a JSON document as YAML, keeping its field order.
+
+    The YAML is written beside ``path`` and renamed over it, so a reader sees the previous document or the new one,
+    never part of one.
+    """
+    text = yaml.safe_dump(dict(document), sort_keys=False, allow_unicode=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        # Created with the permissions write_text would give it; tempfile's files are readable by the owner only.
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w", encoding="utf-8") as file:
+            file.write(text)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 class _Schema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -27,7 +49,11 @@ class _Schema(BaseModel):
         return self.model_dump(mode="json", exclude_none=True)
 
     def write_yaml(self, path: Path) -> None:
-        path.write_text(yaml.safe_dump(self.document(), sort_keys=False, allow_unicode=True), encoding="utf-8")
+        write_document(self.document(), path)
+
+
+class _Response(_Schema):
+    model_config = ConfigDict(extra="ignore")
 
 
 class ProteinMsa(_Schema):
@@ -85,24 +111,31 @@ class PredictionJobInput(_Schema):
     metadata: JobMetadata | None = None
 
 
-class JobError(_Schema):
+class JobError(_Response):
     code: Literal["out_of_memory", "timeout", "numerical_instability", "execution_error", "internal_error"]
     message: str
     retryable: bool = False
 
 
-class ResolvedChainGroup(_Schema):
+class ResolvedOptions(_Response):
+    seed: int = Field(ge=0, le=4_294_967_295)
+    recycling_steps: int | None = Field(default=None, ge=0)
+    sampling_steps: int | None = Field(default=None, ge=1)
+    num_samples: int | None = Field(default=None, ge=1)
+
+
+class ResolvedChainGroup(_Response):
     component_index: int = Field(ge=0)
     kind: Literal["protein", "dna", "rna", "ligand"]
     chain_ids: list[ChainId] = Field(min_length=1)
 
 
-class JobFile(_Schema):
+class JobFile(_Response):
     id: str | None = Field(default=None, description="Artifact file ID; absent for local files.")
     url: str = Field(min_length=1, description="Artifact URL, or a file:// URI for local files.")
 
 
-class PredictionSample(_Schema):
+class PredictionSample(_Response):
     rank: int = Field(ge=0)
     mean_plddt: float | None = Field(default=None, ge=0.0, le=100.0)
     chain_plddt: dict[str, float] | None = None
@@ -113,12 +146,12 @@ class PredictionSample(_Schema):
     confidence: JobFile | None = None
 
 
-class PredictionResult(_Schema):
+class PredictionResult(_Response):
     samples: list[PredictionSample]
     distogram: JobFile | None = None
 
 
-class PredictionJob(_Schema):
+class PredictionJob(_Response):
     """Run status and outputs serialized to ``result.yaml``."""
 
     id: str = Field(min_length=1, description="The job ID, or the run folder name for local runs.")
@@ -131,5 +164,5 @@ class PredictionJob(_Schema):
     completed_at: datetime | None = None
     error: JobError | None = None
     resolved_chains: list[ResolvedChainGroup]
-    resolved_options: PredictionOptions
+    resolved_options: ResolvedOptions
     result: PredictionResult | None = None

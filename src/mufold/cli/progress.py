@@ -26,6 +26,10 @@ _STAGES: tuple[tuple[str, str], ...] = (
     ("diffusion", "    ├─ diffusion"),
     ("confidence", "    └─ confidence"),
 )
+# Job progress events name stages as the API does; their counts are in the units the API documents.
+_REMOTE_STAGES = {"embedding": "esmc"}
+_REMOTE_UNITS = {"trunk": "passes", "diffusion": "steps", "confidence": "samples"}
+_JOB_STYLES = {"succeeded": "green", "failed": "red", "canceled": "yellow"}
 
 
 def format_bytes(nbytes: int) -> str:
@@ -55,13 +59,23 @@ class _TimeColumn(ProgressColumn):
 
 
 class RichProgress(ProgressObserver):
-    """Progress controller: live ``rich`` bars on TTY, plain logs off-TTY, silent when disabled."""
+    """Progress controller: live ``rich`` bars on TTY, plain logs off-TTY, silent when disabled.
 
-    def __init__(self, console: Console, *, header: str, live: bool = True, quiet: bool = False) -> None:
+    With ``remote``, the job runs on the Mu API: Job and Download rows replace Weights and Compile, and the job's
+    progress events drive the same Predict rows as a local run.
+    """
+
+    def __init__(
+        self, console: Console, *, header: str, live: bool = True, quiet: bool = False, remote: bool = False
+    ) -> None:
         self._console = console
         self._header = header
         self._live = live and not quiet
         self._quiet = quiet
+        self._remote = remote
+        self._remote_done: set[str] = set()
+        self._downloaded = (0, 0)
+        self._downloaded_bytes = 0
         self._lock = Lock()
         self._stop = Event()
         self._poller: Thread | None = None
@@ -84,11 +98,14 @@ class RichProgress(ProgressObserver):
             redirect_stderr=False,
         )
         self._weights_id: TaskID = self._progress.add_task(
-            "  Weights", total=None, detail="starting", detail_style="cyan"
+            "  Weights", total=None, detail="starting", detail_style="cyan", visible=not remote
         )
         self._msa_id: TaskID = self._progress.add_task("  MSA", total=None, detail="pending", detail_style="dim")
+        self._job_id: TaskID = self._progress.add_task(
+            "  Job", total=1, completed=0, start=False, detail="pending", detail_style="dim", visible=remote
+        )
         self._compile_id: TaskID = self._progress.add_task(
-            "  Compile", total=1, completed=0, start=False, detail="pending", detail_style="dim"
+            "  Compile", total=1, completed=0, start=False, detail="pending", detail_style="dim", visible=not remote
         )
         self._predict_id: TaskID = self._progress.add_task(
             "  Predict", total=len(_STAGES), completed=0, start=False, detail="pending", detail_style="dim"
@@ -99,6 +116,9 @@ class RichProgress(ProgressObserver):
             )
             for name, label in _STAGES
         }
+        self._download_id: TaskID = self._progress.add_task(
+            "  Download", total=1, completed=0, start=False, detail="pending", detail_style="dim", visible=remote
+        )
 
     def __enter__(self) -> "RichProgress":
         if not self._quiet:
@@ -116,6 +136,11 @@ class RichProgress(ProgressObserver):
         if not self._quiet and not self._live:
             with self._lock:
                 self._console.print(f"[{tag}] {message}", highlight=False, markup=False)
+
+    def note(self, message: str) -> None:
+        """Print a line above the bars, unless quiet."""
+        if not self._quiet:
+            self._console.print(message, highlight=False)
 
     def _update_bar(
         self,
@@ -247,7 +272,85 @@ class RichProgress(ProgressObserver):
         if self._live:
             with self._lock:
                 self._progress.update(self._msa_id, total=1, completed=1, detail=detail, detail_style=style)
+                # A remote run goes on to upload what it searched; on_msa_ready ends the row.
+                if skipped or not self._remote:
+                    self._progress.stop_task(self._msa_id)
+
+    def on_msa_lookup(self, done: int, total: int) -> None:
+        """Remote runs: ``done`` of ``total`` MSAs looked up in the organization's files."""
+        if self._live:
+            with self._lock:
+                self._progress.update(self._msa_id, detail=f"looking up {done}/{total}", detail_style="cyan")
+
+    def on_msa_upload(self, done: int, total: int) -> None:
+        """Remote runs: ``done`` of ``total`` searched MSAs uploaded to the organization's files."""
+        if self._live:
+            with self._lock:
+                self._progress.update(
+                    self._msa_id, total=total, completed=done, detail=f"uploading {done}/{total}", detail_style="cyan"
+                )
+
+    def on_msa_ready(self, found: int, uploaded: int) -> None:
+        """Remote runs: every MSA is in the organization's files, ``found`` there and ``uploaded``."""
+        parts = (f"{found} found" if found else "", f"{uploaded} uploaded" if uploaded else "")
+        detail = " · ".join(part for part in parts if part)
+        self._log("msa", detail)
+        if self._live:
+            with self._lock:
+                self._progress.update(self._msa_id, total=1, completed=1, detail=detail, detail_style="green")
                 self._progress.stop_task(self._msa_id)
+
+    def on_job_status(self, status: str) -> None:
+        """Remote runs: the job's status."""
+        self._log("job", status)
+        if not self._live:
+            return
+        with self._lock:
+            self._progress.start_task(self._job_id)
+            if status in _JOB_STYLES:
+                self._progress.update(
+                    self._job_id, total=1, completed=1, detail=status, detail_style=_JOB_STYLES[status]
+                )
+                self._progress.stop_task(self._job_id)
+            else:
+                self._progress.update(self._job_id, total=None, detail=status, detail_style="cyan")
+
+    def on_prediction_progress(self, stage: str, completed: float, total: int) -> None:
+        """Remote runs: show a job's progress event as the stage events a local run reports."""
+        stage = _REMOTE_STAGES.get(stage, stage)
+        if stage not in self._stage_started:
+            self.on_stage_start(stage, total=total, unit=_REMOTE_UNITS.get(stage, ""))
+        if completed >= total and stage not in self._remote_done:
+            self._remote_done.add(stage)
+            self.on_stage_done(stage)
+        elif 0 < completed < total:
+            self.on_stage_step(stage, completed, total)
+
+    def on_download(self, done: int, total: int) -> None:
+        """Remote runs: ``done`` of ``total`` result files downloaded."""
+        finished = done == total
+        with self._lock:
+            self._downloaded = (done, total)
+            detail = self._download_detail()
+            if self._live:
+                self._progress.start_task(self._download_id)
+                style = "green" if finished else "cyan"
+                self._progress.update(self._download_id, total=total, completed=done, detail=detail, detail_style=style)
+                if finished:
+                    self._progress.stop_task(self._download_id)
+        if finished:
+            self._log("download", detail)
+
+    def on_download_bytes(self, nbytes: int) -> None:
+        """Remote runs: ``nbytes`` more of the result files arrived; called from the download threads."""
+        with self._lock:
+            self._downloaded_bytes += nbytes
+            if self._live:
+                self._progress.update(self._download_id, detail=self._download_detail())
+
+    def _download_detail(self) -> str:
+        done, total = self._downloaded
+        return f"{done}/{total} files · {format_bytes(self._downloaded_bytes)}"
 
     def on_compile_start(self, stage_names: Sequence[str], *, cached: bool = False, lazy: bool = False) -> None:
         with self._lock:
@@ -401,5 +504,9 @@ class RichProgress(ProgressObserver):
                 self._progress.stop_task(self._predict_id)
 
 
-def create_progress(console: Console, *, header: str, quiet: bool = False, no_progress: bool = False) -> RichProgress:
-    return RichProgress(console, header=header, live=console.is_terminal and not no_progress, quiet=quiet)
+def create_progress(
+    console: Console, *, header: str, quiet: bool = False, no_progress: bool = False, remote: bool = False
+) -> RichProgress:
+    return RichProgress(
+        console, header=header, live=console.is_terminal and not no_progress, quiet=quiet, remote=remote
+    )
