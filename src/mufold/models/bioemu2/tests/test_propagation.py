@@ -1,3 +1,4 @@
+import importlib
 from dataclasses import replace
 from pathlib import Path
 
@@ -81,7 +82,7 @@ def _rotating_sampler(model, features, trunk, *, num_samples, **options):
 
 
 def test_each_condition_is_centered_padded_chunked_and_aligned(model, prepared, starting, monkeypatch):
-    import mufold.models.bioemu2.predict as predict_module
+    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
 
     monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
     compilation_cache.clear()
@@ -114,7 +115,7 @@ def test_each_condition_is_centered_padded_chunked_and_aligned(model, prepared, 
 
 
 def test_rollout_embeds_once_and_uses_each_previous_frame(model, prepared, starting, monkeypatch, caplog):
-    import mufold.models.bioemu2.predict as predict_module
+    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
 
     monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
     original_embed, calls = propagation.embed, []
@@ -177,7 +178,7 @@ def test_resampling_condition_groups_and_batch_boundaries(model, prepared, start
         propagation.propagate_with_embeddings(
             model, embeddings, x0=grouped, lag_time_ns=1, sampler=config, batch_size=3
         )
-    import mufold.models.bioemu2.predict as predict_module
+    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
 
     monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
     compilation_cache.clear()
@@ -246,7 +247,7 @@ def test_default_guidance_runs_with_native_model(model, prepared, starting, algo
 
 
 def test_rollout_can_draw_separate_trajectories_from_one_frame(model, prepared, starting, monkeypatch):
-    import mufold.models.bioemu2.predict as predict_module
+    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
 
     monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
     compilation_cache.clear()

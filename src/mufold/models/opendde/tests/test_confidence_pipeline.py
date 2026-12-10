@@ -20,6 +20,7 @@ from mufold.models.opendde.summary import (
     summarize_sample,
 )
 from mufold.models.opendde.tests._fixtures import fixture_path
+from mufold.nn.alphafold3.confidence import build_af3_confidence_outputs
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.weights import repo_path
 
@@ -114,24 +115,30 @@ def _distogram_with_contacts(contact: np.ndarray) -> np.ndarray:
 
 def _prediction() -> Prediction:
     ref = _ref()
+    summaries = tuple(_summary(i) for i in range(N_SAMPLE))
+    raw = ConfidencePredictions(
+        plddt=jnp.asarray(ref["head_out::plddt"]),
+        pae=jnp.asarray(ref["head_out::pae"]),
+        pde=jnp.asarray(ref["head_out::pde"]),
+        resolved=jnp.asarray(ref["head_out::resolved"]),
+    )
     return Prediction(
         name="pipeline",
         coords=jnp.asarray(ref["head_in::x_pred_coords"]),
-        confidence=ConfidencePredictions(
-            plddt=jnp.asarray(ref["head_out::plddt"]),
-            pae=jnp.asarray(ref["head_out::pae"]),
-            pde=jnp.asarray(ref["head_out::pde"]),
-            resolved=jnp.asarray(ref["head_out::resolved"]),
+        confidence=build_af3_confidence_outputs(
+            summaries, ref["summary_in::atom_to_token_idx"], len(ref["summary_in::asym_id"]), raw
         ),
-        distogram=jnp.asarray(_distogram_with_contacts(ref["contact_probs"])),
-        summaries=tuple(_summary(i) for i in range(N_SAMPLE)),
+        distogram_logits=jnp.asarray(_distogram_with_contacts(ref["contact_probs"])),
+        summaries=summaries,
     )
 
 
 def test_prediction_plddt_matches_reference_atom_plddt():
-    plddt = np.asarray(_prediction().plddt())
+    pred = _prediction()
+    plddt = np.asarray(pred.confidence.plddt_atom)
     for i in range(N_SAMPLE):
-        np.testing.assert_allclose(plddt[i], _ref()[f"full::{i}::atom_plddt"] * 100, atol=1e-4)
+        np.testing.assert_allclose(plddt[i], _ref()[f"full::{i}::atom_plddt"], atol=1e-6)
+        assert pred.summaries[i].plddt == pytest.approx(float(plddt[i].mean()))
 
 
 @needs_store
@@ -178,7 +185,7 @@ def test_confidence_stage_scores_every_sample_like_the_reference():
         jnp.asarray(ref["head_in::atom_to_token_idx"]),
         jnp.asarray(ref["head_in::atom_to_tokatom_idx"]),
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     for name in ("plddt", "pae", "pde", "resolved"):
         ours = np.asarray(getattr(out, name))

@@ -1,4 +1,4 @@
-"""Samples use token axes for pair scores, angstroms for distances and errors, and a 0–100 pLDDT scale."""
+"""Samples use token axes for pair scores, angstroms for distances and errors, and a [0, 1] pLDDT scale."""
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -10,16 +10,47 @@ from biotite.structure import AtomArray
 from mufold.ccd import Component
 from mufold.distributions import DistanceDistribution
 
-__all__ = ["MOL_TYPES", "MolType", "RankedPrediction", "Sample", "StructurePrediction", "make_sample"]
+__all__ = [
+    "MOL_TYPES",
+    "ConfidenceOutputs",
+    "MolType",
+    "RankedPrediction",
+    "Sample",
+    "StructurePrediction",
+    "make_sample",
+]
 
 MolType = Literal["protein", "dna", "rna", "ligand"]
 MOL_TYPES: tuple[MolType, ...] = ("protein", "dna", "rna", "ligand")
 """Integer molecule types index this tuple."""
 
 
+@dataclass(frozen=True, slots=True)
+class ConfidenceOutputs:
+    """Shared confidence outputs across samples (`[S, ...]`); pLDDT values use ``[0, 1]``."""
+
+    plddt_token: Any
+    plddt_atom: Any | None = None
+    plddt_logits: Any | None = None
+    pae: Any | None = None
+    pae_logits: Any | None = None
+    pde: Any | None = None
+    pde_logits: Any | None = None
+    resolved_logits: Any | None = None
+    ptm: Any | None = None
+    iptm: Any | None = None
+    ranking_score: Any | None = None
+    chain_ptm: Any | None = None
+    chain_iptm: Any | None = None
+    chain_pair_iptm: Any | None = None
+    has_clash: Any | None = None
+    disorder: Any | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Sample:
-    """index is the original sampling position. Atom B-factors hold atom-level pLDDT on a 0–100 scale."""
+    """index is the original sampling position. pLDDT arrays use [0, 1]; atom B-factors hold 0–100."""
 
     index: int
     atoms: AtomArray
@@ -27,8 +58,8 @@ class Sample:
     token_chain_id: np.ndarray
     token_res_id: np.ndarray
     token_mol_type: np.ndarray
-    atom_plddt: np.ndarray | None
-    token_plddt: np.ndarray | None
+    plddt_atom: np.ndarray | None
+    plddt_token: np.ndarray | None
     pae: np.ndarray | None
     ptm: float | None
     iptm: float | None
@@ -53,10 +84,10 @@ class Sample:
 
     @property
     def chain_plddt(self) -> dict[str, float] | None:
-        """Mean token pLDDT (0-100) per chain, in ``chain_ids`` order, or None without confidence."""
-        if self.token_plddt is None:
+        """Mean token pLDDT in [0, 1] per chain, in ``chain_ids`` order, or None without confidence."""
+        if self.plddt_token is None:
             return None
-        return {chain: float(self.token_plddt[self.token_chain_id == chain].mean()) for chain in self.chain_ids}
+        return {chain: float(self.plddt_token[self.token_chain_id == chain].mean()) for chain in self.chain_ids}
 
     @property
     def chain_pair_min_pae(self) -> dict[str, dict[str, float]] | None:
@@ -88,6 +119,12 @@ class StructurePrediction(Protocol):
     @property
     def distogram_distribution(self) -> DistanceDistribution | None: ...
 
+    @property
+    def confidence(self) -> ConfidenceOutputs | None: ...
+
+    @property
+    def job(self) -> Any: ...
+
 
 class RankedPrediction:
     __slots__ = ()
@@ -112,8 +149,8 @@ def make_sample(
     coords: np.ndarray,
     atom_token: np.ndarray,
     token_mol_type: Sequence[str] | np.ndarray,
-    atom_plddt: np.ndarray | None = None,
-    token_plddt: np.ndarray | None = None,
+    plddt_token: Any = None,
+    plddt_atom: Any = None,
     pae: np.ndarray | None = None,
     ptm: float | None = None,
     iptm: float | None = None,
@@ -141,29 +178,29 @@ def make_sample(
     if (first < 0).any():
         raise ValueError(f"tokens {np.flatnonzero(first < 0)[:5].tolist()} have no atoms")
 
-    if atom_plddt is None and token_plddt is not None:
-        token_plddt = np.asarray(token_plddt, np.float32)
-        atom_plddt = token_plddt[atom_token]
-    if atom_plddt is not None:
-        atom_plddt = np.asarray(atom_plddt, np.float32)
-    if token_plddt is None and atom_plddt is not None:
+    if plddt_atom is None and plddt_token is not None:
+        plddt_token = np.asarray(plddt_token, np.float32)
+        plddt_atom = plddt_token[atom_token]
+    if plddt_atom is not None:
+        plddt_atom = np.asarray(plddt_atom, np.float32)
+    if plddt_token is None and plddt_atom is not None:
         sums = np.zeros(n_token, np.float64)
-        np.add.at(sums, atom_token, atom_plddt)
-        token_plddt = (sums / np.bincount(atom_token, minlength=n_token)).astype(np.float32)
-    if token_plddt is not None:
-        token_plddt = np.asarray(token_plddt, np.float32)
-    if (atom_plddt is not None and atom_plddt.shape != (n_atom,)) or (
-        token_plddt is not None and token_plddt.shape != (n_token,)
+        np.add.at(sums, atom_token, plddt_atom)
+        plddt_token = (sums / np.bincount(atom_token, minlength=n_token)).astype(np.float32)
+    if plddt_token is not None:
+        plddt_token = np.asarray(plddt_token, np.float32)
+    if (plddt_atom is not None and plddt_atom.shape != (n_atom,)) or (
+        plddt_token is not None and plddt_token.shape != (n_token,)
     ):
         raise ValueError(
-            f"pLDDT of shapes {getattr(atom_plddt, 'shape', None)} and {getattr(token_plddt, 'shape', None)} "
+            f"pLDDT of shapes {getattr(plddt_atom, 'shape', None)} and {getattr(plddt_token, 'shape', None)} "
             f"for {n_atom} atoms, {n_token} tokens"
         )
-    for values in (atom_plddt, token_plddt):
+    for values in (plddt_atom, plddt_token):
         if values is None:
             continue
-        if not np.isfinite(values).all() or np.any((values < 0) | (values > 100)):
-            raise ValueError("pLDDT must be finite and in [0,100]")
+        if not np.isfinite(values).all() or np.any((values < 0.0) | (values > 1.0)):
+            raise ValueError("pLDDT must be finite and in [0, 1]")
     if pae is not None:
         pae = np.asarray(pae, np.float32)
         if pae.shape != (n_token, n_token):
@@ -175,8 +212,8 @@ def make_sample(
 
     structure = atoms.copy()
     structure.coord = coords.copy()
-    if atom_plddt is not None:
-        structure.set_annotation("b_factor", atom_plddt.astype(np.float64))
+    if plddt_atom is not None:
+        structure.set_annotation("b_factor", (100.0 * plddt_atom).astype(np.float64))
     elif "b_factor" in structure.get_annotation_categories():
         structure.del_annotation("b_factor")
     atom_mol_type = token_mol_type[atom_token].astype(str)
@@ -191,8 +228,8 @@ def make_sample(
         token_chain_id=token_chain_id,
         token_res_id=np.asarray(atoms.res_id, np.int64)[first],
         token_mol_type=token_mol_type,
-        atom_plddt=atom_plddt,
-        token_plddt=token_plddt,
+        plddt_atom=plddt_atom,
+        plddt_token=plddt_token,
         pae=pae,
         ptm=None if ptm is None else float(ptm),
         iptm=None if iptm is None or single_chain else float(iptm),

@@ -115,18 +115,18 @@ def test_sample_chain_plddt_and_chain_pair_min_pae_in_summary() -> None:
         coords=np.zeros((5, 3), dtype=np.float32),
         atom_token=np.array([0, 1, 2, 3, 4]),
         token_mol_type=["protein", "protein", "ligand", "ligand", "ligand"],
-        token_plddt=np.array([80.0, 90.0, 50.0, 60.0, 70.0], dtype=np.float32),
+        plddt_token=np.array([0.80, 0.90, 0.50, 0.60, 0.70], dtype=np.float32),
         pae=pae,
         ptm=0.8,
         iptm=0.7,
     )
-    assert sample.chain_plddt == {"A": pytest.approx(85.0), "B": pytest.approx(60.0)}
+    assert sample.chain_plddt == {"A": pytest.approx(0.85), "B": pytest.approx(0.60)}
     assert sample.chain_pair_min_pae == {
         "A": {"A": pytest.approx(1.0), "B": pytest.approx(4.0)},
         "B": {"A": pytest.approx(3.5), "B": pytest.approx(0.4)},
     }
     summary = sample_summary(sample, rank=0)
-    assert summary["chain_plddt"] == sample.chain_plddt
+    assert summary["chain_plddt"] == {"A": pytest.approx(85.0), "B": pytest.approx(60.0)}
     assert summary["chain_pair_min_pae"] == sample.chain_pair_min_pae
 
     no_conf = make_sample(
@@ -229,6 +229,31 @@ def test_apply_af3_soft_msa_handles_gapped_and_conserved_homologs() -> None:
     np.testing.assert_allclose(new_prof.sum(axis=-1), 1.0, atol=1e-6)
     np.testing.assert_allclose(new_prof[0], expected_p0, atol=1e-6)
     np.testing.assert_allclose(new_prof[1], expected_p1, atol=1e-6)
+
+
+def test_inject_soft_sequence_query_entries_preserves_gap_row0_and_profile_range() -> None:
+    import jax.numpy as jnp
+
+    from mufold.soft import SoftChannels, inject_soft_sequence
+
+    res = jnp.zeros((2, 32), jnp.float32).at[0, 0].set(1.0).at[1, 1].set(1.0)
+    msa = jnp.zeros((2, 2, 32), jnp.float32).at[0, :, 31].set(1.0).at[1, 0, 0].set(1.0).at[1, 1, 1].set(1.0)
+    prof = res.copy()
+    soft = jnp.zeros((1, 32), jnp.float32).at[0, 2].set(0.6).at[0, 3].set(0.4)
+    _, out_msa, out_prof = inject_soft_sequence(
+        res,
+        msa,
+        prof,
+        jnp.array([1]),
+        SoftChannels(soft, soft, soft),
+        query_entries=jnp.array([[False], [True]]),
+        replace_profile=True,
+    )
+    assert out_msa is not None
+    assert out_prof is not None
+    np.testing.assert_array_equal(out_msa[0, 1], msa[0, 1])
+    np.testing.assert_allclose(out_msa[1, 1], soft[0])
+    np.testing.assert_allclose(out_prof[1], soft[0])
 
 
 def test_rna_msa_auto_enabled_across_supported_ports() -> None:

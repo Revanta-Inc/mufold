@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
 
@@ -98,6 +97,7 @@ class SummaryConfidence:
 
     def to_json(self) -> dict[str, Any]:
         values = {f.name: getattr(self, f.name) for f in fields(self) if f.name not in {"plddt_per_atom", "pae", "pde"}}
+        values["plddt"] = float(self.plddt * 100.0)
         return {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in values.items()}
 
 
@@ -113,7 +113,7 @@ def summarize_sample(
     atom_to_token_idx: np.ndarray,
     is_ligand: np.ndarray,
     num_recycles: int,
-    reduced: tuple[np.ndarray, np.ndarray, np.ndarray, Mapping[int, np.ndarray]] | None = None,
+    reduced: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> SummaryConfidence:
     raw_asym_id = np.asarray(asym_id)
     asym_id = contiguous_chain_ids(raw_asym_id)
@@ -148,7 +148,7 @@ def summarize_sample(
     )
 
     return SummaryConfidence(
-        plddt=float(np.float32(atom_plddt.astype(np.float64).mean()) * np.float32(100)),
+        plddt=float(atom_plddt.astype(np.float64).mean()),
         gpde=float((token_pair_pde * contact).sum() / contact.sum()),
         ptm=float(ptm),
         iptm=float(iptm),

@@ -70,7 +70,7 @@ out/complex/
   run.yaml               # Validated run inputs and cached MSA paths
   result.yaml            # Status, UTC timestamps, chain summary, and ranked metrics
   a0001.bcif ... a0003.bcif          # Ranked structures (BinaryCIF; B-factors hold 0-100 pLDDT)
-  a0001_pae.npz ... a0003_pae.npz    # PAE, PDE, token/atom pLDDT, and token-to-chain mappings
+  a0001_pae.npz ... a0003_pae.npz    # PAE, PDE, token/atom pLDDT ([0, 1]), and token-to-chain mappings
 ```
 
 Supported `--model` specs cover `boltz2` (default), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, `esmfold2`, `esmfold2:fast`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
@@ -108,7 +108,7 @@ print(best.ptm, best.iptm, best.ranking_score, best.chain_plddt)
 write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
 ```
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top-ranked `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (0–100) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files; pass `binary=True` for `.bcif` instead. You can also construct entries directly from UniProt or RCSB PDB with 1-based canonical ranges: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top-ranked `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files; pass `binary=True` for `.bcif` instead. You can also construct entries directly from UniProt or RCSB PDB with 1-based canonical ranges: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
 
 To run the same complex through another co-folding model, swap `boltz2` for `opendde`, `mol1`, or `promera`. `esmfold2` follows the same contract but takes an explicit `esmc=` backbone so multiple variants can share one ESM-C 6B instance (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)). `alphafold2` is protein-only and requires `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 

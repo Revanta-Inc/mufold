@@ -1,4 +1,3 @@
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -107,17 +106,16 @@ def summarize_sample(
     frame_mask: np.ndarray,
     msa_depth: dict[str, int] | None = None,
     *,
-    tm_tables: Mapping[int, np.ndarray] | None = None,
+    ptm_arr: np.ndarray | None = None,
+    pair_ptm_arr: np.ndarray | None = None,
 ) -> Summary:
     pae_value = np.arange(0.25, 32, 0.5)
     asym_id = np.asarray(asym_id)
     frame_mask = np.asarray(frame_mask, dtype=bool)
     n_res = len(asym_id)
-    if tm_tables is not None:
-        ptm_arr = tm_tables[n_res]
-    else:
+    if ptm_arr is None:
         if pae_logits is None:
-            raise ValueError("summarize_sample requires pae_logits or tm_tables")
+            raise ValueError("summarize_sample requires pae_logits or ptm_arr")
         ptm_arr = (softmax(pae_logits, axis=-1) * tm_function(pae_value, n_res)).sum(-1)
     unique_ids = np.unique(asym_id)
     diff_chain = asym_id[:, None] != asym_id[None, :]
@@ -136,10 +134,11 @@ def summarize_sample(
             if not sel_frames.any():
                 continue
             sz = int(sel.sum())
-            if tm_tables is not None:
-                sub_ptm = tm_tables[sz][sel][:, sel]
+            if pair_ptm_arr is not None:
+                sub_ptm = pair_ptm_arr[sel][:, sel]
             else:
-                assert pae_logits is not None
+                if pae_logits is None:
+                    raise ValueError("summarize_sample requires pae_logits or pair_ptm_arr")
                 sub = pae_logits[sel][:, sel]
                 sub_ptm = (softmax(sub, axis=-1) * tm_function(pae_value, sz)).sum(-1)
             if i1 == i2:

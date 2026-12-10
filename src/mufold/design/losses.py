@@ -4,6 +4,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+from mufold.soft import rounded, straight_through
+
 
 def loss_weight(weight: Any) -> jax.Array:
     array = jnp.asarray(weight)
@@ -40,45 +42,6 @@ class BatchLoss(eqx.Module):
 
     def __sub__(self, other: Any) -> "Combination":
         return self + (-other)
-
-
-def rounded(x: jax.Array) -> jax.Array:
-    return jax.nn.one_hot(x.argmax(-1), x.shape[-1], dtype=x.dtype)
-
-
-@jax.custom_jvp
-def straight_through(x: jax.Array) -> jax.Array:
-    """:func:`rounded` ``x`` in the forward pass, exactly, and ``x``'s own gradient in the backward pass."""
-    return rounded(x)
-
-
-@straight_through.defjvp
-def _straight_through_jvp(primals: tuple, tangents: tuple) -> tuple:
-    (x,), (dx,) = primals, tangents
-    return rounded(x), dx
-
-
-SEQUENCE_INPUTS = ("residues", "alignment", "profile")
-
-DEFAULT_STRAIGHT_THROUGH = frozenset({"profile"})
-
-
-def straight_through_inputs(names: Any) -> frozenset[str]:
-    """Validated names of the sequence inputs to feed straight-through (rounded forward, soft gradient)."""
-    found = frozenset(names)
-    if unknown := sorted(found - set(SEQUENCE_INPUTS)):
-        raise ValueError(f"unknown sequence inputs {unknown}; choose from {SEQUENCE_INPUTS}")
-    return found
-
-
-def sequence_input(
-    probabilities: jax.Array, name: str, straight_through_inputs: frozenset[str], columns: Any, width: int
-) -> jax.Array:
-    """`[L, width]`: the design's sequence as the model's input `name` (one of `SEQUENCE_INPUTS`)."""
-    if name not in SEQUENCE_INPUTS:
-        raise ValueError(f"unknown sequence input {name!r}; choose from {SEQUENCE_INPUTS}")
-    p = straight_through(probabilities) if name in straight_through_inputs else probabilities
-    return jnp.zeros((p.shape[0], width), p.dtype).at[:, jnp.asarray(columns)].set(p)
 
 
 class StraightThrough(BatchLoss):

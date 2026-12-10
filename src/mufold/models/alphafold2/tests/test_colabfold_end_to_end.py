@@ -88,9 +88,25 @@ def test_prediction_matches_colabfold(name: str, on_cpu):
         expected = meta["models"][i]
         assert pred.num_recycles == expected["recycles"], tag
         assert [p["tol"] for p in pred.extra["passes"]] == [p["tol"] for p in expected["passes"]]
-        for key in ("plddt", "predicted_aligned_error", "ptm", "iptm", "ranking_confidence"):
+        assert pred.confidence is not None
+        if f"model{i}:plddt" in data:
+            np.testing.assert_array_equal(
+                pred.confidence.plddt_token[0],
+                np.asarray(data[f"model{i}:plddt"], np.float32) / np.float32(100.0),
+                err_msg=f"{tag} plddt",
+            )
+        for key, attr in (
+            ("predicted_aligned_error", "pae"),
+            ("ptm", "ptm"),
+            ("iptm", "iptm"),
+            ("ranking_confidence", "ranking_score"),
+        ):
             if f"model{i}:{key}" in data:
-                np.testing.assert_array_equal(pred.confidence[key], data[f"model{i}:{key}"], err_msg=f"{tag} {key}")
+                np.testing.assert_array_equal(
+                    getattr(pred.confidence, attr)[0],
+                    np.asarray(data[f"model{i}:{key}"], np.float32),
+                    err_msg=f"{tag} {key}",
+                )
         np.testing.assert_allclose(
             pred.result["structure_module"]["final_atom_positions"],
             data[f"model{i}:structure_module/final_atom_positions"],
@@ -99,7 +115,7 @@ def test_prediction_matches_colabfold(name: str, on_cpu):
         )
         scores = next(v for k, v in meta["scores"].items() if k.endswith(tag))
         assert pred.extra["scores"] == scores, tag
-        confidences.append(pred.confidence["ranking_confidence"])
+        confidences.append(float(pred.confidence.ranking_score[0]))
     if len(confidences) == len(meta["tags"]):
         order = rank_models(confidences)
         assert [f"rank_{n + 1:03d}_{meta['tags'][i]}" for n, i in enumerate(order)] == meta["ranking"]

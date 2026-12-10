@@ -7,11 +7,17 @@ import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.inputs import token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, SEQUENCE_INPUTS, sequence_input, straight_through_inputs
 from mufold.geometry import random_rotations
 from mufold.models.promera.config import NUM_TOKENS
 from mufold.models.promera.data.ccd import PROTEIN, TOKEN_INDEX, letter_to_rname, residue_template
 from mufold.models.promera.data.features import ATOM_KEYS
+from mufold.soft import (
+    DEFAULT_STRAIGHT_THROUGH,
+    SEQUENCE_INPUTS,
+    encode_soft_channels,
+    inject_soft_sequence,
+    straight_through_inputs,
+)
 
 AA_COLUMNS = tuple(TOKEN_INDEX[letter_to_rname(a, PROTEIN)] for a in AMINO_ACIDS)
 _WIDTH = 14  # Promera removes all polymer leaving atoms, including OXT.
@@ -169,14 +175,12 @@ class PromeraDesignFeatures(eqx.Module):
             raise ValueError("expected [L_design,20]")
         f, rows, t = self.features, self.binder_rows, self.templates
 
-        def entry(name: str) -> jax.Array:
-            # The soft sequence, or for an input named in `straight_through` the rounded one with its gradient.
-            return sequence_input(probabilities, name, self.straight_through, AA_COLUMNS, NUM_TOKENS)
-
-        soft = entry("profile")
-        restype = jax.nn.one_hot(f["restype"], NUM_TOKENS).at[rows].set(entry("residues"))
-        msa = jax.nn.one_hot(f["msa"], NUM_TOKENS)
-        msa = msa.at[:, rows].set(jnp.where(self.query_entries[..., None], entry("alignment"), msa[:, rows]))
+        channels = encode_soft_channels(probabilities, self.straight_through, AA_COLUMNS, NUM_TOKENS)
+        restype, msa, _ = inject_soft_sequence(
+            f["restype"], f["msa"], None, rows, channels, query_entries=self.query_entries
+        )
+        assert msa is not None
+        soft = channels.profile
         ids = jax.lax.stop_gradient(probabilities.argmax(-1))
         atoms = {name: base.at[rows].set(t.atoms[name][ids]) for name, base in self.atoms.items()}
         counts = self.counts.at[rows].set(t.counts[ids])

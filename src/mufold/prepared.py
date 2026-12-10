@@ -23,6 +23,10 @@ class PreparedJob:
     _atom_mask_key = "atom_pad_mask"
     _token_mask_key = "token_pad_mask"
     _mol_type_key = "mol_type"
+    _asym_id_key = "asym_id"
+    _residue_index_key = "residue_index"
+    _entity_id_key = "entity_id"
+    _token_index_key = "token_index"
 
     @property
     def lm_pad_length(self) -> int | None:
@@ -35,7 +39,10 @@ class PreparedJob:
 
     @property
     def n_allocated_token(self) -> int:
-        return len(self.features["token_index"])
+        for key in (self._token_index_key, self._token_mask_key, self._asym_id_key, self._residue_index_key):
+            if key in self.features:
+                return len(self.features[key])
+        raise KeyError(self._token_index_key)
 
     @property
     def atom_mask(self) -> np.ndarray:
@@ -83,6 +90,24 @@ class PreparedJob:
     def token_mol_type(self) -> np.ndarray:
         kinds = self.atom_array.get_annotation(self._mol_type_key)[self.token_atom]
         return np.where(np.isin(kinds, ("protein", "dna", "rna")), kinds, "ligand")
+
+    @property
+    def asym_id(self) -> np.ndarray:
+        return np.asarray(self.features[self._asym_id_key], dtype=np.intp)[self.token_mask]
+
+    @property
+    def residue_index(self) -> np.ndarray:
+        return np.asarray(self.features[self._residue_index_key], dtype=np.intp)[self.token_mask]
+
+    @property
+    def entity_id(self) -> np.ndarray:
+        return np.asarray(self.features[self._entity_id_key], dtype=np.intp)[self.token_mask]
+
+    @property
+    def token_index(self) -> np.ndarray:
+        if self._token_index_key not in self.features:
+            return np.arange(self.n_token, dtype=np.intp)
+        return np.asarray(self.features[self._token_index_key], dtype=np.intp)[self.token_mask]
 
     def resolve_pairs(self, pairs: Sequence[tuple[TokenRef, TokenRef]]) -> np.ndarray:
         """Resolve (chain ID, residue number[, atom name]) endpoints to allocated token rows."""
@@ -135,7 +160,7 @@ class PreparedJob:
         }
 
     @property
-    def distogram_atom(self) -> np.ndarray | None:
+    def distogram_atom(self) -> np.ndarray:
         """Native distogram representative of each real token, indexing the real atoms (-1 if missing)."""
         atom_mask = self.atom_mask
         owners = self.atom_token
@@ -143,13 +168,24 @@ class PreparedJob:
             atoms = np.flatnonzero(np.asarray(self.features["distogram_rep_atom_mask"], bool) & atom_mask)
             rows = owners[atoms]
         else:
-            rep = self.features.get("token_to_rep_atom", self.features.get("distogram_atom_idx"))
-            if rep is None:
-                return None
+            raw = next(
+                (
+                    self.features[key]
+                    for key in ("token_to_rep_atom", "distogram_atom_idx", "distogram_index")
+                    if key in self.features
+                ),
+                None,
+            )
+            if raw is None:
+                raise KeyError(
+                    "features must contain one of 'distogram_rep_atom_mask', 'token_to_rep_atom', "
+                    "'distogram_atom_idx', or 'distogram_index'"
+                )
+            rep = np.asarray(raw)
             if rep.ndim == 2:  # Boltz one-hot token-to-atom map
                 rows, atoms = np.nonzero(rep)
             else:
-                atoms = np.asarray(rep)
+                atoms = rep
                 rows = np.arange(len(atoms))
             valid = (atoms >= 0) & (atoms < len(owners))
             rows, atoms = rows[valid], atoms[valid]

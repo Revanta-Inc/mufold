@@ -17,7 +17,7 @@ from mufold.sampling import SamplerDraws
 
 pytestmark = [needs_store, pytest.mark.usefixtures("on_cpu")]
 
-KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 A3M = ">query\nMKTAYIAKQRQ\n>a\nMKTAYLAKQRQ\n>b\nMRTAYIAKQ-Q\n>c\nMKSAYIAKQRA\n"
 TOLERANCE = 1e-5
 
@@ -109,7 +109,13 @@ def test_predict_with_pad_to_cuts_back_to_the_jobs_size(job) -> None:
     assert padded.confidence.pae is not None
     assert plain.confidence.pae is not None
     assert padded.confidence.pae.shape == plain.confidence.pae.shape
-    assert relative(padded.distogram, plain.distogram) < TOLERANCE
+    assert padded.confidence.plddt_atom is not None
+    assert plain.confidence.plddt_atom is not None
+    assert padded.confidence.plddt_atom.shape == plain.confidence.plddt_atom.shape
+    assert padded.confidence.plddt_token is not None
+    assert plain.confidence.plddt_token is not None
+    assert padded.confidence.plddt_token.shape == plain.confidence.plddt_token.shape
+    assert relative(padded.distogram_logits, plain.distogram_logits) < TOLERANCE
 
 
 def test_folding_identical_template_slots_keeps_the_trunk(job) -> None:

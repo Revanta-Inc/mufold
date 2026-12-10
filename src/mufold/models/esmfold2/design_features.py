@@ -10,7 +10,6 @@ import numpy as np
 from mufold.alphabet import AMINO_ACIDS
 from mufold.ccd import ConformerStore
 from mufold.design.inputs import token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, SEQUENCE_INPUTS, sequence_input, straight_through_inputs
 from mufold.job import Job, Protein
 from mufold.models.esmc.tokenizer import amino_acid_probabilities
 from mufold.models.esmfold2.data.ccd import Ccd
@@ -19,6 +18,13 @@ from mufold.models.esmfold2.data.features import padded_atom_count
 from mufold.models.esmfold2.data.lm import lm_inputs
 from mufold.models.esmfold2.data.pipeline import JobFeatures, features_for_job
 from mufold.models.esmfold2.model.common import NUM_RES_TYPES
+from mufold.soft import (
+    DEFAULT_STRAIGHT_THROUGH,
+    SEQUENCE_INPUTS,
+    encode_soft_channels,
+    inject_soft_sequence,
+    straight_through_inputs,
+)
 
 __all__ = [
     "AA_RES_TYPES",
@@ -30,6 +36,7 @@ __all__ = [
     "ESMFold2DesignFeatures",
     "binder_rows_of_chain",
     "build_atom_templates",
+    "soft_lm_tokens",
     "token_rows",
 ]
 
@@ -84,16 +91,35 @@ def build_atom_templates(ccd: Ccd | ConformerStore | Path | str | None = None) -
     )
 
 
-def _check_binder(f: Mapping[str, Any], rows: np.ndarray) -> None:
+def soft_lm_tokens(
+    lm_input_ids: jax.Array,
+    lm_positions: jax.Array | np.ndarray,
+    probabilities: jax.Array | np.ndarray,
+    *,
+    soft: bool = True,
+) -> jax.Array:
+    """Build pure-JAX ESM-C inputs: hard token ids ``[Lm]`` or soft token weights ``[Lm, ESMC_VOCAB]``."""
+    ids_in = jnp.asarray(lm_input_ids, dtype=jnp.int32)
+    pos = jnp.asarray(lm_positions, dtype=jnp.int32)
+    probs = jnp.asarray(probabilities)
+    if not soft:
+        ids = jnp.asarray(ESM_IDS, jnp.int32)[jax.lax.stop_gradient(probs.argmax(-1))]
+        return ids_in.at[pos].set(ids)
+    base = jax.nn.one_hot(ids_in, ESMC_VOCAB, dtype=probs.dtype)
+    return base.at[pos].set(amino_acid_probabilities(probs))
+
+
+def _check_binder(job: JobFeatures, rows: np.ndarray) -> None:
     """The binder must be one whole chain of standard residues, one token each, with an entity of its own."""
-    asym, mol_type, res_type = (np.asarray(f[k]) for k in ("asym_id", "mol_type", "res_type"))
+    f = job.features
+    asym, residue, entity = job.asym_id, job.residue_index, job.entity_id
+    mol_type, res_type = np.asarray(f["mol_type"]), np.asarray(f["res_type"])
     if not np.array_equal(rows, np.flatnonzero(asym == asym[rows[0]])):
         raise ValueError("design currently requires one complete chain in residue order")
     if np.any(mol_type[rows] != MOL_TYPE_PROTEIN) or np.any(~np.isin(res_type[rows], AA_RES_TYPES)):
         raise ValueError("design currently supports standard amino acids in the mutable chain only")
-    if len(np.unique(np.asarray(f["residue_index"])[rows])) != len(rows):
+    if len(np.unique(residue[rows])) != len(rows):
         raise ValueError("the mutable chain must have one token per residue (no modified residues)")
-    entity = np.asarray(f["entity_id"])
     if np.any(np.isin(np.delete(entity, rows), entity[rows])):
         raise ValueError("the mutable chain must have an entity distinct from fixed chains")
     if "msa" in f and np.asarray(f["msa"]).shape[0] > 1:
@@ -134,11 +160,18 @@ class ESMFold2DesignFeatures(eqx.Module):
         ccd: Ccd | ConformerStore | Path | str | None = None,
         straight_through: Collection[str] = DEFAULT_STRAIGHT_THROUGH,
     ) -> None:
+        if (
+            job.n_allocated_token != job.n_token
+            or not bool(np.all(job.token_mask))
+            or not bool(np.all(job.atom_mask[: job.n_atom]))
+            or job.n_allocated_atom != padded_atom_count(job.n_atom)
+        ):
+            raise ValueError("design preparation requires an unpadded JobFeatures")
         self.straight_through = straight_through_inputs(straight_through)
         f: Mapping[str, Any] = job.features
         n = job.n_token
         rows = token_rows(binder_rows, n, "binder_rows")
-        _check_binder(f, rows)
+        _check_binder(job, rows)
         fixed = np.setdiff1d(np.arange(n), rows)
         res_type = np.asarray(f["res_type"])
         self.templates = build_atom_templates(ccd) if templates is None else templates
@@ -185,8 +218,13 @@ class ESMFold2DesignFeatures(eqx.Module):
         }
 
         token_features = {
-            k: np.asarray(f[k])
-            for k in ("token_index", "residue_index", "asym_id", "sym_id", "entity_id", "token_bonds", "mol_type")
+            "token_index": job.token_index,
+            "residue_index": job.residue_index,
+            "asym_id": job.asym_id,
+            "sym_id": np.asarray(f["sym_id"]),
+            "entity_id": job.entity_id,
+            "token_bonds": np.asarray(f["token_bonds"]),
+            "mol_type": np.asarray(f["mol_type"]),
         }
         token_features["token_attention_mask"] = np.asarray(f["token_attention_mask"], bool)
         self.features = {k: jnp.asarray(v) for k, v in (token_features | atom_features).items()}
@@ -244,17 +282,18 @@ class ESMFold2DesignFeatures(eqx.Module):
     def sequence_features(self, probabilities: jax.Array) -> dict[str, jax.Array]:
         """Fixed rows stay one-hot. Straight-through inputs round binder rows while retaining their soft gradient."""
         self._check(probabilities)
-
-        def entry(name: str) -> jax.Array:
-            binder = sequence_input(probabilities, name, self.straight_through, AA_RES_TYPES, NUM_RES_TYPES)
-            return self.fixed_res_type.astype(probabilities.dtype).at[self.binder_rows].set(binder)
-
-        return {
-            **self.features,
-            "res_type": entry("residues"),
-            "profile": entry("profile"),
-            "alignment": entry("alignment"),
-        }
+        channels = encode_soft_channels(probabilities, self.straight_through, AA_RES_TYPES, NUM_RES_TYPES)
+        res_type, alignment, profile = inject_soft_sequence(
+            self.fixed_res_type,
+            self.fixed_res_type[None],
+            self.fixed_res_type,
+            self.binder_rows,
+            channels,
+            replace_profile=True,
+        )
+        assert alignment is not None
+        assert profile is not None
+        return {**self.features, "res_type": res_type, "profile": profile, "alignment": alignment[0]}
 
     def __call__(self, probabilities: jax.Array) -> dict[str, jax.Array]:
         f = self.sequence_features(probabilities)
@@ -272,16 +311,11 @@ class ESMFold2DesignFeatures(eqx.Module):
     def lm_tokens(self, probabilities: jax.Array, *, soft: bool = True) -> jax.Array:
         """The ESM-C input: ids `[Lm]` of the rounded sequence, or weights `[Lm, vocab]` with the binder soft."""
         self._check(probabilities)
-        rows = self.lm_binder_positions
-        if not soft:
-            ids = jnp.asarray(ESM_IDS, jnp.int32)[jax.lax.stop_gradient(probabilities.argmax(-1))]
-            return self.lm_input_ids.at[rows].set(ids)
-        base = jax.nn.one_hot(self.lm_input_ids, ESMC_VOCAB, dtype=probabilities.dtype)
-        return base.at[rows].set(amino_acid_probabilities(probabilities))
+        return soft_lm_tokens(self.lm_input_ids, self.lm_binder_positions, probabilities, soft=soft)
 
 
 def binder_rows_of_chain(job: JobFeatures, chain_id: str) -> np.ndarray:
     for asym, chain in enumerate(job.chains):
         if chain.chain_id == chain_id:
-            return np.flatnonzero(np.asarray(job.features["asym_id"]) == asym)
+            return np.flatnonzero(job.asym_id == asym)
     raise KeyError(f"no chain {chain_id!r}; the job has {[c.chain_id for c in job.chains]}")

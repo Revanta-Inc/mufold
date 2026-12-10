@@ -14,6 +14,7 @@ __all__ = [
     "ExportManifest",
     "SampleArtifacts",
     "prediction_artifacts",
+    "sample_mean_plddt",
     "sample_summary",
     "write_confidence",
     "write_distogram",
@@ -39,7 +40,7 @@ class ExportManifest:
 
     def as_dict(self, name: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "name": name,
             "metadata": metadata,
             "samples": [
@@ -121,8 +122,8 @@ def write_confidence(sample: Sample, dest: Path | IO[bytes]) -> None:
         {
             key: value
             for key, value in (
-                ("atom_plddt", sample.atom_plddt),
-                ("token_plddt", sample.token_plddt),
+                ("plddt_atom", sample.plddt_atom),
+                ("plddt_token", sample.plddt_token),
                 ("pae", sample.pae),
                 ("pde", sample.pde),
             )
@@ -140,8 +141,7 @@ def _as_numpy(value: Any) -> np.ndarray:
 def write_distogram(distogram: DistanceDistribution, dest: str | Path | IO[bytes]) -> None:
     """Write a ``DistanceDistribution`` as a compressed ``.npz`` archive."""
     arrays: dict[str, np.ndarray] = {
-        "values": _as_numpy(distogram.values),
-        "representation": np.asarray(distogram.representation),
+        "logits": _as_numpy(distogram.logits),
         "token_mask": np.asarray(distogram.token_mask, dtype=bool),
         "token_index": np.asarray(distogram.token_index),
     }
@@ -160,16 +160,23 @@ def write_distogram(distogram: DistanceDistribution, dest: str | Path | IO[bytes
     np.savez_compressed(dest, allow_pickle=False, **arrays)
 
 
+def sample_mean_plddt(sample: Sample) -> float | None:
+    """Canonical 0–100 mean pLDDT for one sample (atom-level when available, else token-level)."""
+    source = sample.plddt_atom if sample.plddt_atom is not None else sample.plddt_token
+    return None if source is None else float(100.0 * source.mean())
+
+
 def sample_summary(sample: Sample, rank: int) -> dict[str, Any]:
     """Return shared and native confidence values for one ranked sample."""
+    chain_plddt = sample.chain_plddt
     return {
         "sample_index": sample.index,
         "rank": rank,
         "ranking_score": sample.ranking_score,
-        "mean_plddt": None if sample.atom_plddt is None else float(sample.atom_plddt.mean()),
+        "mean_plddt": sample_mean_plddt(sample),
         "ptm": sample.ptm,
         "iptm": sample.iptm,
-        "chain_plddt": sample.chain_plddt,
+        "chain_plddt": None if chain_plddt is None else {chain: 100.0 * value for chain, value in chain_plddt.items()},
         "chain_pair_min_pae": sample.chain_pair_min_pae,
         "native": sample.summary or {},
     }

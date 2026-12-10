@@ -11,13 +11,22 @@ if TYPE_CHECKING:
         TokenSelector,
         features_for_job,
     )
-    from mufold.models.opendde.inference import PadTo, Prediction, load_model, precompile, predict, steered_predict
+    from mufold.models.opendde.inference import (
+        FoldOptions,
+        PadTo,
+        Prediction,
+        load_model,
+        precompile,
+        predict,
+        steered_predict,
+    )
 
 __version__ = "0.1.0.dev0"
 
 __all__ = [
     "CATALOG",
     "DistanceConstraint",
+    "FoldOptions",
     "ModelConfig",
     "PadTo",
     "PairDistanceConstraint",
@@ -37,6 +46,7 @@ __all__ = [
 _EXPORTS = {
     "CATALOG": ("mufold.models.opendde.catalog", "CATALOG"),
     "DistanceConstraint": ("mufold.models.opendde.data", "DistanceConstraint"),
+    "FoldOptions": ("mufold.models.opendde.inference", "FoldOptions"),
     "ModelConfig": ("mufold.models.opendde.config", "ModelConfig"),
     "PadTo": ("mufold.models.opendde.inference", "PadTo"),
     "PairDistanceConstraint": ("mufold.models.opendde.data", "PairDistanceConstraint"),

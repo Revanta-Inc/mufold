@@ -6,8 +6,8 @@ from jaxtyping import Array
 
 from mufold.alphabet import AMINO_ACIDS, AMINO_ACIDS_WITH_X
 from mufold.design.inputs import token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, sequence_input, straight_through_inputs
 from mufold.models.bioemu2.data.pipeline import TOKEN_IDS, JobFeatures, polymer_templates
+from mufold.soft import DEFAULT_STRAIGHT_THROUGH, encode_soft_channels, inject_soft_sequence, straight_through_inputs
 
 AA_COLUMNS = jnp.asarray([TOKEN_IDS[a] for a in AMINO_ACIDS], jnp.int32)
 ALL_COLUMNS = jnp.asarray([TOKEN_IDS[a] for a in AMINO_ACIDS_WITH_X], jnp.int32)
@@ -90,11 +90,7 @@ class BioEmu2DesignFeatures(eqx.Module):
         if sequence.shape != (len(self.binder_rows), 20):
             raise ValueError("expected [L_design,20]")
         full = self.full_sequence.at[self.binder_rows].set(sequence)
-        native = (
-            jax.nn.one_hot(self.features["res_type"], 33, dtype=sequence.dtype)
-            .at[self.binder_rows]
-            .set(sequence_input(sequence, "residues", self.straight_through, AA_COLUMNS, 33))
-        )
+        channels = encode_soft_channels(sequence, self.straight_through, AA_COLUMNS, 33)
         rounded = self.base_rounded.at[self.binder_rows].set(jnp.argmax(sequence, -1))
         mask = self.template_mask[rounded]
         counts = mask.sum(-1)
@@ -109,6 +105,22 @@ class BioEmu2DesignFeatures(eqx.Module):
             value = table[rounded].reshape(-1, *table.shape[2:])[packed]
             feats[name] = jnp.where(valid[(...,) + (None,) * (value.ndim - 1)], value, 0)
         atom_ids = jnp.where(valid, owners, -1)
+        msa_mask = feats.get("msa_mask")
+        denom = (
+            jnp.maximum(msa_mask[:, self.binder_rows].astype(jnp.float32).sum(axis=0), 1.0)
+            if msa_mask is not None
+            else feats["msa"].shape[0]
+        )
+        native, msa, profile = inject_soft_sequence(
+            self.features["res_type"],
+            feats["msa"],
+            feats["profile"],
+            self.binder_rows,
+            channels,
+            denom=denom,
+        )
+        assert msa is not None
+        assert profile is not None
         feats.update(
             atom_pad_mask=valid,
             atom_mask=valid,
@@ -123,17 +135,8 @@ class BioEmu2DesignFeatures(eqx.Module):
             coords_cond=jnp.zeros((self.capacity, 3)),
             mol_type=jnp.zeros(self.capacity, jnp.int32),
             num_nodes=counts.sum()[None],
+            msa=msa,
+            profile=profile,
         )
-        msa = feats["msa"].astype(sequence.dtype)
-        alignment = (
-            msa[0]
-            .at[self.binder_rows]
-            .set(sequence_input(sequence, "alignment", self.straight_through, AA_COLUMNS, 33))
-        )
-        profile = (
-            msa[0].at[self.binder_rows].set(sequence_input(sequence, "profile", self.straight_through, AA_COLUMNS, 33))
-        )
-        feats["msa"] = msa.at[0].set(alignment)
-        feats["profile"] = feats["profile"] + (profile - msa[0]) / msa.shape[0]
         bb_index = offsets[:, None] + self.backbone_local_index[rounded]
         return feats, full, bb_index

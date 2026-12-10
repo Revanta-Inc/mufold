@@ -90,7 +90,7 @@ def test_mixed_precision_keeps_single_stream_in_float32():
     batch = model_inputs(features(fx))
     with autocast(jnp.bfloat16):
         shape = eqx.filter_eval_shape(
-            lambda m: m.embed_trunk(batch, trunk_draws(fx), n_cycle=2, trimul_kernel="xla", triatt_kernel="xla"),
+            lambda m: m.embed_trunk(batch, trunk_draws(fx), n_cycle=2, trimul_kernel="xla", triattn_kernel="xla"),
             model,
         )
     assert shape.s_inputs.dtype == shape.s.dtype == jnp.float32

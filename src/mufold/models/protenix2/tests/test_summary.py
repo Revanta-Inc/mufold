@@ -160,6 +160,8 @@ def test_summary_json_keeps_nan_and_plain_types():
         num_recycles=10,
     )
     values = summary.to_json()
+    assert 0.0 <= summary.plddt <= 1.0
+    assert values["plddt"] == pytest.approx(summary.plddt * 100.0)
     assert isinstance(values["has_clash"], bool)
     assert isinstance(values["num_recycles"], int)
     assert isinstance(values["plddt"], float)
@@ -201,3 +203,74 @@ def test_device_reduced_summary_matches_host(monkeypatch):
         want = summarize_sample(**s_cpu[i], contact_probs=c_cpu, coords=x_cpu[i], **common)
         for field in ("plddt", "gpde", "ptm", "iptm", "ranking_score", "chain_ptm", "chain_pair_iptm", "pae", "pde"):
             np.testing.assert_allclose(getattr(got, field), getattr(want, field), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("lengths", "framed_flags", "ligand_flags"),
+    [
+        ([10], [1], [0]),
+        ([12, 8, 3], [1, 1, 0], [0, 0, 1]),
+        ([4, 5, 6, 7, 8, 9, 10], [1, 1, 1, 1, 1, 1, 0], [0, 0, 0, 0, 0, 0, 1]),
+    ],
+    ids=["single_chain", "polymer_na_ligand", "seven_chain_heteromer"],
+)
+def test_reduced_af3_confidence_matches_host_across_chain_counts(lengths, framed_flags, ligand_flags):
+    import jax.numpy as jnp
+
+    from mufold.models.opendde.summary import summarize_sample as opendde_summarize
+    from mufold.nn.alphafold3 import confidence as af3_conf
+    from mufold.nn.alphafold3.heads import ConfidencePredictions
+
+    rng = np.random.default_rng(19)
+    asym_id = np.concatenate([np.full(n, idx * 3 + 1, np.int64) for idx, n in enumerate(lengths)])
+    has_frame = np.concatenate([np.full(n, f, np.int64) for n, f in zip(lengths, framed_flags, strict=True)])
+    is_ligand = np.concatenate([np.full(n, lig, np.int64) for n, lig in zip(lengths, ligand_flags, strict=True)])
+    n_tok = len(asym_id)
+    pad = 4
+    plddt = rng.normal(size=(2, n_tok + pad, 50)).astype(np.float32)
+    pae = rng.normal(size=(2, n_tok + pad, n_tok + pad, 64)).astype(np.float32)
+    pde = rng.normal(size=(2, n_tok + pad, n_tok + pad, 64)).astype(np.float32)
+    disto = rng.normal(size=(n_tok, n_tok, 64)).astype(np.float32)
+    coords = rng.normal(size=(2, n_tok, 3)).astype(np.float32) * 10
+    tok_mask = np.arange(n_tok + pad) < n_tok
+    padded_aid = np.concatenate([asym_id, np.zeros(pad, np.int64)])
+
+    preds = ConfidencePredictions(plddt=jnp.asarray(plddt), pae=jnp.asarray(pae), pde=jnp.asarray(pde), resolved=None)
+    reduced = af3_conf.reduce_af3_confidence(preds, jnp.asarray(padded_aid), jnp.asarray(tok_mask))
+    reduced = af3_conf.cut_af3_confidence(reduced, n_tok, n_tok)
+    raw = ConfidencePredictions(
+        plddt=jnp.asarray(plddt[:, :n_tok]),
+        pae=jnp.asarray(pae[:, :n_tok, :n_tok]),
+        pde=jnp.asarray(pde[:, :n_tok, :n_tok]),
+        resolved=None,
+    )
+    contact_mask = DISTOGRAM_BINS.centers() < 8.0
+    c_red, x_red, s_red = af3_conf.prepare_af3_summary_inputs(
+        distogram=disto, confidence=reduced, coords=coords, asym_id=asym_id, contact_mask=contact_mask
+    )
+    c_raw, x_raw, s_raw = af3_conf.prepare_af3_summary_inputs(
+        distogram=disto, confidence=raw, coords=coords, asym_id=asym_id, contact_mask=contact_mask
+    )
+    common = {
+        "asym_id": asym_id,
+        "has_frame": has_frame,
+        "atom_to_token_idx": np.arange(n_tok),
+        "is_ligand": is_ligand,
+        "num_recycles": 2,
+    }
+    for summarize in (summarize_sample, opendde_summarize):
+        for i in range(2):
+            got = summarize(**s_red[i], contact_probs=c_red, coords=x_red[i], **common)
+            want = summarize(**s_raw[i], contact_probs=c_raw, coords=x_raw[i], **common)
+            for field in (
+                "plddt",
+                "gpde",
+                "ptm",
+                "iptm",
+                "ranking_score",
+                "chain_ptm",
+                "chain_pair_iptm",
+                "pae",
+                "pde",
+            ):
+                np.testing.assert_allclose(getattr(got, field), getattr(want, field), rtol=1e-5, atol=1e-5)

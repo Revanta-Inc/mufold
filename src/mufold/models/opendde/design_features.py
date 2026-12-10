@@ -7,13 +7,18 @@ import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.inputs import token_rows
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, sequence_input, straight_through_inputs
 from mufold.models.opendde.data.constants import GAP_RESTYPE, PROTEIN_ONE_TO_CCD, STD_RESIDUES
 from mufold.models.opendde.data.features import build_features
 from mufold.models.opendde.data.pipeline import JobFeatures
 from mufold.models.opendde.data.structure import Chain, build_atom_array, residues_for_sequence
 from mufold.nn.alphafold3.sampler import uniform_random_rotation
 from mufold.nn.alphafold3.utils import block_qk
+from mufold.soft import (
+    DEFAULT_STRAIGHT_THROUGH,
+    encode_soft_channels,
+    inject_soft_sequence,
+    straight_through_inputs,
+)
 
 AA_COLUMNS = tuple(STD_RESIDUES[PROTEIN_ONE_TO_CCD[a]] for a in AMINO_ACIDS)
 _ATOM_FIELDS = (
@@ -110,8 +115,9 @@ class OpenDDEDesignFeatures(eqx.Module):
         rows = np.asarray(binder_rows)
         n = job.n_token
         rows = token_rows(rows, n, "binder_rows")
-        chain = f["asym_id"][rows[0]]
-        if not np.array_equal(rows, np.flatnonzero(f["asym_id"] == chain)):
+        asym_id = job.asym_id
+        chain = asym_id[rows[0]]
+        if not np.array_equal(rows, np.flatnonzero(asym_id == chain)):
             raise ValueError("design currently requires one complete chain in residue order")
         if np.any(f["is_dna"]) or np.any(f["is_rna"]):
             raise ValueError("design does not support nucleic-acid chains")
@@ -130,7 +136,8 @@ class OpenDDEDesignFeatures(eqx.Module):
             raise ValueError("fixed residues must be canonical amino acids or ligand atoms")
         if np.any(f["token_bonds"][rows]):
             raise ValueError("covalent bonds must not touch the mutable chain")
-        if np.any(np.isin(f["entity_id"][fixed], f["entity_id"][rows])):
+        entity_id = job.entity_id
+        if np.any(np.isin(entity_id[fixed], entity_id[rows])):
             raise ValueError("the mutable chain must have an entity distinct from fixed chains")
         self.query_entries = None
         if "msa" in f:
@@ -204,7 +211,7 @@ class OpenDDEDesignFeatures(eqx.Module):
         # Same residue-index rule as the featurizer: the first token whose
         # residue id is one away on this chain, including consecutive ligand
         # components. Sequence changes do not move these links.
-        asym_id, residue_index = f["asym_id"], f["residue_index"]
+        residue_index = job.residue_index
         cyclic_period = f.get("cyclic_period", np.zeros(n, np.int64))
         token_prev, token_next = np.full(n, -1, np.int32), np.full(n, -1, np.int32)
         for index in range(n):
@@ -268,16 +275,20 @@ class OpenDDEDesignFeatures(eqx.Module):
             raise ValueError("expected [L_design,20] sequence probabilities")
         f, rows = self.features, self.binder_rows
 
-        def entry(name: str) -> jax.Array:
-            return sequence_input(probabilities, name, self.straight_through, AA_COLUMNS, 32)
-
-        out = f | {"restype": f["restype"].astype(probabilities.dtype).at[rows].set(entry("residues"))}
-        if self.query_entries is not None:
-            alignment = entry("alignment")
-            out["msa"] = (
-                f["msa"].at[:, rows].set(jnp.where(self.query_entries[..., None], alignment, f["msa"][:, rows]))
-            )
-            out["profile"] = f["profile"].at[rows].set(entry("profile"))
+        channels = encode_soft_channels(probabilities, self.straight_through, AA_COLUMNS, 32)
+        restype, msa, profile = inject_soft_sequence(
+            f["restype"],
+            None if self.query_entries is None else f["msa"],
+            None if self.query_entries is None else f["profile"],
+            rows,
+            channels,
+            query_entries=self.query_entries,
+            replace_profile=True,
+        )
+        out = f | {"restype": restype}
+        if msa is not None and profile is not None:
+            out["msa"] = msa
+            out["profile"] = profile
         return out
 
     def __call__(self, probabilities: jax.Array, *, key: jax.Array | None = None) -> dict[str, jax.Array]:

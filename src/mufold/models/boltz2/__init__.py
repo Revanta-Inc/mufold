@@ -3,9 +3,18 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mufold.models.boltz2.data import features_for_job
-    from mufold.models.boltz2.inference import PadTo, Prediction, load_model, precompile, predict, steered_predict
+    from mufold.models.boltz2.inference import (
+        FoldOptions,
+        PadTo,
+        Prediction,
+        load_model,
+        precompile,
+        predict,
+        steered_predict,
+    )
 
 __all__ = [
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "features_for_job",
@@ -16,6 +25,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
+    "FoldOptions": ("mufold.models.boltz2.inference", "FoldOptions"),
     "PadTo": ("mufold.models.boltz2.inference", "PadTo"),
     "Prediction": ("mufold.models.boltz2.inference", "Prediction"),
     "features_for_job": ("mufold.models.boltz2.data", "features_for_job"),

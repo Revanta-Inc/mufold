@@ -9,6 +9,7 @@ import pytest
 from biotite.structure import AtomArray, BondList
 from biotite.structure.io import pdbx
 
+from mufold import ConfidenceOutputs
 from mufold.distributions import DistanceDistribution
 from mufold.output import write_distogram, write_prediction
 from mufold.prediction import Sample, StructurePrediction, make_sample
@@ -35,7 +36,7 @@ def sample(**overrides) -> Sample:
         "coords": np.arange(18, dtype=np.float32).reshape(6, 3),
         "atom_token": ATOM_TOKEN,
         "token_mol_type": MOL_TYPE,
-        "atom_plddt": np.array([20, 40, 90, 10, 30, 50]),
+        "plddt_atom": np.array([0.2, 0.4, 0.9, 0.1, 0.3, 0.5]),
         "pae": np.ones((5, 5)),
         "ptm": 0.7,
         "iptm": 0.6,
@@ -53,11 +54,12 @@ def test_the_token_layout_is_read_off_the_atoms():
 
 def test_per_atom_plddt_gives_token_means_and_per_token_plddt_gives_every_atom_its_token():
     per_atom = sample()
-    assert per_atom.token_plddt is not None
-    np.testing.assert_allclose(per_atom.token_plddt, [30, 90, 10, 30, 50], rtol=1e-6)
-    per_token = sample(atom_plddt=None, token_plddt=np.array([30, 90, 10, 30, 50]))
-    assert per_token.atom_plddt is not None
-    np.testing.assert_allclose(per_token.atom_plddt, [30, 30, 90, 10, 30, 50], rtol=1e-6)
+    assert per_atom.plddt_token is not None
+    np.testing.assert_allclose(per_atom.plddt_token, [0.3, 0.9, 0.1, 0.3, 0.5], rtol=1e-6)
+    per_token = sample(plddt_atom=None, plddt_token=np.array([0.3, 0.9, 0.1, 0.3, 0.5]))
+    assert per_token.plddt_atom is not None
+    np.testing.assert_allclose(per_token.plddt_atom, [0.3, 0.3, 0.9, 0.1, 0.3, 0.5], rtol=1e-6)
+    assert ConfidenceOutputs(plddt_token=np.zeros((1, 5))).plddt_atom is None
 
 
 def test_binary_export_can_omit_npz(tmp_path):
@@ -98,7 +100,7 @@ def test_iptm_is_none_for_one_chain():
         coords=np.zeros((3, 3)),
         atom_token=ATOM_TOKEN[:3],
         token_mol_type=MOL_TYPE[:2],
-        atom_plddt=np.full(3, 50.0),
+        plddt_atom=np.full(3, 0.5),
         pae=None,
     )
     assert s.iptm is None
@@ -112,6 +114,7 @@ def test_iptm_is_none_for_one_chain():
         ({"token_mol_type": ["protein", "protein", "ligand", "ligand", "water"]}, "unknown molecule types"),
         ({"token_mol_type": [*MOL_TYPE, "ligand"]}, "have no atoms"),
         ({"pae": np.ones((4, 4))}, "PAE of shape"),
+        ({"plddt_token": np.full(5, 1.5)}, r"\[0, 1\]"),
     ],
 )
 def test_inconsistent_arrays_are_refused(overrides, message):
@@ -131,21 +134,23 @@ def test_export_preserves_ranked_samples_arrays_and_native_metadata(tmp_path):
     )
     manifest = write_prediction(cast(StructurePrediction, prediction), tmp_path, name="complex")
     records = json.loads(manifest.path.read_text())
+    assert records["version"] == 2
     assert records["metadata"]["affinity"] == pytest.approx(0.8)
     assert [item["sample_index"] for item in records["samples"]] == [1, 0]
     assert [item.index for item in manifest.samples] == [1, 0]
     for files in manifest.samples:
         original = samples[files.index]
-        assert original.atom_plddt is not None
+        assert original.plddt_atom is not None
         read = pdbx.get_structure(
             pdbx.CIFFile.read(files.structure), model=1, extra_fields=["b_factor"], include_bonds=True
         )
         np.testing.assert_allclose(read.coord, original.atoms.coord, atol=1e-3)
-        np.testing.assert_allclose(read.b_factor, original.atom_plddt, atol=1e-3)
+        np.testing.assert_allclose(read.b_factor, 100.0 * original.plddt_atom, atol=1e-3)
         assert files.confidence is not None
         with np.load(files.confidence, allow_pickle=False) as arrays:
             np.testing.assert_array_equal(arrays["atom_token"], original.atom_token)
-            np.testing.assert_array_equal(arrays["token_plddt"], original.token_plddt)
+            np.testing.assert_array_equal(arrays["plddt_atom"], original.plddt_atom)
+            np.testing.assert_array_equal(arrays["plddt_token"], original.plddt_token)
             np.testing.assert_array_equal(arrays["token_mol_type"], original.token_mol_type)
             for name in ("pae", "pde"):
                 if getattr(original, name) is None:
@@ -154,6 +159,10 @@ def test_export_preserves_ranked_samples_arrays_and_native_metadata(tmp_path):
                     np.testing.assert_array_equal(arrays[name], getattr(original, name))
         summary = json.loads(files.summary.read_text())
         assert (summary["sample_index"], summary["rank"]) == (files.index, files.rank)
+        assert summary["mean_plddt"] == pytest.approx(100.0 * float(original.plddt_atom.mean()))
+        assert summary["chain_plddt"] == {
+            chain: pytest.approx(100.0 * value) for chain, value in (original.chain_plddt or {}).items()
+        }
         if files.index == 0:
             np.testing.assert_allclose(summary["native"]["chain_ptm"], [0.7, 0.6])
             assert read.bonds is not None
@@ -164,7 +173,6 @@ def test_write_distogram_roundtrips_path_buffer_and_bfloat16(tmp_path):
     values = jnp.arange(36, dtype=jnp.bfloat16).reshape(3, 3, 4)
     dist = DistanceDistribution(
         values,
-        representation="logits",
         bins=np.array([2.0, 6.0, 10.0, 14.0], dtype=np.float32),
         boundaries=np.array([4.0, 8.0, 12.0], dtype=np.float32),
         token_mask=np.array([True, True, False]),
@@ -172,12 +180,13 @@ def test_write_distogram_roundtrips_path_buffer_and_bfloat16(tmp_path):
         atom_token=np.array([0, 0, 1, 2]),
         asym_id=np.array([0, 0, 1]),
     )
+    assert dist.probabilities.dtype == jnp.float32
     path = tmp_path / "distogram.npz"
     write_distogram(dist, path)
     with np.load(path, allow_pickle=False) as loaded:
-        assert loaded["values"].dtype == np.float32
-        np.testing.assert_allclose(loaded["values"], np.asarray(values, dtype=np.float32))
-        assert str(loaded["representation"]) == "logits"
+        assert loaded["logits"].dtype == np.float32
+        np.testing.assert_allclose(loaded["logits"], np.asarray(values, dtype=np.float32))
+        assert "representation" not in loaded
         np.testing.assert_array_equal(loaded["bins"], [2.0, 6.0, 10.0, 14.0])
         np.testing.assert_array_equal(loaded["boundaries"], [4.0, 8.0, 12.0])
         np.testing.assert_array_equal(loaded["token_mask"], [True, True, False])
@@ -185,12 +194,12 @@ def test_write_distogram_roundtrips_path_buffer_and_bfloat16(tmp_path):
         np.testing.assert_array_equal(loaded["atom_token"], [0, 0, 1, 2])
         np.testing.assert_array_equal(loaded["asym_id"], [0, 0, 1])
 
-    minimal = DistanceDistribution(np.full((2, 2, 3), 1 / 3, dtype=np.float32), representation="probabilities")
+    minimal = DistanceDistribution(np.zeros((2, 2, 3), dtype=np.float32))
     buf = io.BytesIO()
     write_distogram(minimal, buf)
     buf.seek(0)
     with np.load(buf, allow_pickle=False) as loaded:
-        assert str(loaded["representation"]) == "probabilities"
-        np.testing.assert_allclose(loaded["values"], minimal.values)
+        assert "representation" not in loaded
+        np.testing.assert_allclose(loaded["logits"], minimal.logits)
         for absent in ("bins", "boundaries", "atom_token", "asym_id"):
             assert absent not in loaded

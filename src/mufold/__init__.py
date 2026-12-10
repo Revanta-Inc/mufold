@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from .job import DNA, RNA, Bond, Entry, Job, Ligand, Modification, Polymer, Protein, Template
     from .msa_server import fetch_msas
     from .padding import PadTo
+    from .prediction import ConfidenceOutputs
     from .soft import RoundedResidue, SoftInputs, SoftSequence
 
 __all__ = [
@@ -16,6 +17,7 @@ __all__ = [
     "RNA",
     "Bond",
     "Component",
+    "ConfidenceOutputs",
     "Entry",
     "Job",
     "Ligand",
@@ -35,6 +37,7 @@ _MODULES = {
     "AMINO_ACIDS_WITH_X": ".alphabet",
     "Bond": ".job",
     "Component": ".ccd",
+    "ConfidenceOutputs": ".prediction",
     "DNA": ".job",
     "Entry": ".job",
     "Job": ".job",

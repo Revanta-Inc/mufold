@@ -16,7 +16,7 @@ from mufold.nn.alphafold3.msa import MSAModule, MSAPairWeightedAveraging, OuterP
 from mufold.nn.alphafold3.template import TemplateEmbedder, template_pair_features
 from mufold.nn.precision import autocast
 
-XLA: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+XLA: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
 def randomize(module, key, scale=0.2):

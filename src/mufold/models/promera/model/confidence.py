@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -7,9 +9,12 @@ from mufold.models.promera.config import Dims, PairformerConfig
 from mufold.models.promera.model.trunk import PairformerModule
 from mufold.models.promera.nn import linear
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
+
+if TYPE_CHECKING:
+    from mufold.models.promera.model.promera import TrunkOutputs
 
 __all__ = ["ConfidenceHeads", "ConfidenceModule", "ContactModule", "aggregated_metric"]
 
@@ -91,15 +96,15 @@ class ConfidenceModule(eqx.Module):
     def __call__(
         self,
         feats: Feats,
-        trunk: dict[str, Array],
+        trunk: "TrunkOutputs",
         x_pred: Array | None = None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
     ) -> dict[str, Array]:
-        s_inputs = trunk["s_inputs"]
-        s, z = (trunk["s_init"], trunk["z_init"]) if self.inp_only else (trunk["s"], trunk["z"])
+        s_inputs = trunk.s_inputs
+        s, z = (trunk.s_init, trunk.z_init) if self.inp_only else (trunk.s, trunk.z)
         s = self.s_norm(s)
         z = z + self.s_to_z(s_inputs)[:, None, :] + self.s_to_z_transpose(s_inputs)[None, :, :]
         if x_pred is not None and self.dist_bin_pairwise_embed is not None:
@@ -145,14 +150,14 @@ class ContactModule(eqx.Module):
     def __call__(
         self,
         feats: Feats,
-        trunk: dict[str, Array],
+        trunk: "TrunkOutputs",
         x_pred: Array,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
     ) -> dict[str, Array]:
-        s_inputs = trunk["s_inputs"]
-        s = self.s_norm(trunk["s"])
-        z = trunk["z"]
+        s_inputs = trunk.s_inputs
+        s = self.s_norm(trunk.s)
+        z = trunk.z
         z = z + self.s_to_z(s_inputs)[:, None, :] + self.s_to_z_transpose(s_inputs)[None, :, :]
         pred_dist = _rep_atom_distances(feats, x_pred)
         z = z + self.dist_bin_pairwise_embed(jnp.sum(pred_dist[..., None] > self.boundaries, -1))

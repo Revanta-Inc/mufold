@@ -196,6 +196,6 @@ def test_folded_template_slots_give_the_four_slot_trunk():
         ],
     )
     z = jax.random.normal(jax.random.key(2), (n, n, 16))
-    four = embedder(_template_block(slots), z, trimul_kernel="xla", triatt_kernel="xla")
-    two = embedder(_template_block(folded), z, multiplicity=multiplicity, trimul_kernel="xla", triatt_kernel="xla")
+    four = embedder(_template_block(slots), z, trimul_kernel="xla", triattn_kernel="xla")
+    two = embedder(_template_block(folded), z, multiplicity=multiplicity, trimul_kernel="xla", triattn_kernel="xla")
     np.testing.assert_allclose(two, four, rtol=1e-5, atol=1e-6)

@@ -186,8 +186,6 @@ class StructureDesignLoss(BatchLoss):
         def evaluate(xyz: jax.Array | None, k: jax.Array) -> tuple:
             with jax.named_scope("design_output"):
                 output = self.output(state, xyz, requirements=required)
-            if output.conventions != self.capabilities.conventions:
-                raise ValueError("output conventions do not match the adapter's declared capabilities")
             validate_output(output, required)
             with jax.named_scope("design_losses"):
                 value, aux = terms(sequence, output, key=k)

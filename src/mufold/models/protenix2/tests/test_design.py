@@ -74,7 +74,7 @@ def test_a_hard_sequence_gives_the_native_features_and_trunk(templates) -> None:
             mc_dropout=False,
             msa_sampling=False,
         )
-        expected = loss.model.embed_trunk(reference, draws, n_cycle=1, trimul_kernel="xla", triatt_kernel="xla")
+        expected = loss.model.embed_trunk(reference, draws, n_cycle=1, trimul_kernel="xla", triattn_kernel="xla")
         return actual, expected
 
     actual, expected = trunks(loss, reference, probabilities("AGCW"))
@@ -160,7 +160,7 @@ def test_binder_homologs_are_rejected(templates) -> None:
 
 
 def test_straight_through_inputs_read_the_rounded_sequence_with_the_soft_gradient(templates) -> None:
-    from mufold.design.losses import rounded
+    from mufold.soft import rounded
 
     base = job("WWWG")
     rows = binder_rows(base.features)

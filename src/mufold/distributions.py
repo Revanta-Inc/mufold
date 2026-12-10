@@ -1,5 +1,3 @@
-from typing import Literal
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -13,8 +11,7 @@ type Array = jax.Array | np.ndarray
 class DistanceDistribution(eqx.Module):
     """A distogram over native token rows, in Angstroms."""
 
-    values: Array  # [N,N,K]
-    representation: Literal["logits", "probabilities"] = eqx.field(static=True)
+    logits: Array  # [N,N,K]
     bins: Array | None
     boundaries: Array | None
     token_mask: Array  # [N]
@@ -24,9 +21,8 @@ class DistanceDistribution(eqx.Module):
 
     def __init__(
         self,
-        values: Array,
+        logits: Array,
         *,
-        representation: Literal["logits", "probabilities"],
         bins: Array | None = None,
         boundaries: Array | None = None,
         token_mask: Array | None = None,
@@ -34,10 +30,12 @@ class DistanceDistribution(eqx.Module):
         atom_token: Array | None = None,
         asym_id: Array | None = None,
     ) -> None:
-        n, m, k = values.shape
+        if logits.ndim != 3:
+            raise ValueError(f"distance distributions require 3D logits [N,N,K], got shape {logits.shape}")
+        n, m, k = logits.shape
         if n != m:
             raise ValueError("distance distributions require square token axes [N,N,K]")
-        self.values, self.representation = values, representation
+        self.logits = logits
         self.bins, self.boundaries = bins, boundaries
         self.token_mask = np.ones(n, bool) if token_mask is None else token_mask.astype(bool)
         self.token_index = np.arange(n) if token_index is None else token_index
@@ -55,11 +53,7 @@ class DistanceDistribution(eqx.Module):
 
     @property
     def probabilities(self) -> Array:
-        return (
-            self.values
-            if self.representation == "probabilities"
-            else jax.nn.softmax(self.values.astype(jnp.float32), -1)
-        )
+        return jax.nn.softmax(jnp.asarray(self.logits, jnp.float32), axis=-1)
 
     @property
     def pair_mask(self) -> Array:

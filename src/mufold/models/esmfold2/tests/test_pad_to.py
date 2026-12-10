@@ -183,16 +183,16 @@ def test_predict_pads_and_returns_the_jobs_own_shapes(kind, small):
         **quick(sampler=sampler, lm_hidden_states=lm, pad_to=PadTo(n + 7, a + 64, 1)),
     )
     assert padded.coords.shape == plain.coords.shape == (2, a, 3)
-    assert padded.distogram.shape == plain.distogram.shape
-    for name in ("plddt", "pae", "plddt_per_atom", "pde", "resolved"):
+    assert padded.distogram_logits.shape == plain.distogram_logits.shape
+    for name in ("plddt_atom", "plddt_token", "pae", "pde"):
         got, want = getattr(padded.confidence, name), getattr(plain.confidence, name)
-        assert (got is None) == (want is None)
+        assert (got is None) == (want is None), name
         if got is not None:
             assert got.shape == want.shape, name
     assert np.isfinite(np.asarray(padded.coords)).all()
     assert len(padded.summaries) == 2
     assert np.isfinite([s.plddt for s in padded.summaries]).all()
-    assert padded.plddt().shape == (2, a)
+    assert padded.confidence.plddt_atom.shape == (2, small.n_atom)
 
 
 def test_jobs_of_different_sizes_share_the_compiled_stages(small, large):
@@ -208,7 +208,7 @@ def test_jobs_of_different_sizes_share_the_compiled_stages(small, large):
         options = quick(pad_to=pad, lm_hidden_states=random_lm_states(job.n_token))
         result = predict(model, job, key=jax.random.key(1), **options)
         assert result.coords.shape == (1, job.n_allocated_atom, 3)
-        assert result.distogram.shape[0] == job.n_token
+        assert result.distogram_logits.shape[0] == job.n_token
     assert len(predict_module.compilation_cache) == before
 
 

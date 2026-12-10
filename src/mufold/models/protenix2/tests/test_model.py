@@ -14,7 +14,7 @@ from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.sampling import SamplerDraws
 
 AREA = "model"
-KERNELS = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+KERNELS = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 pytestmark = [needs(AREA), pytest.mark.usefixtures("on_cpu")]
 

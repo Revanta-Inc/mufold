@@ -20,8 +20,6 @@ from mufold.models.opendde.data.pipeline import features_for_job
 from mufold.models.opendde.inference import load_model, predict, prepare
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.models.opendde.postprocess import repair_terminal_oxt
-from mufold.models.opendde.summary import PAE_BINS, PLDDT_BINS, logits_to_score
-from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import mlx_available
 from mufold.weights import repo_path
@@ -106,14 +104,15 @@ def test_pair_steering_before_structural_expansion(tiny_model):
 def test_samples_expose_native_coordinates_and_confidences(tiny_model):
     job = features_for_job(Job("mixed", (Protein("MKTAYIAKQR"), Protein("GSHM"), Ligand("EDO"))), msa_depth=0)
     sampler = SamplerConfig(num_steps=2, num_samples=2)
-    kernels: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+    kernels: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
     result = predict(
         tiny_model, job, key=jax.random.key(1), sampler=sampler, recycling_steps=0, precision="fp32", **kernels
     )
     samples = result.samples()
     heads = result.confidence
-    assert heads.plddt is not None
+    assert heads.plddt_atom is not None
     assert heads.pae is not None
+    assert heads.plddt_logits is None
     assert [s.index for s in samples] == [0, 1]
     for s, summary in zip(samples, result.summaries, strict=True):
         assert (s.n_atom, s.n_token) == (job.n_atom, job.n_token)
@@ -122,19 +121,18 @@ def test_samples_expose_native_coordinates_and_confidences(tiny_model):
         repair_terminal_oxt(repaired)
         np.testing.assert_array_equal(s.atoms.coord, repaired.coord)
         np.testing.assert_array_equal(s.atom_token, job.atom_token[job.atom_mask])
-        plddt, pae = (np.asarray(x[s.index]) for x in (heads.plddt, heads.pae))
-        assert s.atom_plddt is not None
-        np.testing.assert_allclose(s.atom_plddt, 100 * logits_to_score(plddt, PLDDT_BINS), rtol=1e-6)
-        np.testing.assert_array_equal(s.pae, logits_to_score(pae, PAE_BINS))
+        assert s.plddt_atom is not None
+        np.testing.assert_allclose(s.plddt_atom, heads.plddt_atom[s.index], rtol=1e-6)
+        np.testing.assert_array_equal(s.pae, heads.pae[s.index])
         assert (s.ptm, s.iptm) == (summary.ptm, summary.iptm)
     tokens = samples[0]
     n_residue = 10 + 4
     assert tokens.token_mol_type.tolist() == ["protein"] * n_residue + ["ligand"] * (job.n_token - n_residue)
     assert tokens.chain_ids == ("A", "B", "C")
     assert tokens.token_res_id[:n_residue].tolist() == [*range(1, 11), *range(1, 5)]
-    no_pae = ConfidencePredictions(plddt=heads.plddt, pae=None, pde=heads.pde, resolved=heads.resolved)
+    no_pae = dataclasses.replace(heads, pae=None)
     assert all(s.pae is None for s in dataclasses.replace(result, confidence=no_pae).samples())
-    no_plddt = ConfidencePredictions(plddt=None, pae=heads.pae, pde=heads.pde, resolved=heads.resolved)
+    no_plddt = dataclasses.replace(heads, plddt_atom=None, plddt_token=None)
     with pytest.raises(ValueError, match="pLDDT"):
         dataclasses.replace(result, confidence=no_plddt).samples()
     with pytest.raises(ValueError, match="carries no job"):
@@ -149,7 +147,7 @@ def _fold(model, job):
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
         precision="fp32",
     )
 
@@ -167,7 +165,7 @@ def _strand(sequence: str) -> Template:
 def test_a_job_with_templates_folds(tiny_model):
     sequence = "MKTAYIAKQR"
     sampler = SamplerConfig(num_steps=2, num_samples=1)
-    kernels: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+    kernels: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
     folds = []
     for templates in ((), (_strand(sequence),)):
         job = Job("templated", (Protein(sequence, templates=templates), Protein("GSHM"), Ligand("EDO")))
@@ -178,7 +176,7 @@ def test_a_job_with_templates_folds(tiny_model):
         )
         folds.append(result)
     assert np.isfinite(np.asarray(folds[1].coords)).all()
-    assert not np.allclose(folds[0].distogram, folds[1].distogram)
+    assert not np.allclose(folds[0].distogram_logits, folds[1].distogram_logits)
 
 
 def test_staged_prediction_matches_a_single_compiled_graph(model, peptide, monkeypatch):
@@ -188,8 +186,12 @@ def test_staged_prediction_matches_a_single_compiled_graph(model, peptide, monke
     whole = _fold(model, peptide)
 
     np.testing.assert_allclose(np.asarray(staged.coords), np.asarray(whole.coords), rtol=1e-4, atol=1e-3)
-    np.testing.assert_allclose(np.asarray(staged.plddt()), np.asarray(whole.plddt()), rtol=1e-4, atol=1e-3)
-    np.testing.assert_allclose(np.asarray(staged.distogram), np.asarray(whole.distogram), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        np.asarray(staged.confidence.plddt_atom), np.asarray(whole.confidence.plddt_atom), rtol=1e-4, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        np.asarray(staged.distogram_logits), np.asarray(whole.distogram_logits), rtol=1e-4, atol=1e-4
+    )
 
 
 @released
@@ -201,12 +203,13 @@ def test_every_sample_is_scored_and_ranked(model, peptide):
         sampler=SamplerConfig(num_steps=2, num_samples=3),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
         precision="fp32",
     )
     assert out.confidence.pae is not None
-    assert out.confidence.pae.shape[:3] == (3, peptide.n_token, peptide.n_token)
-    assert out.plddt().shape == (3, peptide.n_atom)
+    assert out.confidence.pae.shape == (3, peptide.n_token, peptide.n_token)
+    assert out.confidence.plddt_atom is not None
+    assert out.confidence.plddt_atom.shape == (3, peptide.n_atom)
     assert len(out.summaries) == 3
     assert len({s.ranking_score for s in out.summaries}) == 3
     scores = [out.summaries[i].ranking_score for i in out.ranking]
@@ -256,10 +259,10 @@ def _stage_matmuls(model, job) -> dict[str, int]:
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
         precision="bf16",
     )
-    batch, structural, structural_batch, msa, templates, rep_atoms, tokatom, key = arrays
+    batch, structural, structural_batch, msa, templates, rep_atoms, tokatom, key, tm_proj = arrays
     params, static = predict_module.partition_params(model)
     trunk, expand, sample, confidence = predict_module._bind_stages(static, statics)
     trunk_out, _ = jax.eval_shape(trunk, params, batch, msa, templates)
@@ -270,7 +273,15 @@ def _stage_matmuls(model, job) -> dict[str, int]:
         "expand": _bf16_matmuls(expand, params, trunk_out, structural),
         "sample": _bf16_matmuls(sample, params, structural_batch, expanded, bias, key),
         "confidence": _bf16_matmuls(
-            confidence, params, trunk_out, coords, rep_atoms, batch["atom_to_token_idx"], tokatom
+            confidence,
+            params,
+            trunk_out,
+            coords,
+            rep_atoms,
+            batch["atom_to_token_idx"],
+            tokatom,
+            batch.get("token_mask"),
+            tm_proj,
         ),
     }
 
@@ -298,14 +309,16 @@ def test_bf16_prediction_stays_close_to_fp32(model, peptide):
             sampler=SamplerConfig(num_steps=2, num_samples=1),
             recycling_steps=0,
             trimul_kernel="xla",
-            triatt_kernel="xla",
+            triattn_kernel="xla",
             precision=precision,
         )
         for precision in ("fp32", "bf16")
     }
     fp32, bf16 = folds["fp32"], folds["bf16"]
-    assert bf16.coords.dtype == bf16.distogram.dtype == np.float32
-    distogram = [np.asarray(jax.nn.softmax(f.distogram, -1)) for f in (fp32, bf16)]
+    assert bf16.coords.dtype == bf16.distogram_logits.dtype == np.float32
+    distogram = [np.asarray(jax.nn.softmax(f.distogram_logits, -1)) for f in (fp32, bf16)]
     np.testing.assert_allclose(distogram[1], distogram[0], atol=0.05)
     np.testing.assert_allclose(np.asarray(bf16.coords), np.asarray(fp32.coords), atol=1.0)
-    np.testing.assert_allclose(np.asarray(bf16.plddt()), np.asarray(fp32.plddt()), atol=3.0)
+    np.testing.assert_allclose(
+        np.asarray(bf16.confidence.plddt_atom), np.asarray(fp32.confidence.plddt_atom), atol=0.03
+    )

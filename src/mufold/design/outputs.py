@@ -1,9 +1,7 @@
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import numpy as np
-
-from mufold.alphabet import AMINO_ACIDS
 
 if TYPE_CHECKING:
     from .structure import StructureOutput
@@ -16,7 +14,8 @@ class OutputRequirements:
     distogram: bool = False
     backbone: bool = False
     coordinates: bool = False
-    plddt: bool = False
+    plddt_token: bool = False
+    plddt_atom: bool = False
     plddt_ca: bool = False
     plddt_contact_rep: bool = False
     pae: bool = False
@@ -30,7 +29,14 @@ class OutputRequirements:
 
     @property
     def confidence(self) -> bool:
-        return self.plddt or self.plddt_ca or self.plddt_contact_rep or self.pae or self.pae_logits
+        return (
+            self.plddt_token
+            or self.plddt_atom
+            or self.plddt_ca
+            or self.plddt_contact_rep
+            or self.pae
+            or self.pae_logits
+        )
 
     @property
     def structure(self) -> bool:
@@ -38,35 +44,11 @@ class OutputRequirements:
 
 
 @dataclass(frozen=True)
-class OutputConventions:
-    """Meaning of shared outputs; adapters convert native units before export."""
-
-    distogram_bins: Literal["centers", "representatives", "upper_edges"] = "representatives"
-    plddt: Literal["token", "ca", "contact_rep", "unspecified"] = "unspecified"
-    distance_unit: str = "angstrom"
-    plddt_unit: str = "fraction"
-    alphabet: str = AMINO_ACIDS
-    backbone_atoms: tuple[str, ...] = ("N", "CA", "C", "O")
-
-    def validate(self) -> None:
-        if self.distance_unit != "angstrom" or self.plddt_unit != "fraction":
-            raise ValueError("shared outputs require Angstrom distances and [0,1] pLDDT")
-        if self.alphabet != AMINO_ACIDS or self.backbone_atoms != ("N", "CA", "C", "O"):
-            raise ValueError("shared outputs require the canonical alphabet and N/CA/C/O backbone order")
-        if self.distogram_bins not in ("centers", "representatives", "upper_edges"):
-            raise ValueError("unknown distogram bin convention")
-        if self.plddt not in ("token", "ca", "contact_rep", "unspecified"):
-            raise ValueError("unknown pLDDT representative")
-
-
-@dataclass(frozen=True)
 class OutputCapabilities:
     outputs: OutputRequirements
-    conventions: OutputConventions = OutputConventions()
 
     def validate(self, required: OutputRequirements) -> None:
         """Run at adapter construction, before compiling or evaluating a model."""
-        self.conventions.validate()
         missing = [
             f.name
             for f in fields(required)
@@ -74,13 +56,10 @@ class OutputCapabilities:
         ]
         if missing:
             raise ValueError(f"adapter does not support required outputs: {', '.join(missing)}")
-        if self.outputs.plddt and self.conventions.plddt == "unspecified":
-            raise ValueError("adapters providing pLDDT must declare its representative")
 
 
 def validate_output(output: "StructureOutput", required: OutputRequirements, *, check_values: bool = False) -> None:
     """Trace-safe shape checks; optional host checks for adapter validation."""
-    output.conventions.validate()
     n = output.full_sequence.shape[0]
 
     def shape(name: str, expected: tuple[int, ...]) -> None:
@@ -123,9 +102,13 @@ def validate_output(output: "StructureOutput", required: OutputRequirements, *, 
         raise ValueError("sidechain_context is required (provide an explicitly masked context when absent)")
     if output.sidechain_context is not None:
         output.sidechain_context.validate(n_tokens=n, check_values=check_values)
-    for name in ("plddt", "plddt_ca", "plddt_contact_rep"):
+    for name in ("plddt_token", "plddt_ca", "plddt_contact_rep"):
         if getattr(required, name):
             shape(name, (n,))
+    if required.plddt_atom:
+        if output.structure_mask is None or output.structure_mask.ndim != 1:
+            raise ValueError("structure_mask must have shape [A]")
+        shape("plddt_atom", output.structure_mask.shape)
     if required.pae:
         shape("pae", (n, n))
     if not check_values:
@@ -150,7 +133,7 @@ def validate_output(output: "StructureOutput", required: OutputRequirements, *, 
         bins = getattr(output, name)
         if bins is not None and (not np.isfinite(bins).all() or np.any(np.diff(bins) <= 0)):
             raise ValueError(f"{name} must be finite and increasing")
-    for name in ("distogram_logits", "pae_logits", "pae", "plddt", "plddt_ca", "plddt_contact_rep"):
+    for name in ("distogram_logits", "pae_logits", "pae", "plddt_token", "plddt_ca", "plddt_contact_rep"):
         values = getattr(output, name)
         if values is None:
             continue
@@ -162,6 +145,15 @@ def validate_output(output: "StructureOutput", required: OutputRequirements, *, 
             raise ValueError("pLDDT must use [0,1] units")
         if name == "pae" and (selected < 0).any():
             raise ValueError("PAE must be nonnegative")
+    if output.plddt_atom is not None:
+        mask = output.structure_mask
+        if mask is None or mask.shape != output.plddt_atom.shape or not np.isin(mask, (0, 1)).all():
+            raise ValueError("invalid structure_mask")
+        selected = np.asarray(output.plddt_atom)[np.asarray(mask, bool)]
+        if not np.isfinite(selected).all():
+            raise ValueError("nonfinite plddt_atom")
+        if (selected < 0).any() or (selected > 1).any():
+            raise ValueError("pLDDT must use [0,1] units")
     for name, mask_name in (("backbone_coordinates", "backbone_mask"), ("structure_coordinates", "structure_mask")):
         xyz, mask = getattr(output, name), getattr(output, mask_name)
         if xyz is not None:

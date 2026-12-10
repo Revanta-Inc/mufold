@@ -1,47 +1,44 @@
-from typing import Any
-
 import equinox as eqx
 import jax
 
 from mufold.distributions import DistanceDistribution
-from mufold.models.promera.model import PromeraModel
-from mufold.nn.kernels import TriangleKernel
+from mufold.models.promera.model import PromeraModel, TrunkOutputs
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, precision_dtype
-from mufold.nn.recycling import RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import TrunkState
 
 
-def embed_from_trunk(
-    trunk: dict[str, Any], precision: Precision, *, has_distogram_emb: bool = False
-) -> dict[str, jax.Array]:
+def embed_from_trunk(trunk: TrunkOutputs, precision: Precision, *, has_distogram_emb: bool = False) -> EmbeddedInputs:
     """Extract constant trunk embeddings from the widened anchor pass, restoring their autocast dtypes."""
     comp = precision_dtype(precision)
-    return {
-        "s_inputs": trunk["s_inputs"],
-        "s_init": trunk["s_init"] if comp is None else trunk["s_init"].astype(comp),
-        "z_init": trunk["z_init"] if comp is None or has_distogram_emb else trunk["z_init"].astype(comp),
-        "relpos": trunk["relpos"] if comp is None else trunk["relpos"].astype(comp),
-    }
+    return EmbeddedInputs(
+        s_inputs=trunk.s_inputs,
+        s_init=trunk.s_init if comp is None else trunk.s_init.astype(comp),
+        z_init=trunk.z_init if comp is None or has_distogram_emb else trunk.z_init.astype(comp),
+        relpos=trunk.relpos if comp is None else trunk.relpos.astype(comp),
+    )
 
 
 class SteeringAdapter(eqx.Module):
     model: PromeraModel
     features: dict
     distribution: DistanceDistribution
-    kernel: TriangleKernel = eqx.field(static=True)
+    kernel: TriangleKernelSpec = eqx.field(static=True)
     precision: Precision = eqx.field(static=True)
     padded: bool = eqx.field(static=True)
-    embedded: dict[str, jax.Array] | None = None
+    embedded: EmbeddedInputs | None = None
 
     @property
     def deterministic(self) -> bool:
         return self.features["msa"].shape[0] <= self.model.msas_per_trunk_iter
 
-    def state(self, output: dict[str, Any]) -> TrunkState:
+    def state(self, output: TrunkOutputs) -> TrunkState:
+        assert output.distogram_logits is not None
         return TrunkState(
             output,
-            RecyclingState(output["s"], output["z"]),
-            eqx.tree_at(lambda d: d.values, self.distribution, output["pdistogram"]),
+            output.recycling_state,
+            eqx.tree_at(lambda d: d.logits, self.distribution, output.distogram_logits),
         )
 
     def advance(self, carry: RecyclingState, *, key: jax.Array) -> TrunkState:
@@ -59,5 +56,10 @@ class SteeringAdapter(eqx.Module):
                 compute_distogram=self.precision == "fp32",
             )
         if self.precision != "fp32":
-            out = out | {"pdistogram": self.model.distogram_module(out["z"])}
+            out = eqx.tree_at(
+                lambda t: t.distogram_logits,
+                out,
+                self.model.distogram_module(out.z),
+                is_leaf=lambda x: x is None,
+            )
         return self.state(out)

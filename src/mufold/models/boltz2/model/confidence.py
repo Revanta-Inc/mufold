@@ -20,7 +20,7 @@ from mufold.models.boltz2.model.trunk import (
     torch_linspace,
 )
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 
@@ -294,7 +294,7 @@ class ConfidenceModule(eqx.Module):
         feats: Feats,
         pred_distogram_logits: Float[Array, "n n b"],
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
     ) -> dict[str, Array]:

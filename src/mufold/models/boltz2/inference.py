@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Unpack
 
 import equinox as eqx
 import jax
@@ -32,22 +32,31 @@ from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.potentials.steering import build_steering
 from mufold.models.boltz2.sampler import sample
-from mufold.nn.kernels import TriangleKernel, check_kernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-from mufold.options import RandomKey, random_key, random_seed, sampling_config
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    pack_triangle_kernel,
+    random_key,
+    random_seed,
+    sampling_config,
+    should_keep_confidence_logits,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage, stage_scope
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
     encode_soft_channels,
+    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
-    update_profile_query,
 )
 from mufold.steering import (
     DEFAULT_STEERING_CONFIG,
@@ -64,6 +73,7 @@ if TYPE_CHECKING:
     from mufold.models.boltz2.data.msa import ChainMSA
 
 __all__ = [
+    "FoldOptions",
     "PadTo",
     "Prediction",
     "compilation_cache",
@@ -75,21 +85,54 @@ __all__ = [
 ]
 
 
+class FoldOptions(PredictionOptions, total=False):
+    """Shared prediction options plus Boltz-2 configuration, constraints, templates, MSAs, and affinity."""
+
+    cfg: InferenceConfig | None
+    constraints: Sequence[Constraint]
+    templates: Sequence[BoltzTemplate]
+    affinity: Affinity | str | None
+    method: str | None
+    msas: "Mapping[str, ChainMSA] | None"
+    use_potentials: bool
+    affinity_model: Boltz2 | Pending[Boltz2] | None
+    affinity_cfg: InferenceConfig | None
+    zero_deletions: bool
+    reference_gradients: bool
+
+
 @dataclass
 class Prediction(RankedPrediction):
     job: JobFeatures
     coords: np.ndarray  # [samples, n_atoms, 3], padding atoms removed
-    confidence: dict[str, np.ndarray]  # per-sample, real tokens only, incl. confidence_score
+    confidence: ConfidenceOutputs  # per-sample, real tokens only
     ranking: np.ndarray  # sample indices, best first
+    distogram_logits: np.ndarray  # [n_tokens, n_tokens, 64], float32
     pbfactor: np.ndarray | None = None
     affinity: dict[str, float] | None = None
-    distogram_distribution: DistanceDistribution | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
+
+    @property
+    def distogram_distribution(self) -> DistanceDistribution:
+        return _distogram_distribution(
+            self.distogram_logits,
+            token_mask=self.job.token_mask[self.job.token_mask],
+            token_index=self.job.token_index,
+            atom_token=self.job.atom_token[self.job.atom_mask],
+            asym_id=self.job.asym_id,
+        )
 
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
         conf = self.confidence
-        chain_ids = np.unique(self.job.features["asym_id"][self.job.token_mask])
+        chain_ids = np.unique(self.job.asym_id)
+        summary_inputs: dict[str, Any] = {
+            "confidence_score": conf.ranking_score,
+            "ptm": conf.ptm,
+            "iptm": conf.iptm,
+            "pair_chains_iptm": conf.chain_pair_iptm,
+            **conf.extra,
+        }
         return [
             make_sample(
                 index=i,
@@ -97,13 +140,13 @@ class Prediction(RankedPrediction):
                 coords=self.coords[i],
                 atom_token=self.job.atom_token[self.job.atom_mask],
                 token_mol_type=self.job.token_mol_type,
-                token_plddt=100 * np.asarray(conf["plddt"][i]),
-                pae=conf["pae"][i],
-                ptm=conf["ptm"][i],
-                iptm=conf["iptm"][i],
-                pde=None if "pde" not in conf else conf["pde"][i],
-                ranking_score=float(conf["confidence_score"][i]),
-                summary=confidence_summary(conf, i, chain_ids),
+                plddt_token=np.asarray(conf.plddt_token[i], dtype=np.float32),
+                pae=None if conf.pae is None else np.asarray(conf.pae[i], dtype=np.float32),
+                ptm=None if conf.ptm is None else float(conf.ptm[i]),
+                iptm=None if conf.iptm is None else float(conf.iptm[i]),
+                pde=None if conf.pde is None else np.asarray(conf.pde[i], dtype=np.float32),
+                ranking_score=None if conf.ranking_score is None else float(conf.ranking_score[i]),
+                summary=confidence_summary(summary_inputs, i, chain_ids),
                 components=self.job.components,
             )
             for i in range(len(self.coords))
@@ -162,8 +205,9 @@ class _Plan:
     sampling_steps: int
     num_samples: int
     templates: bool
-    kernel: TriangleKernel
+    kernel: TriangleKernelSpec
     precision: Precision
+    keep_confidence_logits: bool = False
     masked_centering: bool = False
     padded: bool = True
 
@@ -204,7 +248,11 @@ def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:
     def confidence(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array) -> dict:
         model = eqx.combine(params, static)
         with autocast(network_dtype):
-            return _widen(model.confidence(feats, trunk, coords, kernel=plan.kernel, padded=plan.padded))
+            out = model.confidence(feats, trunk, coords, kernel=plan.kernel, padded=plan.padded)
+            if not plan.keep_confidence_logits:
+                for name in ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits"):
+                    out.pop(name, None)
+            return _widen(out)
 
     def affinity(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array, iptm: jax.Array) -> dict:
         model = eqx.combine(params, static)
@@ -374,20 +422,25 @@ def _device_feats(feats: Mapping[str, Any], *, abstract: bool = False) -> dict[s
     for name, value in compact.items():
         if name not in _DEVICE_KEYS:
             continue
-        array = np.asarray(value)
-        if array.dtype.kind not in "biuf":
+        is_jax = isinstance(value, (jax.Array, jax.ShapeDtypeStruct))
+        dtype = np.dtype(value.dtype) if is_jax else np.asarray(value).dtype
+        if dtype.kind not in "biuf":
             continue
         target_dtype = _NARROW_DEVICE_DTYPES.get(name)
         if target_dtype is None:
-            if array.dtype == np.int64 and not jax.config.jax_enable_x64:
+            if dtype == np.int64 and not jax.config.jax_enable_x64:
                 target_dtype = np.dtype(np.int32)
-            elif array.dtype == np.float64 and not jax.config.jax_enable_x64:
+            elif dtype == np.float64 and not jax.config.jax_enable_x64:
                 target_dtype = np.dtype(np.float32)
             else:
-                target_dtype = array.dtype
+                target_dtype = dtype
         if abstract:
-            out[name] = jax.ShapeDtypeStruct(array.shape, target_dtype)
+            shape = value.shape if is_jax else np.asarray(value).shape
+            out[name] = jax.ShapeDtypeStruct(shape, target_dtype)
+        elif is_jax:
+            out[name] = value if value.dtype == target_dtype else value.astype(target_dtype)
         else:
+            array = np.asarray(value)
             if array.dtype != target_dtype:
                 array = array.astype(target_dtype, copy=False)
             out[name] = jnp.asarray(array)
@@ -423,25 +476,78 @@ _AA_COLUMNS = tuple(const.token_ids[const.prot_letter_to_token[a]] for a in AMIN
 
 def _apply_soft_features(
     built: JobFeatures,
-    feats_np: dict[str, np.ndarray],
+    feats_np: dict[str, Any],
     soft_inputs: SoftInputs,
     probs_by_pos: Mapping[tuple[str, int], np.ndarray],
-) -> dict[str, np.ndarray]:
-    rows, probs = resolve_soft_rows(built, probs_by_pos)
-    res_enc, aln_enc, prof_enc = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, const.num_tokens)
-
+    *,
+    rows: np.ndarray | None = None,
+    probs: Any = None,
+    abstract: bool = False,
+) -> dict[str, Any]:
+    if rows is None or probs is None:
+        rows, probs = resolve_soft_rows(built, probs_by_pos)
     out = dict(feats_np)
-    res_type = np.asarray(out["res_type"], dtype=np.float32).copy()
-    res_type[rows] = res_enc
-    msa_int = np.asarray(out["msa"], dtype=np.int32)
-    msa_probs = np.eye(const.num_tokens, dtype=np.float32)[msa_int]
-    old_query = msa_probs[0, rows].copy()
-    msa_probs[0, rows] = aln_enc
-    n_real_msa = max(int(built.features["msa"].shape[0]), 1)
+    if abstract:
+        dtype = np.dtype(probs.dtype)
+        out["res_type"] = jax.ShapeDtypeStruct(feats_np["res_type"].shape, dtype)
+        out["msa_probabilities"] = jax.ShapeDtypeStruct((*feats_np["msa"].shape, const.num_tokens), dtype)
+        out["profile"] = jax.ShapeDtypeStruct(feats_np["profile"].shape, dtype)
+        if "profile_affinity" in out:
+            out["profile_affinity"] = jax.ShapeDtypeStruct(feats_np["profile_affinity"].shape, dtype)
+        return out
+    channels = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, const.num_tokens)
+    msa_mask = feats_np.get("msa_mask")
+    denom = (
+        jnp.maximum(jnp.asarray(msa_mask, dtype=jnp.float32)[:, rows].sum(axis=0), 1.0)
+        if msa_mask is not None
+        else max(int(built.features["msa"].shape[0]), 1)
+    )
+    res_type, msa_probs, profile = inject_soft_sequence(
+        feats_np["res_type"],
+        feats_np["msa"],
+        feats_np["profile"],
+        rows,
+        channels,
+        denom=denom,
+    )
     out["res_type"] = res_type
     out["msa_probabilities"] = msa_probs
-    out["profile"] = update_profile_query(out["profile"], rows, old_query, prof_enc, n_real_msa)
+    out["profile"] = profile
+    if "profile_affinity" in out:
+        out["profile_affinity"] = (
+            jnp.asarray(out["profile_affinity"], dtype=channels.profile.dtype).at[rows].set(channels.profile)
+        )
     return out
+
+
+def _apply_soft_to_affinity(
+    built: JobFeatures,
+    aff_feats: dict[str, Any],
+    soft_inputs: SoftInputs,
+    probs_by_pos: Mapping[tuple[str, int], np.ndarray],
+) -> dict[str, Any]:
+    chain_name = {c.asym_id: c.name for c in built.target.chains}
+    asym_id = np.asarray(aff_feats["asym_id"])
+    res_id = np.asarray(aff_feats["residue_index"]) + 1
+    mol_type = np.asarray(aff_feats["mol_type"])
+    rows_list, probs_list = [], []
+    for i, (aid, rid, mt) in enumerate(zip(asym_id, res_id, mol_type, strict=True)):
+        if int(mt) != const.chain_type_ids["PROTEIN"]:
+            continue
+        p = probs_by_pos.get((chain_name.get(int(aid), ""), int(rid)))
+        if p is not None:
+            rows_list.append(i)
+            probs_list.append(p)
+    if not rows_list:
+        return aff_feats
+    return _apply_soft_features(
+        built,
+        aff_feats,
+        soft_inputs,
+        probs_by_pos,
+        rows=np.asarray(rows_list, dtype=np.int32),
+        probs=jnp.stack(probs_list),
+    )
 
 
 def _prepare_job(
@@ -456,8 +562,9 @@ def _prepare_job(
     zero_deletions: bool,
     pad_to: PadTo | None,
     soft_inputs: SoftInputs | None = None,
-) -> tuple[JobFeatures, dict[str, np.ndarray], tuple[RoundedResidue, ...]]:
-    """Return ``(unpadded_job, pass_features, rounded_residues)`` without retaining padded host buffers."""
+    abstract: bool = False,
+) -> tuple[JobFeatures, dict[str, np.ndarray], tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
+    """Return ``(unpadded_job, pass_features, rounded_residues, probs_by_pos)`` without retaining padded buffers."""
     if isinstance(job, JobFeatures) and (
         constraints or templates or affinity is not None or method is not None or msas is not None or zero_deletions
     ):
@@ -498,17 +605,18 @@ def _prepare_job(
             max_msa_rows=pad_to.msa_rows,
         )
     if soft_inputs is not None and probs_by_pos is not None:
-        feats_np = _apply_soft_features(built, feats_np, soft_inputs, probs_by_pos)
-    return built, feats_np, rounded
+        feats_np = _apply_soft_features(built, feats_np, soft_inputs, probs_by_pos, abstract=abstract)
+    return built, feats_np, rounded, probs_by_pos
 
 
 def _pass_inputs(
     shape: Boltz2,
-    feats_np: dict[str, np.ndarray],
+    feats_np: dict[str, Any],
     cfg: InferenceConfig,
     *,
-    kernel: TriangleKernel,
+    kernel: TriangleKernelSpec,
     precision: Precision,
+    keep_confidence_logits: bool = False,
     reference_gradients: bool = False,
     masked_centering: bool = False,
     padded: bool = True,
@@ -531,6 +639,7 @@ def _pass_inputs(
         templates=shape.template_module is not None and has_templates(merged),
         kernel=kernel,
         precision=precision,
+        keep_confidence_logits=keep_confidence_logits,
         masked_centering=masked_centering,
         padded=padded,
     )
@@ -539,12 +648,13 @@ def _pass_inputs(
 
 def _run_pass(
     model: Boltz2 | Pending[Boltz2],
-    feats_np: dict[str, np.ndarray],
+    feats_np: dict[str, Any],
     cfg: InferenceConfig,
     *,
     key: jax.Array,
-    kernel: TriangleKernel,
+    kernel: TriangleKernelSpec,
     precision: Precision,
+    keep_confidence_logits: bool = False,
     reference_gradients: bool = False,
     with_affinity: bool = False,
     masked_centering: bool = False,
@@ -565,6 +675,7 @@ def _run_pass(
         cfg,
         kernel=kernel,
         precision=precision,
+        keep_confidence_logits=keep_confidence_logits,
         reference_gradients=reference_gradients,
         masked_centering=masked_centering,
         padded=padded,
@@ -578,20 +689,18 @@ def _run_pass(
     network = model.result() if loading else model
     params = partition_params(network)[0]
     trunk_fn, sampler_fn, conf_fn = stages[:3]
-    trunk, pbfactor = run_stage(
-        "trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes"
-    )
+    trunk, pbfactor = run_stage("trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes")
     conf_trunk = trunk
     report = None
     if objective is not None:
         from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 
         distribution = _distogram_distribution(
-            trunk.pdistogram[:, :, 0], token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
+            trunk.pdistogram, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
         embedded = embed_inputs(network, feats, precision, s_inputs=trunk.s_inputs)
         adapter = SteeringAdapter(
-            network, feats, distribution, kernel, plan.templates, precision, plan.padded, embedded=embedded
+            network, feats, distribution, plan.kernel, plan.templates, precision, plan.padded, embedded=embedded
         )
         released, report = steer(adapter, adapter.state(trunk), objective, key=key, config=steering_config)
         trunk = released.sampling_output_like(trunk)
@@ -630,7 +739,7 @@ def _run_pass(
         aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in jax.device_get(aff).items()}
     coords_out = coords if n_atom is None else coords[:, :n_atom]
     pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else pbfactor[:n_token]
-    distogram = trunk.pdistogram[:, :, 0]
+    distogram = trunk.pdistogram
     if n_token is not None:
         distogram = distogram[:n_token, :n_token]
     return (
@@ -638,7 +747,7 @@ def _run_pass(
         np.asarray(jax.device_get(coords_out)),
         None if pbfactor_out is None else np.asarray(jax.device_get(pbfactor_out)),
         aff,
-        np.asarray(jax.device_get(distogram)),
+        np.asarray(jax.device_get(distogram), dtype=np.float32),
         report,
     )
 
@@ -648,52 +757,44 @@ def precompile(
     job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    constraints: Sequence[Constraint] = (),
-    templates: Sequence[BoltzTemplate] = (),
-    affinity: Affinity | str | None = None,
-    method: str | None = None,
-    msas: "Mapping[str, ChainMSA] | None" = None,
-    use_potentials: bool = False,
-    zero_deletions: bool = False,
-    reference_gradients: bool = False,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> None:
     """Compile the structure stages :func:`predict` will need for `job`, without running them."""
+    validate_fold_options(options, FoldOptions)
     cfg = sampling_config(
-        cfg or InferenceConfig(),
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
+        options.get("cfg") or InferenceConfig(),
+        sampling_steps=options.get("sampling_steps"),
+        num_samples=options.get("num_samples"),
         steps="sampling_steps",
         samples="diffusion_samples",
     )
-    cfg = replace(cfg, recycling_steps=resolve_recycling_steps(recycling_steps, default=cfg.recycling_steps))
-    if use_potentials:
+    cfg = replace(
+        cfg,
+        recycling_steps=resolve_recycling_steps(options.get("recycling_steps"), default=cfg.recycling_steps),
+    )
+    if options.get("use_potentials", False):
         cfg = replace(
             cfg,
             steering=replace(cfg.steering, fk_steering=True, physical_guidance_update=True),
         )
     resolved_key = random_key(key)
-    kernel = check_kernel(kernel)
-    precision = resolve_precision(precision)
+    kernel = pack_triangle_kernel(options)
+    precision = resolve_precision(options.get("precision"))
+    keep_logits = should_keep_confidence_logits(options)
+    pad_to = options.get("pad_to")
     k_feat, k_struct, _, _ = jax.random.split(resolved_key, 4)
-    built, feats_np, _ = _prepare_job(
+    built, feats_np, _, _ = _prepare_job(
         job,
-        constraints=constraints,
-        templates=templates,
-        affinity=affinity,
-        method=method,
-        msas=msas,
+        constraints=options.get("constraints") or (),
+        templates=options.get("templates") or (),
+        affinity=options.get("affinity"),
+        method=options.get("method"),
+        msas=options.get("msas"),
         seed=random_seed(k_feat),
-        zero_deletions=zero_deletions,
+        zero_deletions=bool(options.get("zero_deletions", False)),
         pad_to=pad_to,
-        soft_inputs=soft_inputs,
+        soft_inputs=options.get("soft_inputs"),
+        abstract=True,
     )
     shape = model.shape if isinstance(model, Pending) else model
     feats, steering, plan = _pass_inputs(
@@ -702,7 +803,8 @@ def precompile(
         cfg,
         kernel=kernel,
         precision=precision,
-        reference_gradients=reference_gradients,
+        keep_confidence_logits=keep_logits,
+        reference_gradients=bool(options.get("reference_gradients", False)),
         masked_centering=pad_to is not None and pad_to.masked_centering,
         padded=pad_to is not None or not bool(built.token_mask.all()),
         num_chains=None if pad_to is None else pad_to.chains,
@@ -718,56 +820,16 @@ def predict(
     job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    constraints: Sequence[Constraint] = (),
-    templates: Sequence[BoltzTemplate] = (),
-    affinity: Affinity | str | None = None,
-    method: str | None = None,
-    msas: "Mapping[str, ChainMSA] | None" = None,
-    use_potentials: bool = False,
-    affinity_model: Boltz2 | Pending[Boltz2] | None = None,
-    affinity_cfg: InferenceConfig | None = None,
-    zero_deletions: bool = False,
-    reference_gradients: bool = False,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> Prediction:
     """Featurization overlaps pending weight loads. The affinity pass uses its own fixed-size crop."""
-    return _predict(
-        model,
-        job,
-        key=key,
-        cfg=cfg,
-        recycling_steps=recycling_steps,
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
-        constraints=constraints,
-        templates=templates,
-        affinity=affinity,
-        method=method,
-        msas=msas,
-        use_potentials=use_potentials,
-        affinity_model=affinity_model,
-        affinity_cfg=affinity_cfg,
-        zero_deletions=zero_deletions,
-        reference_gradients=reference_gradients,
-        kernel=kernel,
-        precision=precision,
-        pad_to=pad_to,
-        soft_inputs=soft_inputs,
-    )[0]
+    return _predict(model, job, key=key, **options)[0]
 
 
 def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistribution:
     k = values.shape[-1]
     return DistanceDistribution(
         values,
-        representation="logits",
         bins=np.linspace(2.0, 22.0, k, dtype=np.float32),
         boundaries=np.linspace(2.0, 22.0, k - 1, dtype=np.float32),
         **metadata,
@@ -781,50 +843,12 @@ def steered_predict(
     objective: OutputLoss,
     key: RandomKey = 0,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
-    cfg: InferenceConfig | None = None,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    constraints: Sequence[Constraint] = (),
-    templates: Sequence[BoltzTemplate] = (),
-    affinity: Affinity | str | None = None,
-    method: str | None = None,
-    msas: "Mapping[str, ChainMSA] | None" = None,
-    use_potentials: bool = False,
-    affinity_model: Boltz2 | Pending[Boltz2] | None = None,
-    affinity_cfg: InferenceConfig | None = None,
-    zero_deletions: bool = False,
-    reference_gradients: bool = False,
-    kernel: TriangleKernel = "auto",
-    precision: Precision | None = None,
-    pad_to: PadTo | None = None,
-    soft_inputs: SoftInputs | None = None,
+    **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport]:
-    options = {
-        "key": key,
-        "cfg": cfg,
-        "recycling_steps": recycling_steps,
-        "sampling_steps": sampling_steps,
-        "num_samples": num_samples,
-        "constraints": constraints,
-        "templates": templates,
-        "affinity": affinity,
-        "method": method,
-        "msas": msas,
-        "use_potentials": use_potentials,
-        "affinity_model": affinity_model,
-        "affinity_cfg": affinity_cfg,
-        "zero_deletions": zero_deletions,
-        "reference_gradients": reference_gradients,
-        "kernel": kernel,
-        "pad_to": pad_to,
-        "soft_inputs": soft_inputs,
-    }
     if config.steps == 0:
-        result = predict(model, job, precision=precision, **options)
-        assert result.distogram_distribution is not None
+        result = predict(model, job, key=key, **options)
         return result, sampled_report(result, bypass_report(objective, result.distogram_distribution))
-    result, report = _predict(model, job, precision=precision, objective=objective, steering_config=config, **options)
+    result, report = _predict(model, job, key=key, objective=objective, steering_config=config, **options)
     assert report is not None
     return result, sampled_report(result, report)
 
@@ -833,55 +857,45 @@ def _predict(
     model: Boltz2 | Pending[Boltz2],
     job: Job | JobFeatures,
     *,
-    key: RandomKey,
-    cfg: InferenceConfig | None,
-    recycling_steps: int | None,
-    sampling_steps: int | None,
-    num_samples: int | None,
-    constraints: Sequence[Constraint],
-    templates: Sequence[BoltzTemplate],
-    affinity: Affinity | str | None,
-    method: str | None,
-    msas: "Mapping[str, ChainMSA] | None",
-    use_potentials: bool,
-    affinity_model: Boltz2 | Pending[Boltz2] | None,
-    affinity_cfg: InferenceConfig | None,
-    zero_deletions: bool,
-    reference_gradients: bool,
-    kernel: TriangleKernel,
-    precision: Precision | None,
-    pad_to: PadTo | None,
-    soft_inputs: SoftInputs | None = None,
+    key: RandomKey = 0,
     objective: OutputLoss | None = None,
     steering_config: SteeringConfig = DEFAULT_STEERING_CONFIG,
+    **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport | None]:
+    validate_fold_options(options, FoldOptions)
     cfg = sampling_config(
-        cfg or InferenceConfig(),
-        sampling_steps=sampling_steps,
-        num_samples=num_samples,
+        options.get("cfg") or InferenceConfig(),
+        sampling_steps=options.get("sampling_steps"),
+        num_samples=options.get("num_samples"),
         steps="sampling_steps",
         samples="diffusion_samples",
     )
-    cfg = replace(cfg, recycling_steps=resolve_recycling_steps(recycling_steps, default=cfg.recycling_steps))
-    key = random_key(key)
-    kernel = check_kernel(kernel)
-    precision = resolve_precision(precision)
-    k_feat, k_struct, k_aff_feat, k_aff = jax.random.split(key, 4)
+    cfg = replace(
+        cfg,
+        recycling_steps=resolve_recycling_steps(options.get("recycling_steps"), default=cfg.recycling_steps),
+    )
+    resolved_key = random_key(key)
+    kernel = pack_triangle_kernel(options)
+    precision = resolve_precision(options.get("precision"))
+    keep_logits = should_keep_confidence_logits(options)
+    pad_to = options.get("pad_to")
+    soft_inputs = options.get("soft_inputs")
+    k_feat, k_struct, k_aff_feat, k_aff = jax.random.split(resolved_key, 4)
     seed = random_seed(k_feat)
-    built, feats_np, rounded = _prepare_job(
+    built, feats_np, rounded, probs_by_pos = _prepare_job(
         job,
-        constraints=constraints,
-        templates=templates,
-        affinity=affinity,
-        method=method,
-        msas=msas,
+        constraints=options.get("constraints") or (),
+        templates=options.get("templates") or (),
+        affinity=options.get("affinity"),
+        method=options.get("method"),
+        msas=options.get("msas"),
         seed=seed,
-        zero_deletions=zero_deletions,
+        zero_deletions=bool(options.get("zero_deletions", False)),
         pad_to=pad_to,
         soft_inputs=soft_inputs,
     )
     target = built.target
-    if use_potentials:
+    if options.get("use_potentials", False):
         cfg = replace(
             cfg,
             steering=replace(cfg.steering, fk_steering=True, physical_guidance_update=True),
@@ -893,7 +907,8 @@ def _predict(
         key=k_struct,
         kernel=kernel,
         precision=precision,
-        reference_gradients=reference_gradients,
+        keep_confidence_logits=keep_logits,
+        reference_gradients=bool(options.get("reference_gradients", False)),
         masked_centering=pad_to is not None and pad_to.masked_centering,
         padded=pad_to is not None or not bool(built.token_mask.all()),
         num_chains=None if pad_to is None else pad_to.chains,
@@ -905,28 +920,52 @@ def _predict(
         steering_config=steering_config,
     )
     del feats_np
-    conf["confidence_score"] = confidence_score(conf["complex_plddt"], conf["iptm"], conf["ptm"])
-    ranking = rank_samples(conf["confidence_score"])
-    n_tok = built.n_token
+    score = confidence_score(conf["complex_plddt"], conf["iptm"], conf["ptm"])
+    ranking = rank_samples(score)
+    n_chains = int(np.unique(built.asym_id).size)
+    extra = {
+        k: conf[k]
+        for k in (
+            "ligand_iptm",
+            "protein_iptm",
+            "complex_plddt",
+            "complex_iplddt",
+            "complex_pde",
+            "complex_ipde",
+        )
+        if k in conf
+    }
+    chain_pair_iptm = np.asarray(conf["pair_chains_iptm"], dtype=np.float32)[:, :n_chains, :n_chains]
+    confidence_out = ConfidenceOutputs(
+        plddt_token=np.asarray(conf["plddt"], dtype=np.float32),
+        plddt_atom=None,
+        plddt_logits=conf.get("plddt_logits"),
+        pae=np.asarray(conf["pae"], dtype=np.float32),
+        pae_logits=conf.get("pae_logits"),
+        pde=np.asarray(conf["pde"], dtype=np.float32),
+        pde_logits=conf.get("pde_logits"),
+        resolved_logits=conf.get("resolved_logits"),
+        ptm=np.asarray(conf["ptm"], dtype=np.float32),
+        iptm=np.asarray(conf["iptm"], dtype=np.float32),
+        ranking_score=score,
+        chain_ptm=np.diagonal(chain_pair_iptm, axis1=-2, axis2=-1).copy(),
+        chain_pair_iptm=chain_pair_iptm,
+        extra=extra,
+    )
     result = Prediction(
         job=built,
         coords=coords,
-        confidence=conf,
+        confidence=confidence_out,
         ranking=ranking,
+        distogram_logits=distogram,
         pbfactor=pbfactor,
-        distogram_distribution=_distogram_distribution(
-            distogram,
-            token_mask=built.token_mask[:n_tok],
-            token_index=built.features["token_index"][:n_tok],
-            atom_token=built.atom_token,
-            asym_id=built.features["asym_id"][:n_tok],
-        ),
         rounded_residues=rounded,
     )
+    affinity_model = options.get("affinity_model")
     if affinity_model is None or target.affinity is None:
         return result, report
 
-    aff_cfg = affinity_cfg or AFFINITY_INFERENCE
+    aff_cfg = options.get("affinity_cfg") or AFFINITY_INFERENCE
     aff_seed = random_seed(k_aff_feat)
     aff_feats = affinity_features(
         target,
@@ -935,6 +974,8 @@ def _predict(
         seed=aff_seed,
         zero_deletions=built.zero_deletions,
     )
+    if soft_inputs is not None and probs_by_pos is not None:
+        aff_feats = _apply_soft_to_affinity(built, aff_feats, soft_inputs, probs_by_pos)
     _, _, _, affinity_out, _, _ = _run_pass(
         affinity_model,
         aff_feats,

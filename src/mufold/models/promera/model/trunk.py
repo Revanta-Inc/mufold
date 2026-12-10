@@ -16,7 +16,7 @@ from mufold.models.promera.nn import (
     TriangleMultiplication,
     linear,
 )
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
 from mufold.nn.linear import Linear
 from mufold.nn.msa import msa_row_update
 from mufold.nn.precision import compute_dtype, dropout_residual
@@ -40,12 +40,12 @@ def _plan_pair_layer(
     sample: "MSALayer | PairformerLayer",
     transition: Transition,
     z: Array,
-    kernel: TriangleKernel,
+    kernel: TriangleKernelSpec,
 ) -> Any:
     if compute_dtype() != jnp.bfloat16:
         return None
-    infer = cuda_infer(kernel)
-    if infer is None:
+    tm_k, ta_k = split_triangle_kernels(kernel)
+    if (infer := cuda_infer(tm_k)) is None or cuda_infer(ta_k) is None:
         return None
     if sample.tri_att_start.mha.c_hidden != 32 or sample.tri_att_end.mha.c_hidden != 32:
         return None
@@ -189,24 +189,25 @@ class MSALayer(eqx.Module):
         token_mask: Array | None,
         msa_mask: Array,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
-        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=kernel)
+        tm_k, ta_k = split_triangle_kernels(kernel)
+        m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=tm_k)
         z = z + self.outer_product_mean(m, msa_mask)
         if pair_plan is not None and prepared_pair is not None:
             z = pair_plan.apply(z, token_mask, prepared_pair)
         elif (plan := _plan_pair_layer(self, self.z_transition, z, kernel)) is not None:
-            infer = cuda_infer(kernel)
+            infer = cuda_infer(tm_k)
             assert infer is not None
             z = plan.apply(z, token_mask, _prepare_pair_layer(self, self.z_transition, plan, infer))
         else:
-            z = z + dropout_residual(self.tri_mul_out(z, token_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_mul_in(z, token_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_att_start(z, token_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_att_end(z, token_mask, kernel=kernel))
-            z = self.z_transition(z, kernel=kernel, residual=True)
+            z = z + dropout_residual(self.tri_mul_out(z, token_mask, kernel=tm_k))
+            z = z + dropout_residual(self.tri_mul_in(z, token_mask, kernel=tm_k))
+            z = z + dropout_residual(self.tri_att_start(z, token_mask, kernel=ta_k))
+            z = z + dropout_residual(self.tri_att_end(z, token_mask, kernel=ta_k))
+            z = self.z_transition(z, kernel=tm_k, residual=True)
         return z, m
 
 
@@ -227,7 +228,7 @@ class MSAModule(eqx.Module):
         emb: Array,
         feats: Feats,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
     ) -> Array:
@@ -266,7 +267,7 @@ class MSAModule(eqx.Module):
             z, _ = scan_blocks(self.layers, (z, m), eqx.filter_checkpoint(apply) if remat else apply, what="MSA")
             return z
 
-        infer = cuda_infer(kernel)
+        infer = cuda_infer(split_triangle_kernels(kernel)[0])
         assert infer is not None
         prepared = _prepare_pair_layer(stacked, stacked.z_transition, plan, infer)
 
@@ -305,22 +306,23 @@ class PairformerLayer(eqx.Module):
         mask: Array,
         pair_mask: Array | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
+        tm_k, ta_k = split_triangle_kernels(kernel)
         if pair_plan is not None and prepared_pair is not None:
             z = pair_plan.apply(z, pair_mask, prepared_pair)
         elif (plan := _plan_pair_layer(self, self.transition_z, z, kernel)) is not None:
-            infer = cuda_infer(kernel)
+            infer = cuda_infer(tm_k)
             assert infer is not None
             z = plan.apply(z, pair_mask, _prepare_pair_layer(self, self.transition_z, plan, infer))
         else:
-            z = z + dropout_residual(self.tri_mul_out(z, pair_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_mul_in(z, pair_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_att_start(z, pair_mask, kernel=kernel))
-            z = z + dropout_residual(self.tri_att_end(z, pair_mask, kernel=kernel))
-            z = self.transition_z(z, kernel=kernel, residual=True)
+            z = z + dropout_residual(self.tri_mul_out(z, pair_mask, kernel=tm_k))
+            z = z + dropout_residual(self.tri_mul_in(z, pair_mask, kernel=tm_k))
+            z = z + dropout_residual(self.tri_att_start(z, pair_mask, kernel=ta_k))
+            z = z + dropout_residual(self.tri_att_end(z, pair_mask, kernel=ta_k))
+            z = self.transition_z(z, kernel=tm_k, residual=True)
         if self.attention is not None and self.transition_s is not None:
             s = s + self.attention(s, self.attention.pair_bias(z), mask)
             s = s + self.transition_s(s)
@@ -341,7 +343,7 @@ class PairformerModule(eqx.Module):
         mask: Array,
         pair_mask: Array | None,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> tuple[Array, Array]:
         if not self.layers:
@@ -368,7 +370,7 @@ class PairformerModule(eqx.Module):
                 on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if track_blocks else None,
             )
 
-        infer = cuda_infer(kernel)
+        infer = cuda_infer(split_triangle_kernels(kernel)[0])
         assert infer is not None
         prepared = _prepare_pair_layer(stacked, stacked.transition_z, plan, infer)
 

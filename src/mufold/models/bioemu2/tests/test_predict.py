@@ -34,10 +34,11 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
     assert result.n_sample == 2
     assert result.best == 0
     np.testing.assert_array_equal(result.ranking, [0, 1])
+    assert result.confidence is None
     samples = result.samples()
     for sample in samples:
-        assert sample.atom_plddt is None
-        assert sample.token_plddt is None
+        assert sample.plddt_atom is None
+        assert sample.plddt_token is None
         assert "b_factor" not in sample.atoms.get_annotation_categories()
         assert sample.pae is None
         assert sample.iptm is None
@@ -46,13 +47,15 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
     distogram = result.distogram_distribution
     np.testing.assert_array_equal(distogram.bins, distogram_bin_centers(5))
     np.testing.assert_array_equal(distogram.boundaries, distogram_boundaries(5))
-    assert distogram.values.shape == (4, 4, 5)
+    assert distogram.logits.shape == (4, 4, 5)
+    np.testing.assert_array_equal(distogram.token_index, np.arange(4))
+    np.testing.assert_array_equal(distogram.asym_id, [0, 0, 1, 1])
     manifest = write_prediction(result, tmp_path, name=job.name)
     assert len(manifest.samples) == 2
     first = manifest.samples[0]
     assert first.confidence is not None
     with np.load(first.confidence, allow_pickle=False) as arrays:
-        assert {"atom_plddt", "token_plddt", "pae"}.isdisjoint(arrays.files)
+        assert {"plddt_atom", "plddt_token", "pae"}.isdisjoint(arrays.files)
         np.testing.assert_array_equal(arrays["atom_token"], samples[0].atom_token)
     summary = json.loads(first.summary.read_text())
     assert summary["mean_plddt"] is None
@@ -85,3 +88,5 @@ def test_fixed_sequence_propagation_and_input_validation(model):
         predict(model, job, starting_coordinates=x0, lag_time_ns=-1, sampling_steps=2)
     with pytest.raises(ValueError, match="every real atom"):
         predict(model, job, starting_coordinates=x0[:-1], lag_time_ns=1, sampling_steps=2)
+    with pytest.raises(TypeError, match="unexpected prediction options"):
+        predict(model, job, unknown_option=True)  # type: ignore[call-arg]

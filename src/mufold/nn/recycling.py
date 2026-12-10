@@ -8,7 +8,7 @@ from jaxtyping import Array, DTypeLike
 
 from mufold.progress import emit_step, recycle_progress, step_callbacks_enabled
 
-__all__ = ["RecyclingState", "initial_carry", "recycle", "resolve_recycling_steps"]
+__all__ = ["EmbeddedInputs", "RecyclingState", "initial_carry", "recycle", "resolve_recycling_steps"]
 
 
 def resolve_recycling_steps(value: int | None, *, default: int) -> int:
@@ -16,6 +16,19 @@ def resolve_recycling_steps(value: int | None, *, default: int) -> int:
     if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
         raise ValueError("recycling_steps must be a nonnegative integer")
     return steps
+
+
+class EmbeddedInputs(eqx.Module):
+    """Precomputed trunk input embeddings shared across steering passes."""
+
+    s_inputs: Array
+    s_init: Array | None
+    z_init: Array
+    relpos: Array | None = None
+    token_bonds: Array | None = None
+    token_mask: Array | None = None
+    pair_mask: Array | None = None
+    msa_num_mask: Array | None = None
 
 
 class RecyclingState[T: Array | jax.ShapeDtypeStruct](eqx.Module):

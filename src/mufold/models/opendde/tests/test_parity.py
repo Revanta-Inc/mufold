@@ -126,7 +126,7 @@ def _pairformer_block(w, x, c_s):
     module = PairformerBlock(key=KEY, n_heads=2, c_z=c, c_s=c_s, c_hidden_mul=c, c_hidden_pair_att=4, no_heads_pair=2)
     s = x.get("s")
     out_s, out_z = build(module, w)(
-        None if s is None else s, x["z"], x["pair_mask"], trimul_kernel="xla", triatt_kernel="xla"
+        None if s is None else s, x["z"], x["pair_mask"], trimul_kernel="xla", triattn_kernel="xla"
     )
     return {"0": out_s, "1": out_z} if out_s is not None else {"1": out_z}
 
@@ -291,7 +291,7 @@ def run_confidence_head(w, x):
         x["input_feature_dict.atom_to_tokatom_idx"],
         x["pair_mask"],
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     return {"0": preds.plddt, "1": preds.pae, "2": preds.pde, "3": preds.resolved}
 

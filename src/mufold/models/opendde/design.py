@@ -17,7 +17,7 @@ from mufold.design.evaluation import (
     gradient_policy,
 )
 from mufold.design.inputs import check_windows, design_target_rows
-from mufold.design.outputs import OutputCapabilities, OutputConventions, OutputRequirements
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.opendde.design_features import AA_COLUMNS, OpenDDEDesignFeatures
 from mufold.models.opendde.inference import _template_block, _template_slots
@@ -45,7 +45,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
     distogram_bins: jax.Array
     distogram_boundaries: jax.Array
     augment_geometry: bool = eqx.field(static=True)
-    plddt_atom: str = eqx.field(static=True)
+    plddt_token_atom: str = eqx.field(static=True)
 
     kernel: TriangleKernel = eqx.field(static=True)
     trunk_precision: Precision = eqx.field(static=True)
@@ -68,7 +68,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         sampling_steps: int | Unset = Unset.DEFAULT,
         num_samples: int | Unset = Unset.DEFAULT,
         coordinate_gradients: bool | None = None,
-        plddt_atom: Literal["ca", "contact"] = "contact",
+        plddt_token_atom: Literal["ca", "contact"] = "ca",
         kernel: TriangleKernel = "auto",
         trunk_precision: Precision | None = None,
         fold_templates: bool = True,
@@ -94,14 +94,14 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             stop_recycling_gradient=stop_recycling_gradient,
             coordinate_gradients=coordinate_gradients,
         )
-        self.plddt_atom = plddt_atom
+        self.plddt_token_atom = plddt_token_atom
         self.capabilities.validate(output_loss.requirements)
         rows = design_target_rows(len(features.counts), features.binder_rows, target_rows)
         resolved = resolve_model(model)
         check_weight_precision(resolved, self.trunk_precision)
         check_windows((features.n_queries, features.n_keys), (resolved.config.n_queries, resolved.config.n_keys))
-        if plddt_atom not in ("ca", "contact"):
-            raise ValueError("invalid plddt_atom")
+        if plddt_token_atom not in ("ca", "contact"):
+            raise ValueError("invalid plddt_token_atom")
         self.model, self.features, self.output_loss = resolved, features, output_loss
         self.ligand_context = LigandContext.empty() if ligand_context is None else ligand_context
         self.ligand_context.validate(check_values=True)
@@ -141,13 +141,13 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 coordinates=True,
                 ligand_context=True,
                 sidechain_context=True,
-                plddt=True,
+                plddt_token=True,
+                plddt_atom=True,
                 plddt_ca=True,
                 plddt_contact_rep=True,
                 pae=True,
                 pae_logits=True,
             ),
-            OutputConventions(distogram_bins="centers", plddt="ca" if self.plddt_atom == "ca" else "contact_rep"),
         )
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
@@ -172,7 +172,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 stop_recycling_gradient=self.stop_recycling_gradient,
                 remat=self.remat,
                 trimul_kernel=self.kernel,
-                triatt_kernel=self.kernel,
+                triattn_kernel=self.kernel,
                 fp32_residuals=self.trunk_precision != "fp32",
             )
         if self.trunk_precision != "fp32":
@@ -215,7 +215,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             role_pairs=self.role_pairs,
             remat=self.remat,
             trimul_kernel=self.kernel,
-            triatt_kernel=self.kernel,
+            triattn_kernel=self.kernel,
         )
         coords = self.model.sample_coordinates(
             batch,
@@ -250,7 +250,6 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             token_mask=jnp.ones(len(self.features.counts), bool),
             binder_rows=self.features.binder_rows,
             target_rows=self.target_rows,
-            conventions=self.capabilities.conventions,
             ligand_context=(
                 LigandContext(
                     self.gradients.coordinates(self.ligand_context.coordinates),
@@ -295,7 +294,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         if not required.confidence:
             return output
         compute = set()
-        if required.plddt or required.plddt_ca or required.plddt_contact_rep:
+        if required.plddt_token or required.plddt_atom or required.plddt_ca or required.plddt_contact_rep:
             compute.add("plddt")
         if required.pae or required.pae_logits:
             compute.add("pae")
@@ -310,21 +309,24 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 f["atom_to_tokatom_idx"],
                 compute=compute,
                 trimul_kernel=self.kernel,
-                triatt_kernel=self.kernel,
+                triattn_kernel=self.kernel,
                 remat=self.remat,
             )
-        ca = contact = pae = pae_bins = None
+        plddt_token = atom_plddt = ca = contact = pae = pae_bins = None
         if confidence.plddt is not None:
-            atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
+            raw_atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
+            atom_plddt = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
             ca, contact = atom_plddt[f["backbone_indices"][:, 1]], atom_plddt[f["distogram_rep_atoms"]]
+            plddt_token = ca if self.plddt_token_atom == "ca" else contact
         if confidence.pae is not None:
             pae_bins = jnp.asarray(PAE_BINS.centers())
             pae = jax.nn.softmax(confidence.pae, -1) @ pae_bins
         return eqx.tree_at(
-            lambda o: (o.plddt, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
+            lambda o: (o.plddt_token, o.plddt_atom, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
             output,
             (
-                ca if self.plddt_atom == "ca" else contact,
+                plddt_token,
+                atom_plddt,
                 ca,
                 contact,
                 pae,

@@ -128,7 +128,9 @@ def test_load_model_without_esmc_and_embed_matches_attached_prediction(checkpoin
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         precision="fp32",
     )
-    np.testing.assert_allclose(np.asarray(pred_split.distogram), np.asarray(pred_full.distogram), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        np.asarray(pred_split.distogram_logits), np.asarray(pred_full.distogram_logits), atol=1e-5, rtol=1e-5
+    )
     np.testing.assert_allclose(np.asarray(pred_split.coords), np.asarray(pred_full.coords), atol=1e-2, rtol=1e-2)
 
 

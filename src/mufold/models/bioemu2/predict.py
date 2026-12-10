@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypedDict, Unpack
+from typing import Any, Unpack
 
 import equinox as eqx
 import jax
@@ -22,21 +22,28 @@ from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_center
 from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
 from mufold.models.bioemu2.potentials import Potential, get_default_potentials
 from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures, sampler_from_preset
-from mufold.nn.kernels import TriangleKernel, check_kernel, mlx_available
+from mufold.nn.kernels import TriangleKernel, mlx_available
 from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.options import (
+    PredictionOptions,
+    RandomKey,
+    random_key,
+    resolve_triangle_kernels,
+    validate_fold_options,
+)
 from mufold.padding import PadTo
-from mufold.prediction import RankedPrediction, Sample, make_sample
+from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
     encode_soft_channels,
+    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
-    update_profile_query,
 )
 from mufold.weights import checkpoint_path
 
@@ -232,11 +239,12 @@ def load_model(
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    prepared: JobFeatures
+    job: JobFeatures
     coordinates: Any
     distogram_logits: Any
     mode: str
     lag_time_ns: float | None = None
+    confidence: ConfidenceOutputs | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
 
     @property
@@ -263,15 +271,16 @@ class Prediction(RankedPrediction):
     def distogram_distribution(self) -> DistanceDistribution:
         return DistanceDistribution(
             self.distogram_logits,
-            representation="logits",
             bins=distogram_bin_centers(self.distogram_logits.shape[-1]),
             boundaries=distogram_boundaries(self.distogram_logits.shape[-1]),
-            token_mask=self.prepared.token_mask,
-            atom_token=self.prepared.atom_token,
+            token_mask=self.job.token_mask[: self.job.n_token],
+            token_index=self.job.token_index,
+            atom_token=self.job.atom_token[self.job.atom_mask],
+            asym_id=self.job.asym_id,
         )
 
     def samples(self) -> list[Sample]:
-        p = self.prepared
+        p = self.job
         return [
             make_sample(
                 index=i,
@@ -285,53 +294,45 @@ class Prediction(RankedPrediction):
         ]
 
 
-class FoldOptions(TypedDict, total=False):
-    key: jax.Array | int
-    recycling_steps: int | None
-    sampling_steps: int
-    num_samples: int
-    kernel: TriangleKernel
-    precision: Precision | None
+class FoldOptions(PredictionOptions, total=False):
     sampler_precision: Precision | None
     mode: str | None
     sampler: SamplerConfig | str | None
     potentials: tuple[Potential, ...] | None
     starting_coordinates: np.ndarray | None
     lag_time_ns: float | None
-    pad_to: PadTo | None
-    soft_inputs: SoftInputs | None
 
 
 def _apply_soft_features(
     feats: dict[str, Any], rows: np.ndarray, probs: np.ndarray, soft: SoftInputs, *, n_real_msa: int
 ) -> dict[str, Any]:
-    idx = jnp.asarray(rows, jnp.int32)
-    res_raw = feats["res_type"]
-    res_1hot = jax.nn.one_hot(res_raw, 33, dtype=jnp.float32) if res_raw.ndim == 1 else res_raw.astype(jnp.float32)
-    msa = feats["msa"].astype(jnp.float32)
-    old_query = np.asarray(msa[0, idx], dtype=np.float32)
-    residues, alignment, prof_enc = encode_soft_channels(probs, soft, _AA_COLUMNS, 33)
-    profile = update_profile_query(
-        np.asarray(feats["profile"], dtype=np.float32), rows, old_query, prof_enc, n_real_msa
+    channels = encode_soft_channels(probs, soft, _AA_COLUMNS, 33)
+    msa_mask = feats.get("msa_mask")
+    denom: Any = (
+        jnp.maximum(msa_mask[:, jnp.asarray(rows, dtype=jnp.int32)].astype(jnp.float32).sum(axis=0), 1.0)
+        if msa_mask is not None
+        else n_real_msa
     )
-    return feats | {
-        "res_type": res_1hot.at[idx].set(jnp.asarray(residues)),
-        "msa": msa.at[0, idx].set(jnp.asarray(alignment)),
-        "profile": jnp.asarray(profile),
-    }
+    res_type, msa, profile = inject_soft_sequence(
+        feats["res_type"], feats["msa"], feats["profile"], rows, channels, denom=denom
+    )
+    return feats | {"res_type": res_type, "msa": msa, "profile": profile}
 
 
 def _inputs(
     model: BioEmu2,
     job: Job | MuFoldJob | JobFeatures,
     *,
-    key: jax.Array | int = 0,
+    key: RandomKey = 0,
     recycling_steps: int | None = None,
-    sampling_steps: int = 200,
-    num_samples: int = 1,
-    kernel: TriangleKernel = "auto",
+    sampling_steps: int | None = None,
+    num_samples: int | None = None,
+    kernel: TriangleKernel | None = None,
+    trimul_kernel: TriangleKernel | None = None,
+    triattn_kernel: TriangleKernel | None = None,
     precision: Precision | None = None,
     sampler_precision: Precision | None = None,
+    keep_confidence_logits: bool | None = None,
     mode: str | None = None,
     sampler: SamplerConfig | str | None = None,
     potentials: tuple[Potential, ...] | None = None,
@@ -340,12 +341,17 @@ def _inputs(
     pad_to: PadTo | None = None,
     soft_inputs: SoftInputs | None = None,
 ) -> tuple[JobFeatures, JobFeatures, dict, jax.Array, dict, str, float | None, tuple[RoundedResidue, ...]]:
-    check_kernel(kernel)
+    del keep_confidence_logits
+    resolved_trimul, _ = resolve_triangle_kernels(
+        {"kernel": kernel, "trimul_kernel": trimul_kernel, "triattn_kernel": triattn_kernel}
+    )
     precision = resolve_precision(precision, default=None if mlx_available() else "fp32")
     sampler_precision = resolve_precision(sampler_precision, default=precision if mlx_available() else "fp32")
-    if not isinstance(sampling_steps, int) or isinstance(sampling_steps, bool) or sampling_steps < 2:
+    steps_val = 200 if sampling_steps is None else sampling_steps
+    samples_val = 1 if num_samples is None else num_samples
+    if not isinstance(steps_val, int) or isinstance(steps_val, bool) or steps_val < 2:
         raise ValueError("BioEmu2 sampling_steps must be at least 2")
-    if not isinstance(num_samples, int) or isinstance(num_samples, bool) or num_samples < 1:
+    if not isinstance(samples_val, int) or isinstance(samples_val, bool) or samples_val < 1:
         raise ValueError("num_samples must be positive")
     if mode is None:
         mode = (
@@ -409,32 +415,37 @@ def _inputs(
             dt=jnp.asarray(lag_ps, jnp.float32),
             is_dynamics_conditioned=jnp.asarray(True),
         )
-    key = jax.random.key(key) if isinstance(key, int) else key
+    resolved_key = random_key(key)
     settings = sampler if isinstance(sampler, SamplerConfig) else sampler_from_preset(sampler or "edm", mode=mode)
     if potentials is not None and settings.algorithm == "edm":
         raise ValueError("potentials require a steering sampler")
     options = {
         "recycling_steps": steps,
-        "sampling_steps": sampling_steps,
-        "num_samples": num_samples,
+        "sampling_steps": steps_val,
+        "num_samples": samples_val,
         "sampler": settings,
-        "kernel": kernel,
+        "kernel": resolved_trimul,
         "propagate": starting_coordinates is not None,
         "precision": precision,
         "sampler_precision": sampler_precision,
     }
     if settings.algorithm != "edm":
         options["potentials"] = get_default_potentials(padded) if potentials is None else tuple(potentials)
-    return unpadded, padded, feats, key, options, mode, lag_time_ns, rounded
+    return unpadded, padded, feats, resolved_key, options, mode, lag_time_ns, rounded
 
 
 def predict(
-    model: BioEmu2 | Pending[BioEmu2], job: Job | MuFoldJob | JobFeatures, **options: Unpack[FoldOptions]
+    model: BioEmu2 | Pending[BioEmu2],
+    job: Job | MuFoldJob | JobFeatures,
+    *,
+    key: RandomKey = 0,
+    **options: Unpack[FoldOptions],
 ) -> Prediction:
     """Predict independent structures or fixed-sequence future endpoints in Angstroms."""
+    validate_fold_options(options, FoldOptions)
     shape = model.shape if isinstance(model, Pending) else model
-    unpadded, _, feats, key, settings, mode, lag, rounded = _inputs(shape, job, **options)
-    trunk_stage, sample_stage = _executables(shape, feats, key, settings)
+    unpadded, _, feats, resolved_key, settings, mode, lag, rounded = _inputs(shape, job, key=key, **options)
+    trunk_stage, sample_stage = _executables(shape, feats, resolved_key, settings)
     loaded = model.result() if isinstance(model, Pending) else model
     params, _ = partition_params(_model_bundle(loaded, settings))
     trunk = run_stage("trunk", trunk_stage, params, feats, total=settings["recycling_steps"] + 1, unit="recycles")
@@ -447,7 +458,7 @@ def predict(
         params,
         feats,
         trunk,
-        key,
+        resolved_key,
         total=settings["sampling_steps"] * n_batches,
         unit="steps",
     )
@@ -457,9 +468,14 @@ def predict(
 
 
 def precompile(
-    model: BioEmu2 | Pending[BioEmu2], job: Job | MuFoldJob | JobFeatures, **options: Unpack[FoldOptions]
+    model: BioEmu2 | Pending[BioEmu2],
+    job: Job | MuFoldJob | JobFeatures,
+    *,
+    key: RandomKey = 0,
+    **options: Unpack[FoldOptions],
 ) -> None:
     """Compile the same stages as predict, without needing weight values or running inference."""
+    validate_fold_options(options, FoldOptions)
     shape = model.shape if isinstance(model, Pending) else model
-    _, _, features, key, settings, _, _, _ = _inputs(shape, job, **options)
-    _executables(shape, features, key, settings)
+    _, _, features, resolved_key, settings, _, _, _ = _inputs(shape, job, key=key, **options)
+    _executables(shape, features, resolved_key, settings)

@@ -7,7 +7,6 @@ from mufold.design import (
     EvaluationOptions,
     GradientPolicy,
     OutputCapabilities,
-    OutputConventions,
     OutputLoss,
     OutputRequirements,
     StructureDesignLoss,
@@ -34,7 +33,7 @@ def confidence_output(n=25, binder_length=8):
     bins = jnp.arange(0.25, 32, 0.5)
     return replace(
         output_for(logits, binder_length),
-        plddt=jax.random.uniform(jax.random.key(2), (n,)),
+        plddt_token=jax.random.uniform(jax.random.key(2), (n,)),
         pae=(jax.nn.softmax(logits, -1) * bins).sum(-1),
         pae_logits=logits,
         pae_bins=bins,
@@ -63,10 +62,7 @@ class TinyAdapter(StructureDesignLoss):
 
     @property
     def capabilities(self):
-        return OutputCapabilities(
-            OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt=True),
-            OutputConventions(plddt="token"),
-        )
+        return OutputCapabilities(OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt_token=True))
 
     def trunk(self, sequence, *, key):
         full = jnp.full((5, 20), 0.05).at[jnp.array([2, 0])].set(sequence)
@@ -96,8 +92,7 @@ class TinyAdapter(StructureDesignLoss):
             structure_mask=None if xyz is None else jnp.repeat(jnp.arange(5) < 4, 4),
             backbone_coordinates=None if xyz is None else xyz.reshape(5, 4, 3),
             backbone_mask=None if xyz is None else jnp.repeat((jnp.arange(5) < 4)[:, None], 4, axis=1),
-            plddt=plddt,
-            conventions=self.capabilities.conventions,
+            plddt_token=plddt,
         )
 
 

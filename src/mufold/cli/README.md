@@ -160,8 +160,8 @@ The folder contains:
    Atom B-factors store atom-level pLDDT on a `0–100` scale.
 4. **`a{04d}_pae.npz`** — Compressed NumPy `.npz` archive written via
    `mufold.output.write_confidence` (`allow_pickle=False`). Contains `pae`
-   (`float32`, `[N_tokens, N_tokens]`, in Ångströms) together with `token_plddt`,
-   `atom_plddt`, `pde` (when produced by the model), and token/chain mappings
+   (`float32`, `[N_tokens, N_tokens]`, in Ångströms) together with `plddt_token`,
+   `plddt_atom`, `pde` (when produced by the model), and token/chain mappings
    (`atom_token`, `token_chain_id`, `token_res_id`, `token_mol_type`).
 
 After writing files, the CLI prints a compact `rich` summary to `stderr`

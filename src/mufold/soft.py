@@ -1,29 +1,77 @@
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.design.losses import DEFAULT_STRAIGHT_THROUGH, straight_through_inputs
 from mufold.job import Job, Protein, has_chain_break, resolved_chain_ids
 from mufold.prepared import PreparedJob
 
 __all__ = [
+    "DEFAULT_STRAIGHT_THROUGH",
+    "SEQUENCE_INPUTS",
     "AtomTopology",
     "LmInputMode",
     "RoundedResidue",
+    "SoftChannels",
     "SoftInputs",
     "SoftSequence",
     "apply_af3_soft_msa",
     "encode_soft_channel",
     "encode_soft_channels",
+    "inject_soft_sequence",
     "materialize_soft_job",
     "prepare_soft_inputs",
     "resolve_soft_rows",
+    "rounded",
     "rounded_metadata",
+    "sequence_input",
+    "straight_through",
+    "straight_through_inputs",
     "update_profile_query",
 ]
+
+SEQUENCE_INPUTS = ("residues", "alignment", "profile")
+
+DEFAULT_STRAIGHT_THROUGH = frozenset({"profile"})
+
+
+def rounded(x: jax.Array) -> jax.Array:
+    return jax.nn.one_hot(x.argmax(-1), x.shape[-1], dtype=x.dtype)
+
+
+@jax.custom_jvp
+def straight_through(x: jax.Array) -> jax.Array:
+    """:func:`rounded` ``x`` in the forward pass, exactly, and ``x``'s own gradient in the backward pass."""
+    return rounded(x)
+
+
+@straight_through.defjvp
+def _straight_through_jvp(primals: tuple, tangents: tuple) -> tuple:
+    (x,), (dx,) = primals, tangents
+    return rounded(x), dx
+
+
+_apply_straight_through = straight_through
+
+
+def straight_through_inputs(names: Any) -> frozenset[str]:
+    """Validated names of the sequence inputs to feed straight-through (rounded forward, soft gradient)."""
+    found = frozenset(names)
+    if unknown := sorted(found - set(SEQUENCE_INPUTS)):
+        raise ValueError(f"unknown sequence inputs {unknown}; choose from {SEQUENCE_INPUTS}")
+    return found
+
+
+def sequence_input(
+    probabilities: jax.Array, name: str, straight_through_inputs: frozenset[str], columns: Any, width: int
+) -> jax.Array:
+    """`[L, width]`: the design's sequence as the model's input `name` (one of `SEQUENCE_INPUTS`)."""
+    return encode_soft_channel(probabilities, name, straight_through_inputs, columns, width)
+
 
 type AtomTopology = Literal["argmax", "base_sequence"]
 type LmInputMode = Literal["soft", "hard"]
@@ -308,54 +356,113 @@ def resolve_soft_rows(
     return rows, probs
 
 
+class SoftChannels(NamedTuple):
+    residues: jax.Array
+    alignment: jax.Array
+    profile: jax.Array
+
+
 def encode_soft_channel(
-    probs: np.ndarray,
+    probs: jax.Array | np.ndarray,
     channel: str,
     straight_through: Collection[str],
-    aa_columns: Sequence[int],
+    aa_columns: Sequence[int] | jax.Array | np.ndarray,
     vocab_size: int,
-) -> np.ndarray:
-    """Encode `[K, 20]` probabilities into `[K, vocab_size]` float32 for one forward sequence channel."""
-    cols = np.asarray(aa_columns, dtype=np.int32)
-    out = np.zeros((len(probs), vocab_size), dtype=np.float32)
+) -> jax.Array:
+    """Encode `[K, 20]` probabilities into `[K, vocab_size]` preserving floating dtype for one forward channel."""
+    if channel not in SEQUENCE_INPUTS:
+        raise ValueError(f"unknown sequence input {channel!r}; choose from {SEQUENCE_INPUTS}")
+    p = jnp.asarray(probs)
+    if not jnp.issubdtype(p.dtype, jnp.floating):
+        p = p.astype(jnp.float32)
     if channel in straight_through:
-        out[np.arange(len(probs)), cols[np.argmax(probs, axis=-1)]] = 1.0
-    else:
-        out[:, cols] = probs.astype(np.float32, copy=False)
-    return out
+        p = _apply_straight_through(p)
+    return jnp.zeros((p.shape[0], vocab_size), dtype=p.dtype).at[:, jnp.asarray(aa_columns, dtype=jnp.int32)].set(p)
 
 
 def encode_soft_channels(
-    probs: np.ndarray,
-    soft: SoftInputs,
-    aa_columns: Sequence[int],
+    probs: jax.Array | np.ndarray,
+    soft: SoftInputs | Collection[str],
+    aa_columns: Sequence[int] | jax.Array | np.ndarray,
     vocab_size: int,
     *,
     residues_vocab: int | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    st = soft.straight_through
+) -> SoftChannels:
+    st = soft.straight_through if isinstance(soft, SoftInputs) else soft
     res_vocab = vocab_size if residues_vocab is None else residues_vocab
-    return (
-        encode_soft_channel(probs, "residues", st, aa_columns, res_vocab),
-        encode_soft_channel(probs, "alignment", st, aa_columns, vocab_size),
-        encode_soft_channel(probs, "profile", st, aa_columns, vocab_size),
+    return SoftChannels(
+        residues=encode_soft_channel(probs, "residues", st, aa_columns, res_vocab),
+        alignment=encode_soft_channel(probs, "alignment", st, aa_columns, vocab_size),
+        profile=encode_soft_channel(probs, "profile", st, aa_columns, vocab_size),
     )
 
 
 def update_profile_query(
-    profile: np.ndarray,
-    rows: np.ndarray,
-    old_query: np.ndarray,
-    new_profile: np.ndarray,
-    denom: np.ndarray | float | int,
-) -> np.ndarray:
-    """Replace the query row's contribution to `profile` at `rows` without disturbing homolog frequencies."""
-    out = np.asarray(profile, dtype=np.float32).copy()
-    scale = np.maximum(np.asarray(denom, dtype=np.float32), 1.0)
+    profile: jax.Array | np.ndarray,
+    rows: jax.Array | np.ndarray,
+    old_query: jax.Array | np.ndarray,
+    new_profile: jax.Array | np.ndarray,
+    denom: jax.Array | np.ndarray | float | int,
+) -> jax.Array:
+    """Replace the query row's contribution to `profile` at `rows`, clamped so entries stay nonnegative."""
+    new_p = jnp.asarray(new_profile)
+    dtype = new_p.dtype if jnp.issubdtype(new_p.dtype, jnp.floating) else jnp.float32
+    out = jnp.asarray(profile, dtype=dtype)
+    idx = jnp.asarray(rows, dtype=jnp.int32)
+    old_q = jnp.asarray(old_query, dtype=dtype)
+    scale = jnp.maximum(jnp.asarray(denom, dtype=dtype), jnp.asarray(1.0, dtype=dtype))
     if scale.ndim == 1:
         scale = scale[:, None]
-    out[rows] = out[rows] + (new_profile - old_query) / scale
-    return out
+    weight = jnp.minimum(jnp.asarray(1.0, dtype=dtype) / scale, jnp.sum(out[idx] * old_q, axis=-1, keepdims=True))
+    return out.at[idx].set(out[idx] + weight * (new_p.astype(dtype) - old_q))
+
+
+def inject_soft_sequence(
+    residues: jax.Array | np.ndarray,
+    msa: jax.Array | np.ndarray | None,
+    profile: jax.Array | np.ndarray | None,
+    rows: jax.Array | np.ndarray,
+    channels: SoftChannels,
+    *,
+    denom: jax.Array | np.ndarray | float | int = 1.0,
+    query_entries: jax.Array | None = None,
+    replace_profile: bool = False,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    """Inject encoded soft ``SoftChannels`` into `(residues, msa, profile)` at `rows`."""
+    idx = jnp.asarray(rows, dtype=jnp.int32)
+    res_dtype = channels.residues.dtype
+    res_arr = jnp.asarray(residues)
+    res_oh = (
+        jax.nn.one_hot(res_arr, channels.residues.shape[-1], dtype=res_dtype)
+        if res_arr.ndim == 1
+        else res_arr.astype(res_dtype)
+    )
+    updated_residues = res_oh.at[idx].set(channels.residues)
+    if msa is None:
+        updated_profile = (
+            None
+            if profile is None
+            else jnp.asarray(profile, dtype=channels.profile.dtype).at[idx].set(channels.profile)
+        )
+        return updated_residues, None, updated_profile
+    aln_dtype = channels.alignment.dtype
+    msa_arr = jnp.asarray(msa)
+    msa_oh = (
+        jax.nn.one_hot(msa_arr, channels.alignment.shape[-1], dtype=aln_dtype)
+        if msa_arr.ndim == 2
+        else msa_arr.astype(aln_dtype)
+    )
+    if query_entries is not None:
+        updated_msa = msa_oh.at[:, idx].set(jnp.where(query_entries[..., None], channels.alignment, msa_oh[:, idx]))
+    else:
+        updated_msa = msa_oh.at[0, idx].set(channels.alignment)
+    if profile is None:
+        updated_profile = None
+    elif replace_profile:
+        updated_profile = jnp.asarray(profile, dtype=channels.profile.dtype).at[idx].set(channels.profile)
+    else:
+        updated_profile = update_profile_query(profile, idx, msa_oh[0, idx], channels.profile, denom)
+    return updated_residues, updated_msa, updated_profile
 
 
 def rounded_metadata(rounded: Sequence[RoundedResidue], base: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -368,47 +475,72 @@ def rounded_metadata(rounded: Sequence[RoundedResidue], base: Mapping[str, Any] 
 
 def apply_af3_soft_msa(
     job: PreparedJob,
-    msa_int: np.ndarray,
-    profile: np.ndarray,
-    rows: np.ndarray,
-    aln_enc: np.ndarray,
-    prof_enc: np.ndarray,
+    msa_int: jax.Array | np.ndarray,
+    profile: jax.Array | np.ndarray,
+    rows: jax.Array | np.ndarray,
+    aln_enc: jax.Array | np.ndarray,
+    prof_enc: jax.Array | np.ndarray,
     *,
     n_real_msa: int,
     gap_token: int = 31,
     vocab_size: int = 32,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[jax.Array, jax.Array]:
     """Inject soft query alignment & profile updates into AF3-style `[p_msa; u_msa]` MSAs."""
-    msa_oh = np.eye(vocab_size, dtype=np.float32)[msa_int]
-    n_tok = job.n_token
-    asym_id = np.asarray(job.features["asym_id"])[:n_tok]
-    entity_id = np.asarray(job.features["entity_id"])[:n_tok]
+    aln_arr = jnp.asarray(aln_enc)
+    prof_arr = jnp.asarray(prof_enc)
+    dtype = aln_arr.dtype if jnp.issubdtype(aln_arr.dtype, jnp.floating) else jnp.float32
+    msa_int_np = np.asarray(msa_int, dtype=np.int32)
+    msa_oh = jax.nn.one_hot(jnp.asarray(msa_int_np), vocab_size, dtype=dtype)
+    token_mask = job.token_mask
+    real_cols = np.flatnonzero(token_mask)
+    alloc_to_real = np.full(len(token_mask), -1, dtype=np.intp)
+    alloc_to_real[real_cols] = np.arange(len(real_cols), dtype=np.intp)
+    asym_id = job.asym_id
     mol_types = job.token_mol_type
-    protein_entities = {int(entity_id[i]) for i in range(n_tok) if str(mol_types[i]) == "protein"}
-    need_pairing = len(protein_entities) > 1
+    msa_real = msa_int_np[:n_real_msa]
+    protein_chains = sorted({int(asym_id[i]) for i in range(job.n_token) if str(mol_types[i]) == "protein"})
+    unique_protein_seqs = {tuple(msa_real[0, real_cols[asym_id == c]].tolist()) for c in protein_chains}
+    need_pairing = len(unique_protein_seqs) > 1
 
-    msa_real = msa_int[:n_real_msa]
-    old_query = msa_oh[0, rows].copy()
-    denoms = np.ones(len(rows), dtype=np.float32)
+    rows_np = np.asarray(rows, dtype=np.int32)
+    rows_idx = jnp.asarray(rows_np, dtype=jnp.int32)
+    old_query = msa_oh[0, rows_idx]
+    prof_np = np.asarray(profile, dtype=np.float32)
+    denoms = np.ones(len(rows_np), dtype=np.float32)
+    dup_indices: list[int] = []
 
     chain_depth_cache: dict[int, tuple[int, bool]] = {}
-    for k, r in enumerate(rows.tolist()):
-        aid = int(asym_id[r])
+    for k, r in enumerate(rows_np.tolist()):
+        real_idx = int(alloc_to_real[r])
+        if real_idx < 0:
+            raise ValueError(f"soft sequence row {r} points to a padded token")
+        aid = int(asym_id[real_idx])
         if aid not in chain_depth_cache:
-            chain_cols = np.flatnonzero(asym_id == aid)
-            non_all_gap = int(np.sum(np.any(msa_real[:, chain_cols] != gap_token, axis=1)))
+            chain_cols = real_cols[asym_id == aid]
             dup_query = (
                 not need_pairing
                 and n_real_msa >= 2
                 and bool(np.array_equal(msa_real[1, chain_cols], msa_real[0, chain_cols]))
             )
-            depth = max(non_all_gap - (1 if dup_query else 0), 1)
+            if dup_query:
+                depth = max(int(np.sum(np.any(msa_real[1:, chain_cols] != gap_token, axis=1))), 1)
+            elif not need_pairing:
+                depth = 1
+            else:
+                q_one_hot = np.eye(vocab_size, dtype=np.float32)[msa_real[0, chain_cols]]
+                if np.allclose(prof_np[chain_cols], q_one_hot, atol=1e-5):
+                    depth = 1
+                else:
+                    depth = max(int(np.sum(np.any(msa_real[:, chain_cols] != gap_token, axis=1))), 1)
             chain_depth_cache[aid] = (depth, dup_query)
         depth, dup_query = chain_depth_cache[aid]
-        msa_oh[0, r] = aln_enc[k]
         if dup_query:
-            msa_oh[1, r] = aln_enc[k]
+            dup_indices.append(k)
         denoms[k] = float(depth)
 
-    updated_profile = update_profile_query(profile, rows, old_query, prof_enc, denoms)
+    msa_oh = msa_oh.at[0, rows_idx].set(aln_arr.astype(dtype))
+    if dup_indices:
+        dup_k = np.asarray(dup_indices, dtype=np.int32)
+        msa_oh = msa_oh.at[1, rows_idx[dup_k]].set(aln_arr[dup_k].astype(dtype))
+    updated_profile = update_profile_query(profile, rows_idx, old_query, prof_arr, denoms)
     return msa_oh, updated_profile

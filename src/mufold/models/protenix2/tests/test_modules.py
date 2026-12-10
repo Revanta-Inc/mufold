@@ -25,7 +25,7 @@ from mufold.sampling import SamplerDraws
 AREA = "modules"
 KEY = jax.random.key(0)
 XLA: dict[str, Any] = {"kernel": "xla"}
-KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 TOLERANCE = {"atol": 1e-5, "rtol": 1e-5}
 # The initial 2560 Å noise amplifies float32 roundoff.
 TOLERANCES = {"sample_diffusion": {"atol": 1e-3, "rtol": 1e-5}}

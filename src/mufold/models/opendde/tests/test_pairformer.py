@@ -8,7 +8,7 @@ from mufold.nn.alphafold3.pairformer import PairformerBlock, PairformerStack, _p
 from mufold.nn.kernels import cuda_infer
 from mufold.nn.precision import autocast
 
-KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
 @pytest.fixture
@@ -56,10 +56,10 @@ def test_wide_pairformer_hybrid_cuda_matches_xla():
         plan = _plan_pair_block(stack.blocks[0], z, "auto", "auto")
         assert plan is not None
         assert plan.use_trimul
-        _, got = jax.jit(lambda m, z_, mask_: m(None, z_, mask_, trimul_kernel="auto", triatt_kernel="auto"))(
+        _, got = jax.jit(lambda m, z_, mask_: m(None, z_, mask_, trimul_kernel="auto", triattn_kernel="auto"))(
             stack, z, mask
         )
-        _, want = jax.jit(lambda m, z_, mask_: m(None, z_, mask_, trimul_kernel="xla", triatt_kernel="xla"))(
+        _, want = jax.jit(lambda m, z_, mask_: m(None, z_, mask_, trimul_kernel="xla", triattn_kernel="xla"))(
             stack, z, mask
         )
     rel = float(jnp.linalg.norm(got.astype(jnp.float32) - want.astype(jnp.float32))) / max(

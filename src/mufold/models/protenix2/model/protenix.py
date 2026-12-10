@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, overload
 
 import equinox as eqx
 import jax
@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from mufold.models.protenix2.config import ModelConfig
+from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, reduce_af3_confidence
 from mufold.nn.alphafold3.diffusion import DiffusionModule, hoist_token_biases
 from mufold.nn.alphafold3.embedders import InputFeatureEmbedder, RelativePositionEncoding
 from mufold.nn.alphafold3.heads import ConfidenceHead, ConfidencePredictions, DistogramHead
@@ -18,10 +19,10 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
-from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
-__all__ = ["Protenix", "RecyclingState", "TrunkDraws", "TrunkOutputs", "draw_trunk", "key_mask_bias"]
+__all__ = ["EmbeddedInputs", "Protenix", "RecyclingState", "TrunkDraws", "TrunkOutputs", "draw_trunk", "key_mask_bias"]
 
 # Additive attention bias that keeps a padding key out of every softmax.
 MASKED = -1e9
@@ -210,10 +211,12 @@ class Protenix(eqx.Module):
 
     # ----------------------------------------------------------------------------------------- trunk
 
-    def embed_inputs(self, batch: dict[str, Any]) -> tuple[Float[Array, "n c_s_inputs"], Float[Array, "n c_s"]]:
+    def embed_inputs(self, batch: dict[str, Any]) -> EmbeddedInputs:
         with autocast(None if self.config.fp32_single else compute_dtype()):
             s_inputs = self.input_embedder(batch, batch["restype"].shape[-2])
-            return s_inputs, self.linear_no_bias_sinit(s_inputs)
+            s_init = self.linear_no_bias_sinit(s_inputs)
+        z_init = self.initial_pair(s_init, batch)
+        return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def initial_pair(self, s_init: Float[Array, "n c_s"], batch: dict[str, Any]) -> Float[Array, "n n c_z"]:
         """Algorithm 1 lines 3-5: the pair representation before any recycling."""
@@ -249,12 +252,12 @@ class Protenix(eqx.Module):
         n_cycle: int | None = None,
         initial_state: RecyclingState | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         padded: bool = True,
         fp32_residuals: bool = False,
-        embedded: tuple[Array, Array, Array] | None = None,
+        embedded: EmbeddedInputs | None = None,
     ) -> TrunkOutputs:
         n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
         token_mask = batch["token_mask"]
@@ -263,10 +266,9 @@ class Protenix(eqx.Module):
 
         with autocast(None if fp32_residuals else compute_dtype()):
             if embedded is None:
-                s_inputs, s_init = self.embed_inputs(batch)
-                z_init = self.initial_pair(s_init, batch)
-            else:
-                s_inputs, s_init, z_init = embedded
+                embedded = self.embed_inputs(batch)
+            s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
+            assert s_init is not None
         # Match the residual stream dtype to avoid widening bfloat16 activations.
         pairs = None if pairs is None else pairs.astype(z_init.dtype)
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
@@ -299,7 +301,7 @@ class Protenix(eqx.Module):
                     pairs,
                     multiplicity=batch.get("template_multiplicity"),
                     trimul_kernel=trimul_kernel,
-                    triatt_kernel=triatt_kernel,
+                    triattn_kernel=triattn_kernel,
                     remat=remat,
                 )
 
@@ -334,7 +336,7 @@ class Protenix(eqx.Module):
                 token_mask=token_mask if padded else None,
                 active_seqs=active_seqs,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 remat=remat,
             )
             with autocast(None if self.config.fp32_single else compute_dtype()):
@@ -345,7 +347,7 @@ class Protenix(eqx.Module):
                 pairs,
                 extra_attn_bias=attn_bias,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 remat=remat,
             )
             assert s_next is not None  # the trunk stack is built with c_s > 0
@@ -433,6 +435,7 @@ class Protenix(eqx.Module):
     def distogram(self, trunk: TrunkOutputs) -> Float[Array, "n n no_bins"]:
         return self.distogram_head(trunk.z)
 
+    @overload
     def confidence(
         self,
         batch: dict[str, Any],
@@ -440,9 +443,48 @@ class Protenix(eqx.Module):
         coords: Float[Array, "n_sample n_atom 3"],
         *,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         padded: bool = True,
-    ) -> ConfidencePredictions:
+        keep_logits: Literal[True] = True,
+    ) -> ConfidencePredictions: ...
+
+    @overload
+    def confidence(
+        self,
+        batch: dict[str, Any],
+        trunk: TrunkOutputs,
+        coords: Float[Array, "n_sample n_atom 3"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+        padded: bool = True,
+        keep_logits: Literal[False],
+    ) -> ReducedAf3Confidence: ...
+
+    @overload
+    def confidence(
+        self,
+        batch: dict[str, Any],
+        trunk: TrunkOutputs,
+        coords: Float[Array, "n_sample n_atom 3"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+        padded: bool = True,
+        keep_logits: bool,
+    ) -> ConfidencePredictions | ReducedAf3Confidence: ...
+
+    def confidence(
+        self,
+        batch: dict[str, Any],
+        trunk: TrunkOutputs,
+        coords: Float[Array, "n_sample n_atom 3"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+        padded: bool = True,
+        keep_logits: bool = True,
+    ) -> ConfidencePredictions | ReducedAf3Confidence:
         """Algorithm 31 for every sample; the trunk conditioning is shared, the stack runs per sample."""
         head = self.confidence_head
         token_mask = batch["token_mask"]
@@ -450,9 +492,11 @@ class Protenix(eqx.Module):
         attn_bias = key_mask_bias(token_mask) if padded else None
         s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
         rep = batch["rep_atom_idx"]
+        compute = None if keep_logits else {"plddt", "pae", "pde"}
+        asym_id = batch["asym_id"]
 
-        def score(x: Float[Array, "n_atom 3"]) -> ConfidencePredictions:
-            return head.score(
+        def score(x: Float[Array, "n_atom 3"]) -> ConfidencePredictions | ReducedAf3Confidence:
+            preds = head.score(
                 s,
                 z,
                 x[rep],
@@ -460,9 +504,11 @@ class Protenix(eqx.Module):
                 batch["atom_to_tokatom_idx"],
                 pairs,
                 extra_attn_bias=attn_bias,
+                compute=compute,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
             )
+            return preds if keep_logits else reduce_af3_confidence(preds, asym_id, token_mask if padded else None)
 
         return jax.lax.map(score, coords)
 

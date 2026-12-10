@@ -125,7 +125,7 @@ def test_protenix2_pairformer_mlx_jaxpr_audit():
             jax.ShapeDtypeStruct((n, n, cfg.c_z), jnp.bfloat16),
             jax.ShapeDtypeStruct((n, n), jnp.float32),
         ),
-        lambda mod, s, z, pm: mod(s, z, pm, trimul_kernel="auto", triatt_kernel="auto"),
+        lambda mod, s, z, pm: mod(s, z, pm, trimul_kernel="auto", triattn_kernel="auto"),
     )
     pf = [entry for entry in scans if entry[0] == 2]
     assert len(pf) == 1

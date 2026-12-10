@@ -5,7 +5,8 @@ import pytest
 
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.confidence import predicted_tm_score
-from mufold.models.alphafold2.inference import Prediction
+from mufold.models.alphafold2.inference import Prediction, _build_confidence
+from mufold.prediction import ConfidenceOutputs, StructurePrediction
 
 
 def _fake_multimer_prediction(seed: int = 0) -> Prediction:
@@ -17,39 +18,46 @@ def _fake_multimer_prediction(seed: int = 0) -> Prediction:
     aatype = rng.integers(0, 20, n)
     mask = residue_constants.STANDARD_ATOM_MASK[aatype].astype(np.float32)
     positions = rng.normal(size=(n, 37, 3)).astype(np.float32) * 5
+    features = {
+        "aatype": aatype,
+        "residue_index": np.concatenate([np.arange(n_a), np.arange(n_b)]),
+        "asym_id": np.repeat([1, 2], [n_a, n_b]),
+    }
+    result = {
+        "structure_module": {"final_atom_positions": positions, "final_atom_mask": mask},
+        "predicted_aligned_error": {"logits": logits, "breaks": breaks},
+    }
+    raw_conf = {
+        "plddt": rng.uniform(0, 100, n).astype(np.float32),
+        "predicted_aligned_error": rng.uniform(0, 31, (n, n)).astype(np.float32),
+        "ptm": np.float32(0.5),
+        "iptm": np.float32(0.4),
+        "ranking_confidence": np.float32(0.42),
+    }
     return Prediction(
         model="model_1_multimer_v3",
         sequences=["A" * n_a, "G" * n_b],
-        features={
-            "aatype": aatype,
-            "residue_index": np.concatenate([np.arange(n_a), np.arange(n_b)]),
-            "asym_id": np.repeat([1, 2], [n_a, n_b]),
-        },
-        result={
-            "structure_module": {"final_atom_positions": positions, "final_atom_mask": mask},
-            "predicted_aligned_error": {"logits": logits, "breaks": breaks},
-        },
-        confidence={
-            "plddt": rng.uniform(0, 100, n).astype(np.float32),
-            "predicted_aligned_error": rng.uniform(0, 31, (n, n)).astype(np.float32),
-            "ptm": np.float32(0.5),
-            "iptm": np.float32(0.4),
-            "ranking_confidence": np.float32(0.42),
-        },
+        features=features,
+        result=result,
+        confidence=_build_confidence(raw_conf, features, result),
         num_recycles=3,
     )
 
 
 def _fake_monomer_prediction(seed: int = 0) -> Prediction:
     p = _fake_multimer_prediction(seed)
-    plddt = p.confidence["plddt"]
+    assert p.confidence is not None
+    plddt_token = np.asarray(p.confidence.plddt_token, np.float32)
     return dataclasses.replace(
         p,
         model="model_1",
         sequences=["".join(p.sequences)],
-        features={"aatype": p.features["aatype"], "residue_index": np.arange(len(plddt))},
+        features={"aatype": p.features["aatype"], "residue_index": np.arange(plddt_token.shape[1])},
         result={"structure_module": p.result["structure_module"]},
-        confidence={"plddt": plddt, "ranking_confidence": plddt.mean()},
+        confidence=ConfidenceOutputs(
+            plddt_token=plddt_token,
+            ranking_score=np.array([float(plddt_token.mean() * 100.0)], dtype=np.float32),
+        ),
     )
 
 
@@ -78,23 +86,34 @@ def test_summary_and_structure():
     atoms = p.atoms()
     assert sorted(set(atoms.chain_id)) == ["A", "B"]
     first = atoms[atoms.res_id == 1]
-    assert np.allclose(first.b_factor[first.chain_id == "A"], p.confidence["plddt"][0])
+    assert p.confidence is not None
+    assert np.allclose(first.b_factor[first.chain_id == "A"], p.confidence.plddt_token[0, 0] * 100.0)
     assert summary["structure"].startswith("data_prediction")
 
 
 def test_samples_are_the_prediction_in_the_shared_form():
     p = _fake_multimer_prediction()
+    proto: StructurePrediction = p
+    assert proto.confidence is p.confidence
+    assert proto.job is None
     atoms, c = p.atoms(), p.confidence
+    assert c is not None
+    assert c.plddt_token.shape == (1, 12)
+    assert c.chain_ptm is not None
+    assert c.chain_ptm.shape == (1, 2)
+    assert c.chain_pair_iptm is not None
+    assert c.chain_pair_iptm.shape == (1, 2, 2)
+    np.testing.assert_allclose(np.diagonal(c.chain_pair_iptm[0]), c.chain_ptm[0])
     (sample,) = p.samples()
     assert sample.index == 0
     for name in ("chain_id", "res_id", "res_name", "atom_name", "element"):
         np.testing.assert_array_equal(sample.atoms.get_annotation(name), atoms.get_annotation(name))
     np.testing.assert_array_equal(sample.atoms.coord, atoms.coord)
     np.testing.assert_allclose(sample.atoms.b_factor, atoms.b_factor, rtol=1e-6)
-    assert sample.token_plddt is not None
-    np.testing.assert_allclose(sample.token_plddt, c["plddt"], rtol=1e-6)
-    np.testing.assert_array_equal(sample.pae, c["predicted_aligned_error"])
-    assert (sample.ptm, sample.iptm) == tuple(float(c[k]) for k in ("ptm", "iptm"))
+    assert sample.plddt_token is not None
+    np.testing.assert_allclose(sample.plddt_token, c.plddt_token[0], rtol=1e-6)
+    np.testing.assert_array_equal(sample.pae, c.pae[0])
+    assert (sample.ptm, sample.iptm) == (float(c.ptm[0]), float(c.iptm[0]))
     assert sample.chain_ids == ("A", "B")
     assert sample.token_res_id.tolist() == [*range(1, 8), *range(1, 6)]
     assert sample.token_mol_type.tolist() == ["protein"] * 12
@@ -109,8 +128,9 @@ def test_a_monomer_sample_without_an_aligned_error_head():
     assert sample.token_res_id.tolist() == list(range(1, 13))
     assert (sample.pae, sample.ptm, sample.iptm) == (None, None, None)
     np.testing.assert_array_equal(sample.atoms.coord, p.atoms().coord)
-    assert sample.token_plddt is not None
-    np.testing.assert_allclose(sample.token_plddt, p.confidence["plddt"], rtol=1e-6)
+    assert sample.plddt_token is not None
+    assert p.confidence is not None
+    np.testing.assert_allclose(sample.plddt_token, p.confidence.plddt_token[0], rtol=1e-6)
 
 
 def test_a_residue_without_atoms_has_no_token():
@@ -120,9 +140,10 @@ def test_a_residue_without_atoms_has_no_token():
     (sample,) = p.samples()
     kept = np.delete(np.arange(12), 3)
     assert sample.token_res_id.tolist() == [1, 2, 3, 5, 6, 7, 1, 2, 3, 4, 5]
-    assert sample.token_plddt is not None
-    np.testing.assert_allclose(sample.token_plddt, p.confidence["plddt"][kept], rtol=1e-6)
-    np.testing.assert_array_equal(sample.pae, p.confidence["predicted_aligned_error"][np.ix_(kept, kept)])
+    assert sample.plddt_token is not None
+    assert p.confidence is not None
+    np.testing.assert_allclose(sample.plddt_token, p.confidence.plddt_token[0, kept], rtol=1e-6)
+    np.testing.assert_array_equal(sample.pae, p.confidence.pae[0][np.ix_(kept, kept)])
 
 
 def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypatch):
@@ -191,6 +212,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
     )
     res_multi = predict(multimer_model, job_multi, key=0)
     assert res_multi.sequences == [seq_a, seq_b]
+    assert res_multi.job is job_multi
     assert bool(np.asarray(seen_multimer["batch"]["template_all_atom_mask"]).any())
 
     with pytest.raises(TypeError, match="on Protein entries"):
@@ -272,6 +294,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
     monkeypatch.setattr("mufold.models.alphafold2.colabfold.model.run_network", fake_cf_run)
     res_cf = predict(cf_model, job_multi, key=0)
     assert res_cf.sequences == [seq_a, seq_b]
+    assert res_cf.job is job_multi
     assert res_cf.extra["msa_depth"] is not None
     with pytest.raises(TypeError, match="on Protein entries"):
         predict(cf_model, job_multi, msas=[])
@@ -350,9 +373,10 @@ def test_predict_single_sequence(model: str, sequences):
         pytest.skip("parameters not converted")
     result = predict(load_model(model, recycling_steps=1), sequences, seed=0)
     n = sum(map(len, [sequences] if isinstance(sequences, str) else sequences))
-    assert result.confidence["plddt"].shape == (n,)
+    assert result.confidence is not None
+    assert result.confidence.plddt_token.shape == (1, n)
     assert np.all(np.isfinite(result.result["structure_module"]["final_atom_positions"]))
-    assert 0.0 < float(result.confidence["ptm"]) < 1.0
+    assert 0.0 < float(result.confidence.ptm[0]) < 1.0
     assert result.summary()["structure"]
     (sample,) = result.samples()
     assert sample.n_token == n

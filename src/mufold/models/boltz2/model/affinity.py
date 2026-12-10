@@ -13,7 +13,7 @@ from mufold.models.boltz2.model.pairformer import PairformerNoSeqModule
 from mufold.models.boltz2.model.trunk import torch_linspace
 from mufold.nn.conditioning import PairwiseConditioning
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast
@@ -140,7 +140,7 @@ class AffinityModule(eqx.Module):
         x_pred: Float[Array, "N 3"],
         feats: Feats,
         *,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
     ) -> dict[str, Array]:
         z = self.z_linear(self.z_norm(z))
         z = z + self.s_to_z_prod_in1(s_inputs)[:, None, :] + self.s_to_z_prod_in2(s_inputs)[None]
@@ -187,7 +187,7 @@ def predict_affinity(
     feats: Feats,
     *,
     mw_correction: bool = False,
-    kernel: TriangleKernel = "auto",
+    kernel: TriangleKernelSpec = "auto",
 ) -> dict[str, Array]:
     f32 = jnp.float32
     module1, module2 = modules

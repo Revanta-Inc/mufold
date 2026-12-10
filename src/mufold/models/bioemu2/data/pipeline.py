@@ -71,6 +71,10 @@ class JobFeatures(PreparedJob):
     def n_allocated_token(self) -> int:
         return len(self.features["token_pad_mask"])
 
+    @property
+    def token_mol_type(self) -> np.ndarray:
+        return np.full(self.n_token, "protein")
+
 
 def _rows(text: str | None, sequence: str, max_rows: int) -> list[str]:
     rows = parse_fasta(text)[0] if text else [sequence]

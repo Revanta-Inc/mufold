@@ -121,17 +121,22 @@ def test_padded_tokens_still_count_in_the_interface_test():
     assert summary.complex_iplddt == pytest.approx(center(0.1), abs=1e-6)
 
 
-def test_pair_chains_iptm_is_sized_by_the_largest_asym_id_padding_included():
+def test_pair_chains_iptm_is_sized_by_present_chains():
     inp = toy(4)
     inp["asym_id"] = np.array([0, 0, 1, 5])
     inp["token_attention_mask"] = np.array([True, True, True, False])
     summary = summarize_confidence(**inp)
     table = summary.pair_chains_iptm
-    assert table.shape == (6, 6)
-    for empty in (2, 3, 4, 5):
-        assert np.all(table[empty] == 0)
-        assert np.all(table[:, empty] == 0)
+    assert table.shape == (3, 3)
+    assert np.all(table[2] == 0)
+    assert np.all(table[:, 2] == 0)
     assert np.all(table[:2, :2] > 0)
+
+    single = toy(3)
+    single["asym_id"] = np.array([5, 5, 5])
+    single_table = summarize_confidence(**single).pair_chains_iptm
+    assert single_table.shape == (1, 1)
+    assert single_table[0, 0] > 0
 
 
 def peaked_pae(n_tokens, bin_index, n_bins=64):

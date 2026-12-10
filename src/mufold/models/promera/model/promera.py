@@ -12,12 +12,27 @@ from mufold.models.promera.model.encoders import RelativePositionEncoder
 from mufold.models.promera.model.trunk import DistogramModule, InputEmbedder, MSAModule, PairformerModule
 from mufold.models.promera.nn import linear
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 
-__all__ = ["MSA_KEYS", "PromeraModel", "subsample_msa"]
+__all__ = ["MSA_KEYS", "PromeraModel", "TrunkOutputs", "subsample_msa"]
+
+
+class TrunkOutputs(eqx.Module):
+    s_inputs: Array
+    s_init: Array
+    z_init: Array
+    relpos: Array
+    s: Array
+    z: Array
+    distogram_logits: Array | None = None
+
+    @property
+    def recycling_state(self) -> RecyclingState[Array]:
+        return RecyclingState(self.s, self.z)
+
 
 type Feats = dict[str, Array]
 
@@ -88,7 +103,7 @@ class PromeraModel(eqx.Module):
         self.contact_module = ContactModule(dims, cfg.contact_pairformer, key=keys[16], **conf)
         self.msas_per_trunk_iter = cfg.msas_per_trunk_iter
 
-    def embed(self, feats: Feats) -> dict[str, Array]:
+    def embed_inputs(self, feats: Feats, *, padded: bool = True) -> EmbeddedInputs:
         """Everything before the recycling loop."""
         s_inputs = self.input_embedder(feats)
         s_init = self.s_init(s_inputs)
@@ -100,7 +115,7 @@ class PromeraModel(eqx.Module):
             z_init = z_init + jnp.where(
                 feats["distogram_mask"][..., None], self.disto_embed(feats["distogram_emb"]), 0.0
             )
-        return {"s_inputs": s_inputs, "s_init": s_init, "z_init": z_init, "relpos": relpos}
+        return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init, relpos=relpos)
 
     def pairformer_forward(
         self,
@@ -108,16 +123,18 @@ class PromeraModel(eqx.Module):
         recycling_steps: int,
         *,
         key: PRNGKeyArray,
-        kernel: TriangleKernel = "auto",
+        kernel: TriangleKernelSpec = "auto",
         initial_state: RecyclingState | None = None,
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         padded: bool = True,
-        embedded: dict[str, Array] | None = None,
+        embedded: EmbeddedInputs | None = None,
         compute_distogram: bool = True,
-    ) -> dict[str, Array]:
-        out = self.embed(feats) if embedded is None else embedded
-        s_init, z_init, s_inputs = out["s_init"], out["z_init"], out["s_inputs"]
+    ) -> TrunkOutputs:
+        emb = self.embed_inputs(feats, padded=padded) if embedded is None else embedded
+        assert emb.s_init is not None
+        assert emb.relpos is not None
+        s_init, z_init, s_inputs, relpos = emb.s_init, emb.z_init, emb.s_inputs, emb.relpos
         mask = feats["token_pad_mask"].astype(jnp.float32)
         pair_mask = mask[:, None] * mask[None, :] if padded else None
         subsample = feats["msa"].shape[0] > self.msas_per_trunk_iter
@@ -138,5 +155,12 @@ class PromeraModel(eqx.Module):
         start = initial_carry(initial_state, s_init, z_init, jnp.float32)
         keys = jax.random.split(key, recycling_steps)
         s, z = recycle(cycle, start, recycling_steps, keys, stop_gradient=stop_recycling_gradient)
-        result = out | {"s": s, "z": z}
-        return result | {"pdistogram": self.distogram_module(z)} if compute_distogram else result
+        return TrunkOutputs(
+            s_inputs=s_inputs,
+            s_init=s_init,
+            z_init=z_init,
+            relpos=relpos,
+            s=s,
+            z=z,
+            distogram_logits=self.distogram_module(z) if compute_distogram else None,
+        )

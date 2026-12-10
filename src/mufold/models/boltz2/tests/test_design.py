@@ -55,7 +55,7 @@ def test_features_replace_query_and_profile_without_changing_target():
 
 
 def test_straight_through_inputs_read_the_rounded_sequence_with_the_soft_gradient():
-    from mufold.design.losses import rounded
+    from mufold.soft import rounded
 
     f = features()
     rows = jnp.arange(3)

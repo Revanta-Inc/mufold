@@ -200,6 +200,11 @@ def test_predict_is_padding_invariant(model) -> None:
 
     assert small.coords.shape == large.coords.shape
     assert np.abs(small.coords - large.coords).max() < 1e-2
-    for key_name, value in small.confidence.items():
-        assert value.shape == large.confidence[key_name].shape, key_name
-        assert np.abs(value.astype(np.float64) - large.confidence[key_name].astype(np.float64)).max() < 1e-4, key_name
+    for field in ("plddt_token", "pae", "pde", "ptm", "iptm", "ranking_score", "chain_pair_iptm"):
+        a, b = getattr(small.confidence, field), getattr(large.confidence, field)
+        assert a.shape == b.shape, field
+        assert np.abs(a.astype(np.float64) - b.astype(np.float64)).max() < 1e-4, field
+    for key_name, value in small.confidence.extra.items():
+        other = large.confidence.extra[key_name]
+        assert value.shape == other.shape, key_name
+        assert np.abs(value.astype(np.float64) - other.astype(np.float64)).max() < 1e-4, key_name

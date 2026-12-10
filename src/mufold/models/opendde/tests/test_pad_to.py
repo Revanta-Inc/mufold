@@ -29,7 +29,7 @@ def _store_available() -> bool:
 
 pytestmark = pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 
-KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triatt_kernel": "xla"}
+KERNELS: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 A3M = ">query\nMKTAYIAKQR\n>a\nMKTAYLAKQR\n>b\nMRTAYIAK-R\n"
 TOLERANCE = 1e-4
 
@@ -240,7 +240,7 @@ def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, jo
             "sampler": SamplerConfig(num_steps=2, num_samples=2),
             "recycling_steps": 0,
             "trimul_kernel": "xla",
-            "triatt_kernel": "xla",
+            "triattn_kernel": "xla",
             "pad_to": pad_to,
         }
 
@@ -252,9 +252,10 @@ def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, jo
     for item in (small, job):
         result = predict(tiny_model, item, key=0, **_opts(pad))
         assert result.coords.shape == (2, item.n_atom, 3)
-        assert result.distogram.shape[:2] == (item.n_token, item.n_token)
+        assert result.distogram_logits.shape[:2] == (item.n_token, item.n_token)
         assert result.confidence.pae is not None
-        assert result.confidence.pae.shape[:3] == (2, item.n_token, item.n_token)
+        assert result.confidence.pae.shape == (2, item.n_token, item.n_token)
+        assert result.confidence.pae_logits is None
         assert np.isfinite(np.asarray(result.coords)).all()
     assert len(predict_module.compilation_cache) == before
 
@@ -262,7 +263,7 @@ def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, jo
     auto_result = predict(tiny_model, job, key=0, **_opts(auto_pad))
     assert auto_result.coords.shape == (2, job.n_atom, 3)
     plain_result = predict(tiny_model, job, key=0, **_opts(None))
-    assert _relative(auto_result.distogram, plain_result.distogram) < TOLERANCE
+    assert _relative(auto_result.distogram_logits, plain_result.distogram_logits) < TOLERANCE
 
 
 def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) -> None:
@@ -284,7 +285,7 @@ def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) 
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     padded, padded_report = steered_predict(
         tiny_model,
@@ -296,11 +297,11 @@ def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) 
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
         pad_to=pad,
     )
     assert padded.coords.shape == plain.coords.shape
-    assert padded.distogram.shape == plain.distogram.shape
+    assert padded.distogram_logits.shape == plain.distogram_logits.shape
     assert padded_report.loss_at_zero_offset == pytest.approx(plain_report.loss_at_zero_offset, abs=1e-4)
     assert padded_report.loss_before_release == pytest.approx(plain_report.loss_before_release, abs=1e-4)
     assert padded_report.loss_after_release == pytest.approx(plain_report.loss_after_release, abs=1e-4)
@@ -343,7 +344,7 @@ def test_pad_to_with_templates_preserves_trunk(tiny_model) -> None:
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     padded = predict(
         tiny_model,
@@ -353,10 +354,10 @@ def test_pad_to_with_templates_preserves_trunk(tiny_model) -> None:
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
         pad_to=pad,
     )
-    assert _relative(padded.distogram, plain.distogram) < TOLERANCE
+    assert _relative(padded.distogram_logits, plain.distogram_logits) < TOLERANCE
 
 
 def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job) -> None:
@@ -378,7 +379,7 @@ def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job) -> None:
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     res = predict(
         tiny_model,
@@ -388,9 +389,9 @@ def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job) -> None:
         sampler=SamplerConfig(num_steps=2, num_samples=1),
         recycling_steps=0,
         trimul_kernel="xla",
-        triatt_kernel="xla",
+        triattn_kernel="xla",
     )
     assert res.coords.shape == plain.coords.shape
-    assert res.distogram.shape == plain.distogram.shape
-    assert res.distogram_distribution.values.shape == plain.distogram_distribution.values.shape
-    assert _relative(res.distogram, plain.distogram) < TOLERANCE
+    assert res.distogram_logits.shape == plain.distogram_logits.shape
+    assert res.distogram_distribution.logits.shape == plain.distogram_distribution.logits.shape
+    assert _relative(res.distogram_logits, plain.distogram_logits) < TOLERANCE

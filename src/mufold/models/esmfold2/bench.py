@@ -286,7 +286,7 @@ def run_predict(args: argparse.Namespace) -> dict[str, Any]:
         "steady_s": round(statistics.median(calls), 4),
         "stages_s": {k: round(statistics.median(r[k] for r in runs), 4) for k in runs[0]},
         "peak_gb": round(stats.get("peak_bytes_in_use", 0) / 2**30, 2),
-        "plddt": float(np.asarray(first.confidence.plddt_per_atom).mean()),
+        "plddt": float(np.asarray(first.confidence.plddt_atom).mean()),
         "finite": bool(np.isfinite(np.asarray(first.coords)).all()),
     }
 

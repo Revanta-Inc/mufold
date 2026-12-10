@@ -16,7 +16,7 @@ from mufold.design.evaluation import (
     gradient_policy,
 )
 from mufold.design.inputs import design_target_rows
-from mufold.design.outputs import OutputCapabilities, OutputConventions, OutputRequirements
+from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures
 from mufold.models.bioemu2.distogram import distogram_bin_centers
@@ -145,7 +145,6 @@ class BioEmu2DesignLoss(StructureDesignLoss):
                 ligand_context=True,
                 sidechain_context=True,
             ),
-            OutputConventions(),
         )
 
     def trunk(self, sequence: Array, /, *, key: Array) -> tuple:
@@ -214,5 +213,4 @@ class BioEmu2DesignLoss(StructureDesignLoss):
             structure_mask=None if coordinates is None else feats["atom_pad_mask"],
             ligand_context=LigandContext.empty() if requirements.ligand_context else None,
             sidechain_context=sidechains,
-            conventions=self.capabilities.conventions,
         )

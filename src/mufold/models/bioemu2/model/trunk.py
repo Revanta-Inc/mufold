@@ -12,7 +12,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
-from mufold.nn.recycling import RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.triangle import TriangleMultiplication
 
@@ -379,6 +379,26 @@ class PairMixerSequenceEmbedder(eqx.Module):
             Transition(cfg.token_z, cfg.token_z * 4, key=next(keys)) if cfg.use_unconditional_branch else None
         )
 
+    def embed_inputs(
+        self,
+        s_inputs: Array,
+        feats: dict[str, Array],
+        *,
+        fp32_residuals: bool = False,
+    ) -> EmbeddedInputs:
+        s_init = self.s_init(s_inputs)
+        z_init = self.z_init_1(s_inputs)[:, None] + self.z_init_2(s_inputs)[None, :]
+        if self.method_conditioning is not None:
+            sm, zm = self.method_conditioning(feats)
+            s_init = s_init + sm
+            z_init = z_init if zm is None else z_init + zm
+        z_init = z_init + self.rel_pos(feats) + self.token_bonds(feats["token_bonds"])
+        if self.contact_conditioning is not None:
+            z_init = z_init + self.contact_conditioning(feats)
+        if fp32_residuals:
+            s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
+        return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
+
     def __call__(
         self,
         s_inputs: Array,
@@ -391,18 +411,14 @@ class PairMixerSequenceEmbedder(eqx.Module):
         remat: bool = False,
         unconditional: bool = False,
         fp32_residuals: bool = False,
+        embedded: EmbeddedInputs | None = None,
     ) -> RecyclingState:
-        s_init = self.s_init(s_inputs)
-        z_init = self.z_init_1(s_inputs)[:, None] + self.z_init_2(s_inputs)[None, :]
-        if self.method_conditioning is not None:
-            sm, zm = self.method_conditioning(feats)
-            s_init = s_init + sm
-            z_init = z_init if zm is None else z_init + zm
-        z_init = z_init + self.rel_pos(feats) + self.token_bonds(feats["token_bonds"])
-        if self.contact_conditioning is not None:
-            z_init = z_init + self.contact_conditioning(feats)
+        emb = self.embed_inputs(s_inputs, feats, fp32_residuals=fp32_residuals) if embedded is None else embedded
+        assert emb.s_init is not None
+        s_init, z_init = emb.s_init, emb.z_init
         if fp32_residuals:
             s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
+        s_inputs = emb.s_inputs
         if unconditional:
             if self.uncond_transition is None:
                 raise ValueError("this checkpoint has no unconditional trunk")

@@ -51,14 +51,14 @@ def test_padding_reordering_values_and_gradients(cls):
         token_mask=jnp.zeros(padded_n, bool).at[indices].set(True),
         binder_rows=indices[output.binder_rows],
         target_rows=indices[output.target_rows],
-        plddt=jnp.full(padded_n, 1000.0).at[indices].set(output.plddt),
+        plddt_token=jnp.full(padded_n, 1000.0).at[indices].set(output.plddt_token),
         pae=jnp.full((padded_n, padded_n), 1000.0).at[indices[:, None], indices[None, :]].set(output.pae),
         pae_logits=jnp.full((padded_n, padded_n, 64), 10.0)
         .at[indices[:, None], indices[None, :]]
         .set(output.pae_logits),
     )
     logit_terms = (IPTMLoss, BinderTargetIPTM, BinderPTMLoss, pTMEnergy)
-    field = "pae_logits" if cls in logit_terms else "plddt" if cls is PLDDTLoss else "pae"
+    field = "pae_logits" if cls in logit_terms else "plddt_token" if cls is PLDDTLoss else "pae"
     seq, key = output.full_sequence[output.binder_rows], jax.random.key(0)
 
     def evaluate(out):
@@ -66,10 +66,10 @@ def test_padding_reordering_values_and_gradients(cls):
 
     value, grad = evaluate(output)
     padded_value, padded_grad = evaluate(padded)
-    selected = padded_grad[indices] if field == "plddt" else padded_grad[indices[:, None], indices[None, :]]
+    selected = padded_grad[indices] if field == "plddt_token" else padded_grad[indices[:, None], indices[None, :]]
     np.testing.assert_allclose(value, padded_value, atol=2e-6)
     np.testing.assert_allclose(grad, selected, atol=2e-6)
-    valid = padded.token_mask if field == "plddt" else padded.token_mask[:, None] & padded.token_mask[None, :]
+    valid = padded.token_mask if field == "plddt_token" else padded.token_mask[:, None] & padded.token_mask[None, :]
     np.testing.assert_array_equal(padded_grad[~valid], 0)
 
 

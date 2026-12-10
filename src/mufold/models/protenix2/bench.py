@@ -196,7 +196,7 @@ def breakdown(args: argparse.Namespace) -> dict[str, Any]:
     z = jax.random.normal(rng, (n, n, c.c_z))
     pairs = None if np.all(f["token_mask"]) else pair_mask(f["token_mask"])
     bias = None if pairs is None else key_mask_bias(f["token_mask"])
-    kernels = {"trimul_kernel": kernel, "triatt_kernel": kernel}
+    kernels = {"trimul_kernel": kernel, "triattn_kernel": kernel}
 
     def median(step: Any, *inputs: Any) -> float:
         jax.block_until_ready(step(*inputs))

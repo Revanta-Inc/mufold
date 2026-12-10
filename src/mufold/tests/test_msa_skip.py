@@ -70,12 +70,12 @@ def test_msa_module_active_seqs_matches_full_masked_pass(n_seq: int, depth: int)
 
     def run_ref(m: MSAModule) -> jax.Array:
         emb = m.embed_msa(msa, hd, dv, s_in)
-        return m(emb, z0, None, msa_mask=mm_ref, trimul_kernel="xla", triatt_kernel="xla")
+        return m(emb, z0, None, msa_mask=mm_ref, trimul_kernel="xla", triattn_kernel="xla")
 
     def run_fast(m: MSAModule) -> jax.Array:
         d = jnp.int32(depth)
         emb = m.embed_msa(msa[order], hd[order], dv[order], s_in, active_seqs=d)
-        return m(emb, z0, None, msa_mask=mm_packed, active_seqs=d, trimul_kernel="xla", triatt_kernel="xla")
+        return m(emb, z0, None, msa_mask=mm_packed, active_seqs=d, trimul_kernel="xla", triattn_kernel="xla")
 
     ref = eqx.filter_jit(run_ref)(mod)
     fast = eqx.filter_jit(run_fast)(mod)
@@ -163,7 +163,7 @@ def test_protenix_embed_trunk_prefix_skip_matches_masked_path() -> None:
     draws_ref = TrunkDraws(draws_fast.msa_rows, draws_fast.mc_dropout, draws_fast.dropout_key, draws_fast.dropout_mask)
 
     run = eqx.filter_jit(
-        lambda m, d: m.embed_trunk(batch, d, n_cycle=2, padded=False, trimul_kernel="xla", triatt_kernel="xla")
+        lambda m, d: m.embed_trunk(batch, d, n_cycle=2, padded=False, trimul_kernel="xla", triattn_kernel="xla")
     )
     out_ref = run(model, draws_ref)
     out_fast = run(model, draws_fast)

@@ -406,7 +406,7 @@ class MSABlock(eqx.Module):
         token_mask: Bool[Array, " n_token"] | None = None,
         active_seqs: Array | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Float[Array, "... n_seq n_token c_m"] | None, Float[Array, "... n_token n_token c_z"]]:
@@ -426,7 +426,7 @@ class MSABlock(eqx.Module):
             z,
             pair_mask,
             trimul_kernel=trimul_kernel,
-            triatt_kernel=triatt_kernel,
+            triattn_kernel=triattn_kernel,
             pair_plan=pair_plan,
             prepared_pair=prepared_pair,
         )
@@ -537,7 +537,7 @@ class MSAModule(eqx.Module):
         token_mask: Bool[Array, " n_token"] | None = None,
         active_seqs: Array | None = None,
         trimul_kernel: TriangleKernel = "auto",
-        triatt_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
     ) -> Float[Array, "... n_token n_token c_z"]:
         """Returns the updated pair representation; the MSA itself is discarded."""
@@ -560,7 +560,7 @@ class MSAModule(eqx.Module):
                 token_mask=token_mask,
                 active_seqs=active_seqs,
                 trimul_kernel=trimul_kernel,
-                triatt_kernel=triatt_kernel,
+                triattn_kernel=triattn_kernel,
                 pair_plan=pair_plan,
                 prepared_pair=prepared_pair,
             )
@@ -571,7 +571,7 @@ class MSAModule(eqx.Module):
             stacked, static = stack_blocks(scanned, "MSA module")
             stacked = eqx.tree_at(lambda b: b.pair_stack, stacked, stacked.pair_stack.with_stacked_weights())
             sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pair_stack
-            plan = _plan_pair_block(sample, z, trimul_kernel, triatt_kernel)
+            plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
             prepared = None
             if plan is not None:
                 assert infer is not None
@@ -586,7 +586,7 @@ class MSAModule(eqx.Module):
             (m, z), _ = jax.lax.scan(jax.checkpoint(scan_step) if remat else scan_step, (m, z), (stacked, prepared))
         last_pair = last.pair_stack.with_stacked_weights()
         if plan is None:
-            plan = _plan_pair_block(last_pair, z, trimul_kernel, triatt_kernel)
+            plan = _plan_pair_block(last_pair, z, trimul_kernel, triattn_kernel)
         q_last = None
         if plan is not None:
             assert infer is not None
