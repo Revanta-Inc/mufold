@@ -10,8 +10,9 @@ import numpy as np
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.chunk import map_rows
 from mufold.nn.precision import large_n_above
-from mufold.nn.stages import concat_host_tree, to_host_numpy
+from mufold.nn.stages import concat_host_tree, slice_stage_array, to_host_numpy
 from mufold.prediction import ConfidenceOutputs
+from mufold.prepared import is_prefix_mask
 
 __all__ = [
     "AF3_CLASH_THRESHOLD",
@@ -24,6 +25,7 @@ __all__ = [
     "chain_gpde_tables",
     "chain_plddt_tables",
     "chain_ptm_tables",
+    "compact_af3_outputs",
     "compute_iptm",
     "compute_ptm",
     "concat_af3_confidence",
@@ -461,29 +463,69 @@ def reduce_af3_confidence(
     return _reduce_one_af3(preds, asym_id, token_mask)
 
 
+def _trim_atom(x: Any, n_atom: int, idx: np.ndarray | None = None) -> Any:
+    if x is None or x.shape[1] == n_atom:
+        return x
+    if idx is None:
+        return slice_stage_array(x, slice(None), slice(None, n_atom))
+    return np.asarray(to_host_numpy(x))[:, idx]
+
+
+def _trim_pair(x: Any, n_token: int, idx: np.ndarray | None = None) -> Any:
+    if x is None or x.shape[1:3] == (n_token, n_token):
+        return x
+    if idx is None:
+        return slice_stage_array(x, slice(None), slice(None, n_token), slice(None, n_token))
+    return np.asarray(to_host_numpy(x))[:, idx[:, None], idx[None, :]]
+
+
 def cut_af3_confidence(
-    confidence: ConfidencePredictions | ReducedAf3Confidence, n_token: int, n_atom: int
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+    n_token: int,
+    n_atom: int,
+    *,
+    token_idx: np.ndarray | None = None,
+    atom_idx: np.ndarray | None = None,
 ) -> ConfidencePredictions | ReducedAf3Confidence:
-    """Trim padded AF3 confidence outputs back to ``(n_token, n_atom)``."""
-
-    def pair(x: jax.Array | None) -> Any:
-        if x is None or (x.shape[1] == n_token and x.shape[2] == n_token):
-            return x
-        return x[:, :n_token, :n_token]
-
-    def atom(x: jax.Array | None) -> Any:
-        return x if (x is None or x.shape[1] == n_atom) else x[:, :n_atom]
-
+    """Trim (or gather via ``token_idx``/``atom_idx``) AF3 confidence outputs to ``(n_token, n_atom)``."""
     if isinstance(confidence, ReducedAf3Confidence):
         return ReducedAf3Confidence(
-            atom(confidence.plddt_atom),
-            pair(confidence.pae),
-            pair(confidence.pde),
-            pair(confidence.ptm_arr),
-            pair(confidence.pair_ptm_arr),
+            _trim_atom(confidence.plddt_atom, n_atom, atom_idx),
+            _trim_pair(confidence.pae, n_token, token_idx),
+            _trim_pair(confidence.pde, n_token, token_idx),
+            _trim_pair(confidence.ptm_arr, n_token, token_idx),
+            _trim_pair(confidence.pair_ptm_arr, n_token, token_idx),
         )
     return ConfidencePredictions(
-        atom(confidence.plddt), pair(confidence.pae), pair(confidence.pde), atom(confidence.resolved)
+        _trim_atom(confidence.plddt, n_atom, atom_idx),
+        _trim_pair(confidence.pae, n_token, token_idx),
+        _trim_pair(confidence.pde, n_token, token_idx),
+        _trim_atom(confidence.resolved, n_atom, atom_idx),
+    )
+
+
+def compact_af3_outputs(
+    coords: Any,
+    confidence: ConfidencePredictions | ReducedAf3Confidence,
+    distogram: Any,
+    token_mask: np.ndarray,
+    atom_mask: np.ndarray,
+) -> tuple[Any, ConfidencePredictions | ReducedAf3Confidence, Any]:
+    """Trim or compact AF3 ``(coords, confidence, distogram)`` to real tokens and atoms."""
+    tmask, amask = np.asarray(token_mask, dtype=bool), np.asarray(atom_mask, dtype=bool)
+    n_tok, n_atom = int(tmask.sum()), int(amask.sum())
+    t_idx = None if is_prefix_mask(tmask) else np.flatnonzero(tmask)
+    a_idx = None if is_prefix_mask(amask) else np.flatnonzero(amask)
+    if distogram.shape[:2] != (n_tok, n_tok):
+        distogram = (
+            slice_stage_array(distogram, slice(None, n_tok), slice(None, n_tok))
+            if t_idx is None
+            else np.asarray(to_host_numpy(distogram))[np.ix_(t_idx, t_idx)]
+        )
+    return (
+        _trim_atom(coords, n_atom, a_idx),
+        cut_af3_confidence(confidence, n_tok, n_atom, token_idx=t_idx, atom_idx=a_idx),
+        distogram,
     )
 
 
