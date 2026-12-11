@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "target_id": "tesk2_wt",
+  "uniprot_id": "Q96S53",
+  "afdb_entry_id": "AF-Q96S53-F1",
+  "afdb_latest_version": 6,
+  "afdb_cif_url": "https://alphafold.ebi.ac.uk/files/AF-Q96S53-F1-model_v6.cif",
+  "first_resid": 49,
+  "last_resid": 420,
+  "sequence": "AFSRLTRLDDFTCEKIGSGFFSEVFKVRHRASGQVMALKMNTLSSNRANMLKEVQLMNRLSHPNILRFMGVCVHQGQLHALTEYINSGNLEQLLDSNLHLPWTVRVKLAYDIAVGLSYLHFKGIFHRDLTSKNCLIKRDENGYSAVVADFGLAEKIPDVSMGSEKLAVVGSPFWMAPEVLRDEPYNEKADVFSYGIILCEIIARIQADPDYLPRTENFGLDYDAFQHMVGDCPPDFLQLTFNCCNMDPKLRPSFVEIGKTLEEILSRLQEEEQERDRKLQPTARGLLEKAPGVKRLSSLDDKIPHKSPCPRRTIWLSRSQSDIFSRKPPRTVSVLDPYYRPRDGAARTPKVNPFSARQDLMGGKIKFFDLPS",
+  "bundle_url": "https://mufold.revanta.bio/v1/accuracy",
+  "r2_bucket": "mu-fold",
+  "r2_prefix": "v1/accuracy",
+  "truth_path": "ensemble/tesk2_wt/truth/tesk2_wt_afdb.bcif",
+  "msa_unpaired": "ensemble/tesk2_wt/msas/tesk2_wt/A_unpaired.a3m",
+  "msa_depth_unpaired": 9546
+}

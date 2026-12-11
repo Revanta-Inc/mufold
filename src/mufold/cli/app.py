@@ -4,6 +4,7 @@ import argparse
 import os
 import sys
 from collections.abc import Callable, Sequence
+from importlib.metadata import EntryPoint, entry_points
 from typing import TYPE_CHECKING, cast
 
 from mufold.registry import DEFAULT_MODEL, MODELS
@@ -126,6 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("whoami", parents=[api], help="Show the signed-in account and organization.").set_defaults(
         run=_run_whoami
     )
+    for name in sorted(_cli_plugins()):
+        plugin = subparsers.add_parser(
+            name,
+            help=f"Run the `mufold {name}` plugin command.",
+            add_help=False,
+        )
+        plugin.add_argument("plugin_args", nargs=argparse.REMAINDER)
     return parser
 
 
@@ -172,8 +180,34 @@ def _run_whoami(args: argparse.Namespace, console: "Console") -> None:
     run_whoami(args.api_url, console=console)
 
 
+def _cli_plugins() -> dict[str, EntryPoint]:
+    return {ep.name: ep for ep in entry_points(group="mufold.cli")}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv:
+        plugins = _cli_plugins()
+        ep = plugins.get(raw_argv[0])
+        if ep is not None:
+            try:
+                return int(ep.load()(raw_argv[1:]))
+            except KeyboardInterrupt:
+                print("\nInterrupted.", file=sys.stderr)
+                return 130
+            except Exception as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+        if raw_argv[0] == "bench":
+            print(
+                "Error: `mufold bench` requires the `mufold-bench` package; install with "
+                "`uv sync --package mufold-bench` (in-repo) or "
+                "`uv tool install 'mufold[cli]' --with "
+                "'git+https://github.com/Revanta-Inc/mufold.git#subdirectory=benchmarks'`.",
+                file=sys.stderr,
+            )
+            return 1
+    args = build_parser().parse_args(raw_argv)
     try:
         import pydantic  # noqa: F401
         import yaml  # noqa: F401

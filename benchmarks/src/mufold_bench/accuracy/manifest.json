@@ -1,0 +1,790 @@
+{
+  "schema_version": 1,
+  "bundle_url": "https://mufold.revanta.bio/v1/accuracy",
+  "r2_bucket": "mu-fold",
+  "r2_prefix": "v1/accuracy",
+  "targets": [
+    {
+      "target_id": "1ubq",
+      "pdb_id": "1UBQ",
+      "assembly_id": "1",
+      "release_date": "1987-04-16",
+      "resolution": 1.8,
+      "category": "monomer",
+      "tier": "anchor",
+      "smoke": true,
+      "description": "Human ubiquitin (classic single-domain monomer)",
+      "num_tokens": 76,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
+          "msa_unpaired": "msas/1ubq/A_unpaired.a3m",
+          "msa_depth_unpaired": 21577
+        }
+      ],
+      "truth_path": "truth/1ubq.bcif"
+    },
+    {
+      "target_id": "2lzm",
+      "pdb_id": "2LZM",
+      "assembly_id": "1",
+      "release_date": "1986-10-24",
+      "resolution": 1.7,
+      "category": "monomer",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Bacteriophage T4 lysozyme (alpha+beta monomer)",
+      "num_tokens": 164,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "MNIFEMLRIDEGLRLKIYKDTEGYYTIGIGHLLTKSPSLNAAKSELDKAIGRNCNGVITKDEAEKLFNQDVDAAVRGILRNAKLKPVYDSLDAVRRCALINMVFQMGETGVAGFTNSLRMLQQKRWDEAAVNLAKSRWYNQTPNRAKRVITTFRTGTWDAYKNL",
+          "msa_unpaired": "msas/2lzm/A_unpaired.a3m",
+          "msa_depth_unpaired": 4079
+        }
+      ],
+      "truth_path": "truth/2lzm.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "1ako",
+      "pdb_id": "1AKO",
+      "assembly_id": "1",
+      "release_date": "1997-08-20",
+      "resolution": 1.7,
+      "category": "monomer",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "E. coli exonuclease III (beta-sandwich enzyme)",
+      "num_tokens": 268,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "MKFVSFNINGLRARPHQLEAIVEKHQPDVIGLQETKVHDDMFPLEEVAKLGYNVFYHGQKGHYGVALLTKETPIAVRRGFPGDDEEAQRRIIMAEIPSLLGNVTVINGYFPQGESRDHPIKFPAKAQFYQNLQNYLETELKRDNPVLIMGDMNISPTDLDIGIGEENRKRWLRTGKCSFLPEEREWMDRLMSWGLVDTFRHANPQTADRFSWFDYRSKGFDDNRGLRIDLLLASQPLAECCVETGIDYEIRSMEKPSDHAPVWATFRR",
+          "msa_unpaired": "msas/1ako/A_unpaired.a3m",
+          "msa_depth_unpaired": 12317
+        }
+      ],
+      "truth_path": "truth/1ako.bcif"
+    },
+    {
+      "target_id": "1omp",
+      "pdb_id": "1OMP",
+      "assembly_id": "1",
+      "release_date": "1994-01-31",
+      "resolution": 1.8,
+      "category": "monomer",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "E. coli maltose-binding protein (two-domain hinge)",
+      "num_tokens": 370,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "KIEEGKLVIWINGDKGYNGLAEVGKKFEKDTGIKVTVEHPDKLEEKFPQVAATGDGPDIIFWAHDRFGGYAQSGLLAEITPDKAFQDKLYPFTWDAVRYNGKLIAYPIAVEALSLIYNKDLLPNPPKTWEEIPALDKELKAKGKSALMFNLQEPYFTWPLIAADGGYAFKYENGKYDIKDVGVDNAGAKAGLTFLVDLIKNKHMNADTDYSIAEAAFNKGETAMTINGPWAWSNIDTSKVNYGVTVLPTFKGQPSKPFVGVLSAGINAASPNKELAKEFLENYLLTDEGLEAVNKDKPLGAVALKSYEEELAKDPRIAATMENAQKGEIMPNIPQMSAFWYAVRTAVINAASGRQTVDEALKDAQTRITK",
+          "msa_unpaired": "msas/1omp/A_unpaired.a3m",
+          "msa_depth_unpaired": 4770
+        }
+      ],
+      "truth_path": "truth/1omp.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "9xto",
+      "pdb_id": "9XTO",
+      "assembly_id": "1",
+      "release_date": "2026-11-25",
+      "resolution": 1.9,
+      "category": "monomer",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "De novo designed Trp-binding protein (orphan MSA)",
+      "num_tokens": 188,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "GEALSRLLGRDVSEEARRAFTFAARLNAAAASGTASEEELERLGEELGLAVARMLGKDDEELGREYGRAVRDLVLAAASGTATEDELEALGARAGAALARLLGKDDTTLGERYGRANGRLKYAAFSGTATPEELAALGAEAGLALAELLGSDDEEAGRRFGRALAEMYRLAASGELTPEKIDELAAIA",
+          "msa_unpaired": "msas/9xto/A_unpaired.a3m",
+          "msa_depth_unpaired": 2
+        }
+      ],
+      "truth_path": "truth/9xto.bcif"
+    },
+    {
+      "target_id": "9t71",
+      "pdb_id": "9T71",
+      "assembly_id": "1",
+      "release_date": "2026-11-18",
+      "resolution": 1.8,
+      "category": "monomer",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "AtDUC1 deubiquitinase domain (post-cutoff)",
+      "num_tokens": 270,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "IEANKWVMKDLVSRDGKSKLKSEVYLASIDQRSEQAAGEAACAAVAVVVAHWFHANPKLINPSGTAFDSLITQGSSLWQSLCDKESYLRLFPNRHFDLETIVSANLRPVRVCTDKSFTGLFSPERFASLDGLMSFDQIWDEVEKEVALASSNGETRVYIVSWNDHFFVVKADLDGFCVIDSLGERLFEGCKQAYILKFDDSSLMYEKEESSEKLVCEGKKCCREYIKSFLAAIPVAELAAKEEKGNVVDVSLLHERLQIDLHHIILTSSD",
+          "msa_unpaired": "msas/9t71/A_unpaired.a3m",
+          "msa_depth_unpaired": 1128
+        }
+      ],
+      "truth_path": "truth/9t71.bcif"
+    },
+    {
+      "target_id": "4hhb",
+      "pdb_id": "4HHB",
+      "assembly_id": "1",
+      "release_date": "1984-07-17",
+      "resolution": 1.74,
+      "category": "multimer",
+      "tier": "anchor",
+      "smoke": true,
+      "description": "Human deoxyhemoglobin alpha2-beta2 heterotetramer",
+      "num_tokens": 574,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A", "B"],
+          "source_asym_ids": ["A", "C"],
+          "sequence": "VLSPADKTNVKAAWGKVGAHAGEYGAEALERMFLSFPTTKTYFPHFDLSHGSAQVKGHGKKVADALTNAVAHVDDMPNALSALSDLHAHKLRVDPVNFKLLSHCLLVTLAAHLPAEFTPAVHASLDKFLASVSTVLTSKYR",
+          "msa_unpaired": "msas/4hhb/A_unpaired.a3m",
+          "msa_paired": "msas/4hhb/A_paired.a3m",
+          "msa_depth_unpaired": 4522,
+          "msa_depth_paired": 8794
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C", "D"],
+          "source_asym_ids": ["B", "D"],
+          "sequence": "VHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLSTPDAVMGNPKVKAHGKKVLGAFSDGLAHLDNLKGTFATLSELHCDKLHVDPENFRLLGNVLVCVLAHHFGKEFTPPVQAAYQKVVAGVANALAHKYH",
+          "msa_unpaired": "msas/4hhb/C_unpaired.a3m",
+          "msa_paired": "msas/4hhb/C_paired.a3m",
+          "msa_depth_unpaired": 5023,
+          "msa_depth_paired": 8794
+        }
+      ],
+      "truth_path": "truth/4hhb.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "1brs",
+      "pdb_id": "1BRS",
+      "assembly_id": "1",
+      "release_date": "1994-06-22",
+      "resolution": 2.0,
+      "category": "multimer",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Barnase-barstar heterodimer",
+      "num_tokens": 199,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "AQVINTFDGVADYLQTYHKLPDNYITKSEAQALGWVASKGNLADVAPGKSIGGDIFSNREGKLPGKSGRTWREADINYTSGFRNSDRILYSSDWLIYKTTDHYQTFTKIR",
+          "msa_unpaired": "msas/1brs/A_unpaired.a3m",
+          "msa_paired": "msas/1brs/A_paired.a3m",
+          "msa_depth_unpaired": 8219,
+          "msa_depth_paired": 4944
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["D"],
+          "sequence": "KKAVINGEQIRSISDLHQTLKKELALPEYYGENLDALWDALTGWVEYPLVLEWRQFEQSKQLTENGAESVLQVFREAKAEGADITIILS",
+          "msa_unpaired": "msas/1brs/B_unpaired.a3m",
+          "msa_paired": "msas/1brs/B_paired.a3m",
+          "msa_depth_unpaired": 5523,
+          "msa_depth_paired": 4944
+        }
+      ],
+      "truth_path": "truth/1brs.bcif"
+    },
+    {
+      "target_id": "1tim",
+      "pdb_id": "1TIM",
+      "assembly_id": "1",
+      "release_date": "1976-10-15",
+      "resolution": 2.5,
+      "category": "multimer",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Chicken triosephosphate isomerase homodimer",
+      "num_tokens": 494,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A", "B"],
+          "source_asym_ids": ["A", "B"],
+          "sequence": "APRKFFVGGNWKMNGKRKSLGELIHTLDGAKLSADTEVVCGAPSIYLDFARQKLDAKIGVAAQNCYKVPKGAFTGEISPAMIKDIGAAWVILGHSERRHVFGESDELIGQKVAHALAEGLGVIACIGEKLDEREAGITEKVVFQETKAIADNVKDWSKVVLAYEPVWAIGTGKTATPQQAQEVHEKLRGWLKTHVSDAVAVQSRIIYGGSVTGGNCKELASQHDVDGFLVGGASLKPEFVDIINAKH",
+          "msa_unpaired": "msas/1tim/A_unpaired.a3m",
+          "msa_depth_unpaired": 16469
+        }
+      ],
+      "truth_path": "truth/1tim.bcif"
+    },
+    {
+      "target_id": "32ro",
+      "pdb_id": "32RO",
+      "assembly_id": "1",
+      "release_date": "2026-12-02",
+      "resolution": 1.43,
+      "category": "multimer",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "VP30 C-terminal domain homodimer (post-cutoff)",
+      "num_tokens": 312,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A", "B"],
+          "source_asym_ids": ["A", "B"],
+          "sequence": "MSYYHHHHHHDYDIPTTENLYFQGAITLLTLIKTAEHWARQDIRTIEDSKLRALLTLCAVMTRKFSKSQLSLLCETHLRREGLGQDQAEPVLEVYQRLHSDKGGSFEAALWQQWDRQSLIMFITAFLNIALQLPCESSAVVVSGLRTLVPQSDNEE",
+          "msa_unpaired": "msas/32ro/A_unpaired.a3m",
+          "msa_depth_unpaired": 62
+        }
+      ],
+      "truth_path": "truth/32ro.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "35aw",
+      "pdb_id": "35AW",
+      "assembly_id": "1",
+      "release_date": "2026-11-18",
+      "resolution": 2.2,
+      "category": "multimer",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "THOR-1/SIF-1 heterodimer (post-cutoff)",
+      "num_tokens": 323,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "HHHHHHMEAPRCNEVRMTVGSEGCELYIDGRPCKYEKPENVEDSLKMIIGKMCDDLLTFIPDFKVNTISFRFNDDHSYDMWRPIYKERFPQALEVDKLIVKSFHVWAYLIGKDIINYRKLSVFESHFLTKEDEEGIIKVRVEREEYTRTDGKTTSTRKCHNRYFREGQEEIYADEPELLPPAAEIVKAI",
+          "msa_unpaired": "msas/35aw/A_unpaired.a3m",
+          "msa_paired": "msas/35aw/A_paired.a3m",
+          "msa_depth_unpaired": 46,
+          "msa_depth_paired": 2
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "MPTHSAHQPQRPLAAHQMRPPVLIDPGEFEPNAFRATEATPITMVEINDTLQLYLYHGEFQYGGEKTRIRLARLCRSADGFPFEPAENDVNQWNEIRDTLWSLGARYGYDTTIVLAWTVADVGIRCLMLARPRS",
+          "msa_unpaired": "msas/35aw/B_unpaired.a3m",
+          "msa_paired": "msas/35aw/B_paired.a3m",
+          "msa_depth_unpaired": 3,
+          "msa_depth_paired": 2
+        }
+      ],
+      "truth_path": "truth/35aw.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "11uz",
+      "pdb_id": "11UZ",
+      "assembly_id": "1",
+      "release_date": "2026-09-30",
+      "resolution": 1.59,
+      "category": "multimer",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "Tde/Tdi effector-immunity heterodimer (post-cutoff)",
+      "num_tokens": 342,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "MEFNYKTKFDSEEFARQLKDQEKGMNELTVHEYRENRNRFIDKGRAIEGNAYQQAARERALRDKIDELFEQGLTLKEAKTQANEWMKTQAALHNPDQVAGGRPEIIGGMGDKRVNFSIGSQWRTRIKIVDKQIEEIAKNMTSEQLKNTYLNVKLTHHHHHHH",
+          "msa_unpaired": "msas/11uz/A_unpaired.a3m",
+          "msa_paired": "msas/11uz/A_paired.a3m",
+          "msa_depth_unpaired": 1967,
+          "msa_depth_paired": 714
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "MKEFKLEQKVPESIIEKYSNTLPESLTDIWKEYGFGTTLNGFLRLINPEGYFEIVKETYIRHQNTIPLFTTSMGDILLLEKYGDKSYIIQLNYRKGKSKVIASKFELFLRFLEEEEYLEEDMEWNPYSVAIQNYGIPTYNECFGYVPLLGLGGAEKVENLQKVKLIEHIYLITQFMGPIE",
+          "msa_unpaired": "msas/11uz/B_unpaired.a3m",
+          "msa_paired": "msas/11uz/B_paired.a3m",
+          "msa_depth_unpaired": 1582,
+          "msa_depth_paired": 714
+        }
+      ],
+      "truth_path": "truth/11uz.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "1vfb",
+      "pdb_id": "1VFB",
+      "assembly_id": "1",
+      "release_date": "1994-05-31",
+      "resolution": 1.8,
+      "category": "antibody_antigen",
+      "tier": "anchor",
+      "smoke": true,
+      "description": "D1.3 Fv antibody + hen egg-white lysozyme",
+      "num_tokens": 352,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "DIVLTQSPASLSASVGETVTITCRASGNIHNYLAWYQQKQGKSPQLLVYYTTTLADGVPSRFSGSGSGTQYSLKINSLQPEDFGSYYCQHFWSTPRTFGGGTKLEIK",
+          "msa_unpaired": "msas/1vfb/A_unpaired.a3m",
+          "msa_paired": "msas/1vfb/A_paired.a3m",
+          "msa_depth_unpaired": 12681,
+          "msa_depth_paired": 1322
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "QVQLQESGPGLVAPSQSLSITCTVSGFSLTGYGVNWVRQPPGKGLEWLGMIWGDGNTDYNSALKSRLSISKDNSKSQVFLKMNSLHTDDTARYYCARERDYRLDYWGQGTTLTVSS",
+          "msa_unpaired": "msas/1vfb/B_unpaired.a3m",
+          "msa_paired": "msas/1vfb/B_paired.a3m",
+          "msa_depth_unpaired": 9248,
+          "msa_depth_paired": 1322
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["C"],
+          "sequence": "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
+          "msa_unpaired": "msas/1vfb/C_unpaired.a3m",
+          "msa_paired": "msas/1vfb/C_paired.a3m",
+          "msa_depth_unpaired": 5508,
+          "msa_depth_paired": 1322
+        }
+      ],
+      "truth_path": "truth/1vfb.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "1dqj",
+      "pdb_id": "1DQJ",
+      "assembly_id": "1",
+      "release_date": "2000-01-19",
+      "resolution": 2.0,
+      "category": "antibody_antigen",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "HyHEL-63 Fab antibody + hen egg-white lysozyme",
+      "num_tokens": 553,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "DIVLTQSPATLSVTPGDSVSLSCRASQSISNNLHWYQQKSHESPRLLIKYASQSISGIPSRFSGSGSGTDFTLSINSVETEDFGMYFCQQSNSWPYTFGGGTKLEIKRADAAPTVSIFPPSSEQLTSGGASVVCFLNNFYPKDINVKWKIDGSERQNGVLNSWTDQDSKDSTYSMSSTLTLTKDEYERHNSYTCEATHKTSTSPIVKSFNRNEC",
+          "msa_unpaired": "msas/1dqj/A_unpaired.a3m",
+          "msa_paired": "msas/1dqj/A_paired.a3m",
+          "msa_depth_unpaired": 11684,
+          "msa_depth_paired": 1637
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "EVQLQESGPSLVKPSQTLSLTCSVTGDSVTSDYWSWIRKFPGNKLEYMGYISYSGSTYYHPSLKSRISITRDTSKNQYYLQLNSVTTEDTATYYCASWGGDVWGAGTTVTVSSAKTTAPSVYPLAPVCGDTTGSSVTLGCLVKGYFPEPVTLTWNSGSLSSGVHTFPAVLQSDLYTLSSSVTVTSSTWPSQSITCNVAHPASSTKVDKKI",
+          "msa_unpaired": "msas/1dqj/B_unpaired.a3m",
+          "msa_paired": "msas/1dqj/B_paired.a3m",
+          "msa_depth_unpaired": 13537,
+          "msa_depth_paired": 1637
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["C"],
+          "sequence": "KVFGRCELAAAMKRHGLDNYRGYSLGNWVCAAKFESNFNTQATNRNTDGSTDYGILQINSRWWCNDGRTPGSRNLCNIPCSALLSSDITASVNCAKKIVSDGNGMNAWVAWRNRCKGTDVQAWIRGCRL",
+          "msa_unpaired": "msas/1dqj/C_unpaired.a3m",
+          "msa_paired": "msas/1dqj/C_paired.a3m",
+          "msa_depth_unpaired": 5508,
+          "msa_depth_paired": 1637
+        }
+      ],
+      "truth_path": "truth/1dqj.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "8vtd",
+      "pdb_id": "8VTD",
+      "assembly_id": "1",
+      "release_date": "2025-07-02",
+      "resolution": 1.23,
+      "category": "antibody_antigen",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "Vibostolimab Fab + TIGIT (post-cutoff)",
+      "num_tokens": 557,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "DIQMTQSPSSLSASVGDRVTITCRASEHIYSYLSWYQQKPGKVPKLLIYNAKTLAEGVPSRFSGSGSGTDFTLTISSLQPEDVATYYCQHHFGSPLTFGQGTRLEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRGEC",
+          "msa_unpaired": "msas/8vtd/A_unpaired.a3m",
+          "msa_paired": "msas/8vtd/A_paired.a3m",
+          "msa_depth_unpaired": 12891,
+          "msa_depth_paired": 1859
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "EVQLVQSGAEVKKPGSSVKVSCKASGYTFSSYVMHWVRQAPGQGLEWIGYIDPYNDGAKYAQKFQGRVTLTSDKSTSTAYMELSSLRSEDTAVYYCARGGPYGWYFDVWGQGTTVTVSSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKS",
+          "msa_unpaired": "msas/8vtd/B_unpaired.a3m",
+          "msa_paired": "msas/8vtd/B_paired.a3m",
+          "msa_depth_unpaired": 13627,
+          "msa_depth_paired": 1859
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["C"],
+          "sequence": "MMTGTIETTGNISAEKGGSIILQCHLSSTTAQVTQVNWEQQDQLLAICNADLGWHISPSFKDRVAPGPGLGLTLQSLTVNDTGEYFCIYHTYPDGTYTGRIFLEVLESSVAEHGARHHHHHH",
+          "msa_unpaired": "msas/8vtd/C_unpaired.a3m",
+          "msa_paired": "msas/8vtd/C_paired.a3m",
+          "msa_depth_unpaired": 3918,
+          "msa_depth_paired": 1859
+        }
+      ],
+      "truth_path": "truth/8vtd.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "9yio",
+      "pdb_id": "9YIO",
+      "assembly_id": "1",
+      "release_date": "2026-02-04",
+      "resolution": 2.08,
+      "category": "antibody_antigen",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "5B3 Fab + PvRipr EGF7-8 (post-cutoff)",
+      "num_tokens": 520,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "GHMYCKQVTCKENEICKVVQNTPTCECKENLKRDSNNECVFNNMCLVNKGNCPIDSECIYHEKKRHQCLCHKKGLVAINGKCV",
+          "msa_unpaired": "msas/9yio/A_unpaired.a3m",
+          "msa_paired": "msas/9yio/A_paired.a3m",
+          "msa_depth_unpaired": 6096,
+          "msa_depth_paired": 1847
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "QIVLSQSPAILSASPGEKVTMTCRASSSVNYMHWYQQKPGSSPKPWIYATSNLASGVPTRFSGSGSGTSYSLTISRVEAEDAATYYCQQWSPNPWTFGGGTKLEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNNRGE",
+          "msa_unpaired": "msas/9yio/B_unpaired.a3m",
+          "msa_paired": "msas/9yio/B_paired.a3m",
+          "msa_depth_unpaired": 11707,
+          "msa_depth_paired": 1847
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["C"],
+          "sequence": "EVQVQQSGTELVRPGAVVKLSCIVSGFSIKDYYIHWVKQRPEKGLEWIGWIDPENGKTIYDPKFQGKASITADRSFNTAYLHISRPTSEDTAVYYCARSYYYGSSDAMDNWGQGTSVTVSSASTKGPSVFPLAPSSKSTSGGTAALGCLVKDYFPEPVTVSWNSGALTSGVHTFPAVLQSSGLYSLSSVVTVPSSSLGTQTYICNVNHKPSNTKVDKKVEPKSC",
+          "msa_unpaired": "msas/9yio/C_unpaired.a3m",
+          "msa_paired": "msas/9yio/C_paired.a3m",
+          "msa_depth_unpaired": 11315,
+          "msa_depth_paired": 1847
+        }
+      ],
+      "truth_path": "truth/9yio.bcif",
+      "sites": 2
+    },
+    {
+      "target_id": "3ptb",
+      "pdb_id": "3PTB",
+      "assembly_id": "1",
+      "release_date": "1983-01-18",
+      "resolution": 1.7,
+      "category": "protein_ligand",
+      "tier": "anchor",
+      "smoke": true,
+      "description": "Bovine beta-trypsin + benzamidine + Ca2+",
+      "num_tokens": 233,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "IVGGYTCGANTVPYQVSLNSGYHFCGGSLINSQWVVSAAHCYKSGIQVRLGEDNINVVEGNEQFISASKSIVHPSYNSNTLNNDIMLIKLKSAASLNSRVASISLPTSCASAGTQCLISGWGNTKSSGTSYPDVLKCLKAPILSDSSCKSAYPGQITSNMFCAGYLEGGKDSCQGDSGGPVVCSGKLQGIVSWGSGCAQKNKPGVYTKVCNYVSWIKQTIASN",
+          "msa_unpaired": "msas/3ptb/A_unpaired.a3m",
+          "msa_depth_unpaired": 18024
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["C"],
+          "ccd": "BEN",
+          "smiles": "[H]/N=C(\\c1ccccc1)/N",
+          "n_heavy_atoms": 9
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["B"],
+          "ccd": "CA",
+          "smiles": "[Ca+2]",
+          "n_heavy_atoms": 1
+        }
+      ],
+      "truth_path": "truth/3ptb.bcif"
+    },
+    {
+      "target_id": "1azm",
+      "pdb_id": "1AZM",
+      "assembly_id": "1",
+      "release_date": "1994-04-30",
+      "resolution": 2.0,
+      "category": "protein_ligand",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Human carbonic anhydrase II + acetazolamide + Zn2+",
+      "num_tokens": 274,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "ASPDWGYDDKNGPEQWSKLYPIANGNNQSPVDIKTSETKHDTSLKPISVSYNPATAKEIINVGHSFHVNFEDNDNRSVLKGGPFSDSYRLFQFHFHWGSTNEHGSEHTVDGVKYSAELHVAHWNSAKYSSLAEAASKADGLAVIGVLMKVGEANPKLQKVLDALQAIKTKGKRAPFTNFDPSTLLPSSLDFWTYPGSLTHPPLYESVTWIICKESISVSSEQLAQFRSLLSNVEGDNAVPMQHNNRPTQPLKGRTVRASF",
+          "msa_unpaired": "msas/1azm/A_unpaired.a3m",
+          "msa_depth_unpaired": 10532
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["C"],
+          "ccd": "AZM",
+          "smiles": "CC(=O)Nc1nnc(s1)S(=O)(=O)N",
+          "n_heavy_atoms": 13
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["C"],
+          "source_asym_ids": ["B"],
+          "ccd": "ZN",
+          "smiles": "[Zn+2]",
+          "n_heavy_atoms": 1
+        }
+      ],
+      "truth_path": "truth/1azm.bcif"
+    },
+    {
+      "target_id": "1s3v",
+      "pdb_id": "1S3V",
+      "assembly_id": "1",
+      "release_date": "2004-03-30",
+      "resolution": 1.8,
+      "category": "protein_ligand",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Human DHFR + tetrahydroquinazoline antifolate (TQD)",
+      "num_tokens": 213,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "VGSLNCIVAVSQNMGIGKNGDLPWPPLRNEFRYFQRMTTTSSVEGKQNLVIMGKKTWFSIPEKNRPLKGRINLVLSRELKEPPQGAHFLSRSLDDALKLTEQPELANKVDMVWIVGGSSVYKEAMNHPGHLKLFVTRIMQDFESDTFFPEIDLEKYKLLPEYPGVLSDVQEEKGIKYKFEVYEKND",
+          "msa_unpaired": "msas/1s3v/A_unpaired.a3m",
+          "msa_depth_unpaired": 9718
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["D"],
+          "ccd": "TQD",
+          "smiles": "CN(CC1CCC2=C(C1)C(=N[C@@H](N2)N)N)c3cc(c(c(c3)OC)OC)OC",
+          "n_heavy_atoms": 27
+        }
+      ],
+      "truth_path": "truth/1s3v.bcif"
+    },
+    {
+      "target_id": "2hyy",
+      "pdb_id": "2HYY",
+      "assembly_id": "1",
+      "release_date": "2007-01-16",
+      "resolution": 2.4,
+      "category": "protein_ligand",
+      "tier": "anchor",
+      "smoke": false,
+      "description": "Human Abl kinase domain + imatinib (STI)",
+      "num_tokens": 310,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "VSPNYDKWEMERTDITMKHKLGGGQYGEVYEGVWKKYSLTVAVKTLKEDTMEVEEFLKEAAVMKEIKHPNLVQLLGVCTREPPFYIITEFMTYGNLLDYLRECNRQEVNAVVLLYMATQISSAMEYLEKKNFIHRDLAARNCLVGENHLVKVADFGLSRLMTGDTYTAHAGAKFPIKWTAPESLAYNKFSIKSDVWAFGVLLWEIATYGMSPYPGIDLSQVYELLEKDYRMERPEGCPEKVYELMRACWQWNPSDRPSFAEIHQAFETMFQES",
+          "msa_unpaired": "msas/2hyy/A_unpaired.a3m",
+          "msa_depth_unpaired": 15305
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["E"],
+          "ccd": "STI",
+          "smiles": "Cc1ccc(cc1Nc2nccc(n2)c3cccnc3)NC(=O)c4ccc(cc4)CN5CCN(CC5)C",
+          "n_heavy_atoms": 37
+        }
+      ],
+      "truth_path": "truth/2hyy.bcif"
+    },
+    {
+      "target_id": "9xjt",
+      "pdb_id": "9XJT",
+      "assembly_id": "1",
+      "release_date": "2026-11-11",
+      "resolution": 1.38,
+      "category": "protein_ligand",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "Human WDR5 + tasisulam (P7M, post-cutoff)",
+      "num_tokens": 324,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "VKPNYALKFTLAGHTKAVSSVKFSPNGEWLASSSADKLIKIWGAYDGKFEKTISGHKLGISDVAWSSDSNLLVSASDDKTLKIWDVSSGKCLKTLKGHSNYVFCCNFNPQSNLIVSGSFDESVRIWDVKTGKCLKTLPAHSDPVSAVHFNRDGSLIVSSSYDGLCRIWDTASGQCLKTLIDDDNPPVSFVKFSPNGKYILAATLDNTLKLWDYSKGKCLKTYTGHKNEKYCIFANFSVTGGKWIVSGSEDNLVYIWNLQTKEIVQKLQGHTDVVISTACHPTENIIASAALENDKTIKLWKSDC",
+          "msa_unpaired": "msas/9xjt/A_unpaired.a3m",
+          "msa_depth_unpaired": 27444
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "ccd": "P7M",
+          "smiles": "c1cc(c(cc1Cl)Cl)C(=O)NS(=O)(=O)c2ccc(s2)Br",
+          "n_heavy_atoms": 20
+        }
+      ],
+      "truth_path": "truth/9xjt.bcif"
+    },
+    {
+      "target_id": "29xb",
+      "pdb_id": "29XB",
+      "assembly_id": "1",
+      "release_date": "2026-12-02",
+      "resolution": 1.71,
+      "category": "protein_ligand",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "Human METTL21A + HK474 inhibitor (A1J5E, post-cutoff)",
+      "num_tokens": 242,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "GETTEFGLQKFHKPLATFSFANHTIQIRQDWRHLGVAAVVWDAAIVLSTYLEMGAVELRGRSAVELGAGTGLVGIVAALLGAHVTITDRKVALEFLKSNVQANLPPHIQTKTVVKELTWGQNLGSFSPGEFDLILGADIIYLEETFTDLLQTLEHLCSNHSVILLACRIRYERDNNFLAMLERQFTVRKVHYDPEKDVHIYEAQKRNQKEDL",
+          "msa_unpaired": "msas/29xb/A_unpaired.a3m",
+          "msa_depth_unpaired": 10402
+        },
+        {
+          "kind": "ligand",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "ccd": "A1J5E",
+          "smiles": "c1cc(ccc1NC(=O)[C@@H]2[C@H]([C@H]([C@@H](O2)n3cnc4c3ncnc4N)O)O)SC(F)F",
+          "use_smiles": true,
+          "n_heavy_atoms": 30
+        }
+      ],
+      "truth_path": "truth/29xb.bcif"
+    },
+    {
+      "target_id": "1lmb",
+      "pdb_id": "1LMB",
+      "assembly_id": "1",
+      "release_date": "1991-11-05",
+      "resolution": 1.8,
+      "category": "protein_nucleic",
+      "tier": "anchor",
+      "smoke": true,
+      "description": "Lambda repressor dimer + 20bp operator dsDNA",
+      "num_tokens": 224,
+      "entities": [
+        {
+          "kind": "dna",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "AATACCACTGGCGGTGATAT"
+        },
+        {
+          "kind": "dna",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "TATATCACCGCCAGTGGTAT"
+        },
+        {
+          "kind": "protein",
+          "chain_ids": ["C", "D"],
+          "source_asym_ids": ["C", "D"],
+          "sequence": "STKKKPLTQEQLEDARRLKAIYEKKKNELGLSQESVADKMGMGQSGVGALFNGINALNAYNAALLAKILKVSVEEFSPSIAREIYEMYEAVS",
+          "msa_unpaired": "msas/1lmb/C_unpaired.a3m",
+          "msa_depth_unpaired": 4841
+        }
+      ],
+      "truth_path": "truth/1lmb.bcif"
+    },
+    {
+      "target_id": "9rvp",
+      "pdb_id": "9RVP",
+      "assembly_id": "1",
+      "release_date": "2025-07-30",
+      "resolution": 1.9,
+      "category": "protein_nucleic",
+      "tier": "challenging",
+      "smoke": false,
+      "description": "TMEV 2A protein + 34nt RNA (post-cutoff)",
+      "num_tokens": 171,
+      "entities": [
+        {
+          "kind": "protein",
+          "chain_ids": ["A"],
+          "source_asym_ids": ["A"],
+          "sequence": "GSHMNPASLYRIDLFITFTDELITFDYKVHGRPVLTFRIPGFGLTPAGRMLVCMGEKPAHSPFTSSKSLYHVIFTSTCNSFSFTIYKGRYRSWKKPIHDELVDRGYTTFREFFKAVRGYHADYYKQRLIHDVEMNPG",
+          "msa_unpaired": "msas/9rvp/A_unpaired.a3m",
+          "msa_depth_unpaired": 6
+        },
+        {
+          "kind": "rna",
+          "chain_ids": ["B"],
+          "source_asym_ids": ["B"],
+          "sequence": "CAAGGUGCGGUGCUAACUAAAUCCCUAGCACCCC"
+        }
+      ],
+      "truth_path": "truth/9rvp.bcif",
+      "sites": 2
+    }
+  ]
+}
