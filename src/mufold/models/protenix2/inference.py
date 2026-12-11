@@ -34,7 +34,6 @@ from mufold.models.protenix2.summary import (
 from mufold.nn.alphafold3.confidence import (
     ReducedAf3Confidence,
     build_af3_confidence_outputs,
-    concat_af3_confidence,
     cut_af3_confidence,
     prepare_af3_summary_inputs,
 )
@@ -46,17 +45,18 @@ from mufold.nn.precision import (
     bf16_pair_carry,
     precision_dtype,
     resolve_precision,
-    stream_confidence,
 )
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     StageArgs,
     StageCache,
     partition_params,
+    run_confidence_samples,
     stage_compiler_options,
     staged_executables,
-    to_host_numpy,
+    streamed_coords_spec,
     to_jax_arrays,
+    widen_float32,
 )
 from mufold.options import (
     PredictionOptions,
@@ -70,7 +70,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
-from mufold.progress import run_stage, stage_scope
+from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -562,24 +562,13 @@ def _forward(
         total=statics["sampler"].num_steps,
         unit="steps",
     )
-    n_out = int(coords.shape[0])
-    if stream_confidence(int(batch["asym_id"].shape[0]), n_out):
-        parts = []
-        with stage_scope("confidence", total=n_out, unit="samples") as step:
-            for i in range(n_out):
-                part = confidence_stage(params, batch, conf_trunk, coords[i : i + 1])
-                if n_token is not None and n_atom is not None:
-                    part = cut_af3_confidence(part, n_token, n_atom)
-                parts.append(to_host_numpy(part))
-                step(i + 1)
-        confidence: ConfidencePredictions | ReducedAf3Confidence = concat_af3_confidence(parts)
-    else:
-        confidence = run_stage(
-            "confidence",
-            lambda: confidence_stage(params, batch, conf_trunk, coords),
-            total=n_out,
-            unit="samples",
-        )
+    confidence: ConfidencePredictions | ReducedAf3Confidence
+    confidence, _ = run_confidence_samples(
+        coords,
+        lambda coords_slice, _is_last: confidence_stage(params, batch, conf_trunk, coords_slice),
+        n_tokens=int(batch["asym_id"].shape[0]),
+        trim=None if (n_token is None or n_atom is None) else (lambda part: cut_af3_confidence(part, n_token, n_atom)),
+    )
     return coords, confidence, distogram, report
 
 
@@ -608,10 +597,7 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
     n_tokens = int(batch["asym_id"].shape[0])
 
     def conf_args(outs: Sequence[Any]) -> tuple[Any, ...]:
-        coords_s = outs[1]
-        if stream_confidence(n_tokens, int(coords_s.shape[0])):
-            coords_s = jax.ShapeDtypeStruct((1, *coords_s.shape[1:]), coords_s.dtype)
-        return (params, batch, outs[0][0], coords_s)
+        return (params, batch, outs[0][0], streamed_coords_spec(outs[1], n_tokens))
 
     return (
         lambda outs: (params, batch, k_trunk),
@@ -653,7 +639,7 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
                 z=trunk.z,
             )
         else:
-            trunk = jax.tree.map(lambda a: a.astype(jnp.float32), trunk)
+            trunk = widen_float32(trunk)
         with autocast(dtype):
             return model.sample_coordinates(batch, trunk, key=key, config=sampler, padded=padded)
 

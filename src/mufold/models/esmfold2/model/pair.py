@@ -8,8 +8,10 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
+from mufold.nn.pair_block import plan_pair_block as _plan_pair_block
+from mufold.nn.pair_block import prepare_pair_block as _prepare_pair_block
 from mufold.nn.precision import compute_dtype
-from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, scan_steps, stack_blocks
 from mufold.nn.swiglu import fused_swiglu_supported, swiglu_transition
 from mufold.nn.transition import _swiglu_chunked
 from mufold.nn.triangle import triangle_multiplicative_update
@@ -18,56 +20,24 @@ from mufold.progress import active_recycle, emit_trunk_block
 
 def plan_pair_block(block: Any, pair: Array, kernel: TriangleKernel) -> Any:
     """Return a CUDA ``PairBlockPlan`` when an ESMFold2 pair block can run on accelerated inference kernels."""
-    if (compute_dtype() or pair.dtype) != jnp.bfloat16:
-        return None
-    infer = cuda_infer(kernel)
-    if infer is None:
-        return None
-    c = int(pair.shape[-1])
-    tr = block.pair_transition
-    if tr.norm.weight is None or tr.norm.bias is None:
-        return None
-    for tm in (block.tri_mul_out._engine, block.tri_mul_in._engine):
-        if (
-            tm.norm_start.weight is None
-            or tm.norm_start.bias is None
-            or tm.norm_mix.weight is None
-            or tm.norm_mix.bias is None
-            or tm.proj_emit.in_features != c
-        ):
-            return None
-    return infer.plan_pair_block(
+    return _plan_pair_block(
         pair,
-        swiglu_hidden=int(tr.ffn.w3.in_features),
+        tri_mul_out=block.tri_mul_out,
+        tri_mul_in=block.tri_mul_in,
+        transition=block.pair_transition,
+        kernel=kernel,
         require_all=True,
-        eps_tm=EPS,
-        eps_sw=tr.norm.eps,
-    )
-
-
-def _tm_weights(tm: "TriangleMultiplicativeBlock", infer: Any) -> Any:
-    w = tm.proj_bundle.weight
-    two_h = w.shape[-2] // 2
-    return infer.TriMulWeights(
-        wg_in=w[..., two_h:, :],
-        wp_in=w[..., :two_h, :],
-        wo=tm.proj_emit.weight,
-        wg_out=tm.proj_gate.weight,
-        nw_in=tm.norm_start.weight,
-        nb_in=tm.norm_start.bias,
-        nw_out=tm.norm_mix.weight,
-        nb_out=tm.norm_mix.bias,
+        allow_bf16_z=True,
     )
 
 
 def prepare_pair_block(block: Any, plan: Any, infer: Any) -> Any:
-    tr = block.pair_transition
-    w12 = tr.ffn.w12.weight
-    h = w12.shape[-2] // 2
-    return plan.prepare(
-        tri_mul_out=_tm_weights(block.tri_mul_out._engine, infer),
-        tri_mul_in=_tm_weights(block.tri_mul_in._engine, infer),
-        swiglu=infer.SwiGluWeights(w12[..., :h, :], w12[..., h:, :], tr.ffn.w3.weight, tr.norm.weight, tr.norm.bias),
+    return _prepare_pair_block(
+        plan,
+        infer,
+        tri_mul_out=block.tri_mul_out,
+        tri_mul_in=block.tri_mul_in,
+        transition=block.pair_transition,
     )
 
 
@@ -323,28 +293,17 @@ class FoldingTrunk(eqx.Module):
             assert infer is not None
             q_stacked = prepare_pair_block(stacked, plan, infer)
 
-        if track_blocks:
-
-            def tracked_step(carry: Array, xs: tuple[PairUpdateBlock, Any, Any]) -> tuple[Array, None]:
-                params, q_params, idx = xs
-                out_ = eqx.combine(params, static)(
-                    carry, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params
-                )
-                emit_trunk_block(idx, total_blocks, out_, offset=progress_offset)
-                return out_, None
-
-            out, _ = jax.lax.scan(
-                jax.checkpoint(tracked_step) if remat else tracked_step,
-                pair,
-                (stacked, q_stacked, jnp.arange(n_blocks)),
-            )
-            return out
-
-        def step(carry: Array, xs: tuple[PairUpdateBlock, Any]) -> tuple[Array, None]:
-            params, q_params = xs
-            return eqx.combine(params, static)(
-                carry, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params
-            ), None
-
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, pair, (stacked, q_stacked))
-        return out
+        return scan_steps(
+            lambda carry, xs: eqx.combine(xs[0], static)(
+                carry, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=xs[1]
+            ),
+            pair,
+            (stacked, q_stacked),
+            remat=remat,
+            n_steps=n_blocks,
+            on_step=(
+                (lambda idx, out_: emit_trunk_block(idx, total_blocks, out_, offset=progress_offset))
+                if track_blocks
+                else None
+            ),
+        )

@@ -28,6 +28,8 @@ __all__ = [
     "resolve_trimul_kernel",
     "split_triangle_kernels",
     "stage_backend_available",
+    "supports_biased_attention",
+    "windowed_biased_attention_op",
 ]
 
 _FAST_INFERENCE: ContextVar[bool | None] = ContextVar("mufold_fast_inference", default=None)
@@ -200,6 +202,20 @@ def cuda_dt_op(
 
 def _explicit_matmul_precision() -> bool:
     return jax.config.jax_default_matmul_precision is not None
+
+
+def supports_biased_attention(dtype: Any, head_dim: int, *, allow_mlx: bool = True) -> bool:
+    """True when ``hpf_jax.biased_attention`` supports ``(dtype, head_dim)`` in the current scope."""
+    if _explicit_matmul_precision():
+        return False
+    if allow_mlx and mlx_available():
+        return head_dim <= 128
+    return cuda_rt_available() and hpf_jax.supports_triangle_attention(dtype, head_dim)
+
+
+def windowed_biased_attention_op() -> Any | None:
+    """Return ``hpf_jax.windowed_biased_attention`` when available on the installed highpairformer."""
+    return getattr(hpf_jax, "windowed_biased_attention", None)
 
 
 def resolve_kernel(requested: TriangleKernel, *, supported: bool = True) -> TriangleKernel:

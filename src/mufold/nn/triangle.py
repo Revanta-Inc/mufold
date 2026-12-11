@@ -7,6 +7,7 @@ from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import Attention
+from mufold.nn.chunk import map_rows, update_rows_inplace
 from mufold.nn.kernels import (
     TriangleKernel,
     mlx_available,
@@ -14,7 +15,7 @@ from mufold.nn.kernels import (
     resolve_trimul_kernel,
 )
 from mufold.nn.linear import Linear, linear
-from mufold.nn.norm import LayerNorm
+from mufold.nn.norm import LayerNorm, layer_norm
 from mufold.nn.precision import cast, compute_dtype
 
 __all__ = [
@@ -43,33 +44,6 @@ def row_chunk_size(
     return max(1, budget // per_row)
 
 
-def layer_norm(
-    x: Float[Array, "... c"],
-    weight: Float[Array, " c"] | None,
-    bias: Float[Array, " c"] | None,
-    eps: float = 1e-5,
-    *,
-    fast_variance: bool = False,
-    axis: int = -1,
-) -> Float[Array, "... c"]:
-    """Functional form of `LayerNorm`, float32 statistics included."""
-    x32 = x.astype(jnp.float32)
-    mean = x32.mean(axis=axis, keepdims=True)
-    centered = x32 - mean
-    if fast_variance:
-        variance = jnp.mean(jnp.square(x32), axis, keepdims=True) - jnp.square(mean)
-    else:
-        variance = jnp.mean(jnp.square(centered), axis, keepdims=True)
-    out = centered * jax.lax.rsqrt(variance + eps)
-    shape = [1] * x.ndim
-    shape[axis] = -1
-    if weight is not None:
-        out = out * weight.astype(jnp.float32).reshape(shape)
-    if bias is not None:
-        out = out + bias.astype(jnp.float32).reshape(shape)
-    return out.astype(x.dtype)
-
-
 class TriangleWeights(NamedTuple):
     norm_in_weight: Array
     norm_in_bias: Array
@@ -83,6 +57,16 @@ class TriangleWeights(NamedTuple):
     g_in_bias: Array | None
     p_out_bias: Array | None
     g_out_bias: Array | None
+
+
+def _cast_trimul_inputs(z: Array, w: TriangleWeights) -> tuple[Array, TriangleWeights]:
+    """Cast input and projection parameters to the active autocast dtype while keeping layer-norm stats in float32."""
+    z_in, p_in_w, g_in_w, p_out_w, g_out_w = cast(z, w.p_in_weight, w.g_in_weight, w.p_out_weight, w.g_out_weight)
+    p_in_b, g_in_b, p_out_b, g_out_b = cast(w.p_in_bias, w.g_in_bias, w.p_out_bias, w.g_out_bias)
+    return z_in, TriangleWeights(
+        w.norm_in_weight, w.norm_in_bias, p_in_w, g_in_w, w.norm_out_weight, w.norm_out_bias,
+        p_out_w, g_out_w, p_in_b, g_in_b, p_out_b, g_out_b,
+    )  # fmt: skip
 
 
 def triangle_multiplicative_update(
@@ -107,28 +91,14 @@ def triangle_multiplicative_update(
     fast_variance: bool = False,
 ) -> Float[Array, "... n n c_z"]:
     c_hidden = p_in_weight.shape[0] // 2
-    # Under autocast the projections run in the compute dtype; the layer
-    # norms keep float32 statistics either way.
-    z_in, p_in_weight, g_in_weight, p_out_weight, g_out_weight = cast(
-        z, p_in_weight, g_in_weight, p_out_weight, g_out_weight
-    )
-    p_in_bias, g_in_bias, p_out_bias, g_out_bias = cast(p_in_bias, g_in_bias, p_out_bias, g_out_bias)
-    # The fused kernel folds both projections into one GEMM, which requires the
-    # hidden and pair widths to agree.
-    weights = TriangleWeights(
-        norm_in_weight,
-        norm_in_bias,
-        p_in_weight,
-        g_in_weight,
-        norm_out_weight,
-        norm_out_bias,
-        p_out_weight,
-        g_out_weight,
-        p_in_bias,
-        g_in_bias,
-        p_out_bias,
-        g_out_bias,
-    )
+    z_in, weights = _cast_trimul_inputs(
+        z,
+        TriangleWeights(
+            norm_in_weight, norm_in_bias, p_in_weight, g_in_weight,
+            norm_out_weight, norm_out_bias, p_out_weight, g_out_weight,
+            p_in_bias, g_in_bias, p_out_bias, g_out_bias,
+        ),
+    )  # fmt: skip
     has_bias = any(bias is not None for bias in weights[8:])
     which = resolve_trimul_kernel(kernel, z_in, c_hidden=c_hidden, has_bias=has_bias, fast_variance=fast_variance)
     if which == "highpairformer":
@@ -283,9 +253,7 @@ class TriangleAttention(eqx.Module):
     ) -> Float[Array, "... i j c"]:
         """`transpose` overrides node orientation without changing checkpoint fields; no `mask` attends everywhere."""
         transpose = not self.starting if transpose is None else transpose
-        which = resolve_triattn_kernel(
-            kernel, x, head_dim=self.mha.c_hidden, masked=mask is not None, inf=self.inf
-        )
+        which = resolve_triattn_kernel(kernel, x, head_dim=self.mha.c_hidden, masked=mask is not None, inf=self.inf)
         fused = which == "highpairformer"
         n_rows = x.shape[-2] if transpose else x.shape[-3]
         if fused and x.ndim == 3 and (fused_row_chunk is not None or n_rows > FUSED_ATTENTION_CHUNK_ABOVE):
@@ -394,59 +362,36 @@ class TriangleAttention(eqx.Module):
         row_chunk: int,
     ) -> Float[Array, "i j c"]:
         """Row-chunk fused triangle attention with non-overlapping in-place residual updates."""
-        n_rows = z.shape[1] if transpose else z.shape[0]
-        n_seq = z.shape[0] if transpose else z.shape[1]
-        c = z.shape[2]
-        h = self.mha.num_heads
+        axis = 1 if transpose else 0
+        n_rows = int(z.shape[axis])
         r = min(row_chunk, n_rows)
-        full = (n_rows // r) * r
-        starts = jnp.arange(0, full, r, dtype=jnp.int32)
 
-        def slice_z(buf: Array, r0: Array | int, n_sl: int) -> Array:
-            if transpose:
-                return jnp.swapaxes(jax.lax.dynamic_slice(buf, (0, r0, 0), (n_seq, n_sl, c)), 0, 1)
-            return jax.lax.dynamic_slice(buf, (r0, 0, 0), (n_sl, n_seq, c))
+        def to_rows(slab: Array) -> Array:
+            return jnp.swapaxes(slab, 0, 1) if transpose else slab
 
-        def bias_slab(z_sl: Array) -> Array:
-            return jnp.moveaxis(self.linear(self.layer_norm(z_sl)), -1, -3).astype(jnp.float32)
-
-        bias = jnp.zeros((h, n_rows, n_seq), jnp.float32)
-        if full > 0:
-            bias, _ = jax.lax.scan(
-                jax.checkpoint(
-                    lambda acc, r0: (jax.lax.dynamic_update_slice(acc, bias_slab(slice_z(z, r0, r)), (0, r0, 0)), None),
-                    prevent_cse=False,
-                ),
-                bias,
-                starts,
-            )
-        if full < n_rows:
-            bias = jax.lax.dynamic_update_slice(bias, bias_slab(slice_z(z, full, n_rows - full)), (0, full, 0))
+        bias = map_rows(
+            n_rows,
+            lambda r0, n_sl: jnp.moveaxis(
+                self.linear(self.layer_norm(to_rows(jax.lax.dynamic_slice_in_dim(z, r0, n_sl, axis=axis)))), -1, -3
+            ).astype(jnp.float32),
+            chunk_size=r,
+            axis=1,
+        )
 
         out_dtype = jnp.dtype(compute_dtype() or jnp.result_type(z.dtype, self.mha.linear_o.weight.dtype))
-        in_place = residual and out_dtype == z.dtype
 
-        def run_slab(acc: Array, r0: Array | int, n_sl: int) -> Array:
-            z_sl = slice_z(acc if in_place else z, r0, n_sl)
-            if mask is None:
-                m_sl = None
-            elif transpose:
-                m_sl = jnp.swapaxes(jax.lax.dynamic_slice(mask, (0, r0), (n_seq, n_sl)), 0, 1)
-            else:
-                m_sl = jax.lax.dynamic_slice(mask, (r0, 0), (n_sl, n_seq))
+        def slab_out(slab: Array, r0: Array | int, n_sl: int) -> Array:
+            z_sl = to_rows(slab)
+            m_sl = None if mask is None else to_rows(jax.lax.dynamic_slice_in_dim(mask, r0, n_sl, axis=axis))
             upd = self._fused_slab(self.layer_norm(z_sl), m_sl, bias)
             val = (z_sl + upd if residual else upd).astype(out_dtype)
-            if transpose:
-                return jax.lax.dynamic_update_slice(acc, jnp.swapaxes(val, 0, 1), (0, r0, 0))
-            return jax.lax.dynamic_update_slice(acc, val, (r0, 0, 0))
+            return to_rows(val)
 
-        out = z if in_place else jnp.zeros(z.shape, dtype=out_dtype)
-        if full > 0:
-            out, _ = jax.lax.scan(
-                jax.checkpoint(lambda acc, r0: (run_slab(acc, r0, r), None), prevent_cse=False),
-                out,
-                starts,
-            )
-        if full < n_rows:
-            out = run_slab(out, full, n_rows - full)
-        return out
+        if residual and out_dtype == z.dtype:
+            return update_rows_inplace(z, slab_out, chunk_size=r, axis=axis)
+        return map_rows(
+            n_rows,
+            lambda r0, n_sl: slab_out(jax.lax.dynamic_slice_in_dim(z, r0, n_sl, axis=axis), r0, n_sl),
+            chunk_size=r,
+            axis=axis,
+        )

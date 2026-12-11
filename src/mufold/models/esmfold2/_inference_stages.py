@@ -6,13 +6,11 @@ from typing import TYPE_CHECKING, Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jaxtyping import Array
 
 from mufold.convert import check_weight_precision
 from mufold.models.esmfold2.model.common import atoms_of
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
-from mufold.models.esmfold2.model.heads import PAE_RANGE
 from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.esmfold2.model.release import ESMFold2
 from mufold.models.esmfold2.model.sampler import draw_sampler_noise
@@ -21,9 +19,15 @@ from mufold.nn.precision import (
     bf16_pair_carry,
     large_n_above,
     precision_dtype,
-    stream_confidence,
 )
-from mufold.nn.stages import StageArgs, StageCache, map_samples, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    StageArgs,
+    StageCache,
+    map_samples,
+    stage_compiler_options,
+    staged_executables,
+    streamed_coords_spec,
+)
 
 if TYPE_CHECKING:
     from mufold.models.esmfold2.inference import SamplerConfig
@@ -44,19 +48,6 @@ compilation_cache = StageCache()
 
 def _without_esmc(tree: Any) -> Any:
     return eqx.tree_at(lambda m: m.esmc, tree, None, is_leaf=lambda x: x is None)
-
-
-def _tm_expected_jax(pae_logits: Array, token_mask: Array) -> Array:
-    """Device-side expected TM-score term per residue pair, matching ``summary._tm_expected``."""
-    n_bins = pae_logits.shape[-1]
-    bin_width = np.float32(PAE_RANGE[1] / n_bins)
-    centers = jnp.asarray((np.arange(n_bins, dtype=np.float32) + np.float32(0.5)) * bin_width)
-    n_res = jnp.sum(token_mask.astype(jnp.float32))
-    d0 = jnp.float32(1.24) * jnp.power(
-        jnp.maximum(n_res, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
-    ) - jnp.float32(1.8)
-    per_bin = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(centers / d0))
-    return jnp.sum(jax.nn.softmax(pae_logits.astype(jnp.float32), axis=-1) * per_bin, axis=-1)
 
 
 def _cut_confidence(confidence: Mapping[str, Array], n_token: int, n_atom: int) -> dict[str, Array]:
@@ -89,10 +80,6 @@ def _post_trunk_features(f: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in f.items() if k not in _TRUNK_ONLY_KEYS}
 
 
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return stream_confidence(n_tokens, num_samples, single_sample=True)
-
-
 def _executables(model: Model, arrays: tuple[Any, ...], statics: dict[str, Any]) -> tuple[Any, ...]:
     """The four stages (ESM-C, trunk, sampler, confidence) for these inputs, compiled once per signature."""
     check_weight_precision(model.folding_trunk, statics["precision"])
@@ -118,17 +105,18 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
         x_inputs, token_mask, z, _ = outs[1]
         return x_inputs, token_mask, z
 
-    def conf_coords(coords_out: Any) -> Any:
-        if _stream_confidence(n_tokens, coords_out.shape[0]):
-            return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
-        return coords_out
-
     fold_params = _without_esmc(params)
     return (
         lambda outs: None if lm is None else (params.esmc, *lm),
         lambda outs: (fold_params, f, jax.eval_shape(lambda x: x, lm_given) if lm is None else outs[0], k_trunk),
         lambda outs: (fold_params, f_post, *trunk_outputs(outs), k_sample),
-        lambda outs: (fold_params, f_post, *trunk_outputs(outs), conf_coords(outs[2]), intra),
+        lambda outs: (
+            fold_params,
+            f_post,
+            *trunk_outputs(outs),
+            streamed_coords_spec(outs[2], n_tokens, single_sample=True),
+            intra,
+        ),
     )
 
 

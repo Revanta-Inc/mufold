@@ -74,6 +74,30 @@ class SamplerTrajectory(NamedTuple):
     x_aligned: Array
 
 
+def edm_input(x_noisy: Array, sigma: Array, sigma_data: float = 16.0) -> Array:
+    """Scale noisy coordinates to unit variance for EDM preconditioning."""
+    t = jnp.asarray(sigma, jnp.float32)
+    return x_noisy.astype(jnp.float32) / jnp.sqrt(t * t + sigma_data * sigma_data)
+
+
+def edm_denoised(x_noisy: Array, r_update: Array, sigma: Array, sigma_data: float = 16.0) -> Array:
+    """Combine skip and network output under EDM preconditioning."""
+    t = jnp.asarray(sigma, jnp.float32)
+    s2 = sigma_data * sigma_data
+    t2 = t * t
+    return (s2 / (s2 + t2)) * x_noisy.astype(jnp.float32) + ((sigma_data * t) / jnp.sqrt(s2 + t2)) * r_update.astype(
+        jnp.float32
+    )
+
+
+def edm_c_noise(sigma: Array, sigma_data: float = 16.0, *, min_ratio: float | None = 1e-20) -> Array:
+    """EDM log-noise conditioning scalar ``0.25 * log(sigma / sigma_data)``."""
+    ratio = jnp.asarray(sigma, jnp.float32) / sigma_data
+    if min_ratio is not None:
+        ratio = jnp.maximum(ratio, min_ratio)
+    return jnp.log(ratio) * 0.25
+
+
 def karras_schedule(
     num_steps: int,
     *,
@@ -151,6 +175,25 @@ def hoisted_draws(
         return StepDraws(atom_noise(s_keys[0], shape, dtype), rot, tr, k_hook)
 
     return init_noise, (step_keys, rotations, translations), draw
+
+
+def replay_draws(
+    key: PRNGKeyArray,
+    draws: SamplerDraws,
+    num_steps: int,
+    *,
+    key_splits: int,
+) -> tuple[Array, tuple[Array, StepDraws], Callable[[tuple[Array, StepDraws]], StepDraws]]:
+    """Build ``integrate`` inputs that replay ``draws`` while deriving per-step guidance keys."""
+    _, loop_key = jax.random.split(key)
+    step_keys = jax.random.split(loop_key, num_steps)
+
+    def draw(inputs: tuple[Array, StepDraws]) -> StepDraws:
+        step_key, replayed = inputs
+        k_hook = jax.random.split(step_key, key_splits)[-1]
+        return replayed._replace(key=k_hook)
+
+    return draws.init_noise, (step_keys, draws.steps), draw
 
 
 def integrate(

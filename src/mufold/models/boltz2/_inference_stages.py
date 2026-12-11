@@ -17,7 +17,6 @@ from mufold.nn.precision import (
     Precision,
     autocast,
     bf16_pair_carry,
-    large_n_above,
     precision_dtype,
     stream_above,
     stream_confidence,
@@ -28,6 +27,7 @@ from mufold.nn.stages import (
     partition_params,
     stage_compiler_options,
     staged_executables,
+    streamed_coords_spec,
     widen_float32,
 )
 
@@ -65,18 +65,6 @@ class _Plan:
     keep_confidence_logits: bool = False
     masked_centering: bool = False
     padded: bool = True
-
-
-def _offload_distogram(n_tokens: int) -> bool:
-    return n_tokens > stream_above()
-
-
-def _offload_trunk_z(n_tokens: int) -> bool:
-    return n_tokens > large_n_above(2.0)
-
-
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return stream_confidence(n_tokens, num_samples, single_sample=True)
 
 
 def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:
@@ -153,7 +141,7 @@ def _compiled(
     with_affinity: bool,
 ) -> tuple[Any, Any, tuple]:
     n_tokens = int(feats["token_pad_mask"].shape[0])
-    offload_disto = _offload_distogram(n_tokens)
+    offload_disto = n_tokens > stream_above()
     stages = staged_executables(
         compilation_cache,
         (model, steering),
@@ -184,16 +172,14 @@ def _stage_args(
         return t
 
     def conf_args(outs: Sequence[Any]) -> tuple[Any, ...]:
-        coords_s = outs[1]
-        if _stream_confidence(n_tokens, int(coords_s.shape[0])):
-            coords_s = jax.ShapeDtypeStruct((1, *coords_s.shape[1:]), coords_s.dtype)
+        coords_s = streamed_coords_spec(outs[1], n_tokens, single_sample=True)
         return (params, feats, trunk_post(outs), coords_s, outs[0][2])
 
     def aff_args(outs: Sequence[Any]) -> tuple[Any, ...] | None:
         if not with_affinity:
             return None
         iptm = outs[2]["iptm"]
-        if _stream_confidence(n_tokens, int(outs[1].shape[0])):
+        if stream_confidence(n_tokens, int(outs[1].shape[0]), single_sample=True):
             iptm = jax.ShapeDtypeStruct((int(outs[1].shape[0]), *iptm.shape[1:]), iptm.dtype)
         return (params, feats, trunk_post(outs), outs[1], iptm)
 
@@ -280,20 +266,14 @@ _UNUSED_INFERENCE_KEYS = frozenset({"r_set_to_rep_atom", "token_to_center_atom"}
 def _compact_index_matrices(feats: Mapping[str, Any]) -> dict[str, Any]:
     """Drop unused host-only 2D matrices and compact one-hot atom/token maps to 1D int32 indices."""
     out = {k: v for k, v in feats.items() if k not in _UNUSED_INFERENCE_KEYS}
-    a2t = out.get("atom_to_token")
-    if a2t is not None:
-        arr = np.asarray(a2t)
-        if arr.ndim == 2 and "atom_pad_mask" in out:
-            pad = np.asarray(out["atom_pad_mask"]) > 0
-            if np.array_equal(arr.any(axis=-1), pad):
-                out["atom_to_token"] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
-    rep = out.get("token_to_rep_atom")
-    if rep is not None:
-        arr = np.asarray(rep)
-        if arr.ndim == 2 and "token_pad_mask" in out:
-            pad = np.asarray(out["token_pad_mask"]) > 0
-            if np.array_equal(arr.any(axis=-1), pad):
-                out["token_to_rep_atom"] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
+    for key, mask_key in (("atom_to_token", "atom_pad_mask"), ("token_to_rep_atom", "token_pad_mask")):
+        mat = out.get(key)
+        if mat is not None and mask_key in out:
+            arr = np.asarray(mat)
+            if arr.ndim == 2:
+                pad = np.asarray(out[mask_key]) > 0
+                if np.array_equal(arr.any(axis=-1), pad):
+                    out[key] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
     return out
 
 

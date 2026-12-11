@@ -17,8 +17,8 @@ from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
 from mufold.nn.kernels import fast_inference_state, is_stage_array, stage_backend_available
-from mufold.nn.precision import large_n_above, threshold_cache_key
-from mufold.progress import check_aborted, progress_observer, step_callbacks_enabled
+from mufold.nn.precision import large_n_above, stream_above, stream_confidence, threshold_cache_key
+from mufold.progress import check_aborted, progress_observer, run_stage, stage_scope, step_callbacks_enabled
 
 __all__ = [
     "CompilationRecord",
@@ -26,12 +26,16 @@ __all__ = [
     "StageCache",
     "call_consuming",
     "compile_stages",
+    "concat_host_tree",
     "map_samples",
+    "offload_distogram",
     "offload_to_cpu",
     "partition_params",
     "release_device_weights",
+    "run_confidence_samples",
     "stage_compiler_options",
     "staged_executables",
+    "streamed_coords_spec",
     "to_host_numpy",
     "to_jax_arrays",
     "trim_host_memory",
@@ -130,6 +134,61 @@ def offload_to_cpu(arr: Any) -> Any:
     return jax.device_put(host, cpus[0]) if cpus else jnp.asarray(host)
 
 
+def offload_distogram(distogram: Any, n_tokens: int, n_real: int | None = None) -> Any:
+    """Offload a trunk distogram to CPU when ``n_tokens > stream_above()``, trimming first if ``n_real`` is set."""
+    if n_tokens <= stream_above():
+        return distogram
+    return offload_to_cpu(distogram[:n_real, :n_real] if n_real is not None else distogram)
+
+
+def concat_host_tree[T](parts: Sequence[T], *, to_cpu: bool = True) -> T:
+    """Concatenate a sequence of single-sample host pytrees along axis 0 (optionally wrapping on CPU JAX)."""
+    cpus = jax.devices("cpu") if to_cpu else []
+
+    def cat(*xs: Any) -> Any:
+        arr = np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
+        if not to_cpu:
+            return arr
+        return jax.device_put(arr, cpus[0]) if cpus else jnp.asarray(arr)
+
+    return jax.tree.map(cat, *parts)
+
+
+def streamed_coords_spec(coords: Any, n_tokens: int, *, single_sample: bool = False) -> Any:
+    """Single-sample ``ShapeDtypeStruct`` when confidence will stream, else ``coords`` unchanged."""
+    if stream_confidence(n_tokens, int(coords.shape[0]), single_sample=single_sample):
+        return jax.ShapeDtypeStruct((1, *coords.shape[1:]), coords.dtype)
+    return coords
+
+
+def run_confidence_samples[T](
+    coords: Any,
+    run_chunk: Callable[[Any, bool], T],
+    *,
+    n_tokens: int,
+    single_sample: bool = False,
+    trim: Callable[[T], T] | None = None,
+    to_cpu: bool = True,
+) -> tuple[T, bool]:
+    """Run confidence over ``coords``, streaming one sample at a time above ``stream_above()``.
+
+    Returns ``(result, streamed)``. ``run_chunk(coords_slice, is_last)`` receives either a single-sample
+    slice when streaming or the full ``coords`` tensor otherwise.
+    """
+    n_out = int(coords.shape[0])
+    if stream_confidence(n_tokens, n_out, single_sample=single_sample):
+        parts: list[T] = []
+        with stage_scope("confidence", total=n_out, unit="samples") as step:
+            for i in range(n_out):
+                part = run_chunk(coords[i : i + 1], i == n_out - 1)
+                if trim is not None:
+                    part = trim(part)
+                parts.append(to_host_numpy(part))
+                step(i + 1)
+        return concat_host_tree(parts, to_cpu=to_cpu), True
+    return run_stage("confidence", lambda: run_chunk(coords, True), total=n_out, unit="samples"), False
+
+
 def release_device_weights(tree: Any, *, n_tokens: int) -> bool:
     """Evict cached CUDA stage-runtime buffers and graphs above ``large_n_above()`` (no-op off cuda_rt)."""
     if n_tokens <= large_n_above():
@@ -191,41 +250,28 @@ _PARTITION_CACHE: dict[
 
 def _partition_cached_elem(obj: Any) -> tuple[Any, Any, tuple[Any, ...], Any, Any, tuple[tuple[Any, Any], ...]]:
     """Cache immutable Equinox module partitioning and signature metadata via weak references."""
-    if isinstance(obj, eqx.Module):
+    is_module = isinstance(obj, eqx.Module)
+    if is_module:
         key = id(obj)
         hit = _PARTITION_CACHE.get(key)
         if hit is not None and hit[0]() is obj:
             return hit[1], hit[2], hit[3], hit[4], hit[5], hit[6]
-        params, static = eqx.partition(
-            obj,
-            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
-        )
-        p_leaves, p_def = jax.tree.flatten(params)
-        if any(isinstance(leaf, Tracer) for leaf in p_leaves):
-            s_leaves, s_def = jax.tree.flatten(static)
-            return params, static, tuple(s_leaves), s_def, p_def, ()
-        s_leaves, s_def = jax.tree.flatten(static)
-        p_abs = tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(p_leaves))
-        if len(_PARTITION_CACHE) >= 32:
-            _PARTITION_CACHE.clear()
-        try:
-            ref = weakref.ref(obj, lambda _r, k=key: _PARTITION_CACHE.pop(k, None))
-        except TypeError:
-            return params, static, tuple(s_leaves), s_def, p_def, p_abs
-        _PARTITION_CACHE[key] = (ref, params, static, tuple(s_leaves), s_def, p_def, p_abs)
-        return params, static, tuple(s_leaves), s_def, p_def, p_abs
     params, static = eqx.partition(
         obj,
         lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
     )
     p_leaves, p_def = jax.tree.flatten(params)
     s_leaves, s_def = jax.tree.flatten(static)
-    p_abs = (
-        ()
-        if any(isinstance(leaf, Tracer) for leaf in p_leaves)
-        else tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(p_leaves))
-    )
-    return params, static, tuple(s_leaves), s_def, p_def, p_abs
+    has_tracer = any(isinstance(leaf, Tracer) for leaf in p_leaves)
+    p_abs = () if has_tracer else tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(p_leaves))
+    res = (params, static, tuple(s_leaves), s_def, p_def, p_abs)
+    if is_module and not has_tracer:
+        if len(_PARTITION_CACHE) >= 32:
+            _PARTITION_CACHE.clear()
+        with contextlib.suppress(TypeError):
+            ref = weakref.ref(obj, lambda _r, k=key: _PARTITION_CACHE.pop(k, None))
+            _PARTITION_CACHE[key] = (ref, *res)
+    return res
 
 
 def partition_params(model: Any) -> tuple[Any, Any]:

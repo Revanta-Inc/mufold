@@ -61,19 +61,25 @@ from mufold.models.opendde.summary import (
 from mufold.nn.alphafold3.confidence import (
     ReducedAf3Confidence,
     build_af3_confidence_outputs,
-    concat_af3_confidence,
     cut_af3_confidence,
     prepare_af3_summary_inputs,
 )
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import Precision, default_precision, stream_above, stream_confidence
-from mufold.nn.stages import call_consuming, offload_to_cpu, partition_params, to_host_numpy, to_jax_arrays
+from mufold.nn.precision import Precision, default_precision
+from mufold.nn.stages import (
+    call_consuming,
+    offload_distogram,
+    partition_params,
+    run_confidence_samples,
+    to_host_numpy,
+    to_jax_arrays,
+)
 from mufold.options import RandomKey
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
-from mufold.progress import run_stage, stage_scope
+from mufold.progress import run_stage
 from mufold.soft import RoundedResidue, rounded_metadata
 from mufold.steering import (
     DEFAULT_STEERING_CONFIG,
@@ -459,9 +465,7 @@ def _forward(
     # Template and MSA inputs are dead past the trunk; drop references so BFC can reuse their VRAM.
     del msa, template_features, arrays
     # Distogram is unused by expand/sample/confidence; offload at large N so it does not sit in GPU RAM.
-    if n_token > stream_above():
-        disto = distogram[:n_real_token, :n_real_token] if n_real_token is not None else distogram
-        distogram = offload_to_cpu(disto)
+    distogram = offload_distogram(distogram, n_token, n_real_token)
 
     struct_ref: Any = structural
     s_batch_ref: Any = structural_batch
@@ -508,62 +512,32 @@ def _forward(
     atom_to_token_idx = residue_batch["atom_to_token_idx"]
     asym_id = residue_batch["asym_id"]
     del residue_batch
-    n_out = int(coords.shape[0])
-    if stream_confidence(n_token, n_out):
-        parts = []
-        with stage_scope("confidence", total=n_out, unit="samples") as step:
-            for i in range(n_out):
-                coords_i = coords[i : i + 1]
-                if i == n_out - 1:
-                    conf_args = [
-                        params,
-                        conf_trunk,
-                        coords_i,
-                        rep_atoms,
-                        atom_to_token_idx,
-                        atom_to_tokatom_idx,
-                        token_mask,
-                        asym_id,
-                    ]
-                    conf_trunk = None
-                    part = call_consuming(confidence_stage, conf_args)
-                else:
-                    part = confidence_stage(
-                        params,
-                        conf_trunk,
-                        coords_i,
-                        rep_atoms,
-                        atom_to_token_idx,
-                        atom_to_tokatom_idx,
-                        token_mask,
-                        asym_id,
-                    )
-                if n_real_token is not None and n_real_atom is not None:
-                    part = cut_af3_confidence(part, n_real_token, n_real_atom)
-                parts.append(to_host_numpy(part))
-                step(i + 1)
-        confidence = concat_af3_confidence(parts)
-    else:
 
-        def _run_confidence() -> ConfidencePredictions | ReducedAf3Confidence:
-            nonlocal conf_trunk
-            conf_args = [
-                params,
-                conf_trunk,
-                coords,
-                rep_atoms,
-                atom_to_token_idx,
-                atom_to_tokatom_idx,
-                token_mask,
-                asym_id,
-            ]
+    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> ConfidencePredictions | ReducedAf3Confidence:
+        nonlocal conf_trunk
+        args = [
+            params,
+            conf_trunk,
+            coords_slice,
+            rep_atoms,
+            atom_to_token_idx,
+            atom_to_tokatom_idx,
+            token_mask,
+            asym_id,
+        ]
+        if is_last:
             conf_trunk = None
-            return call_consuming(confidence_stage, conf_args)
+            return call_consuming(confidence_stage, args)
+        return confidence_stage(*args)
 
-        confidence = run_stage(
-            "confidence",
-            _run_confidence,
-            total=n_out,
-            unit="samples",
-        )
+    confidence, _ = run_confidence_samples(
+        coords,
+        _run_conf_chunk,
+        n_tokens=n_token,
+        trim=(
+            None
+            if (n_real_token is None or n_real_atom is None)
+            else (lambda part: cut_af3_confidence(part, n_real_token, n_real_atom))
+        ),
+    )
     return coords, confidence, distogram, report

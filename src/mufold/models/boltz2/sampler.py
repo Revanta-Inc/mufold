@@ -18,6 +18,7 @@ from mufold.sampling import (
     hoisted_draws,
     integrate,
     karras_schedule,
+    replay_draws,
 )
 
 
@@ -77,16 +78,7 @@ def sample(
     if draws is None:
         init_noise, loop_inputs, draw = hoisted_draws(key, num_steps, shape, with_step_key=steering is not None)
     else:
-        _, loop_key = jax.random.split(key)
-        init_noise = draws.init_noise
-        step_keys = jax.random.split(loop_key, num_steps)
-
-        def draw(inputs: tuple) -> StepDraws:
-            step_key, replayed = inputs
-            _, _, _, k_hook = jax.random.split(step_key, 4)
-            return replayed._replace(key=k_hook)
-
-        loop_inputs = (step_keys, draws.steps)
+        init_noise, loop_inputs, draw = replay_draws(key, draws, num_steps, key_splits=4)
 
     def augment(coords: Array, state: Any, drawn: StepDraws) -> tuple[Array, Any]:
         with autocast(None):

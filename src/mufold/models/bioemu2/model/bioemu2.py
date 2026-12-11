@@ -17,6 +17,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.precision import bf16_pair_carry
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
+from mufold.sampling import edm_c_noise, edm_denoised, edm_input
 from mufold.weights import checkpoint_path
 
 
@@ -162,15 +163,14 @@ class BioEmu2(eqx.Module):
         remat: bool = False,
         single_conditioning: Array | None = None,
     ) -> Array:
-        cfg = self.config
-        scale = jax.lax.rsqrt(sigma**2 + cfg.sigma_data**2)
+        sd = self.config.sigma_data
         update = self.structure_module.denoise(
             context,
             trunk.s_inputs,
             trunk.single,
-            coords * scale,
-            jnp.log(sigma / cfg.sigma_data) * 0.25,
+            edm_input(coords, sigma, sd),
+            edm_c_noise(sigma, sd, min_ratio=None),
             remat=remat,
             single_conditioning=single_conditioning,
         )
-        return cfg.sigma_data**2 * scale**2 * coords + sigma * cfg.sigma_data * scale * update
+        return edm_denoised(coords, update, sigma, sd)

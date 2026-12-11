@@ -14,6 +14,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
+from mufold.sampling import edm_denoised, edm_input
 
 __all__ = [
     "DEFAULT_BIAS_HOIST_BYTES",
@@ -362,10 +363,8 @@ class DiffusionModule(eqx.Module):
     ) -> Float[Array, "... n_sample n_atom 3"]:
         sigma = noise_level.astype(jnp.float32)[..., None, None]
         x_f32 = x_noisy.astype(jnp.float32)
-        # EDM preconditioning: feed the network unit-variance coordinates.
-        r_noisy = x_f32 / jnp.sqrt(self.sigma_data**2 + sigma**2)
         r_update = self.f_forward(
-            r_noisy,
+            edm_input(x_f32, sigma, self.sigma_data),
             noise_level.astype(jnp.float32),
             batch,
             s_inputs,
@@ -375,7 +374,4 @@ class DiffusionModule(eqx.Module):
             extra_attn_bias=extra_attn_bias,
             context=context,
         ).astype(jnp.float32)
-        # D = c_skip * x + c_out * F, with c_skip = 1/(1+s^2), c_out = sigma/sqrt(1+s^2).
-        s_ratio = sigma / self.sigma_data
-        scale = jnp.sqrt(1 + s_ratio**2)
-        return (x_f32 / (1 + s_ratio**2) + sigma / scale * r_update).astype(jnp.float32)
+        return edm_denoised(x_f32, r_update, sigma, self.sigma_data)

@@ -6,9 +6,11 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from mufold.geometry import augment_coordinates as _augment_coordinates
 from mufold.geometry import rotations_from_normals, weighted_rigid_align
 from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
 from mufold.progress import emit_step, step_callbacks_enabled
+from mufold.sampling import edm_c_noise, edm_schedule, karras_schedule
 
 
 @dataclass(frozen=True)
@@ -123,17 +125,11 @@ def noise_schedule(
 ) -> np.ndarray:
     if not isinstance(num_steps, int) or isinstance(num_steps, bool) or num_steps < 2:
         raise ValueError("BioEmu2 sampling_steps must be at least 2")
-    steps = np.arange(num_steps, dtype=np.float32)
-    base = np.float32(sigma_max ** (1 / rho)) + steps / np.float32(num_steps - 1) * np.float32(
-        sigma_min ** (1 / rho) - sigma_max ** (1 / rho)
-    )
-    values = np.power(base, np.float32(rho)) * np.float32(sigma_data)
-    return np.concatenate([values, np.zeros(1, np.float32)])
+    return karras_schedule(num_steps, sigma_min=sigma_min, sigma_max=sigma_max, sigma_data=sigma_data, rho=rho)
 
 
 def augment_coordinates(coords: Array, rotation: Array, translation: Array, mask: Array) -> Array:
-    mean = jnp.sum(coords * mask[:, None], axis=0, keepdims=True) / mask.sum()
-    return jnp.einsum("ad,ds->as", coords - mean, rotation, precision=jax.lax.Precision.HIGHEST) + translation
+    return _augment_coordinates(coords, rotation, translation, mask=mask, precision=jax.lax.Precision.HIGHEST)
 
 
 def sample_structures(
@@ -173,13 +169,14 @@ def sample_structures(
     schedule = noise_schedule(
         sampling_steps, sigma_min=cfg.sigma_min, sigma_max=cfg.sigma_max, sigma_data=cfg.sigma_data, rho=sampler.rho
     )
-    # Compute step coefficients in double precision and round once to float32.
-    prev, following = schedule[:-1].astype(np.float64), schedule[1:].astype(np.float64)
-    gamma = np.where(following > sampler.gamma_min, np.float32(sampler.gamma_0), 0).astype(np.float64)
-    t_hat = prev * (1 + gamma)
-    std = sampler.noise_scale * np.sqrt(t_hat**2 - prev**2)
-    coef = sampler.step_scale * (following - t_hat)
-    scalars = tuple(jnp.asarray(v, jnp.float32) for v in (t_hat, std, coef))
+    sched = edm_schedule(
+        schedule,
+        gamma_0=sampler.gamma_0,
+        gamma_min=sampler.gamma_min,
+        noise_scale=sampler.noise_scale,
+        step_scale=sampler.step_scale,
+    )
+    scalars = (sched.t_hat, sched.noise_std, sched.step_coef)
     conditions = feats.get("coords_cond", jnp.zeros_like(feats["template_coords"]))
     if conditions.ndim == 3:
         if conditions.shape != (num_samples, len(feats["atom_mask"]), 3):
@@ -196,7 +193,7 @@ def sample_structures(
     ):
         # The complete sigma schedule is known before sampling. Use larger
         # GEMMs once, sharing time conditioning across all sample chunks.
-        times = jnp.log(scalars[0] / cfg.sigma_data) * 0.25
+        times = edm_c_noise(scalars[0], cfg.sigma_data, min_ratio=None)
         c_schedule = jax.vmap(
             lambda time: model.structure_module.single_conditioner(
                 time,

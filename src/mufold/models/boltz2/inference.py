@@ -20,10 +20,7 @@ from mufold.models.boltz2._inference_stages import (
     _compact_index_matrices,
     _compiled,
     _device_feats,
-    _offload_distogram,
-    _offload_trunk_z,
     _Plan,
-    _stream_confidence,
     _trim,
     compilation_cache,
 )
@@ -49,9 +46,15 @@ from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.potentials.steering import build_steering
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.precision import Precision, resolve_precision
+from mufold.nn.precision import Precision, large_n_above, resolve_precision, stream_above
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import call_consuming, partition_params, to_host_numpy, to_jax_arrays
+from mufold.nn.stages import (
+    call_consuming,
+    partition_params,
+    run_confidence_samples,
+    to_host_numpy,
+    to_jax_arrays,
+)
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -64,7 +67,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
-from mufold.progress import run_stage, stage_scope
+from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -422,7 +425,7 @@ def _run_pass(
     params = partition_params(network)[0]
     trunk_fn, sampler_fn, conf_fn = stages[:3]
     n_tokens = int(feats["token_pad_mask"].shape[0])
-    offload_disto = _offload_distogram(n_tokens)
+    offload_disto = n_tokens > stream_above()
     trunk, pbfactor, contact_probs = run_stage(
         "trunk", lambda: trunk_fn(params, feats), total=plan.recycling_steps + 1, unit="passes"
     )
@@ -463,7 +466,7 @@ def _run_pass(
             trunk = trunk._replace(pdistogram=empty_disto)
             conf_trunk = conf_trunk._replace(pdistogram=empty_disto)
     pdistogram_ref = None if distogram_host is not None else trunk.pdistogram
-    offload_z = not with_affinity and _offload_trunk_z(n_tokens)
+    offload_z = not with_affinity and n_tokens > large_n_above(2.0)
     conf_z_host: np.ndarray | None = None
     conf_shell: Any = None
     if offload_z:
@@ -490,41 +493,28 @@ def _run_pass(
         conf_trunk = conf_shell._replace(z=jnp.asarray(conf_z_host))
         conf_shell = None
         del conf_z_host
-    n_out = int(coords.shape[0])
+
     # Trim padded axes on-device before D2H so padded host arrays are never allocated or pinned by views.
-    if _stream_confidence(n_tokens, n_out):
-        parts = []
-        with stage_scope("confidence", total=n_out, unit="samples") as step:
-            for i in range(n_out):
-                coords_i = coords[i : i + 1]
-                if not with_affinity and i == n_out - 1:
-                    conf_args = [params, feats, conf_trunk, coords_i, contact_probs]
-                    trunk = conf_trunk = None
-                    part = call_consuming(conf_fn, conf_args)
-                else:
-                    part = conf_fn(params, feats, conf_trunk, coords_i, contact_probs)
-                if n_token is not None:
-                    part = _trim(part, n_token)
-                parts.append(to_host_numpy(part))
-                step(i + 1)
-        conf_np = {k: np.concatenate([np.asarray(p[k]) for p in parts], axis=0) for k in parts[0]}
+    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> dict[str, Any]:
+        nonlocal trunk, conf_trunk
+        if not with_affinity and is_last:
+            conf_args = [params, feats, conf_trunk, coords_slice, contact_probs]
+            trunk = conf_trunk = None
+            return call_consuming(conf_fn, conf_args)
+        return conf_fn(params, feats, conf_trunk, coords_slice, contact_probs)
+
+    conf, streamed = run_confidence_samples(
+        coords,
+        _run_conf_chunk,
+        n_tokens=n_tokens,
+        single_sample=True,
+        trim=None if n_token is None else (lambda part: _trim(part, n_token)),
+        to_cpu=False,
+    )
+    if streamed:
+        conf_np = conf
         conf_iptm = jnp.asarray(conf_np["iptm"])
     else:
-
-        def _run_confidence() -> dict[str, Any]:
-            nonlocal trunk, conf_trunk
-            if not with_affinity:
-                conf_args = [params, feats, conf_trunk, coords, contact_probs]
-                trunk = conf_trunk = None
-                return call_consuming(conf_fn, conf_args)
-            return conf_fn(params, feats, conf_trunk, coords, contact_probs)
-
-        conf = run_stage(
-            "confidence",
-            _run_confidence,
-            total=n_out,
-            unit="samples",
-        )
         conf_iptm = conf["iptm"]
         if n_token is not None:
             conf = _trim(conf, n_token)
@@ -552,14 +542,9 @@ def _run_pass(
     )
 
 
-def precompile(
-    model: Boltz2 | Pending[Boltz2],
-    job: Job | JobFeatures,
-    *,
-    key: RandomKey = 0,
-    **options: Unpack[FoldOptions],
-) -> None:
-    """Compile the structure stages :func:`predict` will need for `job`, without running them."""
+def _parse_options(
+    options: Mapping[str, Any], key: RandomKey
+) -> tuple[InferenceConfig, TriangleKernelSpec, Precision, bool, PadTo | None, tuple[Any, Any, Any, Any]]:
     validate_fold_options(options, FoldOptions)
     cfg = sampling_config(
         options.get("cfg") or InferenceConfig(),
@@ -577,12 +562,26 @@ def precompile(
             cfg,
             steering=replace(cfg.steering, fk_steering=True, physical_guidance_update=True),
         )
-    resolved_key = random_key(key)
-    kernel = pack_triangle_kernel(options)
-    precision = resolve_precision(options.get("precision"))
-    keep_logits = should_keep_confidence_logits(options)
-    pad_to = options.get("pad_to")
-    k_feat, k_struct, _, _ = jax.random.split(resolved_key, 4)
+    k_feat, k_struct, k_aff_feat, k_aff = jax.random.split(random_key(key), 4)
+    return (
+        cfg,
+        pack_triangle_kernel(options),
+        resolve_precision(options.get("precision")),
+        should_keep_confidence_logits(options),
+        options.get("pad_to"),
+        (k_feat, k_struct, k_aff_feat, k_aff),
+    )
+
+
+def precompile(
+    model: Boltz2 | Pending[Boltz2],
+    job: Job | JobFeatures,
+    *,
+    key: RandomKey = 0,
+    **options: Unpack[FoldOptions],
+) -> None:
+    """Compile the structure stages :func:`predict` will need for `job`, without running them."""
+    cfg, kernel, precision, keep_logits, pad_to, (k_feat, k_struct, _, _) = _parse_options(options, key)
     built, feats_np, _, _ = _prepare_job(
         job,
         constraints=options.get("constraints") or (),
@@ -662,25 +661,8 @@ def _predict(
     steering_config: SteeringConfig = DEFAULT_STEERING_CONFIG,
     **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport | None]:
-    validate_fold_options(options, FoldOptions)
-    cfg = sampling_config(
-        options.get("cfg") or InferenceConfig(),
-        sampling_steps=options.get("sampling_steps"),
-        num_samples=options.get("num_samples"),
-        steps="sampling_steps",
-        samples="diffusion_samples",
-    )
-    cfg = replace(
-        cfg,
-        recycling_steps=resolve_recycling_steps(options.get("recycling_steps"), default=cfg.recycling_steps),
-    )
-    resolved_key = random_key(key)
-    kernel = pack_triangle_kernel(options)
-    precision = resolve_precision(options.get("precision"))
-    keep_logits = should_keep_confidence_logits(options)
-    pad_to = options.get("pad_to")
+    cfg, kernel, precision, keep_logits, pad_to, (k_feat, k_struct, k_aff_feat, k_aff) = _parse_options(options, key)
     soft_inputs = options.get("soft_inputs")
-    k_feat, k_struct, k_aff_feat, k_aff = jax.random.split(resolved_key, 4)
     seed = random_seed(k_feat)
     built, feats_np, rounded, probs_by_pos = _prepare_job(
         job,
@@ -695,11 +677,6 @@ def _predict(
         soft_inputs=soft_inputs,
     )
     target = built.target
-    if options.get("use_potentials", False):
-        cfg = replace(
-            cfg,
-            steering=replace(cfg.steering, fk_steering=True, physical_guidance_update=True),
-        )
     conf, coords, pbfactor, _, distogram, report = _run_pass(
         model,
         feats_np,

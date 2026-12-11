@@ -7,8 +7,16 @@ import jax.numpy as jnp
 from jax.typing import DTypeLike
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.geometry import center_coordinates
-from mufold.sampling import SamplerDraws, SamplerSchedule, StepDraws, StepInfo, hoisted_draws, integrate
+from mufold.geometry import center_coordinates, rotations_from_normals
+from mufold.sampling import (
+    SamplerDraws,
+    SamplerSchedule,
+    StepDraws,
+    StepInfo,
+    hoisted_draws,
+    integrate,
+    replay_draws,
+)
 
 __all__ = [
     "SamplerConfig",
@@ -84,16 +92,7 @@ def corrector_noise(
 
 def uniform_random_rotation(key: PRNGKeyArray, shape: tuple[int, ...] = ()) -> Float[Array, "... 3 3"]:
     """Rotation matrices drawn uniformly from SO(3)."""
-    q = jax.random.normal(key, (*shape, 4))
-    x, y, z, w = jnp.moveaxis(q / jnp.linalg.norm(q, axis=-1, keepdims=True), -1, 0)
-    return jnp.stack(
-        [
-            jnp.stack([1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], -1),
-            jnp.stack([2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], -1),
-            jnp.stack([2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)], -1),
-        ],
-        axis=-2,
-    )
+    return rotations_from_normals(jax.random.normal(key, (*shape, 4)))
 
 
 def center_random_augmentation(
@@ -151,16 +150,9 @@ def sample_diffusion(
         init_noise, loop_inputs, draw = hoisted_draws(
             key, num_steps, shape, with_step_key=guidance is not None or guide is not None, dtype=schedule.dtype
         )
-        x = schedule[0] * init_noise
     else:
-        _, key_steps = jax.random.split(key)
-        x = schedule[0] * draws.init_noise
-        loop_inputs = (jax.random.split(key_steps, num_steps), draws.steps)
-
-        def draw(inputs: tuple) -> StepDraws:
-            step_key, replayed = inputs
-            _, _, key_guidance = jax.random.split(step_key, 3)
-            return replayed._replace(key=key_guidance)
+        init_noise, loop_inputs, draw = replay_draws(key, draws, num_steps, key_splits=3)
+    x = schedule[0] * init_noise
 
     def augment(coords: Array, state: Any, drawn: StepDraws) -> tuple[Array, Any]:
         coords = center_random_augmentation(

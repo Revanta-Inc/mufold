@@ -8,7 +8,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import dot_product_attention, project_pair_bias
-from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.chunk import map_flat_rows, map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.diffusion_transformer import prepare_dt_bundle
 from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
 from mufold.nn.linear import Linear
@@ -16,6 +16,8 @@ from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, stack_blocks
 from mufold.nn.triangle import layer_norm
+from mufold.sampling import edm_denoised as edm_denoised
+from mufold.sampling import edm_input as edm_input
 
 __all__ = [
     "AdaptiveLayerNorm",
@@ -67,16 +69,7 @@ class TransitionLayer(eqx.Module):
             y = self.norm(a)
             return self.out_proj(jax.nn.silu(self.a_proj(y)) * self.b_proj(y))
 
-        rows = x.size // x.shape[-1]
-        hidden = self.a_proj.out_features
-        chunk_size = row_chunk_size(rows, 2 * hidden * max(x.dtype.itemsize, 4), budget=64 << 20, max_chunk=rows)
-        if rows <= chunk_size:
-            return apply_slab(x)
-        flat = x.reshape(rows, x.shape[-1])
-        out = map_rows(
-            rows, lambda i0, sz: apply_slab(jax.lax.dynamic_slice_in_dim(flat, i0, sz, axis=0)), chunk_size=chunk_size
-        )
-        return out.reshape(*x.shape[:-1], out.shape[-1])
+        return map_flat_rows(x, apply_slab, bytes_per_row=2 * self.a_proj.out_features * max(x.dtype.itemsize, 4))
 
 
 class DiffusionConditioning(eqx.Module):
@@ -441,22 +434,3 @@ class DiffusionTransformer(eqx.Module):
 
         x, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, a, (attn, transition, pair_biases))
         return x
-
-
-def edm_input(
-    x_noisy: Float[Array, "atoms 3"], t_hat: Float[Array, ""], sigma_data: float = 16.0
-) -> Float[Array, "atoms 3"]:
-    t = jnp.asarray(t_hat, jnp.float32)
-    return x_noisy / jnp.sqrt(t * t + sigma_data * sigma_data)
-
-
-def edm_denoised(
-    x_noisy: Float[Array, "atoms 3"],
-    r_update: Float[Array, "atoms 3"],
-    t_hat: Float[Array, ""],
-    sigma_data: float = 16.0,
-) -> Float[Array, "atoms 3"]:
-    t = jnp.asarray(t_hat, jnp.float32)
-    sigma2 = sigma_data * sigma_data
-    t2 = t * t
-    return (sigma2 / (sigma2 + t2)) * x_noisy + ((sigma_data * t) / jnp.sqrt(sigma2 + t2)) * r_update
