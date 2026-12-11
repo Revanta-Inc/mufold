@@ -80,8 +80,15 @@ def _dt_available(mod: ModuleType | None) -> bool:
     return bool(callable(pred) and pred())
 
 
+def _cuda_rt_backend() -> bool:
+    """Raw check for highpairformer's CUDA stage runtime, ignoring AD and fast_inference state."""
+    return hpf_jax.active_backend() == "cuda_rt"
+
+
 def _has_fast_inference_backend() -> bool:
-    if jax.default_backend() != "gpu" and not cuda_rt_available():
+    if _cuda_rt_backend():
+        return True
+    if jax.default_backend() != "gpu":
         return False
     hpf = load_highpairformer()
     if hpf is None:
@@ -111,8 +118,8 @@ def mlx_available() -> bool:
 
 
 def cuda_rt_available() -> bool:
-    """True when highpairformer's CUDA stage runtime is active."""
-    return hpf_jax.active_backend() == "cuda_rt"
+    """True when highpairformer's CUDA stage runtime is active and inference-only kernels are allowed."""
+    return _cuda_rt_backend() and not _is_differentiating() and _fast_inference_allowed()
 
 
 def stage_backend_available() -> bool:

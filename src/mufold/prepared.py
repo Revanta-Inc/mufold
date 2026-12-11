@@ -9,6 +9,26 @@ from mufold.requests import AtomRef
 
 type TokenRef = tuple[str, int] | AtomRef
 
+__all__ = ["PreparedJob", "TokenRef", "compact_token_pair", "is_prefix_mask"]
+
+
+def is_prefix_mask(mask: np.ndarray) -> bool:
+    """True when all active entries occupy a contiguous leading prefix."""
+    m = np.asarray(mask, dtype=bool)
+    return bool(m[: int(m.sum())].all())
+
+
+def compact_token_pair(arr: np.ndarray, token_mask: np.ndarray) -> np.ndarray:
+    """Compact the leading two token axes of ``arr`` by ``token_mask``, preserving trailing axes."""
+    m = np.asarray(token_mask, dtype=bool)
+    n = int(m.sum())
+    if arr.shape[:2] == (n, n):
+        return arr
+    if is_prefix_mask(m):
+        return arr[:n, :n].copy()
+    idx = np.flatnonzero(m)
+    return arr[np.ix_(idx, idx)]
+
 
 @dataclass(frozen=True, slots=True)
 class PreparedJob:
@@ -66,6 +86,16 @@ class PreparedJob:
         if owners.ndim == 2:
             owners = owners.argmax(axis=-1)
         return np.where(self.atom_mask, owners, -1)
+
+    @property
+    def compact_atom_token(self) -> np.ndarray:
+        """Real-atom token owners remapped to contiguous ``[0, n_token)`` indices."""
+        owners = np.asarray(self.atom_token[self.atom_mask], dtype=np.int64)
+        token_mask = self.token_mask
+        if is_prefix_mask(token_mask):
+            return owners
+        remap = np.cumsum(token_mask, dtype=np.int64) - 1
+        return remap[owners]
 
     @property
     def token_atom(self) -> np.ndarray:
@@ -135,12 +165,11 @@ class PreparedJob:
     def residue_atom_names(self, *, ligands_and_modified_only: bool = False) -> dict[tuple[str, int], tuple[str, ...]]:
         """Ordered atom names for every prepared `(chain_id, res_id)` residue."""
         atoms = self.atom_array
-        owners = self.atom_token[self.atom_mask]
+        owners = self.compact_atom_token
         if self._mol_type_key in atoms.get_annotation_categories():
             mol_types = np.asarray(atoms.get_annotation(self._mol_type_key))
         else:
-            real_index = np.cumsum(self.token_mask, dtype=np.int64) - 1
-            mol_types = self.token_mol_type[real_index[owners]]
+            mol_types = self.token_mol_type[owners]
         grouped: dict[tuple[str, int], list[str]] = {}
         token_sets: dict[tuple[str, int], set[int]] = {}
         mol_by_key: dict[tuple[str, int], str] = {}

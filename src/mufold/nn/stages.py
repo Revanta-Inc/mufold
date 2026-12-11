@@ -17,7 +17,7 @@ from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
 from mufold.nn.kernels import fast_inference_state, is_stage_array, stage_backend_available
-from mufold.nn.precision import large_n_above, stream_above, stream_confidence, threshold_cache_key
+from mufold.nn.precision import compute_dtype, large_n_above, stream_above, stream_confidence, threshold_cache_key
 from mufold.progress import check_aborted, progress_observer, run_stage, stage_scope, step_callbacks_enabled
 
 __all__ = [
@@ -33,6 +33,7 @@ __all__ = [
     "partition_params",
     "release_device_weights",
     "run_confidence_samples",
+    "slice_stage_array",
     "stage_compiler_options",
     "staged_executables",
     "streamed_coords_spec",
@@ -105,9 +106,7 @@ def _is_foreign_stage_array(leaf: Any) -> bool:
 
 
 def _leaf_to_jax_array(leaf: Any) -> Any:
-    if not _is_foreign_stage_array(leaf):
-        return leaf
-    return jnp.asarray(_leaf_to_host_numpy(leaf))
+    return jnp.asarray(_leaf_to_host_numpy(leaf)) if _is_foreign_stage_array(leaf) else leaf
 
 
 def to_jax_arrays[T](tree: T) -> T:
@@ -115,6 +114,27 @@ def to_jax_arrays[T](tree: T) -> T:
     if not any(_is_foreign_stage_array(leaf) for leaf in jax.tree.leaves(tree)):
         return tree
     return jax.tree.map(_leaf_to_jax_array, tree)
+
+
+def slice_stage_array(value: Any, *slices: slice) -> Any:
+    """Slice leading axes of a JAX/NumPy array or a ``slice_view``-backed stage array."""
+    if not slices:
+        return value
+    idx = slices[0] if len(slices) == 1 else slices
+    slice_view = getattr(value, "slice_view", None)
+    if callable(slice_view):
+        shape = tuple(int(d) for d in value.shape)
+        if len(slices) > len(shape):
+            raise IndexError(f"too many indices for {len(shape)}-dimensional array (got {len(slices)})")
+        resolved = [s.indices(d) for s, d in zip(slices, shape, strict=False)]
+        if any(step != 1 for _, _, step in resolved):
+            return _leaf_to_host_numpy(value)[idx]
+        starts = tuple(a for a, _, _ in resolved) + (0,) * (len(shape) - len(resolved))
+        limits = tuple(b for _, b, _ in resolved) + shape[len(resolved) :]
+        return value if (starts == (0,) * len(shape) and limits == shape) else slice_view(starts, limits)
+    if _is_foreign_stage_array(value) and not hasattr(value, "__getitem__"):
+        value = _leaf_to_host_numpy(value)
+    return value[idx]
 
 
 def call_consuming(stage_fn: Any, args: list[Any]) -> Any:
@@ -138,7 +158,9 @@ def offload_distogram(distogram: Any, n_tokens: int, n_real: int | None = None) 
     """Offload a trunk distogram to CPU when ``n_tokens > stream_above()``, trimming first if ``n_real`` is set."""
     if n_tokens <= stream_above():
         return distogram
-    return offload_to_cpu(distogram[:n_real, :n_real] if n_real is not None else distogram)
+    return offload_to_cpu(
+        slice_stage_array(distogram, slice(None, n_real), slice(None, n_real)) if n_real is not None else distogram
+    )
 
 
 def concat_host_tree[T](parts: Sequence[T], *, to_cpu: bool = True) -> T:
@@ -146,7 +168,11 @@ def concat_host_tree[T](parts: Sequence[T], *, to_cpu: bool = True) -> T:
     cpus = jax.devices("cpu") if to_cpu else []
 
     def cat(*xs: Any) -> Any:
-        arr = np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
+        arr = (
+            np.asarray(to_host_numpy(xs[0]))
+            if len(xs) == 1
+            else np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
+        )
         if not to_cpu:
             return arr
         return jax.device_put(arr, cpus[0]) if cpus else jnp.asarray(arr)
@@ -180,7 +206,7 @@ def run_confidence_samples[T](
         parts: list[T] = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = run_chunk(coords[i : i + 1], i == n_out - 1)
+                part = run_chunk(slice_stage_array(coords, slice(i, i + 1)), i == n_out - 1)
                 if trim is not None:
                     part = trim(part)
                 parts.append(to_host_numpy(part))
@@ -399,6 +425,7 @@ def staged_executables(
     if has_param_tracer or any(isinstance(leaf, Tracer) for leaf in arr_leaves):
         return bind(static, statics)
     arr_abs = tuple((a.shape, a.dtype) for a in hpf_jax.to_abstract(arr_leaves))
+    active_dtype = compute_dtype()
     signature = (
         static_sig,
         params_sig,
@@ -409,6 +436,7 @@ def staged_executables(
         stage_backend_available(),
         hpf_jax.active_backend(),
         jax.config.jax_default_matmul_precision,
+        None if active_dtype is None else str(jnp.dtype(active_dtype)),
         step_callbacks_enabled(),
         fast_inference_state(),
         threshold_cache_key(),

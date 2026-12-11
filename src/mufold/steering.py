@@ -293,6 +293,7 @@ def _validate_objective(objective: OutputLoss, distribution: DistanceDistributio
 
 def bypass_report(objective: OutputLoss, distribution: DistanceDistribution) -> SteeringReport:
     """Describe a zero-step prediction without running another trunk pass."""
+    distribution = to_jax_arrays(distribution)
     _validate_objective(objective, distribution)
     rows = jnp.asarray(np.flatnonzero(distribution.token_mask))
     loss, metrics = objective(jnp.zeros((rows.size, 20)), _output(distribution, rows), key=jax.random.key(0))

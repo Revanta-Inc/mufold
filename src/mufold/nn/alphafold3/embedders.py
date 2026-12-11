@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any
 
 import equinox as eqx
@@ -6,14 +7,18 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from mufold.nn.alphafold3.atom import AtomAttentionEncoder
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import wrap_cyclic_offset
 from mufold.nn.linear import Linear
-from mufold.nn.precision import compute_dtype
+from mufold.nn.norm import LayerNorm
+from mufold.nn.precision import compute_dtype, large_n_above
 
 __all__ = [
     "FourierEmbedding",
     "InputFeatureEmbedder",
     "RelativePositionEncoding",
+    "initial_pair",
+    "recycle_pair",
     "relative_position_features",
 ]
 
@@ -208,3 +213,95 @@ class InputFeatureEmbedder(eqx.Module):
         batch_shape = batch["restype"].shape[:-1]
         extras = [batch[name].reshape(*batch_shape, width) for name, width in TOKEN_FEATURE_WIDTHS.items()]
         return jnp.concatenate([a, *extras], axis=-1)
+
+
+def initial_pair(
+    s_init: Float[Array, "... n c_s"],
+    batch: dict[str, Any],
+    zinit1: Linear,
+    zinit2: Linear,
+    relp: RelativePositionEncoding,
+    token_bond: Linear,
+    *,
+    extra: tuple[Callable[[Array], Array], Array] | None = None,
+    row_chunk: int | None = None,
+) -> Float[Array, "... n n c_z"]:
+    """AF3 Algorithm 1 lines 3-5, row-chunked above ``large_n_above()``."""
+    z1, z2 = zinit1(s_init), zinit2(s_init)
+    n, c_z = int(s_init.shape[-2]), int(z1.shape[-1])
+    if not (s_init.ndim == 2 and "relp" not in batch and (row_chunk is not None or n > large_n_above())):
+        relp_emb = relp(batch["relp"]) if "relp" in batch else relp.from_batch(batch)
+        z = z1[..., None, :] + z2[..., None, :, :] + relp_emb + token_bond(batch["token_bonds"][..., None])
+        return z if extra is None else z + extra[0](extra[1])
+
+    a, r, e, t, s = (batch[k] for k in ("asym_id", "residue_index", "entity_id", "token_index", "sym_id"))
+    cyc, bonds = batch.get("cyclic_period"), batch["token_bonds"]
+
+    def slab(i0: Array | int, size: int) -> Array:
+        def sl(x: Array) -> Array:
+            return jax.lax.dynamic_slice_in_dim(x, i0, size, axis=0)
+
+        rel_sl = relp.from_ids(
+            a,
+            r,
+            e,
+            t,
+            s,
+            cyclic_period=cyc,
+            row_asym_id=sl(a),
+            row_residue_index=sl(r),
+            row_entity_id=sl(e),
+            row_token_index=sl(t),
+            row_sym_id=sl(s),
+            row_cyclic_period=None if cyc is None else sl(cyc),
+        )
+        z_sl = sl(z1)[:, None, :] + z2[None, :, :] + rel_sl + token_bond(sl(bonds)[..., None])
+        return z_sl if extra is None else z_sl + extra[0](sl(extra[1]))
+
+    return map_rows(n, slab, chunk_size=row_chunk_size(n, n * 2 * c_z * 4, budget=64 << 20, chunk_size=row_chunk))
+
+
+def recycle_pair(
+    z_init: Array,
+    z: Array,
+    z_norm: LayerNorm,
+    z_cycle: Linear,
+    *,
+    dropout_key: PRNGKeyArray | None = None,
+    dropout_mask: Array | None = None,
+    mc_dropout: Array | bool | None = None,
+    dropout_rate: float = 0.0,
+    row_chunk: int | None = None,
+) -> Array:
+    """Compute ``z_init + z_cycle(z_norm(z))`` (with optional MC dropout), row-chunked at large N.
+
+    Chunked MC dropout draws per-slab keys via ``jax.random.fold_in(dropout_key, i0)`` above ``large_n_above()``.
+    """
+
+    def drop(u: Array, mask: Array | None, key: PRNGKeyArray | None) -> Array:
+        if mc_dropout is None or dropout_rate == 0.0:
+            return u
+        if mask is None:
+            if key is None:
+                return u
+            mask = jax.random.bernoulli(key, 1 - dropout_rate, u.shape)
+        return jnp.where(mc_dropout, jnp.where(mask, u / (1 - dropout_rate), 0.0).astype(u.dtype), u)
+
+    n, m_cols, c_z = int(z.shape[-3]), int(z.shape[-2]), int(z.shape[-1])
+    in_place = z.dtype == jnp.bfloat16 and z.ndim == 3 and z_init.dtype == jnp.bfloat16
+    if row_chunk is None and not (in_place and n > large_n_above()):
+        return z_init + drop(z_cycle(z_norm(z)), dropout_mask, dropout_key)
+    rc = row_chunk_size(n, m_cols * c_z * 4, budget=64 << 20, chunk_size=row_chunk)
+
+    def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
+        zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=-3)
+        m = None if dropout_mask is None else jax.lax.dynamic_slice_in_dim(dropout_mask, i0, size, axis=-3)
+        k = jax.random.fold_in(dropout_key, i0) if (dropout_mask is None and dropout_key is not None) else None
+        out = zi + drop(z_cycle(z_norm(zs)), m, k)
+        return out.astype(z.dtype) if in_place else out
+
+    if in_place:
+        return update_rows_inplace(z, add_slab, chunk_size=rc, axis=0)
+    return map_rows(
+        n, lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=-3), i0, sz), chunk_size=rc, axis=-3
+    )
