@@ -40,7 +40,14 @@ from mufold.nn.alphafold3.confidence import (
 )
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
-from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
+from mufold.nn.precision import (
+    Precision,
+    autocast,
+    bf16_pair_carry,
+    precision_dtype,
+    resolve_precision,
+    stream_confidence,
+)
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     StageArgs,
@@ -556,7 +563,7 @@ def _forward(
         unit="steps",
     )
     n_out = int(coords.shape[0])
-    if _stream_confidence(int(batch["asym_id"].shape[0]), n_out):
+    if stream_confidence(int(batch["asym_id"].shape[0]), n_out):
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
@@ -574,15 +581,6 @@ def _forward(
             unit="samples",
         )
     return coords, confidence, distogram, report
-
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample.
-STREAM_CONFIDENCE_ABOVE = 1536
-
-
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return num_samples > 1 and n_tokens > STREAM_CONFIDENCE_ABOVE
 
 
 # Compiled stages by input signature. Shapes are job-specific, so a new job compiles; a repeat reuses these.
@@ -611,7 +609,7 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
 
     def conf_args(outs: Sequence[Any]) -> tuple[Any, ...]:
         coords_s = outs[1]
-        if _stream_confidence(n_tokens, int(coords_s.shape[0])):
+        if stream_confidence(n_tokens, int(coords_s.shape[0])):
             coords_s = jax.ShapeDtypeStruct((1, *coords_s.shape[1:]), coords_s.dtype)
         return (params, batch, outs[0][0], coords_s)
 

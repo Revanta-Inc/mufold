@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
@@ -160,19 +161,10 @@ class ResIdxAsymIdSymIdEntityIdEncoding(eqx.Module):
 
         n = int(asym_id.shape[0])
         d_pair = self.embed.out_features
-        if row_chunk is None:
-            per_row = n * d_pair * max(dt.itemsize, 4)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(0, n)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-        out = jax.lax.map(body, starts).reshape(full, n, d_pair)
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=0)
-        return out
+        rc = (
+            row_chunk if row_chunk is not None else row_chunk_size(n, n * d_pair * max(dt.itemsize, 4), budget=64 << 20)
+        )
+        return map_rows(n, slab, chunk_size=rc)
 
 
 class SingleToPair(eqx.Module):
@@ -220,32 +212,16 @@ class SingleToPair(eqx.Module):
         x = self.downproject(x)
         n, d_down = x.shape
         if x.dtype == jnp.bfloat16:
-            per_row = n * (2 * d_down) * 2
-            raw = max(1, (1024 << 20) // max(1, per_row))
-            row_chunk = min(n, 128, 1 << (raw.bit_length() - 1))
+            rc = row_chunk_size(n, n * (2 * d_down) * 2, budget=1024 << 20, max_chunk=128)
         else:
-            per_row = n * (2 * d_down) * max(x.dtype.itemsize, 4)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self.slab_from_downprojected(
-                x, 0, n, post_layers=post_layers, dropout_key=dropout_key, dropout_rate=dropout_rate
-            )
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: self.slab_from_downprojected(
-                x, i0, row_chunk, post_layers=post_layers, dropout_key=dropout_key, dropout_rate=dropout_rate
+            rc = row_chunk_size(n, n * (2 * d_down) * max(x.dtype.itemsize, 4), budget=64 << 20, max_chunk=n)
+        return map_rows(
+            n,
+            lambda i0, sz: self.slab_from_downprojected(
+                x, i0, sz, post_layers=post_layers, dropout_key=dropout_key, dropout_rate=dropout_rate
             ),
-            prevent_cse=False,
+            chunk_size=rc,
         )
-        out = jax.lax.map(body, starts).reshape(full, n, -1)
-        if full != n:
-            tail = self.slab_from_downprojected(
-                x, full, n - full, post_layers=post_layers, dropout_key=dropout_key, dropout_rate=dropout_rate
-            )
-            out = jnp.concatenate((out, tail), axis=0)
-        return out
 
 
 def lm_dropout_keep(key: PRNGKeyArray, shape: tuple[int, ...], p: float) -> Bool[Array, "..."]:

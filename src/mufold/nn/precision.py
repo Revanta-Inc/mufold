@@ -15,6 +15,7 @@ from mufold.nn.kernels import cuda_rt_available, mlx_available
 
 __all__ = [
     "BF16_PAIR_ABOVE",
+    "STREAM_CONFIDENCE_ABOVE",
     "Precision",
     "autocast",
     "bf16_pair_carry",
@@ -24,15 +25,20 @@ __all__ = [
     "default_precision",
     "dropout_residual",
     "env_threshold",
+    "large_n_above",
     "precision_dtype",
     "precision_jit",
     "resolve_precision",
+    "stream_above",
+    "stream_confidence",
     "threshold_cache_key",
     "with_precision",
 ]
 
-# Above this token count under precision='bf16', pair representations stay in bf16 instead of widening to fp32.
+# Above this token count, pair representations stay in bf16 (under precision='bf16') and row-chunking activates.
 BF16_PAIR_ABOVE: int = 2048
+# Above this token count, multi-sample confidence scores one sample at a time and distograms offload to host.
+STREAM_CONFIDENCE_ABOVE: int = 1536
 
 
 def env_threshold(env_var: str, default: int) -> int:
@@ -41,15 +47,37 @@ def env_threshold(env_var: str, default: int) -> int:
     return default if raw is None else int(raw)
 
 
+def large_n_above(scale: float = 1.0) -> int:
+    """Large-N pair threshold derived from ``MUFOLD_BF16_PAIR_ABOVE`` (default 2048), scaled by ``scale``."""
+    return round(env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE) * scale)
+
+
+def stream_above() -> int:
+    """Host-streaming threshold from ``MUFOLD_STREAM_CONFIDENCE_ABOVE`` (default 1536)."""
+    return env_threshold("MUFOLD_STREAM_CONFIDENCE_ABOVE", STREAM_CONFIDENCE_ABOVE)
+
+
+def stream_confidence(n_tokens: int, num_samples: int, *, single_sample: bool = False) -> bool:
+    """True when confidence scoring should run one sample per call and move each sample off device."""
+    above = stream_above()
+    if num_samples > 1 and (n_tokens > above or num_samples * n_tokens * n_tokens > 5 * above * above):
+        return True
+    return single_sample and n_tokens > large_n_above(2.0)
+
+
 def threshold_cache_key() -> tuple[tuple[str, str], ...]:
-    """Snapshot of active ``MUFOLD_*_ABOVE`` environment overrides for compilation-cache keying."""
-    return tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("MUFOLD_") and k.endswith("_ABOVE")))
+    """Snapshot of active threshold environment overrides for compilation-cache keying."""
+    return tuple(
+        (k, v)
+        for k in ("MUFOLD_BF16_PAIR_ABOVE", "MUFOLD_STREAM_CONFIDENCE_ABOVE")
+        if (v := os.environ.get(k)) is not None
+    )
 
 
 def bf16_pair_carry(n: int, *, precision: "Precision | None" = None) -> bool:
     """True when large-N pair tensors should stay in bf16 (never for fp32 or N <= 2048 by default)."""
     is_bf16 = (compute_dtype() == jnp.bfloat16) if precision is None else (precision == "bf16")
-    return is_bf16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+    return is_bf16 and n > large_n_above()
 
 
 type Precision = Literal["fp32", "fp16", "bf16"]

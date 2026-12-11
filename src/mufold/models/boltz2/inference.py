@@ -16,18 +16,6 @@ from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Job
 from mufold.models.boltz2._inference_stages import (
-    OFFLOAD_DISTOGRAM_ABOVE as OFFLOAD_DISTOGRAM_ABOVE,
-)
-from mufold.models.boltz2._inference_stages import (
-    OFFLOAD_TRUNK_Z_ABOVE as OFFLOAD_TRUNK_Z_ABOVE,
-)
-from mufold.models.boltz2._inference_stages import (
-    STREAM_CONFIDENCE_ABOVE as STREAM_CONFIDENCE_ABOVE,
-)
-from mufold.models.boltz2._inference_stages import (
-    STREAM_SINGLE_CONFIDENCE_ABOVE as STREAM_SINGLE_CONFIDENCE_ABOVE,
-)
-from mufold.models.boltz2._inference_stages import (
     _bfactor,
     _compact_index_matrices,
     _compiled,
@@ -63,7 +51,7 @@ from mufold.models.boltz2.potentials.steering import build_steering
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import partition_params, to_host_numpy, to_jax_arrays
+from mufold.nn.stages import call_consuming, partition_params, to_host_numpy, to_jax_arrays
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -485,15 +473,11 @@ def _run_pass(
 
     def _run_diffusion() -> jax.Array:
         nonlocal trunk
-        consume = getattr(sampler_fn, "call_consuming", None)
-        if offload_z and consume is not None:
+        if offload_z:
             sampler_args = [params, feats, trunk, key, s_params]
             trunk = None
-            return consume(sampler_args)
-        out = sampler_fn(params, feats, trunk, key, s_params)
-        if offload_z:
-            trunk = None
-        return out
+            return call_consuming(sampler_fn, sampler_args)
+        return sampler_fn(params, feats, trunk, key, s_params)
 
     coords = run_stage(
         "diffusion",
@@ -513,12 +497,10 @@ def _run_pass(
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
                 coords_i = coords[i : i + 1]
-                consume = getattr(conf_fn, "call_consuming", None)
-                if not with_affinity and i == n_out - 1 and consume is not None:
-                    conf_trunk_i = conf_trunk
-                    conf_args = [params, feats, conf_trunk_i, coords_i, contact_probs]
-                    trunk = conf_trunk = conf_trunk_i = None
-                    part = consume(conf_args)
+                if not with_affinity and i == n_out - 1:
+                    conf_args = [params, feats, conf_trunk, coords_i, contact_probs]
+                    trunk = conf_trunk = None
+                    part = call_consuming(conf_fn, conf_args)
                 else:
                     part = conf_fn(params, feats, conf_trunk, coords_i, contact_probs)
                 if n_token is not None:
@@ -531,12 +513,10 @@ def _run_pass(
 
         def _run_confidence() -> dict[str, Any]:
             nonlocal trunk, conf_trunk
-            consume = getattr(conf_fn, "call_consuming", None)
-            if not with_affinity and consume is not None:
-                conf_trunk_i = conf_trunk
-                conf_args = [params, feats, conf_trunk_i, coords, contact_probs]
-                trunk = conf_trunk = conf_trunk_i = None
-                return consume(conf_args)
+            if not with_affinity:
+                conf_args = [params, feats, conf_trunk, coords, contact_probs]
+                trunk = conf_trunk = None
+                return call_consuming(conf_fn, conf_args)
             return conf_fn(params, feats, conf_trunk, coords, contact_probs)
 
         conf = run_stage(

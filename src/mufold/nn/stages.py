@@ -17,15 +17,18 @@ from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
 from mufold.nn.kernels import fast_inference_state, is_stage_array, stage_backend_available
-from mufold.nn.precision import threshold_cache_key
+from mufold.nn.precision import large_n_above, threshold_cache_key
 from mufold.progress import check_aborted, progress_observer, step_callbacks_enabled
 
 __all__ = [
     "CompilationRecord",
     "StageArgs",
     "StageCache",
+    "call_consuming",
     "compile_stages",
+    "offload_to_cpu",
     "partition_params",
+    "release_device_weights",
     "stage_compiler_options",
     "staged_executables",
     "to_host_numpy",
@@ -57,6 +60,13 @@ def trim_host_memory() -> None:
 def _leaf_to_host_numpy(leaf: Any) -> Any:
     if leaf is None or isinstance(leaf, (bool, int, float, str, bytes, np.ndarray, np.generic)):
         return leaf
+    if hpf_jax.is_mlx_array(leaf):
+        import ml_dtypes
+        import mlx.core as mx
+
+        if leaf.dtype == mx.bfloat16:
+            return np.asarray(leaf.view(mx.uint16)).view(ml_dtypes.bfloat16)
+        return np.asarray(leaf)
     to_numpy = getattr(leaf, "to_numpy", None)
     if callable(to_numpy):
         return np.asarray(to_numpy())
@@ -79,10 +89,7 @@ def _is_foreign_stage_array(leaf: Any) -> bool:
 def _leaf_to_jax_array(leaf: Any) -> Any:
     if not _is_foreign_stage_array(leaf):
         return leaf
-    to_numpy = getattr(leaf, "to_numpy", None)
-    if callable(to_numpy):
-        return jnp.asarray(to_numpy())
-    return jnp.asarray(np.asarray(leaf))
+    return jnp.asarray(_leaf_to_host_numpy(leaf))
 
 
 def to_jax_arrays[T](tree: T) -> T:
@@ -90,6 +97,39 @@ def to_jax_arrays[T](tree: T) -> T:
     if not any(_is_foreign_stage_array(leaf) for leaf in jax.tree.leaves(tree)):
         return tree
     return jax.tree.map(_leaf_to_jax_array, tree)
+
+
+def call_consuming(stage_fn: Any, args: list[Any]) -> Any:
+    """Invoke ``stage_fn`` via ``call_consuming(args)`` when supported, else ``stage_fn(*args)``."""
+    consume = getattr(stage_fn, "call_consuming", None)
+    if consume is not None:
+        return consume(args)
+    out = stage_fn(*args)
+    args.clear()
+    return out
+
+
+def offload_to_cpu(arr: Any) -> Any:
+    """Copy a device array to host NumPy and wrap on CPU JAX when a CPU device is available."""
+    host = np.asarray(to_host_numpy(arr))
+    cpus = jax.devices("cpu")
+    return jax.device_put(host, cpus[0]) if cpus else jnp.asarray(host)
+
+
+def release_device_weights(tree: Any, *, n_tokens: int) -> bool:
+    """Evict cached CUDA stage-runtime buffers and graphs above ``large_n_above()`` (no-op off cuda_rt)."""
+    if n_tokens <= large_n_above():
+        return False
+    evict = getattr(hpf_jax, "evict_cached_arrays", None)
+    evict_graphs = getattr(hpf_jax, "evict_stage_graphs", None)
+    released = False
+    if callable(evict):
+        evict(tree)
+        released = True
+    if callable(evict_graphs):
+        evict_graphs()
+        released = True
+    return released
 
 
 type Options = dict[str, Any] | None

@@ -16,16 +16,13 @@ from mufold.models.esmfold2.model.diffusion import (
     edm_input,
 )
 from mufold.models.esmfold2.model.sampler import sample, sampler_schedule
-from mufold.nn.kernels import cuda_rt_available
+from mufold.nn.kernels import cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import env_threshold
+from mufold.nn.precision import large_n_above
 from mufold.sampling import SamplerDraws, SamplerSchedule
 
-__all__ = ["HOIST_TOKEN_BIASES_ABOVE", "AtomFeatures", "DiffusionModule", "DiffusionStructureHead", "Prepared"]
-
-# Above this token count, keep conditioned pair_z instead of hoisting [12, 16, N, N] fp32 biases.
-HOIST_TOKEN_BIASES_ABOVE: int = 3072
+__all__ = ["AtomFeatures", "DiffusionModule", "DiffusionStructureHead", "Prepared"]
 
 
 class AtomFeatures(NamedTuple):
@@ -49,7 +46,6 @@ class Prepared(NamedTuple):
     enc_w_qkvg: Float[Array, "blocks 4c c"] | None = None
     dec_w_qkvg: Float[Array, "blocks 4c c"] | None = None
     pair_z: Float[Array, "n n c_z"] | None = None
-    pair_biases_masked: bool = False
 
 
 class DiffusionModule(eqx.Module):
@@ -114,23 +110,20 @@ class DiffusionModule(eqx.Module):
             windowed=windowed,
         )
         n_tokens = int(z.shape[0])
-        hoist = n_tokens <= env_threshold("MUFOLD_HOIST_TOKEN_BIASES_ABOVE", HOIST_TOKEN_BIASES_ABOVE)
-        pair_biases_masked = False
+        hoist = n_tokens <= large_n_above(1.5)
         if hoist:
             pair_biases: Array | None = self.token_transformer.pair_biases(z)
-            dt_bundle = self.token_transformer.prepare_dt_weights()
-            if dt_bundle is not None and token_mask is not None and cuda_rt_available():
-                pair_biases = jnp.where(
-                    token_mask.astype(bool)[None, None, None, :], pair_biases.astype(jnp.float32), jnp.float32(-1e9)
-                )
-                pair_biases_bf16 = None
-                pair_biases_masked = True
-            else:
-                pair_biases_bf16 = (
-                    self.token_transformer.prepare_biases_bf16(pair_biases, token_mask)
-                    if (dt_bundle is not None and token_mask is not None)
-                    else None
-                )
+            dt = cuda_dt_for_attention(48)
+            dt_bundle = (
+                self.token_transformer.prepare_dt_weights() if dt is not None and n_tokens <= dt.MAX_DT_TOKENS else None
+            )
+            pair_biases_bf16 = (
+                self.token_transformer.prepare_biases_bf16(pair_biases, token_mask)
+                if (dt_bundle is not None and token_mask is not None)
+                else None
+            )
+            if pair_biases_bf16 is not None:
+                pair_biases = None
             pair_z: Array | None = None
         else:
             pair_biases = None
@@ -157,7 +150,6 @@ class DiffusionModule(eqx.Module):
             enc_w_qkvg,
             dec_w_qkvg,
             pair_z,
-            pair_biases_masked,
         )
 
     def denoise(
@@ -191,7 +183,6 @@ class DiffusionModule(eqx.Module):
             pair_biases=prepared.pair_biases,
             pair_biases_bf16=prepared.pair_biases_bf16,
             dt_bundle=prepared.dt_bundle,
-            biases_padded=prepared.pair_biases_masked,
         )
         a = self.token_norm(a)
         r_update, _ = self.atom_decoder(

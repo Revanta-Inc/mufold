@@ -7,10 +7,11 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from mufold.nn.alphafold3.pairformer import PairformerStack
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel, is_differentiating
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, compute_dtype, env_threshold
+from mufold.nn.precision import autocast, compute_dtype, large_n_above
 
 __all__ = ["ConfidenceHead", "ConfidencePredictions", "DistogramHead", "bin_one_hot"]
 
@@ -161,38 +162,26 @@ class ConfidenceHead(eqx.Module):
         n = int(z_trunk.shape[-2])
         c_z = int(z_trunk.shape[-1])
         in_place = z_trunk.dtype == jnp.bfloat16 and z_trunk.ndim == 3 and s1.dtype == jnp.bfloat16
-        if row_chunk is None and not (in_place and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)):
+        if row_chunk is None and not (in_place and n > large_n_above()):
             return s, z_trunk + (s1[..., None, :, :] + s2[..., None, :])
-        if row_chunk is None:
-            per_row = n * c_z * max(z_trunk.dtype.itemsize, 2)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return s, z_trunk + (s1[..., None, :, :] + s2[..., None, :])
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, n * c_z * max(z_trunk.dtype.itemsize, 2), budget=64 << 20)
+        )
 
-        def slab(z_src: Array, i0: Array | int, size: int) -> Array:
-            z_sl = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=-3)
+        def add_slab(z_sl: Array, i0: Array | int, size: int) -> Array:
             s2_sl = jax.lax.dynamic_slice_in_dim(s2, i0, size, axis=-2)
             return z_sl + (s1[..., None, :, :] + s2_sl[..., :, None, :])
 
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
         if in_place:
-
-            def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-                return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
-
-            z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z_trunk, starts)
-            if full != n:
-                z_out = jax.lax.dynamic_update_slice_in_dim(z_out, slab(z_out, full, n - full), full, axis=0)
-            return s, z_out
-        slabs = jax.lax.map(jax.checkpoint(lambda i0: slab(z_trunk, i0, row_chunk), prevent_cse=False), starts)
-        lead = z_trunk.shape[:-3]
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        z_out = slabs.reshape(*lead, full, n, c_z)
-        if full != n:
-            z_out = jnp.concatenate((z_out, slab(z_trunk, full, n - full)), axis=-3)
+            return s, update_rows_inplace(z_trunk, add_slab, chunk_size=rc, axis=0)
+        z_out = map_rows(
+            n,
+            lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=-3), i0, sz),
+            chunk_size=rc,
+            axis=-3,
+        )
         return s, z_out
 
     def _add_distance_embed(
@@ -206,46 +195,29 @@ class ConfidenceHead(eqx.Module):
         n = int(z_pair.shape[-2])
         c_z = int(z_pair.shape[-1])
         in_place = z_pair.dtype == jnp.bfloat16 and z_pair.ndim == 3 and compute_dtype() == jnp.bfloat16
-        if row_chunk is None and not (in_place and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)):
-            d2 = jnp.square(coords[..., :, None, :] - coords[..., None, :, :]).sum(-1)
-            distance = jnp.where(d2 > 0, jnp.sqrt(jnp.maximum(d2, 1e-20)), 0)
-            z_pair = z_pair + self.linear_no_bias_d(bin_one_hot(distance, self.lower_bins, self.upper_bins))
-            return z_pair + self.linear_no_bias_d_wo_onehot(distance[..., None])
 
-        if row_chunk is None:
-            per_row = n * (c_z + int(self.lower_bins.shape[0])) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-
-        def slab(z_src: Array, i0: Array | int, size: int) -> Array:
-            z_sl = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=-3)
+        def add_slab(z_sl: Array, i0: Array | int, size: int) -> Array:
             c_i = jax.lax.dynamic_slice_in_dim(coords, i0, size, axis=-2)
-            d2_sl = jnp.square(c_i[..., :, None, :] - coords[..., None, :, :]).sum(-1)
-            dist_sl = jnp.where(d2_sl > 0, jnp.sqrt(jnp.maximum(d2_sl, 1e-20)), 0)
-            z_sl = z_sl + self.linear_no_bias_d(bin_one_hot(dist_sl, self.lower_bins, self.upper_bins))
-            return z_sl + self.linear_no_bias_d_wo_onehot(dist_sl[..., None])
+            d2 = jnp.square(c_i[..., :, None, :] - coords[..., None, :, :]).sum(-1)
+            dist = jnp.where(d2 > 0, jnp.sqrt(jnp.maximum(d2, 1e-20)), 0)
+            z_sl = z_sl + self.linear_no_bias_d(bin_one_hot(dist, self.lower_bins, self.upper_bins))
+            return z_sl + self.linear_no_bias_d_wo_onehot(dist[..., None])
 
-        if n <= row_chunk:
-            return slab(z_pair, 0, n)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
+        if row_chunk is None and not (in_place and n > large_n_above()):
+            return add_slab(z_pair, 0, n)
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, n * (c_z + int(self.lower_bins.shape[0])) * 4, budget=64 << 20)
+        )
         if in_place:
-
-            def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-                return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
-
-            z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z_pair, starts)
-            if full != n:
-                z_out = jax.lax.dynamic_update_slice_in_dim(z_out, slab(z_out, full, n - full), full, axis=0)
-            return z_out
-        slabs = jax.lax.map(jax.checkpoint(lambda i0: slab(z_pair, i0, row_chunk), prevent_cse=False), starts)
-        lead = z_pair.shape[:-3]
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        z_out = slabs.reshape(*lead, full, n, c_z)
-        if full != n:
-            z_out = jnp.concatenate((z_out, slab(z_pair, full, n - full)), axis=-3)
-        return z_out
+            return update_rows_inplace(z_pair, add_slab, chunk_size=rc, axis=0)
+        return map_rows(
+            n,
+            lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z_pair, i0, sz, axis=-3), i0, sz),
+            chunk_size=rc,
+            axis=-3,
+        )
 
     def __call__(
         self,
@@ -312,7 +284,7 @@ class ConfidenceHead(eqx.Module):
         bf16_logits = (
             z_pair.dtype == jnp.bfloat16
             and compute_dtype() == jnp.bfloat16
-            and int(z_pair.shape[-2]) > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+            and int(z_pair.shape[-2]) > large_n_above()
             and not is_diff
         )
         pair_logit_dtype = jnp.bfloat16 if bf16_logits else jnp.float32
@@ -345,17 +317,14 @@ class ConfidenceHead(eqx.Module):
         n = int(z_pair.shape[-2])
         c_z = int(z_pair.shape[-1])
         out_bins = head.out_features
-        lead = z_pair.shape[:-3]
         lead_size = 1
-        for d in lead:
+        for d in z_pair.shape[:-3]:
             lead_size *= d
-        if row_chunk is None:
-            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-                row_chunk = n
-            else:
-                per_row = lead_size * n * ((2 if sym else 1) * c_z + out_bins) * 4
-                raw = max(1, (64 << 20) // max(1, per_row))
-                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, lead_size * n * ((2 if sym else 1) * c_z + out_bins) * 4, budget=64 << 20)
+        )
 
         def slab(i0: Array | int, size: int) -> Array:
             z_row = jax.lax.dynamic_slice_in_dim(z_pair, i0, size, axis=-3).astype(jnp.float32)
@@ -364,20 +333,13 @@ class ConfidenceHead(eqx.Module):
                 z_row = z_row + jnp.swapaxes(z_col, -2, -3)
             return head(ln(z_row)).astype(out_dtype)
 
-        if n <= row_chunk:
-            z32 = z_pair.astype(jnp.float32)
-            if sym:
-                z32 = z32 + jnp.swapaxes(z32, -2, -3)
-            return head(ln(z32)).astype(out_dtype)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        slabs = jax.lax.map(jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False), starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, out_bins)
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=-3)
-        return out
+        return map_rows(
+            n,
+            slab,
+            chunk_size=rc,
+            threshold=None if row_chunk is not None else large_n_above(),
+            axis=-3,
+        )
 
     def _project(
         self,

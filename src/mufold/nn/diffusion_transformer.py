@@ -6,11 +6,11 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, PRNGKeyArray
 
-from mufold.nn.attention import AttentionPairBias, _cudnn_attention_enabled
-from mufold.nn.kernels import cuda_dt, cuda_dt_op, cuda_rt_available
+from mufold.nn.attention import AttentionPairBias, project_pair_bias
+from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_dt_op
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, cast, compute_dtype, env_threshold
+from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import Stacked, stack_blocks
 
 __all__ = [
@@ -281,43 +281,6 @@ class DiffusionTransformerLayer(eqx.Module):
         return a + self._widen(update)
 
 
-def _project_pair_bias(norm_z: LayerNorm, lin_z: Linear, z: Array) -> Array:
-    """Compute one layer's ``[h, M, M]`` attention bias from ``z`` without materializing full ``[M, M, c_z]`` fp32."""
-    out_dtype = compute_dtype() or jnp.result_type(z.dtype, lin_z.weight.dtype)
-    if (
-        z.ndim == 3
-        and z.shape[0] == z.shape[1]
-        and norm_z.weight is not None
-        and lin_z.bias is None
-        and lin_z.precision is None
-        and jax.config.jax_default_matmul_precision is None
-        and (dt := cuda_dt()) is not None
-        and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), int(lin_z.out_features))
-    ):
-        return dt.pair_bias_ln(z, norm_z.weight, norm_z.bias, lin_z.weight, eps=norm_z.eps, out_dtype=out_dtype)
-
-    if z.ndim != 3 or int(z.shape[0]) <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-        return jnp.moveaxis(lin_z(norm_z(z)), -1, -3)
-
-    n, _, c_z = z.shape
-    per_row = n * c_z * 4
-    raw = max(1, (64 << 20) // max(1, per_row))
-    row_chunk = min(n, 1 << (raw.bit_length() - 1))
-    if n <= row_chunk:
-        return jnp.moveaxis(lin_z(norm_z(z)), -1, -3)
-
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-    body = jax.checkpoint(
-        lambda i0: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0))),
-        prevent_cse=False,
-    )
-    out = jax.lax.map(body, starts).reshape(full, n, -1)
-    if full != n:
-        out = jnp.concatenate((out, lin_z(norm_z(z[full:]))), axis=0)
-    return jnp.moveaxis(out, -1, -3)
-
-
 class DiffusionTransformer(eqx.Module):
     """A stack of `depth` `DiffusionTransformerLayer` blocks, run as one `lax.scan`."""
 
@@ -436,11 +399,7 @@ class DiffusionTransformer(eqx.Module):
         )
 
     def prepare_atom_dt_weights(self) -> DtWeights | None:
-        prepare_fn = cuda_dt_op(
-            "supports_atom_transformer",
-            "prepare_atom_transformer",
-            fallback_flag="dt_atom_available",
-        )
+        prepare_fn = cuda_dt_op("supports_atom_transformer", "prepare_atom_transformer")
         if prepare_fn is None or compute_dtype() != jnp.bfloat16 or not self.layers:
             return None
         stacked, static = stack_blocks(self.layers, "transformer")
@@ -522,14 +481,7 @@ class DiffusionTransformer(eqx.Module):
             and conditions is not None
             and biases is not None
             and bias_includes_mask
-            and (
-                run_atom_fn := cuda_dt_op(
-                    "supports_atom_transformer",
-                    "run_atom_transformer",
-                    fallback_flag="dt_atom_available",
-                )
-            )
-            is not None
+            and (run_atom_fn := cuda_dt_op("supports_atom_transformer", "run_atom_transformer")) is not None
         ):
             w_dim, h_key = atom_window
             return run_atom_fn(
@@ -555,8 +507,7 @@ class DiffusionTransformer(eqx.Module):
             and s is not None
             and conditions is None
             and to_keys is None
-            and (dt := cuda_dt()) is not None
-            and (_cudnn_attention_enabled(48) or cuda_rt_available())
+            and (dt := cuda_dt_for_attention(48)) is not None
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
             and math.prod(s.shape[:-2]) in (1, s_batch)
             and (biases.ndim == 4 or (biases.ndim == 5 and biases.shape[1] in (1, s_batch)))
@@ -591,7 +542,7 @@ class DiffusionTransformer(eqx.Module):
             if bias is None:
                 assert pair_z is not None
                 norm_z, lin_z = eqx.combine(proj_p, proj_static)
-                bias = _project_pair_bias(norm_z, lin_z, pair_z)
+                bias = project_pair_bias(pair_z, norm_z, lin_z, heads_first=True)
             if normed_s is not None:
                 condition = packed.conditioning.project(s, normed_s)
             return layer(

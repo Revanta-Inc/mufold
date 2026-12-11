@@ -9,8 +9,8 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.pairformer import PairformerBlock, _plan_pair_block, _prepare_pair_block
 from mufold.nn.alphafold3.transition import INTERMEDIATE_BUDGET, Transition
-from mufold.nn.attention import _pair_bias_row_chunked
-from mufold.nn.kernels import TriangleKernel, cuda_dt, cuda_dt_op, cuda_infer, cuda_rt_available
+from mufold.nn.attention import project_pair_bias
+from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_infer, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -137,12 +137,7 @@ class OuterProductMean(eqx.Module):
 
         def outer_for_ab(a_s: Array, b_s: Array, *, normalize: bool) -> Array:
             opm_fn = (
-                cuda_dt_op(
-                    "supports_outer_product_mean",
-                    "outer_product_mean",
-                    fallback_flag="has_opm_outer_bf16",
-                    fallback_op="opm_outer_bf16",
-                )
+                cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
                 if (
                     not lead
                     and c_hidden == 32
@@ -306,31 +301,10 @@ class MSAPairWeightedAveraging(eqx.Module):
         token_mask: Bool[Array, " n_token"] | None = None,
     ) -> tuple[Array, str]:
         """Compute softmaxed pair weights once for reuse across sequence chunks."""
-        out_dtype = compute_dtype() or jnp.result_type(z.dtype, self.linear_no_bias_z.weight.dtype)
-        if (
-            z.ndim >= 3
-            and z.shape[-3] == z.shape[-2]
-            and self.layernorm_z.weight is not None
-            and self.linear_no_bias_z.bias is None
-            and self.linear_no_bias_z.precision is None
-            and (dt := cuda_dt()) is not None
-            and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), self.n_heads)
-        ):
-            b = dt.pair_bias_ln(
-                z,
-                self.layernorm_z.weight,
-                self.layernorm_z.bias,
-                self.linear_no_bias_z.weight,
-                eps=self.layernorm_z.eps,
-                out_dtype=out_dtype,
-            )
-            if token_mask is not None:
-                b = jnp.where(token_mask, b, -1e9)
-            return jax.nn.softmax(b, axis=-1), "...hij,...mjhc->...mihc"
-        b = _pair_bias_row_chunked(z, self.layernorm_z, self.linear_no_bias_z, heads_first=False)
+        b = project_pair_bias(z, self.layernorm_z, self.linear_no_bias_z, heads_first=True)
         if token_mask is not None:
-            b = jnp.where(token_mask[:, None], b, -1e9)
-        return jax.nn.softmax(b, axis=-2), "...ijh,...mjhc->...mihc"
+            b = jnp.where(token_mask, b, -1e9)
+        return jax.nn.softmax(b, axis=-1), "...hij,...mjhc->...mihc"
 
     def apply_with_weights(self, m_c: Array, w: Array, eqn: str) -> Array:
         heads = (self.n_heads, self.c)

@@ -1,4 +1,5 @@
 import math
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -7,6 +8,7 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
+from mufold.nn.chunk import map_rows
 from mufold.nn.kernels import (
     TriangleKernel,
     cuda_dt,
@@ -17,13 +19,14 @@ from mufold.nn.kernels import (
 )
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, cast, compute_dtype, env_threshold
+from mufold.nn.precision import autocast, cast, compute_dtype, large_n_above
 
 __all__ = [
     "Attention",
     "AttentionPairBias",
     "dot_product_attention",
     "local_attention",
+    "project_pair_bias",
     "trunk_indices",
     "trunk_pad_mask",
 ]
@@ -258,6 +261,7 @@ class Attention(eqx.Module):
             and n_queries % 2 == 0
             and n_keys % 2 == 0
             and n_keys >= n_queries
+            and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
         ):
             n = q_x.shape[-2]
             q_pad = (-n) % n_queries
@@ -278,7 +282,7 @@ class Attention(eqx.Module):
             if bias.ndim == 5 and bias.shape[0] == 1 and q.ndim == 4:
                 bias = bias[0]
             mask = jnp.arange(n_pad) < n
-            out = hpf_jax.windowed_biased_attention(
+            out = wba_fn(
                 q,
                 k,
                 v,
@@ -312,34 +316,51 @@ def _heads_first(x: Array) -> Array:
     return jnp.moveaxis(x, -1, -3)
 
 
-def _pair_bias_row_chunked(
+def project_pair_bias(
     z: Array,
     norm_z: LayerNorm,
     lin_z: Linear,
     *,
+    out_dtype: Any | None = None,
     heads_first: bool = True,
     row_chunk: int = 256,
 ) -> Array:
-    """Compute ``lin_z(norm_z(z))`` (optionally moving heads to axis -3), row-chunking large N."""
-    if z.ndim >= 3 and z.shape[-3] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-        n = int(z.shape[-3])
-        rc = min(n, row_chunk)
-        full = (n // rc) * rc
-        starts = jnp.arange(0, full, rc, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, rc, axis=-3))),
-            prevent_cse=False,
+    """Compute ``lin_z(norm_z(z))`` (optionally moving heads to axis -3), using fused CUDA or row-chunking."""
+    eff_dtype = (
+        out_dtype if out_dtype is not None else (compute_dtype() or jnp.result_type(z.dtype, lin_z.weight.dtype))
+    )
+    num_heads = int(lin_z.weight.shape[0])
+    if (
+        z.ndim >= 3
+        and z.shape[-3] == z.shape[-2]
+        and norm_z.weight is not None
+        and lin_z.bias is None
+        and lin_z.precision is None
+        and jax.config.jax_default_matmul_precision is None
+        and (dt := cuda_dt()) is not None
+        and dt.has_pair_bias_ln(z.dtype, eff_dtype, int(z.shape[-1]), num_heads)
+    ):
+        out = dt.pair_bias_ln(
+            z,
+            norm_z.weight,
+            norm_z.bias,
+            lin_z.weight,
+            eps=norm_z.eps,
+            out_dtype=eff_dtype,
         )
-        slabs = jax.lax.map(body, starts)
-        lead = z.shape[:-3]
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, z.shape[-2], -1)
-        if full != n:
-            tail = lin_z(norm_z(z[..., full:, :, :]))
-            out = jnp.concatenate((out, tail), axis=-3)
+        return out if heads_first else jnp.moveaxis(out, -3, -1)
+    if z.ndim >= 3:
+        out = map_rows(
+            int(z.shape[-3]),
+            lambda i0, size: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-3))),
+            chunk_size=row_chunk,
+            threshold=large_n_above(),
+            axis=-3,
+        )
     else:
         out = lin_z(norm_z(z))
+    if out_dtype is not None and out.dtype != out_dtype:
+        out = out.astype(out_dtype)
     return jnp.moveaxis(out, -1, -3) if heads_first else out
 
 
@@ -397,27 +418,7 @@ class AttentionPairBias(eqx.Module):
         """
         if self.proj_z is None:
             return _heads_first(z)
-        norm_z, lin_z = self.proj_z[0], self.proj_z[1]
-        out_dtype = compute_dtype() or jnp.result_type(z.dtype, lin_z.weight.dtype)
-        if (
-            z.ndim >= 3
-            and z.shape[-3] == z.shape[-2]
-            and norm_z.weight is not None
-            and lin_z.bias is None
-            and lin_z.precision is None
-            and jax.config.jax_default_matmul_precision is None
-            and (dt := cuda_dt()) is not None
-            and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), self.num_heads)
-        ):
-            return dt.pair_bias_ln(
-                z,
-                norm_z.weight,
-                norm_z.bias,
-                lin_z.weight,
-                eps=norm_z.eps,
-                out_dtype=out_dtype,
-            )
-        return _pair_bias_row_chunked(z, norm_z, lin_z, heads_first=True)
+        return project_pair_bias(z, self.proj_z[0], self.proj_z[1], heads_first=True)
 
     def __call__(
         self,

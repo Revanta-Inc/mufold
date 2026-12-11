@@ -235,15 +235,7 @@ def weighted_rigid_align(
         and true_coords.ndim >= 2
         and true_coords.shape[-1] == 3
         and true_coords.shape == pred_coords.shape
-        and (
-            align_fn := cuda_dt_op(
-                "supports_weighted_rigid_align",
-                "weighted_rigid_align",
-                fallback_flag="has_weighted_rigid_align",
-                fallback_op="weighted_rigid_align_f32",
-            )
-        )
-        is not None
+        and (align_fn := cuda_dt_op("supports_weighted_rigid_align", "weighted_rigid_align")) is not None
     ):
         out = align_fn(true_coords, pred_coords, weights, mask, min_weight=min_weight, fallback=_ref)
         return out.astype(true_coords.dtype)

@@ -17,6 +17,7 @@ from mufold.nn.atoms import (
     single_to_keys,
     token_atom_table,
 )
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
@@ -218,24 +219,15 @@ class AtomEncoder(eqx.Module):
                 def _proj_win(tq_sl: Array, tk_sl: Array) -> Array:
                     return _run(z_to_p_trans, z[tq_sl[:, :, None], tk_sl[:, None, :]].astype(jnp.float32))
 
-                per_win = W * H * int(z.shape[-1]) * 4
-                raw_w = max(1, (64 << 20) // max(1, per_win))
-                w_chunk = min(k, 1 << (raw_w.bit_length() - 1))
-                if k <= w_chunk:
-                    pair = _proj_win(tok_q, tok_k)
-                else:
-                    full_w = (k // w_chunk) * w_chunk
-                    starts_w = jnp.arange(0, full_w, w_chunk, dtype=jnp.int32)
-                    body_w = jax.checkpoint(
-                        lambda w0: _proj_win(
-                            jax.lax.dynamic_slice_in_dim(tok_q, w0, w_chunk, axis=0),
-                            jax.lax.dynamic_slice_in_dim(tok_k, w0, w_chunk, axis=0),
-                        ),
-                        prevent_cse=False,
-                    )
-                    pair = jax.lax.map(body_w, starts_w).reshape(full_w, W, H, -1)
-                    if full_w != k:
-                        pair = jnp.concatenate((pair, _proj_win(tok_q[full_w:], tok_k[full_w:])), axis=0)
+                w_chunk = row_chunk_size(k, W * H * int(z.shape[-1]) * 4, budget=64 << 20, max_chunk=k)
+                pair = map_rows(
+                    k,
+                    lambda w0, sz: _proj_win(
+                        jax.lax.dynamic_slice_in_dim(tok_q, w0, sz, axis=0),
+                        jax.lax.dynamic_slice_in_dim(tok_k, w0, sz, axis=0),
+                    ),
+                    chunk_size=w_chunk,
+                )
                 p = p + pair * (valid.reshape(k, W, 1, 1) * valid_k)
 
             p = p + _run(self.c_to_p_trans_q, c.reshape(k, W, 1, -1))

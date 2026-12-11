@@ -18,20 +18,14 @@ from mufold.job import Job
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2._inference_stages import (
     _SUMMARY_KEYS,
-    STREAM_CONFIDENCE_ABOVE,
     Model,
     _cut,
     _cut_confidence,
-    _esmc_eviction_needed_bytes,
     _executables,
     _post_trunk_features,
-    _release_device_weights,
     _stream_confidence,
     _without_esmc,
     compilation_cache,
-)
-from mufold.models.esmfold2._inference_stages import (
-    STREAM_SINGLE_CONFIDENCE_ABOVE as STREAM_SINGLE_CONFIDENCE_ABOVE,
 )
 from mufold.models.esmfold2._inference_stages import (
     _bind_stages as _bind_stages,
@@ -48,7 +42,6 @@ from mufold.models.esmfold2.data.features import pad_features
 from mufold.models.esmfold2.data.lm import lm_inputs
 from mufold.models.esmfold2.data.pipeline import JobFeatures, features_for_job
 from mufold.models.esmfold2.design_features import AA_RES_TYPES, soft_lm_tokens
-from mufold.models.esmfold2.model._host_stash import host_stash_scope
 from mufold.models.esmfold2.model.common import NUM_RES_TYPES, profile_from_msa, res_type_one_hot
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
 from mufold.models.esmfold2.model.heads import distogram_bin_centers, distogram_boundaries, intra_token_index
@@ -62,11 +55,13 @@ from mufold.models.esmfold2.summary import (
     rank_samples,
     summarize_confidence,
 )
-from mufold.nn.kernels import load_highpairformer as load_highpairformer
-from mufold.nn.precision import BF16_PAIR_ABOVE, Precision, bf16_pair_carry, env_threshold, resolve_precision
+from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision, stream_above
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
+    call_consuming,
+    offload_to_cpu,
     partition_params,
+    release_device_weights,
     stage_compiler_options,
     staged_executables,
     to_host_numpy,
@@ -722,15 +717,6 @@ def _summarize(
     )
 
 
-def _call_stage_consuming(stage_fn: Any, args_list: list[Any]) -> Any:
-    consume = getattr(stage_fn, "call_consuming", None)
-    if callable(consume):
-        return consume(args_list)
-    args = tuple(args_list)
-    args_list.clear()
-    return stage_fn(*args)
-
-
 def _forward(
     model: Model,
     arrays: tuple[Any, ...],
@@ -747,8 +733,7 @@ def _forward(
     fold_params = _without_esmc(params)
     lm_stage, trunk_stage, sample_stage, confidence_stage = _executables(model, arrays, statics)
     n_tokens_in = int(f["token_index"].shape[0])
-    needed_vram = _esmc_eviction_needed_bytes(model, n_tokens_in, statics["precision"])
-    large_n = n_tokens_in > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+    large_n = n_tokens_in > large_n_above()
     report = None
     conf_z_host: np.ndarray | None = None
     conf_z: Any = None
@@ -759,17 +744,16 @@ def _forward(
                 states = lm_pre
             else:
                 states = lm_stage(params.esmc, *lm_in)
-                _release_device_weights(params.esmc, needed_bytes=needed_vram, n_tokens=n_tokens_in)
+                release_device_weights(params.esmc, n_tokens=n_tokens_in)
             if large_n and lm_in is not None:
                 trunk_args = [fold_params, feats_in, states, k_trunk]
                 del states
-                return _call_stage_consuming(trunk_stage, trunk_args)
+                return call_consuming(trunk_stage, trunk_args)
             return trunk_stage(fold_params, feats_in, states, k_trunk)
 
-        with host_stash_scope():
-            x_inputs, token_mask, z, distogram = run_stage(
-                "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
-            )
+        x_inputs, token_mask, z, distogram = run_stage(
+            "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
+        )
         if large_n:
             conf_z_host = np.asarray(to_host_numpy(z))
         else:
@@ -782,7 +766,7 @@ def _forward(
             states = lm_given
         else:
             states = lm_stage(params.esmc, *lm)
-            _release_device_weights(params.esmc, needed_bytes=needed_vram, n_tokens=n_tokens_in)
+            release_device_weights(params.esmc, n_tokens=n_tokens_in)
         states = to_jax_arrays(states)
         inputs = steer_embed(model, f)
         assert inputs.token_mask is not None
@@ -821,12 +805,9 @@ def _forward(
     n_tokens = int(f_post["token_index"].shape[0])
     del lm, lm_given, f, arrays
     # Distogram is unused by sample/confidence; offload at large N so it doesn't sit in GPU RAM.
-    if n_tokens > STREAM_CONFIDENCE_ABOVE:
-        cpus = jax.devices("cpu")
-        disto_host = np.asarray(to_host_numpy(distogram))
-        if n_real_token is not None and disto_host.shape[0] != n_real_token:
-            disto_host = disto_host[:n_real_token, :n_real_token]
-        distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
+    if n_tokens > stream_above():
+        disto = distogram[:n_real_token, :n_real_token] if n_real_token is not None else distogram
+        distogram = offload_to_cpu(disto)
     sampler = statics["sampler"]
     eff_steps = model.structure_head.schedule(
         sampler.num_steps,
@@ -841,7 +822,7 @@ def _forward(
         del z
         coords = run_stage(
             "diffusion",
-            lambda: _call_stage_consuming(sample_stage, sample_args),
+            lambda: call_consuming(sample_stage, sample_args),
             total=eff_steps * n_batches,
             unit="steps",
         )
@@ -874,30 +855,26 @@ def _forward(
                         conf_z = None
                 conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords[i : i + 1], intra]
                 del z_for_conf
-                with host_stash_scope():
-                    part = _call_stage_consuming(confidence_stage, conf_args)
+                part = call_consuming(confidence_stage, conf_args)
                 if n_real_token is not None and n_real_atom is not None:
                     part = _cut_confidence(part, n_real_token, n_real_atom)
                 parts.append(to_host_numpy(part))
                 step(i + 1)
         conf_z = None
         conf_z_host = None
-        cpus = jax.devices("cpu")
-        confidence = {}
-        for name in parts[0]:
-            cat = np.concatenate([np.asarray(p[name]) for p in parts], axis=0)
-            confidence[name] = jax.device_put(cat, cpus[0]) if cpus else jnp.asarray(cat)
+        confidence = {
+            name: offload_to_cpu(np.concatenate([np.asarray(p[name]) for p in parts], axis=0)) for name in parts[0]
+        }
     else:
         z_for_conf = jnp.asarray(conf_z_host) if conf_z_host is not None else conf_z
         conf_z_host = None
         conf_z = None
         conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords, intra]
         del z_for_conf
-        with host_stash_scope():
-            confidence = run_stage(
-                "confidence",
-                lambda: _call_stage_consuming(confidence_stage, conf_args),
-                total=n_out,
-                unit="samples",
-            )
+        confidence = run_stage(
+            "confidence",
+            lambda: call_consuming(confidence_stage, conf_args),
+            total=n_out,
+            unit="samples",
+        )
     return coords, confidence, distogram, report

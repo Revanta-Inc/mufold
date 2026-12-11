@@ -8,10 +8,11 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.model.pairformer import PairformerNoSeqModule
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, bf16_pair_carry, env_threshold
+from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
 
 type Feats = dict[str, Array]
 
@@ -160,30 +161,13 @@ class TemplateV2Module(eqx.Module):
         # z_proj(z_norm(z)) is the same for every template: computed once (row-chunked at large N).
         n_tok, _, c_z = z.shape
         bf16_carry = bf16_pair_carry(n_tok)
-        chunk_rows = bf16_carry or n_tok > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+        threshold = 0 if bf16_carry else large_n_above()
+        r_chunk = row_chunk_size(n_tok, n_tok * c_z * 4, budget=256 << 20)
 
-        def _map_rows(fn: Any, r_chunk: int) -> Array:
-            if n_tok <= r_chunk:
-                return fn(0, n_tok)
-            full = (n_tok // r_chunk) * r_chunk
-            starts = jnp.arange(0, full, r_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(lambda i0: fn(i0, r_chunk), prevent_cse=False)
-            out = jax.lax.map(body, starts).reshape(full, n_tok, -1)
-            if full != n_tok:
-                out = jnp.concatenate((out, fn(full, n_tok - full)), axis=0)
-            return out
+        def _rows(fn: Any) -> Array:
+            return map_rows(n_tok, fn, chunk_size=r_chunk, threshold=threshold)
 
-        if chunk_rows:
-            per_row = n_tok * c_z * 4
-            raw = max(1, (256 << 20) // max(1, per_row))
-            r_chunk = min(n_tok, 256, 1 << (raw.bit_length() - 1))
-            z_base = _map_rows(
-                lambda i0, sz: self.z_proj(self.z_norm(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0))),
-                r_chunk,
-            )
-        else:
-            r_chunk = n_tok
-            z_base = self.z_proj(self.z_norm(z))
+        z_base = _rows(lambda i0, sz: self.z_proj(self.z_norm(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0))))
 
         # Scan sequentially over templates: build, refine, norm, and accumulate one [n, n, d] slab at a time
         # instead of materializing [T, n, n, d] x 4 (~25 GiB at N=2560, T=4).
@@ -203,46 +187,38 @@ class TemplateV2Module(eqx.Module):
 
         def step(acc: Array, xs: tuple[Array, ...]) -> tuple[Array, None]:
             *tpl_args, t_mask = xs
-            if chunk_rows:
 
-                def _build_slab(i0: Array | int, sz: int) -> Array:
-                    zb_sl = jax.lax.dynamic_slice_in_dim(z_base, i0, sz, axis=0)
-                    with autocast(None):
-                        at_sl = self._template_features_slab(*tpl_args, i0, sz)
-                    v_sl = zb_sl + at_sl
-                    return v_sl.astype(z_dtype) if z_dtype == jnp.bfloat16 else v_sl
+            def _build_slab(i0: Array | int, sz: int) -> Array:
+                zb_sl = jax.lax.dynamic_slice_in_dim(z_base, i0, sz, axis=0)
+                with autocast(None):
+                    at_sl = self._template_features_slab(*tpl_args, i0, sz)
+                v_sl = zb_sl + at_sl
+                return v_sl.astype(z_dtype) if z_dtype == jnp.bfloat16 else v_sl
 
-                v_t = _map_rows(_build_slab, r_chunk)
-                pf = self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat).astype(v_t.dtype)
+            v_t = _rows(_build_slab)
+            pf = self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat).astype(v_t.dtype)
 
-                def _norm_accum_slab(i0: Array | int, sz: int) -> Array:
-                    v_sl = jax.lax.dynamic_slice_in_dim(v_t, i0, sz, axis=0)
-                    pf_sl = jax.lax.dynamic_slice_in_dim(pf, i0, sz, axis=0)
-                    acc_sl = jax.lax.dynamic_slice_in_dim(acc, i0, sz, axis=0)
-                    vn_sl = self.v_norm(v_sl + pf_sl)
-                    return acc_sl + (vn_sl * t_mask.astype(vn_sl.dtype)).astype(acc.dtype)
+            def _norm_accum_slab(i0: Array | int, sz: int) -> Array:
+                v_sl = jax.lax.dynamic_slice_in_dim(v_t, i0, sz, axis=0)
+                pf_sl = jax.lax.dynamic_slice_in_dim(pf, i0, sz, axis=0)
+                acc_sl = jax.lax.dynamic_slice_in_dim(acc, i0, sz, axis=0)
+                vn_sl = self.v_norm(v_sl + pf_sl)
+                return acc_sl + (vn_sl * t_mask.astype(vn_sl.dtype)).astype(acc.dtype)
 
-                return _map_rows(_norm_accum_slab, r_chunk), None
-            with autocast(None):
-                a_t = self._template_features_one(*tpl_args)
-            v_t = (z_base + a_t).astype(z_dtype) if z_dtype == jnp.bfloat16 else (z_base + a_t)
-            # The stack returns the updated input, so the residual adds v_t twice.
-            v_t = self.v_norm(v_t + self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat).astype(v_t.dtype))
-            return acc + (v_t * t_mask.astype(v_t.dtype)).astype(acc.dtype), None
+            return _rows(_norm_accum_slab), None
 
         init = jnp.zeros(z_base.shape, dtype=z_dtype)
         u_sum, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, init, per_template)
-        if chunk_rows:
-            inv_n = (jnp.float32(1.0) / num_templates).astype(u_sum.dtype) if bf16_carry else None
-
-            def _u_proj_slab(i0: Array | int, sz: int) -> Array:
-                u_sl = jax.lax.dynamic_slice_in_dim(u_sum, i0, sz, axis=0)
-                u_scaled = (u_sl * inv_n) if inv_n is not None else (u_sl / num_templates)
-                return self.u_proj(jax.nn.relu(u_scaled))
-
-            return _map_rows(_u_proj_slab, r_chunk)
-        u = u_sum / num_templates
-        return self.u_proj(jax.nn.relu(u))
+        inv_n = (jnp.float32(1.0) / num_templates).astype(u_sum.dtype) if bf16_carry else None
+        return _rows(
+            lambda i0, sz: self.u_proj(
+                jax.nn.relu(
+                    jax.lax.dynamic_slice_in_dim(u_sum, i0, sz, axis=0) * inv_n
+                    if inv_n is not None
+                    else jax.lax.dynamic_slice_in_dim(u_sum, i0, sz, axis=0) / num_templates
+                )
+            )
+        )
 
 
 def has_templates(feats: dict[str, np.ndarray]) -> bool:

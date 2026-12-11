@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -249,31 +250,25 @@ class StructuralTokenExpander(eqx.Module):
             return self._project_slab(z_slab, idx_slab, ids, weights, precision, out_dtype)
 
         n = z.shape[-2]
-        if row_chunk is None:
-            per_row = int(np.prod(z.shape[:-3], dtype=int)) * n * z.shape[-1] * max(z.dtype.itemsize, 2)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return project_slab(z, proj_idx)
-
-        lead = z.shape[:-3]
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: project_slab(
-                jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=-3),
-                jax.lax.dynamic_slice_in_dim(proj_idx, i0, row_chunk, axis=0),
-            ),
-            prevent_cse=False,
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(
+                n,
+                int(np.prod(z.shape[:-3], dtype=int)) * n * z.shape[-1] * max(z.dtype.itemsize, 2),
+                budget=64 << 20,
+                max_chunk=n,
+            )
         )
-        slabs = jax.lax.map(body, starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, z.shape[-1])
-        if full != n:
-            tail = project_slab(z[..., full:, :, :], proj_idx[full:])
-            out = jnp.concatenate((out, tail), axis=-3)
-        return out
+        return map_rows(
+            n,
+            lambda i0, sz: project_slab(
+                jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=-3),
+                jax.lax.dynamic_slice_in_dim(proj_idx, i0, sz, axis=0),
+            ),
+            chunk_size=rc,
+            axis=-3,
+        )
 
     def _expand_pair(
         self,
@@ -300,31 +295,23 @@ class StructuralTokenExpander(eqx.Module):
                 z_s = z_p
             return z_s + self.pair_init_bias(feat_slab, z_p.dtype)
 
-        if row_chunk is None:
-            per_row = int(np.prod(lead, dtype=int)) * n * c_z * max(z_res.dtype.itemsize, 2)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return expand_slab(parent, proj_idx, features)
-
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-
-        def body(i0: Array) -> Array:
-            p_sl = jax.lax.dynamic_slice_in_dim(parent, i0, row_chunk, axis=0)
-            idx_sl = jax.lax.dynamic_slice_in_dim(proj_idx, i0, row_chunk, axis=0)
-            feat_sl = jax.tree.map(lambda a: jax.lax.dynamic_slice_in_dim(a, i0, row_chunk, axis=0), features)
-            return expand_slab(p_sl, idx_sl, feat_sl)
-
-        slabs = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, c_z)
-        if full != n:
-            feat_tail = jax.tree.map(lambda a: a[full:], features)
-            tail = expand_slab(parent[full:], proj_idx[full:], feat_tail)
-            out = jnp.concatenate((out, tail), axis=-3)
-        return out
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(
+                n, int(np.prod(lead, dtype=int)) * n * c_z * max(z_res.dtype.itemsize, 2), budget=64 << 20, max_chunk=n
+            )
+        )
+        return map_rows(
+            n,
+            lambda i0, sz: expand_slab(
+                jax.lax.dynamic_slice_in_dim(parent, i0, sz, axis=0),
+                jax.lax.dynamic_slice_in_dim(proj_idx, i0, sz, axis=0),
+                jax.tree.map(lambda a: jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=0), features),
+            ),
+            chunk_size=rc,
+            axis=-3,
+        )
 
     def __call__(
         self,

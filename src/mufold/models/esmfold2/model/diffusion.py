@@ -7,11 +7,12 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.attention import _cudnn_attention_enabled, dot_product_attention
-from mufold.nn.kernels import cuda_dt, cuda_rt_available
+from mufold.nn.attention import dot_product_attention, project_pair_bias
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, compute_dtype, env_threshold
+from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, stack_blocks
 from mufold.nn.triangle import layer_norm
 
@@ -67,17 +68,13 @@ class TransitionLayer(eqx.Module):
 
         rows = x.size // x.shape[-1]
         hidden = self.a_proj.out_features
-        limit = max(1, (64 << 20) // max(1, 2 * hidden * max(x.dtype.itemsize, 4)))
-        chunk_size = 1 << (limit.bit_length() - 1)
+        chunk_size = row_chunk_size(rows, 2 * hidden * max(x.dtype.itemsize, 4), budget=64 << 20, max_chunk=rows)
         if rows <= chunk_size:
             return apply_slab(x)
         flat = x.reshape(rows, x.shape[-1])
-        full_rows = (rows // chunk_size) * chunk_size
-        chunks = flat[:full_rows].reshape(-1, chunk_size, x.shape[-1])
-        body = jax.checkpoint(apply_slab, prevent_cse=False)
-        out = jax.lax.map(body, chunks).reshape(full_rows, -1)
-        if full_rows != rows:
-            out = jnp.concatenate((out, body(flat[full_rows:])), axis=0)
+        out = map_rows(
+            rows, lambda i0, sz: apply_slab(jax.lax.dynamic_slice_in_dim(flat, i0, sz, axis=0)), chunk_size=chunk_size
+        )
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
@@ -138,53 +135,24 @@ class DiffusionConditioning(eqx.Module):
         n, _, c_z = z_trunk.shape
         target_dtype = compute_dtype() or jnp.float32
         in_place = z_trunk.dtype == jnp.bfloat16 and target_dtype == jnp.bfloat16
-        if row_chunk is None:
-            per_row = n * (2 * c_z) * 4
-            budget = (512 << 20) if in_place else (64 << 20)
-            raw = max(1, budget // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        budget = (512 << 20) if in_place else (64 << 20)
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (2 * c_z) * 4, budget=budget)
         if relative_position_encoding is not None:
-            get_rel: Callable[[Array | int, int], Array] = lambda i0, sz: jax.lax.dynamic_slice_in_dim(  # noqa: E731
-                relative_position_encoding, i0, sz, axis=0
-            )
+
+            def get_rel(i0: Array | int, sz: int) -> Array:
+                return jax.lax.dynamic_slice_in_dim(relative_position_encoding, i0, sz, axis=0)
         else:
             assert rel_pos_slice is not None
             get_rel = rel_pos_slice
-        if n <= row_chunk:
-            rel = relative_position_encoding if relative_position_encoding is not None else get_rel(0, n)
-            out_single = slab(z_trunk, rel)
-            return out_single.astype(z_trunk.dtype) if in_place else out_single
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
         if in_place:
-
-            def step(z_acc: Array, i0: Array) -> tuple[Array, None]:
-                z_sl = jax.lax.dynamic_slice_in_dim(z_acc, i0, row_chunk, axis=0)
-                upd = slab(z_sl, get_rel(i0, row_chunk)).astype(z_acc.dtype)
-                return jax.lax.dynamic_update_slice_in_dim(z_acc, upd, i0, axis=0), None
-
-            out, _ = jax.lax.scan(step, z_trunk, starts)
-            if full != n:
-                rel_tail = (
-                    relative_position_encoding[full:]
-                    if relative_position_encoding is not None
-                    else get_rel(full, n - full)
-                )
-                upd_tail = slab(out[full:], rel_tail).astype(out.dtype)
-                out = jax.lax.dynamic_update_slice_in_dim(out, upd_tail, full, axis=0)
-            return out
-
-        def body(i0: Array) -> Array:
-            z_sl = jax.lax.dynamic_slice_in_dim(z_trunk, i0, row_chunk, axis=0)
-            return slab(z_sl, get_rel(i0, row_chunk))
-
-        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, c_z)
-        if full != n:
-            rel_tail = (
-                relative_position_encoding[full:] if relative_position_encoding is not None else get_rel(full, n - full)
+            return update_rows_inplace(
+                z_trunk, lambda z_sl, i0, sz: slab(z_sl, get_rel(i0, sz)), chunk_size=rc, remat=False
             )
-            out = jnp.concatenate((out, slab(z_trunk[full:], rel_tail)), axis=0)
-        return out
+        return map_rows(
+            n,
+            lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=0), get_rel(i0, sz)),
+            chunk_size=rc,
+        )
 
     def single_base(self, s_inputs: Float[Array, "n c_s_inputs"]) -> Float[Array, "n c_s"]:
         return self.s_proj(self.s_input_norm(s_inputs.astype(jnp.float32)))
@@ -261,40 +229,7 @@ class AttentionPairBias(eqx.Module):
 
     def pair_bias(self, z: Float[Array, "n n c_z"]) -> Float[Array, "h n n"]:
         """The attention bias, ``[heads, query, key]``."""
-        dt = compute_dtype() or jnp.result_type(z.dtype, self.pair_bias_proj.weight.dtype)
-        if (
-            self.pair_norm.weight is not None
-            and self.pair_bias_proj.bias is None
-            and self.pair_bias_proj.precision is None
-            and (dt_mod := cuda_dt()) is not None
-            and dt_mod.has_pair_bias_ln(z.dtype, dt, int(z.shape[-1]), self.num_heads)
-        ):
-            return dt_mod.pair_bias_ln(
-                z,
-                self.pair_norm.weight,
-                self.pair_norm.bias,
-                self.pair_bias_proj.weight,
-                eps=self.pair_norm.eps,
-                out_dtype=dt,
-            )
-        n, _, c_z = z.shape
-        if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-            return jnp.moveaxis(self.pair_bias_proj(self.pair_norm(z)), -1, 0)
-        per_row = n * c_z * 4
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return jnp.moveaxis(self.pair_bias_proj(self.pair_norm(z)), -1, 0)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: self.pair_bias_proj(self.pair_norm(jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0))),
-            prevent_cse=False,
-        )
-        out = jax.lax.map(body, starts).reshape(full, n, self.num_heads)
-        if full != n:
-            out = jnp.concatenate((out, self.pair_bias_proj(self.pair_norm(z[full:]))), axis=0)
-        return jnp.moveaxis(out, -1, 0)
+        return project_pair_bias(z, self.pair_norm, self.pair_bias_proj, heads_first=True)
 
     def attend(
         self,
@@ -450,19 +385,18 @@ class DiffusionTransformer(eqx.Module):
         bundle: DtWeights,
         dt: Any,
         *,
-        biases_bf16: Array | None = None,
         biases_padded: bool = False,
     ) -> Array:
         return dt.run_diffusion_transformer(
             a,
             s,
-            biases if biases_bf16 is None else biases_bf16,
+            biases,
             bundle,
             ffn_mode=0,
             fp32_residual=True,
             preserve_input_dtype=True,
             mask=attention_mask,
-            biases_padded=biases_bf16 is not None or biases_padded,
+            biases_padded=biases_padded,
         )
 
     def __call__(
@@ -475,33 +409,31 @@ class DiffusionTransformer(eqx.Module):
         pair_biases: Float[Array, "blocks h n n"] | None = None,
         pair_biases_bf16: Float[Array, "blocks h n_pad n_pad"] | None = None,
         dt_bundle: DtWeights | None = None,
-        biases_padded: bool = False,
         remat: bool = False,
     ) -> Float[Array, "n c"]:
         """Run the stack. Pass ``z`` (bias computed in the scan) or the hoisted ``pair_biases`` (``z`` may be None)."""
         if not self.attn_blocks:
             return a
+        dt_bias = pair_biases_bf16 if pair_biases_bf16 is not None else pair_biases
         if (
             dt_bundle is not None
-            and pair_biases is not None
+            and dt_bias is not None
             and not remat
             and a.ndim == 2
             and s.ndim == 2
-            and pair_biases.ndim == 4
+            and dt_bias.ndim == 4
             and (attention_mask is None or attention_mask.ndim == 1)
-            and (dt := cuda_dt()) is not None
-            and (_cudnn_attention_enabled(48) or cuda_rt_available())
+            and (dt := cuda_dt_for_attention(48)) is not None
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
         ):
             return self._call_dt_cuda(
                 a,
                 s,
-                pair_biases,
+                dt_bias,
                 attention_mask,
                 dt_bundle,
                 dt,
-                biases_bf16=pair_biases_bf16,
-                biases_padded=biases_padded,
+                biases_padded=pair_biases_bf16 is not None,
             )
         attn, attn_static = stack_blocks(self.attn_blocks, "DiffusionTransformer.attn_blocks")
         transition, transition_static = stack_blocks(self.transition_blocks, "DiffusionTransformer.transition_blocks")

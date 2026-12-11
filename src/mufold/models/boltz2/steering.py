@@ -6,7 +6,7 @@ from mufold.distributions import DistanceDistribution
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
 from mufold.models.boltz2.model.trunk import trunk_inputs
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.precision import BF16_PAIR_ABOVE, Precision, autocast, env_threshold, precision_dtype
+from mufold.nn.precision import Precision, autocast, large_n_above, precision_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
@@ -24,11 +24,7 @@ def embed_inputs(
     with autocast(precision_dtype(precision)):
         if s_inputs is None:
             s_inputs = model.input_embedder(features)
-        keep_relpos = (
-            int(s_inputs.shape[0]) <= env_threshold("MUFOLD_DROP_RELPOS_ABOVE", BF16_PAIR_ABOVE)
-            if return_relpos is None
-            else return_relpos
-        )
+        keep_relpos = int(s_inputs.shape[0]) <= large_n_above() if return_relpos is None else return_relpos
         return trunk_inputs(model, s_inputs, features, return_relpos=keep_relpos)
 
 

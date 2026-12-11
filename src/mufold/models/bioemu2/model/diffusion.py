@@ -24,10 +24,11 @@ from mufold.models.bioemu2.model.layers import (
     norm_linear,
     sequential,
 )
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import cuda_dt_op, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, compute_dtype, env_threshold
+from mufold.nn.precision import compute_dtype, large_n_above
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition
 
@@ -145,56 +146,31 @@ class PairwiseConditioning(eqx.Module):
         n = z_trunk.shape[0]
         c_in = self.dim_pairwise_init_proj[1].in_features
         c_out = self.dim_pairwise_init_proj[1].out_features
-        if row_chunk is None:
-            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-                row_chunk = n
-            else:
-                per_row = n * max(c_in, 4 * c_out) * 4
-                raw = max(1, (64 << 20) // max(1, per_row))
-                row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * max(c_in, 4 * c_out) * 4, budget=64 << 20)
+        thr = None if row_chunk is not None else large_n_above()
         if token_rel_pos_feats is not None:
-            get_rel: Callable[[Array | int, int], Array] = lambda i0, sz: jax.lax.dynamic_slice_in_dim(  # noqa: E731
-                token_rel_pos_feats, i0, sz, axis=0
-            )
+
+            def get_rel(i0: Array | int, sz: int) -> Array:
+                return jax.lax.dynamic_slice_in_dim(token_rel_pos_feats, i0, sz, axis=0)
         else:
             assert rel_pos_slice is not None
             get_rel = rel_pos_slice
-        if n <= row_chunk:
-            rel = token_rel_pos_feats if token_rel_pos_feats is not None else get_rel(0, n)
-            return slab(z_trunk, rel)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
         in_place = (
             z_trunk.dtype == jnp.bfloat16
             and compute_dtype() == jnp.bfloat16
             and c_out == z_trunk.shape[-1]
-            and (row_chunk < n or n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE))
+            and (rc < n or n > large_n_above())
         )
         if in_place:
-
-            def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-                z_sl = jax.lax.dynamic_slice_in_dim(z_c, i0, row_chunk, axis=0)
-                upd = slab(z_sl, get_rel(i0, row_chunk)).astype(z_c.dtype)
-                return jax.lax.dynamic_update_slice_in_dim(z_c, upd, i0, axis=0), None
-
-            z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z_trunk, starts)
-            if full != n:
-                rel_tail = token_rel_pos_feats[full:] if token_rel_pos_feats is not None else get_rel(full, n - full)
-                z_tail = jax.lax.dynamic_slice_in_dim(z_out, full, n - full, axis=0)
-                z_out = jax.lax.dynamic_update_slice_in_dim(
-                    z_out, slab(z_tail, rel_tail).astype(z_out.dtype), full, axis=0
-                )
-            return z_out
-
-        def body(i0: Array) -> Array:
-            z_sl = jax.lax.dynamic_slice_in_dim(z_trunk, i0, row_chunk, axis=0)
-            return slab(z_sl, get_rel(i0, row_chunk))
-
-        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, c_out)
-        if full != n:
-            rel_tail = token_rel_pos_feats[full:] if token_rel_pos_feats is not None else get_rel(full, n - full)
-            out = jnp.concatenate((out, slab(z_trunk[full:], rel_tail)), axis=0)
-        return out
+            return update_rows_inplace(
+                z_trunk, lambda z_sl, i0, sz: slab(z_sl, get_rel(i0, sz)), chunk_size=rc, threshold=thr
+            )
+        return map_rows(
+            n,
+            lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=0), get_rel(i0, sz)),
+            chunk_size=rc,
+            threshold=thr,
+        )
 
 
 class DualStreamCoupling(eqx.Module):
@@ -245,6 +221,7 @@ class DualStreamCoupling(eqx.Module):
             and q.ndim == 2
             and s.ndim == 2
             and jax.config.jax_default_matmul_precision is None
+            and (fsg_fn := getattr(hpf_jax, "factored_swiglu_gather", None)) is not None
         ):
             aq_s = q_mod_tok[:, :a_s]
             aq_q = q_mod_tok[:, a_s : a_s + atom_s]
@@ -284,9 +261,7 @@ class DualStreamCoupling(eqx.Module):
             hq = xq.astype(dt) @ w_q.T
             ca_v = lns_f32 * inv_std
             cb_v = -ca_v * mu
-            hidden = hpf_jax.factored_swiglu_gather(
-                a_tok, b_tok, c_tok, hq, ca_v, cb_v, ids, inv_scale=1.0, out_dtype=dt
-            )
+            hidden = fsg_fn(a_tok, b_tok, c_tok, hq, ca_v, cb_v, ids, inv_scale=1.0, out_dtype=dt)
             q_update = gq_tok[ids] * mixer.fc3(hidden)
         else:
             q_modulation = q_mod_tok[ids]

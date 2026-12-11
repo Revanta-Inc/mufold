@@ -23,13 +23,12 @@ from mufold.nn.atoms import single_to_keys
 from mufold.nn.attention import _cudnn_attention_enabled
 from mufold.nn.conditioning import SingleConditioning
 from mufold.nn.diffusion_transformer import DtWeights, TokenProjections
-from mufold.nn.kernels import cuda_dt, cuda_rt_available, stage_backend_available
+from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available, stage_backend_available
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
 
 __all__ = [
-    "HOIST_TOKEN_BIASES_ABOVE",
     "AtomDiffusion",
     "DiffusionModule",
     "ScoreContext",
@@ -41,9 +40,6 @@ __all__ = [
 type Feats = dict[str, Array]
 
 _f32 = jnp.float32
-# Above this token count, compute each token transformer layer's [16, M, M] bias on the fly from z_cond
-# instead of hoisting [24, 16, M, M] biases and [M, M, 384] projected pair biases.
-HOIST_TOKEN_BIASES_ABOVE: int = 3072
 
 
 def single_conditioning_static(sc: SingleConditioning, s_trunk: Array, s_inputs: Array) -> Float[Array, "M c"]:
@@ -178,14 +174,10 @@ class DiffusionModule(eqx.Module):
             decoder_biases = decoder.pair_biases(conditioning.atom_dec_bias.astype(_f32))
             encoder_conditions = encoder.conditions(c) if hoist_conditions else None
             decoder_conditions = decoder.conditions(c) if hoist_conditions else None
-        dt = cuda_dt()
+        dt = cuda_dt_for_attention(48)
         token_dt = (
             self.token_transformer.prepare_dt_weights()
-            if token_biases is not None
-            and use_bf16
-            and dt is not None
-            and (_cudnn_attention_enabled(48) or cuda_rt_available())
-            and n_tok <= min(4096, dt.MAX_DT_TOKENS)
+            if token_biases is not None and use_bf16 and dt is not None and n_tok <= min(4096, dt.MAX_DT_TOKENS)
             else None
         )
         # Stage-backend attention kernels reuse the same per-layer bias for every denoising step.
@@ -270,8 +262,7 @@ class DiffusionModule(eqx.Module):
         use_dt = (
             ctx.token_dt is not None
             and compute_dtype() == jnp.bfloat16
-            and (dt := cuda_dt()) is not None
-            and (_cudnn_attention_enabled(48) or cuda_rt_available())
+            and (dt := cuda_dt_for_attention(48)) is not None
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
         )
         a = self.token_transformer(

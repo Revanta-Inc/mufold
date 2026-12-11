@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -8,7 +7,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from highpairformer import jax as hpf_jax
 from jaxtyping import Array
 
 from mufold.convert import check_weight_precision
@@ -16,16 +14,14 @@ from mufold.models.esmfold2.model.common import atoms_of
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
 from mufold.models.esmfold2.model.heads import PAE_RANGE
 from mufold.models.esmfold2.model.lm import lm_hidden_states
-from mufold.models.esmfold2.model.release import RECOMPUTE_Z_INIT_ABOVE, ESMFold2
+from mufold.models.esmfold2.model.release import ESMFold2
 from mufold.models.esmfold2.model.sampler import draw_sampler_noise
-from mufold.nn.kernels import is_stage_array, load_highpairformer
 from mufold.nn.precision import (
-    BF16_PAIR_ABOVE,
-    Precision,
     autocast,
     bf16_pair_carry,
-    env_threshold,
+    large_n_above,
     precision_dtype,
+    stream_confidence,
 )
 from mufold.nn.stages import StageArgs, StageCache, stage_compiler_options, staged_executables
 
@@ -41,11 +37,6 @@ _SUMMARY_KEYS = ("plddt_per_atom", "pae", "pde", "tm_expected")
 
 # MSA arrays are consumed only by the trunk; strip them before sample/confidence so they don't hold GPU RAM.
 _TRUNK_ONLY_KEYS = frozenset({"msa", "msa_attention_mask", "has_deletion", "deletion_value"})
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample.
-STREAM_CONFIDENCE_ABOVE = 1536
-STREAM_SINGLE_CONFIDENCE_ABOVE = 4096
 
 # Compiled stages by input signature. Shapes are job-specific, so a new job compiles; a repeat reuses these.
 compilation_cache = StageCache()
@@ -98,83 +89,8 @@ def _post_trunk_features(f: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in f.items() if k not in _TRUNK_ONLY_KEYS}
 
 
-def _query_free_vram(mod: Any) -> int | None:
-    """Return free GPU VRAM in bytes from ``mod`` (or its cuda-array submodule), or None if unavailable."""
-    candidates = [mod]
-    for attr in ("ca", "cuda_array", "_cuda_array", "runtime"):
-        sub = getattr(mod, attr, None)
-        if sub is not None:
-            candidates.append(sub)
-    for obj in candidates:
-        for fn_name in ("mem_info", "device_mem_info"):
-            mem_info = getattr(obj, fn_name, None)
-            if callable(mem_info):
-                try:
-                    info = mem_info()
-                    if isinstance(info, tuple) and len(info) >= 1:
-                        return int(info[0])
-                except Exception:
-                    continue
-    return None
-
-
-def _release_device_weights(tree: Any, *, needed_bytes: int, n_tokens: int) -> bool:
-    """Evict cached CUDA stage-runtime buffers for ``tree`` (unconditionally above ``BF16_PAIR_ABOVE``).
-
-    Safe no-op on public ``highpairformer 0.6.0`` (where ``evict_cached_arrays`` / ``evict_stage_graphs``
-    do not exist) and keeps ``tree`` resident for ``n_tokens <= BF16_PAIR_ABOVE`` when VRAM headroom permits.
-    """
-    unconditional = n_tokens > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
-    if not unconditional and n_tokens <= env_threshold("MUFOLD_EVICT_ESMC_ABOVE", BF16_PAIR_ABOVE):
-        return False
-    hpf_mod = None
-    evict = None
-    active_backend_fn = getattr(hpf_jax, "active_kernel_backend", None)
-    active_mod = active_backend_fn() if callable(active_backend_fn) else None
-    facade = sys.modules.get("mufold.models.esmfold2.inference")
-    loader = getattr(facade, "load_highpairformer", load_highpairformer)
-    cuda_stage_mod = sys.modules.get("highpairformer.jax._cuda")
-    for candidate in (active_mod, loader(), hpf_jax, cuda_stage_mod):
-        if candidate is None:
-            continue
-        fn = getattr(candidate, "evict_cached_arrays", None)
-        if callable(fn):
-            hpf_mod = candidate
-            evict = fn
-            break
-    if not unconditional:
-        if evict is None or hpf_mod is None:
-            return False
-        free_bytes = _query_free_vram(hpf_mod)
-        if free_bytes is not None and free_bytes >= needed_bytes:
-            return False
-    released = False
-    if evict is not None:
-        leaves = [leaf for leaf in jax.tree.leaves(tree) if eqx.is_array(leaf) or is_stage_array(leaf)]
-        if leaves:
-            evict(leaves)
-            released = True
-    if unconditional:
-        evict_graphs = getattr(hpf_jax, "evict_stage_graphs", None)
-        if callable(evict_graphs):
-            evict_graphs()
-            released = True
-    return released
-
-
-def _esmc_eviction_needed_bytes(model: Model, n_tokens: int, precision: Precision) -> int:
-    c_z = int(model.config.pairwise_hidden_size)
-    itemsize = 2 if bf16_pair_carry(n_tokens, precision=precision) else 4
-    return int(3.5 * n_tokens * n_tokens * c_z * itemsize) + (4 << 30)
-
-
 def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    multi_above = env_threshold("MUFOLD_STREAM_CONFIDENCE_ABOVE", STREAM_CONFIDENCE_ABOVE)
-    single_above = env_threshold("MUFOLD_STREAM_SINGLE_CONFIDENCE_ABOVE", STREAM_SINGLE_CONFIDENCE_ABOVE)
-    return n_tokens > single_above or (
-        num_samples > 1
-        and (n_tokens > multi_above or num_samples * n_tokens * n_tokens > 5 * multi_above * multi_above)
-    )
+    return stream_confidence(n_tokens, num_samples, single_sample=True)
 
 
 def _executables(model: Model, arrays: tuple[Any, ...], statics: dict[str, Any]) -> tuple[Any, ...]:
@@ -233,7 +149,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
         model = eqx.combine(params, fold_static)
         n_tokens = int(f["token_index"].shape[0])
         keep_bf16_z = bf16_pair_carry(n_tokens, precision=statics["precision"])
-        recompute_z_init = n_tokens > env_threshold("MUFOLD_RECOMPUTE_Z_INIT_ABOVE", RECOMPUTE_Z_INIT_ABOVE)
+        recompute_z_init = n_tokens > large_n_above(2.0)
         inputs = model.embed_inputs(
             f,
             retain_encodings=False,
