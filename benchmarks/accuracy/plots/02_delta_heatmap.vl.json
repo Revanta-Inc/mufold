@@ -1,0 +1,4272 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "title": {
+    "text": "Per-Target Primary Metric Delta (mufold - upstream)",
+    "subtitle": "5-seed top-1 mean difference on DockQ (multimer, Ab-Ag) or TM-score (monomer, protein-ligand, protein-nucleic); numeric labels shown where |delta| >= 0.03; gray N/A cells are unsupported modalities"
+  },
+  "vconcat": [
+    {
+      "data": {
+        "values": [
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0021,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0022,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0039,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0026,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0071,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0056,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0012,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0024,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0068,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0022,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0126,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0239,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ubq (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0225,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0005,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0016,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0017,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0013,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0046,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0375,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0018,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0007,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0018,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0073,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0008,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2lzm (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0018,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0008,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0013,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0013,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0011,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0007,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1ako (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0112,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0008,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0008,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0015,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0021,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.0132,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.0157,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.031,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0033,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0008,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0021,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0545,
+            "delta_text": "-0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1omp (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0612,
+            "delta_text": "-0.06",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0006,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0114,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0016,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.002,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0113,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.223,
+            "delta_text": "+0.22",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0038,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0019,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0007,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0014,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0062,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0492,
+            "delta_text": "+0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "4hhb (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0399,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0019,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0026,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0021,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.0024,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0346,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0328,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0048,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0084,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0393,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0097,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1brs (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0071,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0036,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0082,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0024,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0038,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.0038,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.007,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0009,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0015,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0007,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0042,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0036,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0226,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1tim (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0186,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0068,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.016,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.01,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0759,
+            "delta_text": "+0.08",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0107,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0005,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.1048,
+            "delta_text": "-0.10",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.2153,
+            "delta_text": "-0.22",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0077,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0187,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0112,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1vfb (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0155,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0055,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0047,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0059,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0042,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0359,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0421,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0039,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0371,
+            "delta_text": "-0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0102,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0348,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.1248,
+            "delta_text": "+0.12",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0265,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1dqj (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.02,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0004,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0008,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "3ptb (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0004,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0005,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0006,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0007,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1azm (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0005,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0012,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0015,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0005,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0011,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0011,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0019,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1s3v (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0016,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0022,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0021,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0009,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0008,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0006,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0005,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0006,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0037,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "2hyy (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0011,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0002,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0002,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0018,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0013,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0008,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0007,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0014,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0019,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Anchor (14)",
+            "target_label": "1lmb (nuc, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          }
+        ]
+      },
+      "facet": {
+        "column": {
+          "field": "model",
+          "type": "nominal",
+          "sort": [
+            "boltz2",
+            "esmfold2:fast",
+            "esmfold2",
+            "opendde2",
+            "mol1",
+            "promera",
+            "bioemu2"
+          ],
+          "title": null,
+          "header": {
+            "labelFontSize": 11,
+            "labelFontWeight": "bold",
+            "labelPadding": 6
+          }
+        }
+      },
+      "spacing": 7,
+      "spec": {
+        "width": {
+          "step": 46
+        },
+        "height": {
+          "step": 22
+        },
+        "layer": [
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == true"
+              }
+            ],
+            "mark": {
+              "type": "rect",
+              "color": "#f3f4f6",
+              "stroke": "white",
+              "strokeWidth": 1
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ],
+                "axis": {
+                  "title": null,
+                  "labels": false,
+                  "ticks": false,
+                  "domain": false
+                }
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "1ubq (mono, TM)",
+                  "2lzm (mono, TM)",
+                  "1ako (mono, TM)",
+                  "1omp (mono, TM)",
+                  "4hhb (multi, DockQ)",
+                  "1brs (multi, DockQ)",
+                  "1tim (multi, DockQ)",
+                  "1vfb (Ab-Ag, DockQ)",
+                  "1dqj (Ab-Ag, DockQ)",
+                  "3ptb (lig, TM)",
+                  "1azm (lig, TM)",
+                  "1s3v (lig, TM)",
+                  "2hyy (lig, TM)",
+                  "1lmb (nuc, TM)"
+                ],
+                "axis": {
+                  "title": "Anchor (14)",
+                  "titleFontSize": 11,
+                  "titleFontWeight": "bold",
+                  "titlePadding": 10,
+                  "labelFontSize": 10,
+                  "labelLimit": 200,
+                  "ticks": false,
+                  "domain": false
+                }
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == true"
+              }
+            ],
+            "mark": {
+              "type": "text",
+              "text": "N/A",
+              "fontSize": 8,
+              "color": "#9ca3af"
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "1ubq (mono, TM)",
+                  "2lzm (mono, TM)",
+                  "1ako (mono, TM)",
+                  "1omp (mono, TM)",
+                  "4hhb (multi, DockQ)",
+                  "1brs (multi, DockQ)",
+                  "1tim (multi, DockQ)",
+                  "1vfb (Ab-Ag, DockQ)",
+                  "1dqj (Ab-Ag, DockQ)",
+                  "3ptb (lig, TM)",
+                  "1azm (lig, TM)",
+                  "1s3v (lig, TM)",
+                  "2hyy (lig, TM)",
+                  "1lmb (nuc, TM)"
+                ]
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == false"
+              }
+            ],
+            "mark": {
+              "type": "rect",
+              "stroke": "white",
+              "strokeWidth": 1
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "1ubq (mono, TM)",
+                  "2lzm (mono, TM)",
+                  "1ako (mono, TM)",
+                  "1omp (mono, TM)",
+                  "4hhb (multi, DockQ)",
+                  "1brs (multi, DockQ)",
+                  "1tim (multi, DockQ)",
+                  "1vfb (Ab-Ag, DockQ)",
+                  "1dqj (Ab-Ag, DockQ)",
+                  "3ptb (lig, TM)",
+                  "1azm (lig, TM)",
+                  "1s3v (lig, TM)",
+                  "2hyy (lig, TM)",
+                  "1lmb (nuc, TM)"
+                ]
+              },
+              "color": {
+                "field": "delta",
+                "type": "quantitative",
+                "scale": {
+                  "scheme": "redblue",
+                  "domain": [
+                    -0.2,
+                    0.2
+                  ],
+                  "domainMid": 0.0,
+                  "clamp": true
+                },
+                "legend": {
+                  "title": "mufold - upstream (clamped to +/-0.20)",
+                  "titleLimit": 340,
+                  "orient": "bottom",
+                  "direction": "horizontal",
+                  "gradientLength": 360,
+                  "gradientThickness": 12,
+                  "format": "+.2f",
+                  "values": [
+                    -0.2,
+                    -0.1,
+                    -0.05,
+                    0.0,
+                    0.05,
+                    0.1,
+                    0.2
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.show_text == true"
+              }
+            ],
+            "mark": {
+              "type": "text",
+              "fontSize": 9,
+              "fontWeight": 600
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "1ubq (mono, TM)",
+                  "2lzm (mono, TM)",
+                  "1ako (mono, TM)",
+                  "1omp (mono, TM)",
+                  "4hhb (multi, DockQ)",
+                  "1brs (multi, DockQ)",
+                  "1tim (multi, DockQ)",
+                  "1vfb (Ab-Ag, DockQ)",
+                  "1dqj (Ab-Ag, DockQ)",
+                  "3ptb (lig, TM)",
+                  "1azm (lig, TM)",
+                  "1s3v (lig, TM)",
+                  "2hyy (lig, TM)",
+                  "1lmb (nuc, TM)"
+                ]
+              },
+              "text": {
+                "field": "delta_text",
+                "type": "nominal"
+              },
+              "color": {
+                "condition": {
+                  "test": "datum.high_contrast",
+                  "value": "white"
+                },
+                "value": "#111827"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "data": {
+        "values": [
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0006,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0011,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0006,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0008,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0002,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0009,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0006,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0005,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xto (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0015,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0025,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0032,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0014,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0013,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0021,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0004,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0012,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0004,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9t71 (mono, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0016,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0028,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.0202,
+            "delta_text": "+0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0382,
+            "delta_text": "-0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0486,
+            "delta_text": "-0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.0055,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.0006,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0018,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0112,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0024,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": -0.0102,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0054,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "32ro (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0017,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0112,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": 0.1858,
+            "delta_text": "+0.19",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0007,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0106,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0478,
+            "delta_text": "+0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0745,
+            "delta_text": "+0.07",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.1656,
+            "delta_text": "-0.17",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0285,
+            "delta_text": "-0.03",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0036,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0288,
+            "delta_text": "-0.03",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0178,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.107,
+            "delta_text": "+0.11",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": 0.0401,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "35aw (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": 0.0446,
+            "delta_text": "+0.04",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0026,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0014,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0006,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0005,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0017,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0025,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0333,
+            "delta_text": "-0.03",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0519,
+            "delta_text": "-0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0009,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0767,
+            "delta_text": "+0.08",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0107,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": -0.0035,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0074,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "11uz (multi, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0064,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0051,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0581,
+            "delta_text": "-0.06",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.1776,
+            "delta_text": "-0.18",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.1789,
+            "delta_text": "-0.18",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0071,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.0089,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0073,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0087,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0019,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.1285,
+            "delta_text": "+0.13",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.1874,
+            "delta_text": "+0.19",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0108,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "8vtd (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0117,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0056,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0012,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0083,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.2072,
+            "delta_text": "-0.21",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.1926,
+            "delta_text": "-0.19",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0019,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0035,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.2387,
+            "delta_text": "-0.24",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.248,
+            "delta_text": "-0.25",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": true
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0016,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0058,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": -0.0038,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9yio (Ab-Ag, DockQ)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": -0.0038,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0012,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0011,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": 0.0,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": 0.0001,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": 0.0002,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0001,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0003,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0007,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9xjt (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": -0.0004,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": -0.0012,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.0019,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0009,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0012,
+            "delta_text": "-0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": 0.0003,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": 0.0005,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": 0.0013,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": 0.0011,
+            "delta_text": "+0.00",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "29xb (lig, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "boltz2",
+            "precision": "fp32",
+            "delta": -0.0884,
+            "delta_text": "-0.09",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "boltz2",
+            "precision": "bf16",
+            "delta": -0.0222,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "esmfold2:fast",
+            "precision": "fp32",
+            "delta": 0.0075,
+            "delta_text": "+0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "esmfold2:fast",
+            "precision": "bf16",
+            "delta": 0.0519,
+            "delta_text": "+0.05",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "esmfold2",
+            "precision": "fp32",
+            "delta": 0.0285,
+            "delta_text": "+0.03",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "esmfold2",
+            "precision": "bf16",
+            "delta": -0.02,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "opendde2",
+            "precision": "fp32",
+            "delta": -0.0056,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "opendde2",
+            "precision": "bf16",
+            "delta": -0.0138,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "mol1",
+            "precision": "fp32",
+            "delta": -0.0551,
+            "delta_text": "-0.06",
+            "is_missing": false,
+            "show_text": true,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "mol1",
+            "precision": "bf16",
+            "delta": -0.0242,
+            "delta_text": "-0.02",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "promera",
+            "precision": "fp32",
+            "delta": -0.0067,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "promera",
+            "precision": "bf16",
+            "delta": -0.007,
+            "delta_text": "-0.01",
+            "is_missing": false,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "bioemu2",
+            "precision": "fp32",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          },
+          {
+            "tier": "Challenging (10)",
+            "target_label": "9rvp (nuc, TM)",
+            "model": "bioemu2",
+            "precision": "bf16",
+            "delta": null,
+            "delta_text": "-",
+            "is_missing": true,
+            "show_text": false,
+            "high_contrast": false
+          }
+        ]
+      },
+      "facet": {
+        "column": {
+          "field": "model",
+          "type": "nominal",
+          "sort": [
+            "boltz2",
+            "esmfold2:fast",
+            "esmfold2",
+            "opendde2",
+            "mol1",
+            "promera",
+            "bioemu2"
+          ],
+          "title": null,
+          "header": {
+            "labels": false,
+            "labelPadding": 0
+          }
+        }
+      },
+      "spacing": 7,
+      "spec": {
+        "width": {
+          "step": 46
+        },
+        "height": {
+          "step": 22
+        },
+        "layer": [
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == true"
+              }
+            ],
+            "mark": {
+              "type": "rect",
+              "color": "#f3f4f6",
+              "stroke": "white",
+              "strokeWidth": 1
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ],
+                "axis": {
+                  "title": null,
+                  "labelAngle": 0,
+                  "labelFontSize": 10,
+                  "ticks": false,
+                  "domain": false
+                }
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "9xto (mono, TM)",
+                  "9t71 (mono, TM)",
+                  "32ro (multi, DockQ)",
+                  "35aw (multi, DockQ)",
+                  "11uz (multi, DockQ)",
+                  "8vtd (Ab-Ag, DockQ)",
+                  "9yio (Ab-Ag, DockQ)",
+                  "9xjt (lig, TM)",
+                  "29xb (lig, TM)",
+                  "9rvp (nuc, TM)"
+                ],
+                "axis": {
+                  "title": "Challenging (10)",
+                  "titleFontSize": 11,
+                  "titleFontWeight": "bold",
+                  "titlePadding": 10,
+                  "labelFontSize": 10,
+                  "labelLimit": 200,
+                  "ticks": false,
+                  "domain": false
+                }
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == true"
+              }
+            ],
+            "mark": {
+              "type": "text",
+              "text": "N/A",
+              "fontSize": 8,
+              "color": "#9ca3af"
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "9xto (mono, TM)",
+                  "9t71 (mono, TM)",
+                  "32ro (multi, DockQ)",
+                  "35aw (multi, DockQ)",
+                  "11uz (multi, DockQ)",
+                  "8vtd (Ab-Ag, DockQ)",
+                  "9yio (Ab-Ag, DockQ)",
+                  "9xjt (lig, TM)",
+                  "29xb (lig, TM)",
+                  "9rvp (nuc, TM)"
+                ]
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.is_missing == false"
+              }
+            ],
+            "mark": {
+              "type": "rect",
+              "stroke": "white",
+              "strokeWidth": 1
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "9xto (mono, TM)",
+                  "9t71 (mono, TM)",
+                  "32ro (multi, DockQ)",
+                  "35aw (multi, DockQ)",
+                  "11uz (multi, DockQ)",
+                  "8vtd (Ab-Ag, DockQ)",
+                  "9yio (Ab-Ag, DockQ)",
+                  "9xjt (lig, TM)",
+                  "29xb (lig, TM)",
+                  "9rvp (nuc, TM)"
+                ]
+              },
+              "color": {
+                "field": "delta",
+                "type": "quantitative",
+                "scale": {
+                  "scheme": "redblue",
+                  "domain": [
+                    -0.2,
+                    0.2
+                  ],
+                  "domainMid": 0.0,
+                  "clamp": true
+                },
+                "legend": {
+                  "title": "mufold - upstream (clamped to +/-0.20)",
+                  "titleLimit": 340,
+                  "orient": "bottom",
+                  "direction": "horizontal",
+                  "gradientLength": 360,
+                  "gradientThickness": 12,
+                  "format": "+.2f",
+                  "values": [
+                    -0.2,
+                    -0.1,
+                    -0.05,
+                    0.0,
+                    0.05,
+                    0.1,
+                    0.2
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "transform": [
+              {
+                "filter": "datum.show_text == true"
+              }
+            ],
+            "mark": {
+              "type": "text",
+              "fontSize": 9,
+              "fontWeight": 600
+            },
+            "encoding": {
+              "x": {
+                "field": "precision",
+                "type": "nominal",
+                "sort": [
+                  "fp32",
+                  "bf16"
+                ]
+              },
+              "y": {
+                "field": "target_label",
+                "type": "nominal",
+                "sort": [
+                  "9xto (mono, TM)",
+                  "9t71 (mono, TM)",
+                  "32ro (multi, DockQ)",
+                  "35aw (multi, DockQ)",
+                  "11uz (multi, DockQ)",
+                  "8vtd (Ab-Ag, DockQ)",
+                  "9yio (Ab-Ag, DockQ)",
+                  "9xjt (lig, TM)",
+                  "29xb (lig, TM)",
+                  "9rvp (nuc, TM)"
+                ]
+              },
+              "text": {
+                "field": "delta_text",
+                "type": "nominal"
+              },
+              "color": {
+                "condition": {
+                  "test": "datum.high_contrast",
+                  "value": "white"
+                },
+                "value": "#111827"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "spacing": 14,
+  "config": {
+    "background": "white",
+    "font": "Helvetica Neue, Arial, sans-serif",
+    "view": {
+      "stroke": null
+    },
+    "title": {
+      "font": "Helvetica Neue, Arial, sans-serif",
+      "fontSize": 15,
+      "fontWeight": "bold",
+      "color": "#111827",
+      "subtitleFont": "Helvetica Neue, Arial, sans-serif",
+      "subtitleFontSize": 11.5,
+      "subtitleColor": "#4b5563",
+      "subtitlePadding": 5,
+      "anchor": "start",
+      "offset": 12
+    },
+    "axis": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#374151",
+      "titleColor": "#111827",
+      "labelFontSize": 10,
+      "titleFontSize": 11,
+      "titleFontWeight": 600,
+      "gridColor": "#e5e7eb",
+      "domainColor": "#9ca3af",
+      "tickColor": "#9ca3af"
+    },
+    "header": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#111827",
+      "titleColor": "#111827",
+      "labelFontSize": 11,
+      "labelFontWeight": 600,
+      "titleFontSize": 11,
+      "titleFontWeight": 600
+    },
+    "legend": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#374151",
+      "titleColor": "#111827",
+      "labelFontSize": 10.5,
+      "titleFontSize": 10.5,
+      "titleFontWeight": 600
+    }
+  }
+}

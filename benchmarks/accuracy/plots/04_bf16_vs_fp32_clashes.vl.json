@@ -1,0 +1,3281 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "title": {
+    "text": "bf16 vs. fp32 Precision Stability & Steric Clashes Across All 8 mufold Models",
+    "subtitle": "Left: per-target bf16 - fp32 shifts on lDDT-CA and TM-score with target-warning guides; Right: worst-case top-1 steric clash count vs. the 50-clash limit"
+  },
+  "hconcat": [
+    {
+      "title": {
+        "text": "Per-Target bf16 - fp32 Delta (lDDT-CA & TM-Score)",
+        "fontSize": 12.5,
+        "fontWeight": "bold",
+        "anchor": "start",
+        "offset": 18
+      },
+      "width": 560,
+      "height": 440,
+      "layer": [
+        {
+          "data": {
+            "values": [
+              {
+                "x": 0.0,
+                "label": "0",
+                "color": "#6b7280",
+                "dash": [
+                  1,
+                  0
+                ]
+              }
+            ]
+          },
+          "mark": {
+            "type": "rule",
+            "color": "#6b7280",
+            "strokeWidth": 1.1
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative",
+              "scale": {
+                "domain": [
+                  -0.2,
+                  0.1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": -0.03,
+                "label": "lDDT warn (-0.03)",
+                "color": "#0d9488",
+                "dash": [
+                  4,
+                  3
+                ]
+              }
+            ]
+          },
+          "mark": {
+            "type": "rule",
+            "color": "#0d9488",
+            "strokeDash": [
+              4,
+              3
+            ],
+            "strokeWidth": 1.1,
+            "opacity": 0.8
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": -0.04,
+                "label": "TM warn (-0.04)",
+                "color": "#4f46e5",
+                "dash": [
+                  4,
+                  3
+                ]
+              }
+            ]
+          },
+          "mark": {
+            "type": "rule",
+            "color": "#4f46e5",
+            "strokeDash": [
+              4,
+              3
+            ],
+            "strokeWidth": 1.1,
+            "opacity": 0.8
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": -0.03,
+                "text": "-0.03 lDDT"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "y": -6,
+            "align": "left",
+            "dx": 2,
+            "fontSize": 8.5,
+            "fontWeight": 600,
+            "color": "#0d9488"
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "text",
+              "type": "nominal"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": -0.04,
+                "text": "-0.04 TM"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "y": -6,
+            "align": "right",
+            "dx": -2,
+            "fontSize": 8.5,
+            "fontWeight": 600,
+            "color": "#4f46e5"
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "text",
+              "type": "nominal"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.0023
+              },
+              {
+                "model": "boltz2",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": -0.0019
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": -0.0007
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": -0.0007
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": -0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0013
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": 0.0041
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": 0.0013
+              },
+              {
+                "model": "boltz2",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": 0.0012
+              },
+              {
+                "model": "boltz2",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": -0.0011
+              },
+              {
+                "model": "boltz2",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": -0.0008
+              },
+              {
+                "model": "boltz2",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": -0.0007
+              },
+              {
+                "model": "boltz2",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": -0.0007
+              },
+              {
+                "model": "boltz2",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "boltz2",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": 0.0032
+              },
+              {
+                "model": "boltz2",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": 0.0024
+              },
+              {
+                "model": "boltz2",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": 0.0075
+              },
+              {
+                "model": "boltz2",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0394
+              },
+              {
+                "model": "boltz2",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.0002
+              },
+              {
+                "model": "boltz2",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0032
+              },
+              {
+                "model": "boltz2",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0408
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": 0.049
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": 0.0579
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": -0.0
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": 0.0007
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": 0.0004
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0013
+              },
+              {
+                "model": "boltz2",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": -0.0125
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": 0.0018
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": 0.0008
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0004
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": -0.0002
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": -0.0003
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": 0.0011
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": 0.0013
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": -0.0006
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": 0.0006
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": 0.0014
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": 0.0008
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": 0.0022
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": 0.0013
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0049
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": 0.0067
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": -0.0007
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.0149
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": -0.0025
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": 0.0008
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": 0.0007
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": -0.0031
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": -0.0026
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": -0.0214
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": -0.0454
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.0002
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0015
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": 0.0077
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": 0.0011
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0237
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": 0.0007
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": -0.0003
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0017
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": -0.0005
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0018
+              },
+              {
+                "model": "esmfold2:fast",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": 0.0002
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": -0.0007
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": 0.0038
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": -0.0013
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": -0.0026
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": -0.0013
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": -0.0005
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": -0.0033
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": -0.0021
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": -0.0055
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.0341
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": -0.0016
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": -0.0007
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": -0.002
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": -0.0012
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": -0.0008
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": -0.0019
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": -0.0
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": 0.0087
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": -0.0113
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": -0.0283
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": 0.0796
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": 0.0464
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0024
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0133
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": -0.0221
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0234
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": 0.0008
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0064
+              },
+              {
+                "model": "esmfold2",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": -0.0249
+              },
+              {
+                "model": "opendde2",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.0009
+              },
+              {
+                "model": "opendde2",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0002
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": -0.0015
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": -0.0014
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": -0.0017
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": -0.0013
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": -0.0011
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": -0.0071
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": -0.0365
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": -0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0004
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": -0.0012
+              },
+              {
+                "model": "opendde2",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.0007
+              },
+              {
+                "model": "opendde2",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": 0.0002
+              },
+              {
+                "model": "opendde2",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": 0.0002
+              },
+              {
+                "model": "opendde2",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": -0.0022
+              },
+              {
+                "model": "opendde2",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": 0.0013
+              },
+              {
+                "model": "opendde2",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": 0.0012
+              },
+              {
+                "model": "opendde2",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": 0.0186
+              },
+              {
+                "model": "opendde2",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0729
+              },
+              {
+                "model": "opendde2",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": -0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.0004
+              },
+              {
+                "model": "opendde2",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": 0.0056
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0006
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": 0.0019
+              },
+              {
+                "model": "opendde2",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": 0.0018
+              },
+              {
+                "model": "mol1",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": 0.0023
+              },
+              {
+                "model": "mol1",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "mol1",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": 0.0015
+              },
+              {
+                "model": "mol1",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "mol1",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "mol1",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": 0.0006
+              },
+              {
+                "model": "mol1",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "mol1",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": 0.0154
+              },
+              {
+                "model": "mol1",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "mol1",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "mol1",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": 0.0007
+              },
+              {
+                "model": "mol1",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "mol1",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": 0.0004
+              },
+              {
+                "model": "mol1",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "mol1",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0015
+              },
+              {
+                "model": "mol1",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": 0.0024
+              },
+              {
+                "model": "mol1",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": -0.0102
+              },
+              {
+                "model": "mol1",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.0632
+              },
+              {
+                "model": "mol1",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": 0.0
+              },
+              {
+                "model": "mol1",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "mol1",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": 0.0011
+              },
+              {
+                "model": "mol1",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": 0.0008
+              },
+              {
+                "model": "mol1",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": 0.0004
+              },
+              {
+                "model": "mol1",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": -0.0015
+              },
+              {
+                "model": "mol1",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": 0.0143
+              },
+              {
+                "model": "mol1",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0044
+              },
+              {
+                "model": "mol1",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "mol1",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "mol1",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0014
+              },
+              {
+                "model": "mol1",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": -0.0656
+              },
+              {
+                "model": "mol1",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0858
+              },
+              {
+                "model": "mol1",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": -0.0013
+              },
+              {
+                "model": "mol1",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "mol1",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "mol1",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0002
+              },
+              {
+                "model": "mol1",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "mol1",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0029
+              },
+              {
+                "model": "mol1",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": -0.0069
+              },
+              {
+                "model": "promera",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.002
+              },
+              {
+                "model": "promera",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": -0.0017
+              },
+              {
+                "model": "promera",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0002
+              },
+              {
+                "model": "promera",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": 0.0016
+              },
+              {
+                "model": "promera",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": 0.0004
+              },
+              {
+                "model": "promera",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": 0.0039
+              },
+              {
+                "model": "promera",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": 0.002
+              },
+              {
+                "model": "promera",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": 0.0011
+              },
+              {
+                "model": "promera",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": -0.0005
+              },
+              {
+                "model": "promera",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": -0.0014
+              },
+              {
+                "model": "promera",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "promera",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": 0.0
+              },
+              {
+                "model": "promera",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": -0.0012
+              },
+              {
+                "model": "promera",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": -0.0009
+              },
+              {
+                "model": "promera",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "promera",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "promera",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": 0.0022
+              },
+              {
+                "model": "promera",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": 0.0031
+              },
+              {
+                "model": "promera",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": 0.001
+              },
+              {
+                "model": "promera",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.0048
+              },
+              {
+                "model": "promera",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": 0.0012
+              },
+              {
+                "model": "promera",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": -0.0
+              },
+              {
+                "model": "promera",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "promera",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": 0.0008
+              },
+              {
+                "model": "promera",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": -0.0011
+              },
+              {
+                "model": "promera",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": -0.0041
+              },
+              {
+                "model": "promera",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": -0.0029
+              },
+              {
+                "model": "promera",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": -0.0131
+              },
+              {
+                "model": "promera",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": 0.0282
+              },
+              {
+                "model": "promera",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0418
+              },
+              {
+                "model": "promera",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0003
+              },
+              {
+                "model": "promera",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": 0.0002
+              },
+              {
+                "model": "promera",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "promera",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0006
+              },
+              {
+                "model": "promera",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": 0.0011
+              },
+              {
+                "model": "promera",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": -0.0318
+              },
+              {
+                "model": "promera",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0316
+              },
+              {
+                "model": "promera",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": -0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": 0.0009
+              },
+              {
+                "model": "promera",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "promera",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0008
+              },
+              {
+                "model": "promera",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "promera",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0005
+              },
+              {
+                "model": "promera",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": 0.0094
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.0023
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": -0.021
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": -0.0117
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": 0.0004
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": 0.0009
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": -0.0129
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": -0.0028
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": -0.0067
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": -0.0067
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": -0.0026
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": -0.002
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": -0.0027
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": -0.003
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": -0.0011
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": 0.0009
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": 0.0058
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": 0.0035
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": -0.0031
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0112
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.0079
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0094
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0003
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": -0.0028
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0014
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": -0.0009
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0112
+              },
+              {
+                "model": "bioemu2",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": -0.0133
+              },
+              {
+                "model": "protenix2",
+                "target_id": "11uz",
+                "metric": "lDDT-CA",
+                "delta": -0.0003
+              },
+              {
+                "model": "protenix2",
+                "target_id": "11uz",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1ako",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1ako",
+                "metric": "TM-score",
+                "delta": -0.0002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1azm",
+                "metric": "lDDT-CA",
+                "delta": -0.0002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1azm",
+                "metric": "TM-score",
+                "delta": -0.0002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1brs",
+                "metric": "lDDT-CA",
+                "delta": 0.0001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1brs",
+                "metric": "TM-score",
+                "delta": -0.0002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1dqj",
+                "metric": "lDDT-CA",
+                "delta": 0.0
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1dqj",
+                "metric": "TM-score",
+                "delta": 0.002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1lmb",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1lmb",
+                "metric": "TM-score",
+                "delta": 0.0003
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1omp",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1omp",
+                "metric": "TM-score",
+                "delta": 0.0005
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1s3v",
+                "metric": "lDDT-CA",
+                "delta": -0.0009
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1s3v",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1tim",
+                "metric": "lDDT-CA",
+                "delta": 0.0005
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1tim",
+                "metric": "TM-score",
+                "delta": 0.0006
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1ubq",
+                "metric": "lDDT-CA",
+                "delta": -0.0005
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1ubq",
+                "metric": "TM-score",
+                "delta": 0.0028
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1vfb",
+                "metric": "lDDT-CA",
+                "delta": 0.0009
+              },
+              {
+                "model": "protenix2",
+                "target_id": "1vfb",
+                "metric": "TM-score",
+                "delta": 0.001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "29xb",
+                "metric": "lDDT-CA",
+                "delta": 0.001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "29xb",
+                "metric": "TM-score",
+                "delta": 0.0006
+              },
+              {
+                "model": "protenix2",
+                "target_id": "2hyy",
+                "metric": "lDDT-CA",
+                "delta": 0.0006
+              },
+              {
+                "model": "protenix2",
+                "target_id": "2hyy",
+                "metric": "TM-score",
+                "delta": 0.0004
+              },
+              {
+                "model": "protenix2",
+                "target_id": "2lzm",
+                "metric": "lDDT-CA",
+                "delta": -0.001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "2lzm",
+                "metric": "TM-score",
+                "delta": -0.0095
+              },
+              {
+                "model": "protenix2",
+                "target_id": "32ro",
+                "metric": "lDDT-CA",
+                "delta": 0.0021
+              },
+              {
+                "model": "protenix2",
+                "target_id": "32ro",
+                "metric": "TM-score",
+                "delta": 0.009
+              },
+              {
+                "model": "protenix2",
+                "target_id": "35aw",
+                "metric": "lDDT-CA",
+                "delta": 0.0041
+              },
+              {
+                "model": "protenix2",
+                "target_id": "35aw",
+                "metric": "TM-score",
+                "delta": 0.0068
+              },
+              {
+                "model": "protenix2",
+                "target_id": "3ptb",
+                "metric": "lDDT-CA",
+                "delta": 0.0
+              },
+              {
+                "model": "protenix2",
+                "target_id": "3ptb",
+                "metric": "TM-score",
+                "delta": 0.0001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "4hhb",
+                "metric": "lDDT-CA",
+                "delta": -0.001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "4hhb",
+                "metric": "TM-score",
+                "delta": -0.0002
+              },
+              {
+                "model": "protenix2",
+                "target_id": "8vtd",
+                "metric": "lDDT-CA",
+                "delta": -0.0015
+              },
+              {
+                "model": "protenix2",
+                "target_id": "8vtd",
+                "metric": "TM-score",
+                "delta": -0.0018
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9rvp",
+                "metric": "lDDT-CA",
+                "delta": -0.0084
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9rvp",
+                "metric": "TM-score",
+                "delta": -0.0189
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9t71",
+                "metric": "lDDT-CA",
+                "delta": -0.0021
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9t71",
+                "metric": "TM-score",
+                "delta": -0.0012
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9xjt",
+                "metric": "lDDT-CA",
+                "delta": -0.0006
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9xjt",
+                "metric": "TM-score",
+                "delta": -0.0001
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9xto",
+                "metric": "lDDT-CA",
+                "delta": -0.0011
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9xto",
+                "metric": "TM-score",
+                "delta": -0.0004
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9yio",
+                "metric": "lDDT-CA",
+                "delta": -0.0009
+              },
+              {
+                "model": "protenix2",
+                "target_id": "9yio",
+                "metric": "TM-score",
+                "delta": 0.0155
+              }
+            ]
+          },
+          "mark": {
+            "type": "circle",
+            "size": 34,
+            "opacity": 0.58
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ],
+              "scale": {
+                "domain": [
+                  "boltz2",
+                  "esmfold2:fast",
+                  "esmfold2",
+                  "opendde2",
+                  "mol1",
+                  "promera",
+                  "bioemu2",
+                  "protenix2"
+                ],
+                "paddingInner": 0.25,
+                "paddingOuter": 0.2
+              },
+              "axis": {
+                "title": null,
+                "labelFontSize": 11,
+                "labelFontWeight": 600,
+                "grid": true
+              }
+            },
+            "yOffset": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ],
+                "padding": 1.4
+              }
+            },
+            "x": {
+              "field": "delta",
+              "type": "quantitative",
+              "scale": {
+                "domain": [
+                  -0.2,
+                  0.1
+                ]
+              },
+              "axis": {
+                "title": "bf16 - fp32 delta (5-seed per-target mean)",
+                "values": [
+                  -0.2,
+                  -0.15,
+                  -0.1,
+                  -0.05,
+                  0.0,
+                  0.05,
+                  0.1
+                ],
+                "format": "+.2f"
+              }
+            },
+            "color": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ],
+                "range": [
+                  "#0d9488",
+                  "#4f46e5"
+                ]
+              },
+              "legend": {
+                "title": "Metric (diamond = model mean)",
+                "orient": "bottom",
+                "direction": "horizontal",
+                "symbolOpacity": 1.0,
+                "symbolSize": 80
+              }
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "metric": "lDDT-CA",
+                "mean_delta": 0.0023
+              },
+              {
+                "model": "boltz2",
+                "metric": "TM-score",
+                "mean_delta": 0.002
+              },
+              {
+                "model": "esmfold2:fast",
+                "metric": "lDDT-CA",
+                "mean_delta": -0.0008
+              },
+              {
+                "model": "esmfold2:fast",
+                "metric": "TM-score",
+                "mean_delta": -0.0029
+              },
+              {
+                "model": "esmfold2",
+                "metric": "lDDT-CA",
+                "mean_delta": 0.0009
+              },
+              {
+                "model": "esmfold2",
+                "metric": "TM-score",
+                "mean_delta": -0.0031
+              },
+              {
+                "model": "opendde2",
+                "metric": "lDDT-CA",
+                "mean_delta": 0.0007
+              },
+              {
+                "model": "opendde2",
+                "metric": "TM-score",
+                "mean_delta": 0.0013
+              },
+              {
+                "model": "mol1",
+                "metric": "lDDT-CA",
+                "mean_delta": -0.0025
+              },
+              {
+                "model": "mol1",
+                "metric": "TM-score",
+                "mean_delta": -0.0055
+              },
+              {
+                "model": "promera",
+                "metric": "lDDT-CA",
+                "mean_delta": -0.0
+              },
+              {
+                "model": "promera",
+                "metric": "TM-score",
+                "mean_delta": 0.0001
+              },
+              {
+                "model": "bioemu2",
+                "metric": "lDDT-CA",
+                "mean_delta": -0.0049
+              },
+              {
+                "model": "bioemu2",
+                "metric": "TM-score",
+                "mean_delta": -0.0016
+              },
+              {
+                "model": "protenix2",
+                "metric": "lDDT-CA",
+                "mean_delta": -0.0003
+              },
+              {
+                "model": "protenix2",
+                "metric": "TM-score",
+                "mean_delta": 0.0003
+              }
+            ]
+          },
+          "mark": {
+            "type": "point",
+            "shape": "diamond",
+            "filled": true,
+            "size": 90,
+            "stroke": "#111827",
+            "strokeWidth": 1.1
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ]
+            },
+            "yOffset": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ]
+              }
+            },
+            "x": {
+              "field": "mean_delta",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ],
+                "range": [
+                  "#0d9488",
+                  "#4f46e5"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "metric": "lDDT-CA",
+                "delta": 0.049,
+                "target_id": "9rvp"
+              },
+              {
+                "model": "esmfold2",
+                "metric": "lDDT-CA",
+                "delta": 0.0796,
+                "target_id": "4hhb"
+              },
+              {
+                "model": "mol1",
+                "metric": "lDDT-CA",
+                "delta": -0.0656,
+                "target_id": "9rvp"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "fontSize": 8.5,
+            "fontWeight": 600,
+            "dy": -8,
+            "color": "#0f766e"
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ]
+            },
+            "yOffset": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ]
+              }
+            },
+            "x": {
+              "field": "delta",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "target_id",
+              "type": "nominal"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "metric": "TM-score",
+                "delta": 0.0579,
+                "target_id": "9rvp"
+              },
+              {
+                "model": "esmfold2:fast",
+                "metric": "TM-score",
+                "delta": -0.0454,
+                "target_id": "35aw"
+              },
+              {
+                "model": "esmfold2",
+                "metric": "TM-score",
+                "delta": 0.0464,
+                "target_id": "4hhb"
+              },
+              {
+                "model": "opendde2",
+                "metric": "TM-score",
+                "delta": 0.0729,
+                "target_id": "35aw"
+              },
+              {
+                "model": "mol1",
+                "metric": "TM-score",
+                "delta": -0.0858,
+                "target_id": "9rvp"
+              },
+              {
+                "model": "mol1",
+                "metric": "TM-score",
+                "delta": -0.0632,
+                "target_id": "1vfb"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "fontSize": 8.5,
+            "fontWeight": 600,
+            "dy": 10,
+            "color": "#3730a3"
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ]
+            },
+            "yOffset": {
+              "field": "metric",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "lDDT-CA",
+                  "TM-score"
+                ]
+              }
+            },
+            "x": {
+              "field": "delta",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "target_id",
+              "type": "nominal"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "title": {
+        "text": "Max Top-1 Steric Clashes (bf16 vs. fp32)",
+        "fontSize": 12.5,
+        "fontWeight": "bold",
+        "anchor": "start",
+        "offset": 18
+      },
+      "width": 320,
+      "height": 440,
+      "layer": [
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "boltz2",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "esmfold2:fast",
+                "precision": "fp32",
+                "max_clashes": 12,
+                "exceeds_gate": false,
+                "label_text": "12"
+              },
+              {
+                "model": "esmfold2:fast",
+                "precision": "bf16",
+                "max_clashes": 4,
+                "exceeds_gate": false,
+                "label_text": "4"
+              },
+              {
+                "model": "esmfold2",
+                "precision": "fp32",
+                "max_clashes": 6,
+                "exceeds_gate": false,
+                "label_text": "6"
+              },
+              {
+                "model": "esmfold2",
+                "precision": "bf16",
+                "max_clashes": 10,
+                "exceeds_gate": false,
+                "label_text": "10"
+              },
+              {
+                "model": "opendde2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "opendde2",
+                "precision": "bf16",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "mol1",
+                "precision": "fp32",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "mol1",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "promera",
+                "precision": "fp32",
+                "max_clashes": 5,
+                "exceeds_gate": false,
+                "label_text": "5"
+              },
+              {
+                "model": "promera",
+                "precision": "bf16",
+                "max_clashes": 4,
+                "exceeds_gate": false,
+                "label_text": "4"
+              },
+              {
+                "model": "bioemu2",
+                "precision": "fp32",
+                "max_clashes": 0,
+                "exceeds_gate": false,
+                "label_text": "0"
+              },
+              {
+                "model": "bioemu2",
+                "precision": "bf16",
+                "max_clashes": 0,
+                "exceeds_gate": false,
+                "label_text": "0"
+              },
+              {
+                "model": "protenix2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "protenix2",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              }
+            ]
+          },
+          "mark": {
+            "type": "bar",
+            "cornerRadiusEnd": 2
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ],
+              "scale": {
+                "domain": [
+                  "boltz2",
+                  "esmfold2:fast",
+                  "esmfold2",
+                  "opendde2",
+                  "mol1",
+                  "promera",
+                  "bioemu2",
+                  "protenix2"
+                ],
+                "paddingInner": 0.25,
+                "paddingOuter": 0.2
+              },
+              "axis": {
+                "title": null,
+                "labels": false,
+                "ticks": false,
+                "grid": true
+              }
+            },
+            "yOffset": {
+              "field": "precision",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "fp32",
+                  "bf16"
+                ],
+                "paddingInner": 0.25,
+                "paddingOuter": 0.2
+              }
+            },
+            "x": {
+              "field": "max_clashes",
+              "type": "quantitative",
+              "scale": {
+                "domain": [
+                  0,
+                  128
+                ]
+              },
+              "axis": {
+                "title": "Max top-1 steric clashes across all runs",
+                "values": [
+                  0,
+                  25,
+                  50,
+                  75,
+                  100,
+                  125
+                ]
+              }
+            },
+            "color": {
+              "field": "precision",
+              "type": "nominal",
+              "sort": [
+                "fp32",
+                "bf16"
+              ],
+              "scale": {
+                "domain": [
+                  "fp32",
+                  "bf16"
+                ],
+                "range": [
+                  "#3b82f6",
+                  "#f97316"
+                ]
+              },
+              "legend": {
+                "title": "Precision",
+                "orient": "bottom",
+                "direction": "horizontal"
+              }
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": 50
+              }
+            ]
+          },
+          "mark": {
+            "type": "rule",
+            "color": "#dc2626",
+            "strokeDash": [
+              5,
+              3
+            ],
+            "strokeWidth": 1.6
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "x": 50,
+                "text": "Limit: 50 clashes"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "y": -6,
+            "align": "left",
+            "dx": 4,
+            "fontSize": 9,
+            "fontWeight": "bold",
+            "color": "#dc2626"
+          },
+          "encoding": {
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "text",
+              "type": "nominal"
+            }
+          }
+        },
+        {
+          "data": {
+            "values": [
+              {
+                "model": "boltz2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "boltz2",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "esmfold2:fast",
+                "precision": "fp32",
+                "max_clashes": 12,
+                "exceeds_gate": false,
+                "label_text": "12"
+              },
+              {
+                "model": "esmfold2:fast",
+                "precision": "bf16",
+                "max_clashes": 4,
+                "exceeds_gate": false,
+                "label_text": "4"
+              },
+              {
+                "model": "esmfold2",
+                "precision": "fp32",
+                "max_clashes": 6,
+                "exceeds_gate": false,
+                "label_text": "6"
+              },
+              {
+                "model": "esmfold2",
+                "precision": "bf16",
+                "max_clashes": 10,
+                "exceeds_gate": false,
+                "label_text": "10"
+              },
+              {
+                "model": "opendde2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "opendde2",
+                "precision": "bf16",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "mol1",
+                "precision": "fp32",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "mol1",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              },
+              {
+                "model": "promera",
+                "precision": "fp32",
+                "max_clashes": 5,
+                "exceeds_gate": false,
+                "label_text": "5"
+              },
+              {
+                "model": "promera",
+                "precision": "bf16",
+                "max_clashes": 4,
+                "exceeds_gate": false,
+                "label_text": "4"
+              },
+              {
+                "model": "bioemu2",
+                "precision": "fp32",
+                "max_clashes": 0,
+                "exceeds_gate": false,
+                "label_text": "0"
+              },
+              {
+                "model": "bioemu2",
+                "precision": "bf16",
+                "max_clashes": 0,
+                "exceeds_gate": false,
+                "label_text": "0"
+              },
+              {
+                "model": "protenix2",
+                "precision": "fp32",
+                "max_clashes": 1,
+                "exceeds_gate": false,
+                "label_text": "1"
+              },
+              {
+                "model": "protenix2",
+                "precision": "bf16",
+                "max_clashes": 2,
+                "exceeds_gate": false,
+                "label_text": "2"
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "align": "left",
+            "dx": 4,
+            "fontSize": 9.5
+          },
+          "encoding": {
+            "y": {
+              "field": "model",
+              "type": "nominal",
+              "sort": [
+                "boltz2",
+                "esmfold2:fast",
+                "esmfold2",
+                "opendde2",
+                "mol1",
+                "promera",
+                "bioemu2",
+                "protenix2"
+              ]
+            },
+            "yOffset": {
+              "field": "precision",
+              "type": "nominal",
+              "scale": {
+                "domain": [
+                  "fp32",
+                  "bf16"
+                ]
+              }
+            },
+            "x": {
+              "field": "max_clashes",
+              "type": "quantitative"
+            },
+            "text": {
+              "field": "label_text",
+              "type": "nominal"
+            },
+            "color": {
+              "condition": {
+                "test": "datum.exceeds_gate",
+                "value": "#dc2626"
+              },
+              "value": "#374151"
+            },
+            "fontWeight": {
+              "condition": {
+                "test": "datum.exceeds_gate",
+                "value": "bold"
+              },
+              "value": "normal"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "spacing": 24,
+  "resolve": {
+    "scale": {
+      "y": "shared",
+      "yOffset": "independent",
+      "color": "independent"
+    }
+  },
+  "config": {
+    "background": "white",
+    "font": "Helvetica Neue, Arial, sans-serif",
+    "view": {
+      "stroke": "#d1d5db",
+      "strokeWidth": 0.8
+    },
+    "title": {
+      "font": "Helvetica Neue, Arial, sans-serif",
+      "fontSize": 15,
+      "fontWeight": "bold",
+      "color": "#111827",
+      "subtitleFont": "Helvetica Neue, Arial, sans-serif",
+      "subtitleFontSize": 11.5,
+      "subtitleColor": "#4b5563",
+      "subtitlePadding": 5,
+      "anchor": "start",
+      "offset": 12
+    },
+    "axis": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#374151",
+      "titleColor": "#111827",
+      "labelFontSize": 10,
+      "titleFontSize": 11,
+      "titleFontWeight": 600,
+      "gridColor": "#e5e7eb",
+      "domainColor": "#9ca3af",
+      "tickColor": "#9ca3af"
+    },
+    "header": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#111827",
+      "titleColor": "#111827",
+      "labelFontSize": 11,
+      "labelFontWeight": 600,
+      "titleFontSize": 11,
+      "titleFontWeight": 600
+    },
+    "legend": {
+      "labelFont": "Helvetica Neue, Arial, sans-serif",
+      "titleFont": "Helvetica Neue, Arial, sans-serif",
+      "labelColor": "#374151",
+      "titleColor": "#111827",
+      "labelFontSize": 10.5,
+      "titleFontSize": 10.5,
+      "titleFontWeight": 600
+    }
+  }
+}
