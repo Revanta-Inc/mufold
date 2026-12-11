@@ -396,12 +396,47 @@ class MapOp(_IRModel):
         return self
 
 
-type DagOp = Annotated[CallFnOp | CallStageOp | LoopOp | MapOp, Field(discriminator="op")]
+class GradOp(_IRModel):
+    op: Literal["grad"] = "grad"
+    body: "DagBody"
+    grad_of: VarId | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_strip_null_default)
+    cotangents: VarMap | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Mapping of target_var -> cotangent_var in scope.",
+        json_schema_extra=_strip_null_default,
+    )
+    grad_out: VarMap = Field(
+        description="Mapping of wrt_var -> outer_grad_var bound in enclosing scope.",
+        json_schema_extra={"minProperties": 1},
+    )
+    out: VarList = ()
+
+    @model_validator(mode="after")
+    def _check_grad_bindings(self) -> Self:
+        if (self.grad_of is None) == (self.cotangents is None):
+            raise ValueError("grad must specify exactly one of 'grad_of' or 'cotangents'")
+        if self.cotangents is not None and not self.cotangents:
+            raise ValueError("grad 'cotangents' must be non-empty when set")
+        if not self.grad_out:
+            raise ValueError("grad 'grad_out' must be non-empty")
+        if len(self.out) != len(self.body.outputs):
+            raise ValueError(f"grad 'out' count {len(self.out)} must match body.outputs count {len(self.body.outputs)}")
+        grad_out_vals = list(self.grad_out.values())
+        if len(set(self.out)) != len(self.out):
+            raise ValueError("grad 'out' must not contain duplicates")
+        if len(set(grad_out_vals)) != len(grad_out_vals):
+            raise ValueError("grad 'grad_out' values must not contain duplicates")
+        if overlap := (set(self.out) & set(grad_out_vals)):
+            raise ValueError(f"grad 'out' and 'grad_out' values overlap on {sorted(overlap)}")
+        return self
+
+
+type DagOp = Annotated[CallFnOp | CallStageOp | LoopOp | MapOp | GradOp, Field(discriminator="op")]
 type DagOpList = Annotated[tuple[DagOp, ...], Field(max_length=4096), _TupleCoerce]
 
 
 class DagBody(_IRModel):
-    """Scoped execution block for ``loop`` and ``map`` (excludes top-level session envelope fields)."""
+    """Scoped execution block for ``loop``, ``map``, and ``grad`` (excludes top-level session envelope fields)."""
 
     functions: FunctionMap | SkipJsonSchema[None] = Field(
         default=None,
@@ -410,13 +445,6 @@ class DagBody(_IRModel):
     )
     ops: DagOpList = ()
     outputs: VarList = ()
-    grad_of: VarId | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_strip_null_default)
-    cotangents: VarMap | SkipJsonSchema[None] = Field(
-        default=None,
-        description="Output cotangent seeds for non-scalar VJP (target_var -> cotangent_var).",
-        json_schema_extra=_strip_null_default,
-    )
-    grad_wrt: VarList = ()
 
 
 def _validate_dag_scope(
@@ -530,33 +558,59 @@ def _validate_dag_scope(
             for out_var in op.out:
                 register_output(out_var, ctx)
 
+        elif isinstance(op, GradOp):
+            body_defined = _validate_dag_scope(
+                op.body,
+                inherited_vars=defined,
+                inherited_fns=local_fns,
+                depth=depth + 1,
+            )
+            if op.grad_of is not None:
+                if op.grad_of not in body_defined:
+                    raise ValueError(f"{ctx}: grad_of references undefined or cyclic SSA variable {op.grad_of!r}")
+            else:
+                assert op.cotangents is not None
+                for target_var, ct_var in op.cotangents.items():
+                    if target_var not in body_defined:
+                        raise ValueError(
+                            f"{ctx}: cotangents references undefined or cyclic SSA variable {target_var!r}"
+                        )
+                    if ct_var not in body_defined:
+                        raise ValueError(f"{ctx}: cotangents references undefined or cyclic SSA variable {ct_var!r}")
+            for wrt_var in op.grad_out:
+                if wrt_var not in body_defined:
+                    raise ValueError(f"{ctx}: grad_out references undefined or cyclic SSA variable {wrt_var!r}")
+            for out_var in op.out:
+                register_output(out_var, ctx)
+            for grad_var in op.grad_out.values():
+                register_output(grad_var, ctx)
+
     for v in dag.outputs:
         require_defined(v, "outputs")
     if isinstance(dag, DagIR):
         for v in dag.fetch:
             require_defined(v, "fetch")
-
-    if dag.grad_of is not None and dag.cotangents is not None:
-        raise ValueError("DagIR cannot specify both 'grad_of' and 'cotangents'")
-    if dag.grad_of is not None:
-        require_defined(dag.grad_of, "grad_of")
-        if not dag.grad_wrt:
-            raise ValueError("DagIR with 'grad_of' must specify non-empty 'grad_wrt'")
-    if dag.cotangents is not None:
-        if not dag.cotangents:
-            raise ValueError("DagIR 'cotangents' must be non-empty when set")
-        for target_var, ct_var in dag.cotangents.items():
-            require_defined(target_var, "cotangents")
-            require_defined(ct_var, "cotangents")
-        if not dag.grad_wrt:
-            raise ValueError("DagIR with 'cotangents' must specify non-empty 'grad_wrt'")
-    if dag.grad_wrt:
-        if dag.grad_of is None and dag.cotangents is None:
-            raise ValueError("DagIR with 'grad_wrt' must specify 'grad_of' or 'cotangents'")
-        if len(set(dag.grad_wrt)) != len(dag.grad_wrt):
-            raise ValueError("DagIR 'grad_wrt' must not contain duplicates")
-        for wrt_var in dag.grad_wrt:
-            require_defined(wrt_var, "grad_wrt")
+        if dag.grad_of is not None and dag.cotangents is not None:
+            raise ValueError("DagIR cannot specify both 'grad_of' and 'cotangents'")
+        if dag.grad_of is not None:
+            require_defined(dag.grad_of, "grad_of")
+            if not dag.grad_wrt:
+                raise ValueError("DagIR with 'grad_of' must specify non-empty 'grad_wrt'")
+        if dag.cotangents is not None:
+            if not dag.cotangents:
+                raise ValueError("DagIR 'cotangents' must be non-empty when set")
+            for target_var, ct_var in dag.cotangents.items():
+                require_defined(target_var, "cotangents")
+                require_defined(ct_var, "cotangents")
+            if not dag.grad_wrt:
+                raise ValueError("DagIR with 'cotangents' must specify non-empty 'grad_wrt'")
+        if dag.grad_wrt:
+            if dag.grad_of is None and dag.cotangents is None:
+                raise ValueError("DagIR with 'grad_wrt' must specify 'grad_of' or 'cotangents'")
+            if len(set(dag.grad_wrt)) != len(dag.grad_wrt):
+                raise ValueError("DagIR 'grad_wrt' must not contain duplicates")
+            for wrt_var in dag.grad_wrt:
+                require_defined(wrt_var, "grad_wrt")
 
     return defined
 
@@ -570,6 +624,13 @@ class DagIR(DagBody):
         description="DAG input bindings (dag_var -> session_handle_id).",
     )
     fetch: VarList = ()
+    grad_of: VarId | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_strip_null_default)
+    cotangents: VarMap | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Output cotangent seeds for non-scalar VJP (target_var -> cotangent_var).",
+        json_schema_extra=_strip_null_default,
+    )
+    grad_wrt: VarList = ()
     release: HandleList = ()
 
     @model_validator(mode="after")
@@ -599,6 +660,7 @@ FunctionSkeleton.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 FunctionIR.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 LoopOp.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 MapOp.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
+GradOp.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 DagBody.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 DagIR.model_rebuild(_types_namespace=_REBUILD_NAMESPACE)
 
@@ -756,6 +818,7 @@ __all__ = [
     "FunctionSkeleton",
     "GatherOp",
     "GatherParams",
+    "GradOp",
     "HandleId",
     "HandleList",
     "HandleMap",

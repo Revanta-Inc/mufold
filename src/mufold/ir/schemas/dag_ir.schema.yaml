@@ -84,20 +84,12 @@ $defs:
     type: object
   DagBody:
     additionalProperties: false
-    description: Scoped execution block for ``loop`` and ``map`` (excludes top-level
-      session envelope fields).
+    description: Scoped execution block for ``loop``, ``map``, and ``grad`` (excludes
+      top-level session envelope fields).
     properties:
-      cotangents:
-        $ref: '#/$defs/VarMap'
-        description: Output cotangent seeds for non-scalar VJP (target_var -> cotangent_var).
       functions:
         $ref: '#/$defs/FunctionMap'
         description: DAG-local function table (local_fn_name -> FunctionIR).
-      grad_of:
-        $ref: '#/$defs/VarId'
-      grad_wrt:
-        $ref: '#/$defs/VarList'
-        default: []
       ops:
         $ref: '#/$defs/DagOpList'
         default: []
@@ -110,6 +102,7 @@ $defs:
       mapping:
         call_fn: '#/$defs/CallFnOp'
         call_stage: '#/$defs/CallStageOp'
+        grad: '#/$defs/GradOp'
         loop: '#/$defs/LoopOp'
         map: '#/$defs/MapOp'
       propertyName: op
@@ -118,6 +111,7 @@ $defs:
     - $ref: '#/$defs/CallStageOp'
     - $ref: '#/$defs/LoopOp'
     - $ref: '#/$defs/MapOp'
+    - $ref: '#/$defs/GradOp'
   DagOpList:
     items:
       $ref: '#/$defs/DagOp'
@@ -138,6 +132,31 @@ $defs:
       $ref: function_ir.schema.yaml
     propertyNames:
       $ref: '#/$defs/FnName'
+    type: object
+  GradOp:
+    additionalProperties: false
+    properties:
+      body:
+        $ref: '#/$defs/DagBody'
+      cotangents:
+        $ref: '#/$defs/VarMap'
+        description: Mapping of target_var -> cotangent_var in scope.
+      grad_of:
+        $ref: '#/$defs/VarId'
+      grad_out:
+        $ref: '#/$defs/VarMap'
+        description: Mapping of wrt_var -> outer_grad_var bound in enclosing scope.
+        minProperties: 1
+      op:
+        const: grad
+        default: grad
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+        default: []
+    required:
+    - body
+    - grad_out
     type: object
   HandleId:
     maxLength: 49

@@ -79,6 +79,7 @@ class CompiledFunction:
         self._out_avals = skeleton.output_avals()
         self._in_is_float = tuple(sp.dtype in FLOAT_DTYPES for sp in skeleton.inputs)
         self._out_is_float = tuple(dt in FLOAT_DTYPES for _, dt in self._out_avals)
+        self._out_dtypes = tuple(dt for _, dt in self._out_avals)
         self._num_float_outs = sum(self._out_is_float)
 
         opts = ir_compiler_options()
@@ -118,6 +119,18 @@ class CompiledFunction:
 
         self._jit_fwd_with_vjp = jax.jit(raw_fwd_with_vjp, compiler_options=opts)
         self._jit_bwd = jax.jit(raw_bwd, compiler_options=opts)
+
+    @property
+    def in_is_float(self) -> tuple[bool, ...]:
+        return self._in_is_float
+
+    @property
+    def out_is_float(self) -> tuple[bool, ...]:
+        return self._out_is_float
+
+    @property
+    def out_dtypes(self) -> tuple[str, ...]:
+        return self._out_dtypes
 
     def materialize_consts(
         self,
