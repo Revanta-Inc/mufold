@@ -1,0 +1,219 @@
+"""Render 3-tier gradient verification Parquet tables to Markdown and enforce gate exit codes."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+_GROUP_KEYS = ["model", "target_id", "binder_length", "seed"]
+_BADGES = {"pass": "PASS", "skipped": "SKIP", "skip": "SKIP", "error": "**ERROR**"}
+_TABLES = {
+    "summary": ("## Model x Tier Summary", "Model|Tier 1 (FD)|Tier 2 (Parity)|Tier 3 (Descent)|Overall"),
+    "t1": (
+        "## Tier 1: Directional Finite-Difference Ground Truth (`fp32 / xla / highest`)",
+        "Model|Path|Max Rel Err:|Dir Cos:|`grad(jit)` Cos:|Wall (s):|Status",
+    ),
+    "t2": (
+        "## Tier 2: Backend & Precision Gradient Parity",
+        "Model|Path|Comparison|Cosine:|Norm Ratio:|Rel L2:|Max Abs:|Finite|Wall (s):|Status",
+    ),
+    "t3": (
+        "## Tier 3: Short Optimization Smoke (`simplex_APGM`)",
+        "Model|Mode|Steps:|Loss Init -> Final (Delta)|Simplex Valid|Wall (s):|Status",
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class GradientReport:
+    markdown: str
+    failures: tuple[str, ...]
+    n_records: int
+
+    @property
+    def passed(self) -> bool:
+        return self.n_records > 0 and not self.failures
+
+
+def _reconstruct_table(df: Any | None, tier: int, name: str, col: str, container: str) -> list[dict[str, Any]]:
+    if df is None or df.is_empty():
+        return []
+    out: list[dict[str, Any]] = []
+    for _, grp in df.group_by(_GROUP_KEYS, maintain_order=True):
+        rows = grp.to_dicts()
+        base = {**rows[0], "tier": tier, "tier_name": name}
+        if any(r[col] == "all" and r["status"] == "error" for r in rows):
+            out.append({**base, "status": "error", "passed": False})
+            continue
+        if tier == 2:
+            items: dict[str, Any] = {}
+            for r in rows:
+                pname = str(r["path"])
+                if r["comparison"] in ("skip", "error") and r["status"] in ("skip", "skipped"):
+                    items[pname] = {"status": "skipped", "passed": True, "skip_reason": r["error"] or ""}
+                else:
+                    entry = items.setdefault(pname, {"status": "pass", "passed": True, "comparisons": {}})
+                    entry["comparisons"][str(r["comparison"])] = r
+                    if not r["passed"]:
+                        entry["status"], entry["passed"] = "fail", False
+            ok = all(bool(p.get("passed", True)) for p in items.values())
+        else:
+            items = {str(r[col]): r for r in rows}
+            ok = all(bool(v.get("passed", True)) for v in items.values() if v.get("status") not in ("skip", "skipped"))
+        out.append({**base, "status": "pass" if ok else "fail", "passed": ok, container: items})
+    return out
+
+
+def load_records(source: str | Path, *, device: str | None = None) -> list[dict[str, Any]]:
+    """Load gradient records from a Parquet directory or an ``r2:releases/<ver>`` prefix."""
+    import polars as pl
+
+    from mufold_bench._store import GRADIENTS_DESCENT_TABLE, GRADIENTS_FD_TABLE, GRADIENTS_PARITY_TABLE, read_table
+
+    raw, out = str(source), []
+    specs = (
+        (GRADIENTS_FD_TABLE, 1, "fd", "path", "paths"),
+        (GRADIENTS_PARITY_TABLE, 2, "parity", "path", "paths"),
+        (GRADIENTS_DESCENT_TABLE, 3, "descent", "mode", "modes"),
+    )
+    for table, tier, name, col, container in specs:
+        if raw.startswith(("http://", "https://", "r2:")):
+            try:
+                df = read_table(f"{raw.rstrip('/')}/{table.filename}", table=table)
+            except Exception:
+                continue
+        else:
+            p = Path(raw)
+            fpath = p if p.is_file() and p.name == table.filename else p / table.filename
+            if not fpath.is_file():
+                continue
+            df = read_table(fpath, table=table)
+        df = df.filter(pl.col("device") == device) if device else df
+        out.extend(_reconstruct_table(df, tier, name, col, container))
+    return out
+
+
+def _fmt(val: float | None, digits: int = 4) -> str:
+    return "-" if val is None else f"{val:.{digits}f}"
+
+
+def _sci(val: float | None) -> str:
+    if val is None:
+        return "-"
+    return "0" if val == 0.0 else (f"{val:.2e}" if (abs(val) < 1e-3 or abs(val) >= 1e4) else f"{val:.4f}")
+
+
+def _badge(status: str | None) -> str:
+    return _BADGES.get((status or "unknown").lower(), "**FAIL**")
+
+
+def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = None) -> GradientReport:
+    """Render all 3 tiers into Markdown tables with overall gate summary."""
+    by_key = {(str(r.get("model", "")), int(r.get("tier", 0))): r for r in records}
+    models = list(dict.fromkeys(m for m, _ in by_key))
+    meta = records[-1] if records else {}
+
+    def _row(prefix: list[str], item: Mapping[str, Any], n_dash: int, vals: list[str]) -> list[str]:
+        if item.get("status") == "skipped":
+            return [*prefix, *["-"] * n_dash, f"SKIP ({item.get('skip_reason', '')})"]
+        return [*prefix, *vals]
+
+    summary, t1, t2, t3, failures = [], [], [], [], []
+    for m in models:
+        recs = [by_key.get((m, t)) for t in (1, 2, 3)]
+        sts = [str(r.get("status", "unknown")).lower() for r in recs if r is not None]
+        overall = "PASS" if sts and all(s in ("pass", "skipped") for s in sts) else "**FAIL**"
+        summary.append([f"`{m}`", *("-" if r is None else _badge(str(r.get("status"))) for r in recs), overall])
+
+        for tier, rec in enumerate(recs, start=1):
+            if rec is not None and str(rec.get("status", "")).lower() == "error":
+                failures.append(f"`{m}` Tier {tier} `runtime`: {rec.get('error', 'unknown error')}")
+
+        if (r1 := recs[0]) is not None:
+            if r1.get("status") == "error":
+                t1.append([f"`{m}`", *["-"] * 5, "**ERROR**"])
+            for path, p in (r1.get("paths") or {}).items():
+                if p.get("status") == "fail":
+                    failures.append(
+                        f"`{m}` Tier 1 `fd/{path}`: max_rel_err={_sci(p.get('max_dir_rel_err'))}, "
+                        f"dir_cos={_fmt(p.get('dir_cosine'), 5)}"
+                    )
+                t1.append(_row([f"`{m}`", path], p, 4, [
+                    _sci(p.get("max_dir_rel_err")), _fmt(p.get("dir_cosine"), 5), _fmt(p.get("grad_jit_cosine"), 5),
+                    _fmt(p.get("wall_s"), 1), _badge(p.get("status")),
+                ]))
+        if (r2 := recs[1]) is not None:
+            if r2.get("status") == "error":
+                t2.append([f"`{m}`", *["-"] * 8, "**ERROR**"])
+            for path, p in (r2.get("paths") or {}).items():
+                if p.get("status") == "skipped":
+                    t2.append([f"`{m}`", path, *["-"] * 7, "SKIP"])
+                    continue
+                for cname, c in (p.get("comparisons") or {}).items():
+                    if c.get("status") == "fail":
+                        failures.append(
+                            f"`{m}` Tier 2 `parity/{path}/{cname}`: cos={_fmt(c.get('cosine'), 5)}, "
+                            f"norm_ratio={_fmt(c.get('norm_ratio'))}, rel_l2={_sci(c.get('rel_l2'))}"
+                        )
+                    t2.append(_row([f"`{m}`", path, f"`{cname}`"], c, 6, [
+                        _fmt(c.get("cosine"), 5), _fmt(c.get("norm_ratio")), _sci(c.get("rel_l2")),
+                        _sci(c.get("max_abs")), str(c.get("finite")), _fmt(c.get("wall_s"), 1), _badge(c.get("status")),
+                    ]))
+        if (r3 := recs[2]) is not None:
+            if r3.get("status") == "error":
+                t3.append([f"`{m}`", *["-"] * 5, "**ERROR**"])
+            for mname, d in (r3.get("modes") or {}).items():
+                loss_s = f"{_fmt(d.get('loss_init'))} -> {_fmt(d.get('loss_final'))} ({_fmt(d.get('loss_delta'))})"
+                if d.get("status") == "fail":
+                    failures.append(f"`{m}` Tier 3 `descent/{mname}`: {d.get('error') or loss_s}")
+                t3.append(_row([f"`{m}`", f"`{mname}`"], d, 4, [
+                    str(d.get("n_steps", "-")), loss_s, str(d.get("simplex_valid")),
+                    _fmt(d.get("wall_s"), 1), _badge(d.get("status")),
+                ]))
+
+    passed = bool(by_key) and not failures
+    lines = [
+        f"# Gradient Verification Report (`{label}`)" if label else "# Gradient Verification Report", "",
+        f"- **Overall gate status**: **{'PASS' if passed else 'FAIL'}**",
+        f"- **Records**: {len(by_key)} `(model, tier)` results across {len(models)} model(s)",
+        f"- **Target**: `{meta.get('target_id', '-')}` "
+        f"(binder_length={meta.get('binder_length', '-')}, seed={meta.get('seed', '-')})",
+        f"- **Runtime**: device=`{meta.get('device', '-')}`, jax=`{meta.get('jax_backend', '-')}`, "
+        f"hpf=`{meta.get('hpf_backend', '-')}`, git=`{meta.get('git_sha', '-')}`",
+    ]
+    for key, rows in (("summary", summary), ("t1", t1), ("t2", t2), ("t3", t3)):
+        if rows:
+            heading, cols_spec = _TABLES[key]
+            cols = cols_spec.split("|")
+            hdr = "| " + " | ".join(c.rstrip(":") for c in cols) + " |"
+            sep = "|" + "|".join("---:" if c.endswith(":") else "---" for c in cols) + "|"
+            lines.extend(["", heading, "", hdr, sep, *("| " + " | ".join(r) + " |" for r in rows)])
+    if failures:
+        lines.extend(["", "## Gate Failures", *(f"- {f}" for f in failures)])
+    return GradientReport(markdown="\n".join(lines) + "\n", failures=tuple(failures), n_records=len(by_key))
+
+
+def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    p = parser or argparse.ArgumentParser(description="Render 3-tier gradient verification Parquet tables to Markdown.")
+    p.add_argument("--source", required=True, help="Directory of gradients_*.parquet or r2:releases/<ver>.")
+    p.add_argument("--device", default=None, help="Optional device filter.")
+    p.add_argument("--out", type=Path, default=None, help="Optional output Markdown report path.")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    label = Path(args.source.rstrip("/")).name or "gradients"
+    report = render_report(load_records(args.source, device=args.device), label=label)
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(report.markdown, encoding="utf-8")
+    print(report.markdown, end="")
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -83,6 +83,9 @@ conflicts = [
 # biotite's trajectory reader is unused by mufold
 exclude-dependencies = ["biotraj"]
 
+[tool.uv.workspace]
+members = ["benchmarks"]
+
 [dependency-groups]
 dev = [
   "ruff>=0.17",
@@ -113,7 +116,7 @@ markers = [
 
 [tool.ruff]
 line-length = 120
-src = ["src"]
+src = ["src", "benchmarks/src", "benchmarks"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "N", "C4", "PIE", "PT", "PTH", "ANN", "TC004"]
@@ -131,6 +134,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "**/tests/*" = ["ANN", "B018"]
+"**/test_*.py" = ["ANN", "B018"]
 "src/mufold/models/alphafold2/_presets.py" = ["E501"]
 "src/mufold/models/alphafold2/common/residue_constants.py" = ["ANN", "PTH", "RUF005", "UP031"]
 
