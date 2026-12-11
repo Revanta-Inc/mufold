@@ -41,9 +41,6 @@ TOL: dict[str, dict[str, float]] = {
     "rope_padded": EXACT,
     "apply_rope_full": EXACT,
     "rms_norm_tiny": STRICT,
-    "swa_attention_suffix": STRICT,
-    "swa_attention_holes": STRICT,
-    "swa_attention_small": STRICT,
 }
 WINDOWED_VS_DENSE_ATOL = 1e-6
 
@@ -388,3 +385,27 @@ def test_windowed_band_attention_grad_and_vmap_under_bf16_autocast():
     for arr in (dq, dk, dv, v_dq, v_dk, v_dv):
         assert jnp.isfinite(arr).all()
     np.testing.assert_allclose(np.asarray(v_dq[0], np.float32), np.asarray(dq, np.float32), rtol=2e-2, atol=2e-2)
+
+
+def test_swa_attention_fp32_gradients_match_finite_differences():
+    attn = atom.SWA3DRoPEAttention(64, 4, half_window=8, key=jax.random.key(0))
+    x = jax.random.normal(jax.random.key(1), (24, 64), jnp.float32)
+    cos, sin = atom.build_3d_rope(
+        jax.random.normal(jax.random.key(2), (24, 3), jnp.float32),
+        jnp.arange(24, dtype=jnp.int32),
+        16,
+        1,
+        2,
+        10.0,
+        100.0,
+    )
+    params = atom.AttentionParams(cos, sin, jnp.ones(24, bool))
+    probe = jax.random.normal(jax.random.key(3), x.shape, jnp.float32)
+
+    def loss(x_):
+        return jnp.sum(attn(x_, params, windowed=False) * probe)
+
+    g = jax.grad(loss)(x)
+    d = g / jnp.linalg.norm(g)
+    fd = float((loss(x + 1e-3 * d) - loss(x - 1e-3 * d)) / 2e-3)
+    np.testing.assert_allclose(float(jnp.sum(g * d)), fd, rtol=1e-2, atol=1e-3)

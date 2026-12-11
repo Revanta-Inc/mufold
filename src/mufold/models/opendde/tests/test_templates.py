@@ -156,9 +156,9 @@ def test_each_protein_chain_reads_its_own_entitys_templates():
     aatype = f["template_aatype"]
     np.testing.assert_array_equal(aatype[0, a], first_enc.aatype)
     np.testing.assert_array_equal(aatype[0, b], second_enc[0].aatype)
-    np.testing.assert_array_equal(aatype[1, a], 0)
+    np.testing.assert_array_equal(aatype[1, a], GAP_RESTYPE)
     np.testing.assert_array_equal(aatype[1, b], second_enc[1].aatype)
-    assert not aatype[2:].any()
+    assert (aatype[2:] == GAP_RESTYPE).all()
     own = template_pair_features(second_enc[1])
     for key in ("template_distogram", "template_unit_vector", "template_backbone_frame_mask"):
         np.testing.assert_array_equal(f[key][1][np.ix_(b, b)], own[key], err_msg=key)
@@ -185,8 +185,7 @@ def test_short_chains_proteins_without_templates_and_ligands_read_the_empty_temp
     f = features_for_job(job, msa_depth=0).features
     for chain in range(1, 6):
         tokens = f["asym_id"] == chain
-        assert (f["template_aatype"][0, tokens] == GAP_RESTYPE).all(), chain
-        assert not f["template_aatype"][1:, tokens].any(), chain
+        assert (f["template_aatype"][:, tokens] == GAP_RESTYPE).all(), chain
         assert not f["template_pseudo_beta_mask"][:, tokens].any(), chain
         assert not f["template_backbone_frame_mask"][:, :, tokens].any(), chain
     assert f["template_pseudo_beta_mask"][0, f["asym_id"] == 0].any()

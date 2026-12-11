@@ -47,13 +47,16 @@ def test_protenix2_and_mol1_prepare_bf16(on_cpu) -> None:
     assert p2.pairformer_stack.blocks.params.attention_pair_bias.attention.linear_q.weight.dtype == jnp.bfloat16
     diff_attn = p2.diffusion_module.diffusion_transformer.blocks.params.attention_pair_bias
     assert diff_attn.attention.linear_q.weight.dtype == jnp.bfloat16
-    # Explicit fp32 boundaries: distogram, confidence PAE/PDE, embedders, DiffusionConditioning.
+    # Explicit fp32 boundaries: distogram, confidence PAE/PDE, embedders, DiffusionConditioning, atom enc/dec.
     assert p2.distogram_head.linear.weight.dtype == jnp.float32
     assert p2.confidence_head.linear_no_bias_pae.weight.dtype == jnp.float32
     assert p2.confidence_head.linear_no_bias_pde.weight.dtype == jnp.float32
     assert p2.confidence_head.pairformer_stack.blocks.params.tri_mul_out.linear_a_p.weight.dtype == jnp.bfloat16
     assert p2.input_embedder.atom_attention_encoder.linear_no_bias_f.weight.dtype == jnp.float32
     assert p2.diffusion_module.diffusion_conditioning.linear_no_bias_s.weight.dtype == jnp.float32
+    assert p2.diffusion_module.diffusion_conditioning.transition_s1.linear_no_bias_a.weight.dtype == jnp.float32
+    assert p2.diffusion_module.atom_attention_encoder.linear_no_bias_f.weight.dtype == jnp.float32
+    assert p2.diffusion_module.atom_attention_decoder.linear_no_bias_a.weight.dtype == jnp.float32
     with pytest.raises(ValueError, match="loaded in bfloat16"):
         check_weight_precision(p2, "fp32")
 
@@ -126,9 +129,19 @@ def test_promera_rfd4_bioemu2_nesso1_prepare_bf16(on_cpu) -> None:
     pm_shape = eqx.filter_eval_shape(PromeraModel, promera_2606(), key=jax.random.key(0))
     pm = eqx.filter_eval_shape(prepare_promera, pm_shape, dtype=jnp.bfloat16)
     assert pm.pairformer_module.layers.params.tri_mul_out.p_in.weight.dtype == jnp.bfloat16
+    assert pm.pairformer_module.layers.params.attention.proj_q.weight.dtype == jnp.float32
     assert pm.distogram_module.distogram.weight.dtype == jnp.float32
     score = pm.structure_module.score_model
+    assert score.single_conditioner.single_embed.weight.dtype == jnp.float32
+    assert score.atom_attention_encoder.embed_atom_features.weight.dtype == jnp.float32
+    assert (
+        score.atom_attention_encoder.atom_encoder.diffusion_transformer.layers.params.pair_bias_attn.proj_z[
+            1
+        ].weight.dtype
+        == jnp.float32
+    )
     assert score.atom_attention_encoder.r_to_q_trans.weight.dtype == jnp.float32
+    assert score.atom_attention_decoder.a_to_q_trans.weight.dtype == jnp.float32
     assert score.atom_attention_decoder.atom_feat_to_atom_pos_update[1].weight.dtype == jnp.float32
     assert score.token_transformer.layers.params.pair_bias_attn.proj_q.weight.dtype == jnp.bfloat16
     pm_fp32_sampler = eqx.filter_eval_shape(
@@ -152,6 +165,7 @@ def test_promera_rfd4_bioemu2_nesso1_prepare_bf16(on_cpu) -> None:
     )
     assert be.sequence_embedder.pairmixer_module.layers.params.tri_mul_out.p_in.weight.dtype == jnp.bfloat16
     assert be.sequence_embedder.contact_conditioning.fourier_embedding.proj.weight.dtype == jnp.float32
+    assert be.distogram_module.distogram.weight.dtype == jnp.float32
     assert be.structure_module.r_token_to_a.weight.dtype == jnp.float32
 
     # Nesso-1 (Pairformer bf16; AtomEncoder & AffinityModule fp32)

@@ -41,7 +41,7 @@ def center_reference_conformers(
                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
                 ]
             )
-            centered[block] = centered[block] @ rotation.T + rng.normal(size=3)
+            centered[block] = centered[block] @ rotation.T + rng.uniform(-1.0, 1.0, size=3)
     return centered.astype(np.float32)
 
 
@@ -100,6 +100,7 @@ def _token_frames(
     res_name = atom_array.get_annotation("res_name")
     mol_type = atom_array.get_annotation("mol_type")
     space_uid = atom_array.get_annotation("ref_space_uid")
+    ref_mask = atom_array.get_annotation("ref_mask")
 
     has_frame = np.zeros(len(tokens), np.int64)
     frame_atoms = np.full((len(tokens), 3), -1, np.int64)
@@ -122,9 +123,18 @@ def _token_frames(
             continue
         distances = np.linalg.norm(ref_pos[siblings] - ref_pos[center], axis=-1)
         nearest = siblings[np.argsort(distances, kind="stable")]
-        nearest = [i for i in nearest if i != center][:2]
-        has_frame[index] = 1
-        frame_atoms[index] = [nearest[0], center, nearest[1]]
+        nearest = [int(i) for i in nearest if i != center][:2]
+        a, c = nearest[0], nearest[1]
+        frame_atoms[index] = [a, center, c]
+        if not (ref_mask[a] and ref_mask[center] and ref_mask[c]):
+            continue
+        ab, bc = ref_pos[center] - ref_pos[a], ref_pos[c] - ref_pos[center]
+        na, nb = np.linalg.norm(ab), np.linalg.norm(bc)
+        if np.isclose(na, 0) or np.isclose(nb, 0):
+            continue
+        degrees = float(np.degrees(np.arccos(np.clip(np.dot(ab, bc) / (na * nb + np.float32(1e-4)), -1, 1))))
+        if 25.0 < degrees < 155.0:
+            has_frame[index] = 1
 
     return has_frame, frame_atoms
 

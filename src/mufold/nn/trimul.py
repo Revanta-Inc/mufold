@@ -107,9 +107,9 @@ class TriangleMultiplicativeUpdate(eqx.Module):
         # Outgoing contracts over each pair's shared *target*; incoming over its
         # shared *source*.
         spec = "...ikc,...jkc->...ijc" if self.outgoing else "...kic,...kjc->...ijc"
-        x = jnp.einsum(spec, a, b)
+        x = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
 
-        x = self.linear_z(self.layer_norm_out(x))
+        x = self.linear_z(self.layer_norm_out(x).astype(a.dtype))
         return x * jax.nn.sigmoid(self.linear_g(z_norm))
 
     def fused_weights(self) -> TriangleWeights:

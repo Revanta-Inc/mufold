@@ -129,3 +129,41 @@ def test_horn_rotation_matches_svd_on_edge_cases(monkeypatch, use_mlx):
         atol=1e-5,
     )
     np.testing.assert_allclose(np.asarray(rh[4]), np.eye(3), atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("case", "smooth"),
+    [
+        ("regular", True),
+        ("neg_det", True),
+        ("identity", True),
+        ("planar", True),
+        ("colinear", False),
+        ("ambiguous_reflection", False),
+    ],
+)
+def test_kabsch_vjp(case: str, smooth: bool) -> None:
+    from mufold.geometry import _kabsch_rotation
+
+    q, _ = jnp.linalg.qr(jax.random.normal(jax.random.key(1), (3, 3)))
+    covs = {
+        "regular": jax.random.normal(jax.random.key(0), (3, 3)),
+        "neg_det": jnp.diag(jnp.array([3.0, 2.0, -1.0])),
+        "identity": jnp.eye(3),
+        "planar": jnp.diag(jnp.array([3.0, 2.0, 0.0])),
+        "colinear": q @ jnp.diag(jnp.array([3.0, 0.0, 0.0])) @ q.T,
+        "ambiguous_reflection": q @ jnp.diag(jnp.array([3.0, 1.0, -1.0])) @ q.T,
+    }
+    cov = covs[case].astype(jnp.float32)
+    probe = jnp.arange(9, dtype=jnp.float32).reshape(3, 3)
+    rot, vjp_fn = jax.vjp(_kabsch_rotation, cov)
+    (g,) = vjp_fn(probe)
+    assert jnp.isfinite(g).all()
+    assert float(jnp.abs(g).max()) < 1e2
+    if smooth:
+        np.testing.assert_allclose(vjp_fn(rot @ (probe + probe.T))[0], 0.0, atol=1e-5)
+        d = jax.random.normal(jax.random.key(3), (3, 3))
+        d = d / jnp.linalg.norm(d)
+        eps = 1e-3
+        fd = float(jnp.sum((_kabsch_rotation(cov + eps * d) - _kabsch_rotation(cov - eps * d)) * probe) / (2 * eps))
+        np.testing.assert_allclose(float(jnp.sum(g * d)), fd, rtol=2e-3, atol=2e-3)

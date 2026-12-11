@@ -106,3 +106,39 @@ def test_token_bias_hoist_respects_the_memory_budget():
     assert not hoist_token_biases(24, 16, 1700)
     assert hoist_token_biases(24, 16, 1700, itemsize=2)
     assert not hoist_token_biases(24, 16, 10, budget=0)
+
+
+def test_diffusion_bf16_autocast_keeps_conditioning_and_atom_modules_fp32(setup):
+    from mufold.nn.precision import autocast
+
+    module, batch, s_inputs, s_trunk, pair_z, extra, x_noisy, cache = setup
+    levels = jnp.array([40.0, 3.0, 0.2])
+    relp_ids = {
+        k: jnp.zeros(N_TOKEN, jnp.int32) for k in ("asym_id", "residue_index", "entity_id", "token_index", "sym_id")
+    }
+    with autocast(jnp.bfloat16):
+        assert "bf16[" not in str(jax.make_jaxpr(module.diffusion_conditioning.prepare_pair)(relp_ids, pair_z))
+        assert "bf16[" not in str(jax.make_jaxpr(module.diffusion_conditioning)(levels, s_inputs, s_trunk, pair_z))
+        ctx = module.prepare(batch, s_trunk, pair_z, cache, extra_attn_bias=extra, hoist_token_biases=True)
+        assert ctx.atoms.encoder.bias is not None
+        assert ctx.atoms.encoder.bias.dtype == jnp.float32
+        assert ctx.token is not None
+        assert ctx.token.bias is not None
+        assert ctx.token.bias.dtype == jnp.bfloat16
+        assert "bf16[" not in str(
+            jax.make_jaxpr(
+                lambda r: module.atom_attention_encoder.encode(ctx.atoms, r, batch["atom_to_token_idx"], N_TOKEN)
+            )(x_noisy)
+        )
+        assert "bf16[" not in str(
+            jax.make_jaxpr(
+                lambda a, q: module.atom_attention_decoder(
+                    a, q, None, None, batch["atom_to_token_idx"], prepared=ctx.atoms.decoder
+                )
+            )(jnp.zeros((N_SAMPLE, N_TOKEN, C_TOKEN)), jnp.zeros((N_SAMPLE, N_ATOM, C_ATOM)))
+        )
+        assert "bf16[" in str(
+            jax.make_jaxpr(
+                lambda x, lv: module(x, lv, batch, s_inputs, s_trunk, pair_z, cache, extra_attn_bias=extra, context=ctx)
+            )(x_noisy, levels)
+        )

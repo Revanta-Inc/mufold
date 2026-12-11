@@ -153,10 +153,10 @@ def test_featurizing_no_templates_is_rejected():
 
 
 def test_template_slots_match_the_reference_placeholders():
-    empty = template_slots([ChainTemplates(7)], np.arange(7))
-    assert empty["template_aatype"].shape == (MAX_TEMPLATES, 7)
-    assert (empty["template_aatype"][0] == GAP_RESTYPE).all()
-    assert (empty["template_aatype"][1:] == 0).all()
+    empty = template_slots([ChainTemplates(7), ChainTemplates(4)], np.arange(11))
+    assert empty["template_aatype"].shape == (MAX_TEMPLATES, 11)
+    assert (empty["template_aatype"] == GAP_RESTYPE).all()
+    assert not (empty["template_aatype"] == 0).any()
     for key in (
         "template_distogram",
         "template_pseudo_beta_mask",
@@ -166,23 +166,27 @@ def test_template_slots_match_the_reference_placeholders():
         assert not empty[key].any(), key
 
 
-def test_given_templates_are_zero_padded_to_the_slot_count(one_template):
+def test_given_templates_are_gap_padded_to_the_slot_count(one_template):
     slots = template_slots([ChainTemplates(one_template.n_res, [one_template])], np.arange(one_template.n_res))
     assert slots["template_aatype"].shape[0] == MAX_TEMPLATES
     np.testing.assert_array_equal(slots["template_aatype"][0], one_template.aatype)
-    assert (slots["template_aatype"][1:] == 0).all()
+    assert (slots["template_aatype"][1:] == GAP_RESTYPE).all()
     assert not slots["template_pseudo_beta_mask"][1:].any()
 
 
-def test_folded_template_slots_give_the_four_slot_trunk():
+def test_folded_template_slots_give_the_four_slot_trunk(one_template):
     import equinox as eqx
     import jax
 
     from mufold.models.opendde.inference import _template_block
     from mufold.nn.alphafold3.template import TemplateEmbedder, fold_template_slots
 
-    n = 9
-    slots = template_slots([ChainTemplates(n)], np.arange(n))
+    empty_slots = template_slots([ChainTemplates(9)], np.arange(9))
+    _, empty_mult = fold_template_slots(empty_slots)
+    assert empty_mult.tolist() == [4.0]
+
+    n = one_template.n_res
+    slots = template_slots([ChainTemplates(n, [one_template])], np.arange(n))
     folded, multiplicity = fold_template_slots(slots)
     assert multiplicity.tolist() == [1.0, 3.0]
     embedder = TemplateEmbedder(key=jax.random.key(0), n_blocks=1, c=32, c_z=16, hidden_scale_up=True)

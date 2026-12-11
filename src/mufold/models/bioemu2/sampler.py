@@ -245,7 +245,11 @@ def sample_structures(
             denoised = model.denoise(current, trunk, noisy, sigma, remat=remat, single_conditioning=c)
             if sampler.alignment_reverse_diff:
                 noisy = weighted_rigid_align(
-                    noisy[None], denoised[None], context.atom_mask[None], context.atom_mask[None]
+                    noisy[None],
+                    denoised[None],
+                    context.atom_mask[None],
+                    context.atom_mask[None],
+                    stop_alignment_gradient=False,
                 )[0]
             direction = (noisy - denoised) / sigma
             x = noisy + step_coef * direction

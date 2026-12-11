@@ -153,8 +153,6 @@ class SWA3DRoPEAttention(eqx.Module):
             q = apply_rotary_emb_3d(q, params.cos, params.sin)
             k = apply_rotary_emb_3d(k, params.cos, params.sin)
             out_dtype = q.dtype
-            if out_dtype not in (jnp.float16, jnp.bfloat16):
-                q, k, v = q.astype(jnp.bfloat16), k.astype(jnp.bfloat16), v.astype(jnp.bfloat16)
             g = self.gate_proj(x)
 
         if windowed and n > 3 * self.half_window:
