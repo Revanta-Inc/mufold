@@ -289,14 +289,14 @@ def pde_aggregates(
 # --------------------------------------------------------------------------------------
 
 
-def confidence_score(complex_plddt: Any, iptm: Any, ptm: Any) -> np.ndarray:
+def confidence_score(complex_plddt: Any, iptm: Any, ptm: Any) -> Any:
     """The ranking score `(4 * complex_plddt + ipTM) / 5` of every sample, float32."""
-    plddt = np.asarray(complex_plddt, np.float32)
-    iptm = np.asarray(iptm, np.float32)
-    ptm = np.asarray(ptm, np.float32)
+    xp: Any = jnp if any(isinstance(x, jax.Array) for x in (complex_plddt, iptm, ptm)) else np
+    plddt = xp.asarray(complex_plddt, xp.float32)
+    iptm_a, ptm_a = xp.asarray(iptm, xp.float32), xp.asarray(ptm, xp.float32)
     # torch.allclose(a, 0): |a| <= atol + rtol * 0 with atol=1e-8.
-    interface = ptm if np.all(np.abs(iptm) <= 1e-8) else iptm
-    return ((np.float32(4) * plddt + interface) / np.float32(5)).astype(np.float32)
+    interface = xp.where(xp.all(xp.abs(iptm_a) <= 1e-8), ptm_a, iptm_a)
+    return ((xp.float32(4) * plddt + interface) / xp.float32(5)).astype(xp.float32)
 
 
 def rank_samples(score: Any) -> np.ndarray:

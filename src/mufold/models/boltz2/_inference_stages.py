@@ -9,8 +9,10 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 
 from mufold.models.boltz2.config import InferenceConfig
-from mufold.models.boltz2.metrics import distogram_contact_probs
+from mufold.models.boltz2.data.features import pad_features
+from mufold.models.boltz2.metrics import confidence_features, distogram_contact_probs
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
+from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import (
@@ -30,6 +32,7 @@ from mufold.nn.stages import (
     streamed_coords_spec,
     widen_float32,
 )
+from mufold.padding import PadTo
 
 compilation_cache = StageCache()
 
@@ -277,6 +280,28 @@ def _compact_index_matrices(feats: Mapping[str, Any]) -> dict[str, Any]:
                 if np.array_equal(arr.any(axis=-1), pad):
                     out[key] = np.where(pad, arr.argmax(axis=-1), 0).astype(np.int32)
     return out
+
+
+def _pad_for_bucket(feats: Mapping[str, Any], pad_to: PadTo) -> dict[str, Any]:
+    return pad_features(
+        _compact_index_matrices(feats),
+        max_tokens=pad_to.tokens,
+        max_atoms=pad_to.atoms,
+        max_msa_rows=pad_to.msa_rows,
+    )
+
+
+def _prepare_stage_features(
+    feats: Mapping[str, Any],
+    *,
+    pad_to: PadTo | None = None,
+    num_chains: int | None = None,
+    token_atom_width: int | None = None,
+) -> dict[str, Any]:
+    raw = _pad_for_bucket(feats, pad_to) if pad_to is not None else feats
+    chains = pad_to.chains if num_chains is None and pad_to is not None else num_chains
+    width = pad_to.token_atoms if token_atom_width is None and pad_to is not None else token_atom_width
+    return dict(raw) | confidence_features(raw, num_chains=chains) | token_atom_features(raw, width=width)
 
 
 def _device_feats(feats: Mapping[str, Any], *, abstract: bool = False) -> dict[str, Any]:

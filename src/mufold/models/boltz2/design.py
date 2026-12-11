@@ -1,4 +1,4 @@
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import equinox as eqx
@@ -24,7 +24,7 @@ from mufold.design.structure import LigandContext, OutputLoss, SidechainContext,
 from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.metrics import confidence_features
-from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
+from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput, distogram_logits
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernel, check_kernel
@@ -32,40 +32,68 @@ from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_pr
 from mufold.soft import (
     DEFAULT_STRAIGHT_THROUGH,
     SEQUENCE_INPUTS,
-    encode_soft_channels,
+    SoftChannels,
+    encode_soft_channel,
     inject_soft_sequence,
     straight_through_inputs,
 )
+from mufold.soft import straight_through as apply_straight_through
 from mufold.weights import resolve_model
+
+AA_COLUMNS = tuple(const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS)
+
+
+def _encode_soft_channel(probs: Any, channel: str, st: frozenset[str]) -> jax.Array:
+    p = jnp.asarray(probs)
+    p = p if jnp.issubdtype(p.dtype, jnp.floating) else p.astype(jnp.float32)
+    width = int(p.shape[-1])
+    if width == len(AMINO_ACIDS):
+        return encode_soft_channel(p, channel, st, AA_COLUMNS, const.num_tokens)
+    if width == const.num_tokens:
+        return apply_straight_through(p) if channel in st else p
+    raise ValueError(
+        f"soft channel {channel!r} must have last dim {len(AMINO_ACIDS)} or {const.num_tokens}, got {width}"
+    )
 
 
 def sequence_features(
-    features: dict, probabilities: jax.Array, rows: jax.Array, straight_through: Collection[str] = ()
-) -> dict:
+    features: Mapping[str, Any],
+    probabilities: Any,
+    rows: Any,
+    straight_through: Collection[str] = (),
+    *,
+    alignment: Any = None,
+    profile: Any = None,
+    update_affinity: bool = False,
+) -> dict[str, Any]:
     """Replace mutable query positions, retaining fixed MSA rows and gap counts."""
-    rounded_inputs = straight_through_inputs(straight_through)
-    columns = jnp.asarray([const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS])
-    channels = encode_soft_channels(probabilities, rounded_inputs, columns, const.num_tokens)
+    st = straight_through_inputs(straight_through)
+    channels = SoftChannels(
+        residues=_encode_soft_channel(probabilities, "residues", st),
+        alignment=_encode_soft_channel(probabilities if alignment is None else alignment, "alignment", st),
+        profile=_encode_soft_channel(probabilities if profile is None else profile, "profile", st),
+    )
     msa_mask = features.get("msa_mask")
     denom = (
         jnp.maximum(jnp.asarray(msa_mask, dtype=jnp.float32)[:, rows].sum(axis=0), 1.0)
         if msa_mask is not None
-        else features["msa"].shape[0]
+        else max(int(features["msa"].shape[0]), 1)
     )
     # The featurizer averages all MSA rows (gaps included), not only hits.
-    res_type, msa, profile = inject_soft_sequence(
-        features["res_type"].astype(probabilities.dtype),
+    res_type, msa, prof = inject_soft_sequence(
+        features["res_type"],
         features["msa"],
         features["profile"],
         rows,
         channels,
         denom=denom,
     )
-    return features | {
-        "res_type": res_type.astype(probabilities.dtype),
-        "msa_probabilities": msa.astype(probabilities.dtype) if msa is not None else None,
-        "profile": profile,
-    }
+    out = dict(features) | {"res_type": res_type, "msa_probabilities": msa, "profile": prof}
+    if update_affinity and "profile_affinity" in out:
+        out["profile_affinity"] = (
+            jnp.asarray(out["profile_affinity"], dtype=channels.profile.dtype).at[rows].set(channels.profile)
+        )
+    return out
 
 
 class BoltzDesignLoss(StructureDesignLoss):
@@ -210,8 +238,7 @@ class BoltzDesignLoss(StructureDesignLoss):
             trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)
             # Discard the autocast head; XLA removes that unused computation,
             # keeping the distogram head outside BF16.
-            with autocast(None):
-                trunk = trunk._replace(pdistogram=self.model.distogram_module(trunk.z)[:, :, 0])
+            trunk = trunk._replace(pdistogram=distogram_logits(self.model, trunk.z))
         return feats, trunk
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
@@ -249,7 +276,7 @@ class BoltzDesignLoss(StructureDesignLoss):
         """Adapt stages to the shared output, evaluating only requested stages."""
         required = self.terms.requirements if requirements is None else requirements
         self.capabilities.validate(required)
-        columns = jnp.asarray([const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS])
+        columns = jnp.asarray(AA_COLUMNS)
         output = StructureOutput(
             distogram_logits=trunk.pdistogram,
             distogram_bins=jnp.linspace(2.0, 22.0, trunk.pdistogram.shape[-1]),

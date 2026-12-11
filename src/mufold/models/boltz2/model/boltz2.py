@@ -32,10 +32,10 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import large_n_above
+from mufold.nn.precision import autocast, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
-__all__ = ["Boltz2", "RecyclingState", "TrunkOutput", "block_lists"]
+__all__ = ["Boltz2", "RecyclingState", "TrunkOutput", "block_lists", "distogram_logits"]
 
 type Feats = dict[str, Array]
 
@@ -198,7 +198,7 @@ class Boltz2(eqx.Module):
     def bfactor(self, trunk: TrunkOutput) -> Array | None:
         return None if self.bfactor_module is None else self.bfactor_module(trunk.s)
 
-    def score_context(self, feats: Feats, trunk: TrunkOutput) -> ScoreContext:
+    def score_context(self, feats: Feats, trunk: TrunkOutput, *, ad_compatible: bool = False) -> ScoreContext:
         n_tok = int(trunk.z.shape[0])
         hoist = n_tok <= large_n_above(1.5)
         conditioning, z_cond = self.diffusion_conditioning.encode_pair_and_atoms(
@@ -262,6 +262,12 @@ class Boltz2(eqx.Module):
             mw_correction=self.affinity_mw_correction,
             kernel=kernel,
         )
+
+
+def distogram_logits(model: Any, z: jax.Array) -> jax.Array:
+    """Compute float32 distogram logits outside autocast."""
+    with autocast(None):
+        return model.distogram_module(z.astype(jnp.float32))[:, :, 0].astype(jnp.float32)
 
 
 def block_lists(model: Boltz2) -> tuple:

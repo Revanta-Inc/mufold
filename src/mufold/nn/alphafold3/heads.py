@@ -211,6 +211,7 @@ class ConfidenceHead(eqx.Module):
         trimul_kernel: TriangleKernel = "auto",
         triattn_kernel: TriangleKernel = "auto",
         row_chunk: int | None = None,
+        fp32_logits: bool | None = None,
     ) -> ConfidencePredictions:
         s, z = self.condition(s_inputs, s_trunk, z_trunk, row_chunk=row_chunk)
         return self.score(
@@ -225,6 +226,7 @@ class ConfidenceHead(eqx.Module):
             trimul_kernel=trimul_kernel,
             triattn_kernel=triattn_kernel,
             row_chunk=row_chunk,
+            fp32_logits=fp32_logits,
         )
 
     def score(
@@ -243,6 +245,7 @@ class ConfidenceHead(eqx.Module):
         remat: bool = False,
         row_chunk: int | None = None,
         prepared_groups: tuple[tuple[Any, Any, Any, Any], ...] | None = None,
+        fp32_logits: bool | None = None,
     ) -> ConfidencePredictions:
         wanted = {"plddt", "pae", "pde", "resolved"} if compute is None else set(compute)
         z_pair = self._add_distance_embed(z_pair, rep_coords, row_chunk=row_chunk)
@@ -259,8 +262,12 @@ class ConfidenceHead(eqx.Module):
         )
         assert s_single is not None  # the confidence stack always carries `s`
         s_single = s_single.astype(jnp.float32)
-        is_diff = hpf_jax.is_differentiating()
-        bf16_logits = z_pair.dtype == jnp.bfloat16 and bf16_pair_carry(int(z_pair.shape[-2])) and not is_diff
+        bf16_logits = (
+            fp32_logits is not True
+            and z_pair.dtype == jnp.bfloat16
+            and bf16_pair_carry(int(z_pair.shape[-2]))
+            and (fp32_logits is False or not hpf_jax.is_differentiating())
+        )
         pair_logit_dtype = jnp.bfloat16 if bf16_logits else jnp.float32
 
         # All four heads compute LN + Linear in float32; large-N bf16 stores PAE/PDE logits in bf16.

@@ -3,7 +3,7 @@ import jax
 from highpairformer import jax as hpf_jax
 
 from mufold.distributions import DistanceDistribution
-from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
+from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput, distogram_logits
 from mufold.models.boltz2.model.trunk import trunk_inputs
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, large_n_above, precision_dtype
@@ -71,5 +71,5 @@ class SteeringAdapter(eqx.Module):
                 compute_distogram=self.precision == "fp32",
             )
         if self.precision != "fp32":
-            out = out._replace(pdistogram=self.model.distogram_module(out.z)[:, :, 0])
+            out = out._replace(pdistogram=distogram_logits(self.model, out.z))
         return self.state(out)

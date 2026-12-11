@@ -115,16 +115,18 @@ def _project_pair_head(
     mean_centers: Float[Array, " bins"],
     tm_per_bin: Float[Array, " bins"] | None = None,
     keep_logits: bool = True,
+    fp32_logits: bool | None = None,
     row_chunk: int | None = None,
 ) -> tuple[Float[Array, "n n bins"] | None, Float[Array, "n n"], Float[Array, "n n"] | None]:
     """Row-chunked pair head projection + streaming softmax expectation (and optional TM expectation)."""
     n, _, c = pair.shape
     n_bins = head.out_features
     compact_logits = (
-        keep_logits
+        fp32_logits is not True
+        and keep_logits
         and pair.dtype == jnp.bfloat16
         and bf16_pair_carry(n, precision="bf16")
-        and not hpf_jax.is_differentiating()
+        and (fp32_logits is False or not hpf_jax.is_differentiating())
     )
 
     def slab(p_sl: Array) -> tuple[Array | None, Array, Array | None]:
@@ -344,6 +346,7 @@ class _ConfidenceHeadBase(eqx.Module):
         *,
         token_attention_mask: Array | None = None,
         keep_logits: bool = True,
+        fp32_logits: bool | None = None,
     ) -> dict[str, Array]:
         """What the variant adds to the pLDDT outputs: PAE, and for the release head PDE and resolved logits."""
 
@@ -379,6 +382,7 @@ class _ConfidenceHeadBase(eqx.Module):
         keep_logits: bool = True,
         compute_tm_expected: bool = False,
         prepared: tuple[Any, Any] | None = None,
+        fp32_logits: bool | None = None,
     ) -> dict[str, Array]:
         n = int(z.shape[0])
         use_bf16_pair = bf16_pair_carry(n, precision="bf16" if trunk_dtype == jnp.bfloat16 else "fp32", remat=remat)
@@ -416,6 +420,7 @@ class _ConfidenceHeadBase(eqx.Module):
                 intra_token_idx,
                 token_attention_mask=token_attention_mask if compute_tm_expected else None,
                 keep_logits=keep_logits,
+                fp32_logits=fp32_logits,
             ),
         }
         if keep_logits:
@@ -475,6 +480,7 @@ class ConfidenceHead(_ConfidenceHeadBase):
         *,
         token_attention_mask: Array | None = None,
         keep_logits: bool = True,
+        fp32_logits: bool | None = None,
     ) -> dict[str, Array]:
         pae_centers = jnp.asarray(bin_centers(self.pae_head.out_features, *PAE_RANGE))
         tm_bins = (
@@ -487,6 +493,7 @@ class ConfidenceHead(_ConfidenceHeadBase):
             mean_centers=pae_centers,
             tm_per_bin=tm_bins,
             keep_logits=keep_logits,
+            fp32_logits=fp32_logits,
         )
         pde_centers = jnp.asarray(bin_centers(self.pde_head.out_features, *PAE_RANGE))
         pde_logits, pde, _ = _project_pair_head(
@@ -495,6 +502,7 @@ class ConfidenceHead(_ConfidenceHeadBase):
             self.pde_head,
             mean_centers=pde_centers,
             keep_logits=keep_logits,
+            fp32_logits=fp32_logits,
         )
         out: dict[str, Array] = {"pae": pae, "pde": pde}
         if pae_logits is not None:
@@ -546,6 +554,7 @@ class ExperimentalConfidenceHead(_ConfidenceHeadBase):
         *,
         token_attention_mask: Array | None = None,
         keep_logits: bool = True,
+        fp32_logits: bool | None = None,
     ) -> dict[str, Array]:
         pae_centers = jnp.asarray(bin_centers(self.pae_head.out_features, *PAE_RANGE))
         tm_bins = (
@@ -558,6 +567,7 @@ class ExperimentalConfidenceHead(_ConfidenceHeadBase):
             mean_centers=pae_centers,
             tm_per_bin=tm_bins,
             keep_logits=keep_logits,
+            fp32_logits=fp32_logits,
         )
         out: dict[str, Array] = {"pae": pae}
         if pae_logits is not None:

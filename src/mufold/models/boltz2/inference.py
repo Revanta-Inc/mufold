@@ -11,17 +11,17 @@ from highpairformer import jax as hpf_jax
 from tensorferry import Pending, join
 from tensorferry.cache import CacheLike
 
-from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
 from mufold.job import Assembly
 from mufold.models.boltz2._inference_stages import (
     _bfactor,
-    _compact_index_matrices,
     _compiled,
     _device_feats,
+    _pad_for_bucket,
     _Plan,
+    _prepare_stage_features,
     _trim,
     compilation_cache,
 )
@@ -33,17 +33,16 @@ from mufold.models.boltz2.config import (
 )
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.constraints import Affinity, Constraint
-from mufold.models.boltz2.data.features import JobFeatures, affinity_features, features_for_job, pad_features
+from mufold.models.boltz2.data.features import JobFeatures, affinity_features, features_for_job
 from mufold.models.boltz2.data.templates import Template as BoltzTemplate
+from mufold.models.boltz2.design import sequence_features
 from mufold.models.boltz2.metrics import (
-    confidence_features,
     confidence_score,
     confidence_summary,
     distogram_contact_probs,
     rank_samples,
 )
 from mufold.models.boltz2.model.boltz2 import Boltz2, block_lists
-from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.potentials.steering import build_steering
 from mufold.nn.kernels import TriangleKernelSpec
@@ -70,8 +69,6 @@ from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
-    encode_soft_channels,
-    inject_soft_sequence,
     prepare_soft_inputs,
     resolve_soft_rows,
     rounded_metadata,
@@ -211,9 +208,6 @@ def prepare(model: Boltz2, *, dtype: Any = None) -> Boltz2:
     return prepare_model(model, block_lists, pack=True, dtype=dtype)
 
 
-_AA_COLUMNS = tuple(const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS)
-
-
 def _apply_soft_features(
     built: JobFeatures,
     feats_np: dict[str, Any],
@@ -226,8 +220,8 @@ def _apply_soft_features(
 ) -> dict[str, Any]:
     if rows is None or probs is None:
         rows, probs = resolve_soft_rows(built, probs_by_pos)
-    out = dict(feats_np)
     if abstract:
+        out = dict(feats_np)
         dtype = np.dtype(probs.dtype)
         out["res_type"] = jax.ShapeDtypeStruct(feats_np["res_type"].shape, dtype)
         out["msa_probabilities"] = jax.ShapeDtypeStruct((*feats_np["msa"].shape, const.num_tokens), dtype)
@@ -235,29 +229,7 @@ def _apply_soft_features(
         if "profile_affinity" in out:
             out["profile_affinity"] = jax.ShapeDtypeStruct(feats_np["profile_affinity"].shape, dtype)
         return out
-    channels = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, const.num_tokens)
-    msa_mask = feats_np.get("msa_mask")
-    denom = (
-        jnp.maximum(jnp.asarray(msa_mask, dtype=jnp.float32)[:, rows].sum(axis=0), 1.0)
-        if msa_mask is not None
-        else max(int(built.features["msa"].shape[0]), 1)
-    )
-    res_type, msa_probs, profile = inject_soft_sequence(
-        feats_np["res_type"],
-        feats_np["msa"],
-        feats_np["profile"],
-        rows,
-        channels,
-        denom=denom,
-    )
-    out["res_type"] = res_type
-    out["msa_probabilities"] = msa_probs
-    out["profile"] = profile
-    if "profile_affinity" in out:
-        out["profile_affinity"] = (
-            jnp.asarray(out["profile_affinity"], dtype=channels.profile.dtype).at[rows].set(channels.profile)
-        )
-    return out
+    return sequence_features(feats_np, probs, rows, soft_inputs.straight_through, update_affinity=True)
 
 
 def _apply_soft_to_affinity(
@@ -334,16 +306,7 @@ def _prepare_job(
     else:
         built = _featurize(job)
 
-    if pad_to is None:
-        feats_np = built.features
-    else:
-        compact = _compact_index_matrices(built.features)
-        feats_np = pad_features(
-            compact,
-            max_tokens=pad_to.tokens,
-            max_atoms=pad_to.atoms,
-            max_msa_rows=pad_to.msa_rows,
-        )
+    feats_np = built.features if pad_to is None else _pad_for_bucket(built.features, pad_to)
     if soft_inputs is not None and probs_by_pos is not None:
         feats_np = _apply_soft_features(built, feats_np, soft_inputs, probs_by_pos, abstract=abstract)
     return built, feats_np, rounded, probs_by_pos
@@ -365,11 +328,7 @@ def _pass_inputs(
     abstract: bool = False,
 ) -> tuple[dict[str, Any], Any, _Plan]:
     check_weight_precision(shape, precision)
-    merged = (
-        feats_np
-        | confidence_features(feats_np, num_chains=num_chains)
-        | token_atom_features(feats_np, width=token_atom_width)
-    )
+    merged = _prepare_stage_features(feats_np, num_chains=num_chains, token_atom_width=token_atom_width)
     steering = build_steering(merged, cfg.steering, cfg.sampling_steps, reference_gradients=reference_gradients)
     num_samples = cfg.diffusion_samples * steering.particles_per_sample
     plan = _Plan(
