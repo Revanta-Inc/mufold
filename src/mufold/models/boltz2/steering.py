@@ -24,8 +24,15 @@ def embed_inputs(
     with autocast(precision_dtype(precision)):
         if s_inputs is None:
             s_inputs = model.input_embedder(features)
-        keep_relpos = int(s_inputs.shape[0]) <= large_n_above() if return_relpos is None else return_relpos
-        return trunk_inputs(model, s_inputs, features, return_relpos=keep_relpos)
+        n = int(s_inputs.shape[0])
+        keep_relpos = n <= large_n_above() if return_relpos is None else return_relpos
+        return trunk_inputs(
+            model,
+            s_inputs,
+            features,
+            return_relpos=keep_relpos,
+            retain_z_init=n <= large_n_above(2.0),
+        )
 
 
 class SteeringAdapter(eqx.Module):

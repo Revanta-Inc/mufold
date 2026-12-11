@@ -6,13 +6,16 @@ import numpy as np
 import pytest
 
 from mufold import Job, Protein
-from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
+from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PairContacts, PLDDTLoss, WithinBinderContact
 from mufold.design.optimizers import batch_value_and_grad
 from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.design import ESMFold2DesignLoss
-from mufold.models.esmfold2.inference import SamplerConfig, predict, prepare
+from mufold.models.esmfold2.inference import PadTo, SamplerConfig, embed, predict, prepare, steered_predict
+from mufold.models.esmfold2.steering import embed as steer_embed
 from mufold.models.esmfold2.tests import _fixtures as fx_
 from mufold.models.esmfold2.tests._fixtures import CCD_STORE, random_lm_states, tiny_model
+from mufold.steering import SteeringConfig
+from mufold.tests.test_stages import FakeCudaArray, patch_fake_stages
 
 
 @pytest.fixture(scope="module")
@@ -137,3 +140,54 @@ def test_bf16_trunk_gives_design_the_same_step_on_the_released_weights(objective
     assert abs(l16 - l32) / abs(l32) < 5e-3
     cosine = float((g32 * g16).sum() / (np.linalg.norm(g32) * np.linalg.norm(g16)))
     assert cosine > (0.97 if objective == "contact" else 0.99), cosine
+
+
+def test_fake_cuda_stage_outputs_and_large_n_steering(monkeypatch):
+    job = features_for_job(Job("p", [Protein("MKTAY")]))
+    model = tiny_model("release", esmc=True)
+    assert model.esmc is not None
+
+    stats = patch_fake_stages(monkeypatch, predict, "staged_executables", "_executables")
+    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
+    states = embed(model.esmc, job, precision="fp32")
+    res = predict(
+        model,
+        job,
+        key=0,
+        recycling_steps=0,
+        sampler=SamplerConfig(2, 2),
+        pad_to=PadTo(job.n_token + 2, job.n_allocated_atom + 32),
+        lm_hidden_states=FakeCudaArray(states),  # type: ignore[arg-type]
+        keep_confidence_logits=True,
+    )
+    assert stats["calls"] == [1, 1, 1, 2]
+    assert stats["slice_views"] > 0
+    assert isinstance(states, np.ndarray)
+    assert isinstance(res.coords, np.ndarray)
+    assert isinstance(res.distogram_logits, np.ndarray)
+    assert isinstance(res.confidence.plddt_logits, np.ndarray)
+    assert res.coords.shape == (2, job.n_allocated_atom, 3)
+    assert res.distogram_logits.shape[:2] == (job.n_token, job.n_token)
+
+    monkeypatch.undo()
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "2")
+    features_dev = {k: jnp.asarray(v) for k, v in job.features.items()}
+    emb_bf = steer_embed(model, features_dev, precision="bf16")
+    emb_fp = steer_embed(model, features_dev, precision="fp32")
+    assert emb_bf.z_init is None
+    assert emb_bf.relpos is None
+    assert emb_fp.z_init is None
+    assert emb_fp.relpos is None
+
+    steered, rep = steered_predict(
+        model,
+        job,
+        objective=PairContacts([[0, 4]], cutoff=6.0),
+        config=SteeringConfig(1, release=1),
+        key=0,
+        precision="fp32",
+        recycling_steps=0,
+        sampler=SamplerConfig(2, 1),
+    )
+    assert rep.steps == 1
+    assert np.isfinite(steered.coords).all()

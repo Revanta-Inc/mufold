@@ -64,7 +64,10 @@ def representative_atoms(features: Mapping[str, np.ndarray]) -> np.ndarray:
     """Per token, the atom whose coordinates stand for it (`distogram_rep_atom_mask`)."""
     n_token = len(features["token_index"])
     owner = np.asarray(features["atom_to_token_idx"])
-    rep = np.nonzero(np.asarray(features["distogram_rep_atom_mask"]).astype(bool))[0]
+    mask = np.asarray(features["distogram_rep_atom_mask"], dtype=bool)
+    if "atom_mask" in features:
+        mask = mask & np.asarray(features["atom_mask"], dtype=bool)
+    rep = np.nonzero(mask)[0]
     out = np.zeros(n_token, np.int32)
     out[owner[rep]] = rep
     return out

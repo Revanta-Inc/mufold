@@ -11,13 +11,14 @@ import mufold.models.opendde.inference as predict_module
 from mufold import Job, Ligand, PadTo, Protein, Template
 from mufold.design import PairContacts
 from mufold.models.opendde.config import ModelConfig, StageConfig
-from mufold.models.opendde.data import features_for_job, pad_features, unpad_features
+from mufold.models.opendde.data import JobFeatures, features_for_job, pad_features, unpad_features
 from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.inference import FoldOptions, precompile, predict, steered_predict
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.sampling import SamplerDraws
 from mufold.steering import SteeringConfig
+from mufold.tests.test_stages import patch_fake_stages
 
 
 def _store_available() -> bool:
@@ -360,7 +361,7 @@ def test_pad_to_with_templates_preserves_trunk(tiny_model) -> None:
     assert _relative(padded.distogram_logits, plain.distogram_logits) < TOLERANCE
 
 
-def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job) -> None:
+def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job, monkeypatch) -> None:
     from dataclasses import replace
 
     padded_feats = pad_features(
@@ -395,3 +396,40 @@ def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job) -> None:
     assert res.distogram_logits.shape == plain.distogram_logits.shape
     assert res.distogram_distribution.logits.shape == plain.distogram_distribution.logits.shape
     assert _relative(res.distogram_logits, plain.distogram_logits) < TOLERANCE
+    base = features_for_job(Job("g", (Protein("AA"),)), rng=np.random.default_rng(0))
+    feats = dict(
+        pad_features(base.features, tokens=4, atoms=base.n_atom + 2, structural_tokens=base.n_structural_token + 2)
+    )
+    atom_mask = feats["atom_mask"].copy()
+    rep_mask = feats["distogram_rep_atom_mask"].copy()
+    atom_to_token = np.where(feats["atom_to_token_idx"] == 1, 2, feats["atom_to_token_idx"])
+    atom_mask[[1, base.n_atom]] = [False, True]
+    rep_mask[1] = 1
+    atom_to_token[[1, base.n_atom]] = [1, 0]
+    feats["token_mask"] = np.array([True, False, True, False])
+    feats["atom_mask"] = atom_mask
+    feats["atom_to_token_idx"] = atom_to_token
+    feats["distogram_rep_atom_mask"] = rep_mask
+
+    gapped = JobFeatures("g", feats, base.atom_array)
+    rep = np.asarray(predict_module._prepare(tiny_model, gapped, 0, precision="fp32", **KERNELS)[0][5])
+    assert rep[0] != 1
+    assert atom_mask[rep[0]]
+    assert atom_mask[rep[2]]
+
+    stats = patch_fake_stages(monkeypatch, predict_module, "_executables")
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "1")
+    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "0")
+    out = predict(
+        tiny_model, gapped, precision="fp32", keep_confidence_logits=True, sampler=SamplerConfig(1, 2), **KERNELS
+    )
+    assert stats["calls"] == [1, 1, 1, 1, 2]
+    assert stats["slice_views"] > 0
+    atom_token = out.distogram_distribution.atom_token
+    assert isinstance(atom_token, np.ndarray)
+    assert isinstance(out.coords, np.ndarray)
+    assert isinstance(out.distogram_logits, np.ndarray)
+    assert isinstance(out.confidence.pae_logits, np.ndarray)
+    assert out.coords.shape == (2, base.n_atom, 3)
+    assert out.distogram_logits.shape[:2] == (2, 2)
+    assert int(atom_token.max()) == 1

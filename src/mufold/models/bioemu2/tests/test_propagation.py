@@ -17,6 +17,7 @@ from mufold.models.bioemu2.data import Job, Protein, features_for_job
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.predict import compilation_cache, embed, predict
 from mufold.models.bioemu2.sampler import sampler_from_preset
+from mufold.tests.test_stages import FakeCudaArray
 
 
 @pytest.fixture(scope="module")
@@ -206,6 +207,11 @@ def test_native_sampling_reuses_embeddings_and_supports_distinct_frames(model, p
         model, embeddings, x0=starting[:2], lag_time_ns=3, sampling_steps=2, key=8
     )
     np.testing.assert_array_equal(result.coord, repeated.coord)
+    pad = np.zeros((1, prepared.n_allocated_atom, 3), np.float32)
+    pad[:, prepared.atom_mask] = starting.coord[:1] + 1.0
+    monkeypatch.setattr(propagation, "_sample_executable", lambda *a, **kw: lambda *_x: FakeCudaArray(pad))
+    out = propagation.propagate_with_embeddings(model, embeddings, x0=starting[:1], lag_time_ns=1, sampling_steps=2)
+    np.testing.assert_allclose(out.coord, starting.coord[:1] + 1.0)
 
 
 def test_guided_prediction_has_dynamic_potential_parameters(model, prepared):

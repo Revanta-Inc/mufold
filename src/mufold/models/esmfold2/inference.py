@@ -208,14 +208,6 @@ def prepare(model: Model, *, dtype: Any = None) -> Model:
     return prepare_model(model, blocks, dtype=dtype)
 
 
-def _compact_atom_token(job: JobFeatures) -> np.ndarray:
-    owners = job.atom_token[job.atom_mask]
-    if bool(job.token_mask.all()):
-        return owners
-    remap = np.cumsum(job.token_mask, dtype=np.int64) - 1
-    return remap[owners]
-
-
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
     name: str
@@ -240,7 +232,7 @@ class Prediction(RankedPrediction):
             boundaries=self.distogram_boundaries,
             token_mask=None if self.job is None else self.job.token_mask[self.job.token_mask],
             token_index=None if self.job is None else self.job.token_index,
-            atom_token=None if self.job is None else _compact_atom_token(self.job),
+            atom_token=None if self.job is None else self.job.compact_atom_token,
             asym_id=None if self.job is None else self.job.asym_id,
         )
 
@@ -255,7 +247,7 @@ class Prediction(RankedPrediction):
             raise ValueError("this prediction carries no job: samples() needs the one `predict` was given")
         real = self.job.atom_mask
         coords = np.asarray(self.coords)[:, real]
-        atom_token = _compact_atom_token(self.job)
+        atom_token = self.job.compact_atom_token
         return [
             make_sample(
                 index=i,
@@ -414,7 +406,7 @@ def steered_predict(
 def _slice_token_pair(x: Array | None, real_tokens: np.ndarray) -> Array | None:
     if x is None or bool(real_tokens.all()):
         return x
-    idx = jnp.asarray(np.flatnonzero(real_tokens))
+    idx = np.flatnonzero(real_tokens)
     return x[:, idx][:, :, idx]
 
 
@@ -478,11 +470,9 @@ def _predict(
         objective=objective,
         config=config,
     )
-    if pad_to is not None:
-        coords, confidence, distogram = _cut(coords, confidence, distogram, job.n_allocated_token, job.n_allocated_atom)
     summaries = _summarize(shape, job, coords, confidence)
     if not bool(job.token_mask.all()):
-        idx = jnp.asarray(np.flatnonzero(job.token_mask))
+        idx = np.flatnonzero(job.token_mask)
         distogram = distogram[idx][:, idx]
     return Prediction(
         name=job.name,
@@ -547,7 +537,7 @@ def embed(
     pad_to: PadTo | None = None,
     precision: Precision | None = None,
     soft_inputs: SoftInputs | None = None,
-) -> Float[Array, "n_token n_layers_plus_1 d_model"]:
+) -> np.ndarray:
     """Compute ESM-C hidden states for ``job`` so ``esmc`` can be unloaded before folding.
 
     Accepts a loaded :class:`EsmcModel` or a :class:`Pending` (e.g. ``with esmc.load_model(...) as lm:``),
@@ -593,7 +583,7 @@ def embed(
     )
     loaded_esmc = esmc.result() if loading else esmc
     params, _ = partition_params(loaded_esmc)
-    return run_stage("esmc", lm_fn, params, *lm_args)
+    return to_host_numpy(run_stage("esmc", lm_fn, params, *lm_args))
 
 
 def _prepare(
@@ -642,7 +632,7 @@ def _prepare(
         )
     else:
         lm = None
-        lm_given = jnp.asarray(lm_given)
+        lm_given = jnp.asarray(to_jax_arrays(lm_given))
         expected = (n_token, model.config.lm_num_layers + 1, model.config.lm_d_model)
         if lm_given.shape != expected:
             raise ValueError(f"lm_hidden_states must have shape {expected}, got {lm_given.shape}")
@@ -723,7 +713,7 @@ def _forward(
     n_real_atom: int | None = None,
     objective: OutputLoss | None = None,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
-) -> tuple[Array, dict[str, Array], Array, SteeringReport | None]:
+) -> tuple[Any, dict[str, Any], Any, SteeringReport | None]:
     """ESM-C, trunk, sampler and confidence, as four compiled graphs run in order."""
     lm, lm_given, f, intra, k_trunk, k_sample = arrays
     params, _ = partition_params(model)
@@ -751,10 +741,7 @@ def _forward(
         x_inputs, token_mask, z, distogram = run_stage(
             "trunk", _run_trunk, lm, lm_given, f, total=statics["recycling_steps"] + 1, unit="passes"
         )
-        if large_n:
-            conf_z_host = np.asarray(to_host_numpy(z))
-        else:
-            conf_z = z
+        conf_z = z
     else:
         from mufold.models.esmfold2.steering import SteeringAdapter, initial_state
         from mufold.models.esmfold2.steering import embed as steer_embed
@@ -765,7 +752,7 @@ def _forward(
             states = lm_stage(params.esmc, *lm)
             release_device_weights(params.esmc, n_tokens=n_tokens_in)
         states = to_jax_arrays(states)
-        inputs = steer_embed(model, f)
+        inputs = steer_embed(model, f, precision=statics["precision"])
         assert inputs.token_mask is not None
         n, bins = inputs.token_mask.shape[0], model.config.structure_head.distogram_bins
         distribution = DistanceDistribution(
@@ -798,6 +785,9 @@ def _forward(
             conf_z = conf_z.astype(jnp.bfloat16)
         x_inputs, token_mask = inputs.s_inputs, inputs.token_mask
         del adapter, initial, released, distribution, inputs, states
+    if large_n:
+        conf_z_host = np.asarray(to_host_numpy(conf_z))
+        conf_z = None
     f_post = _post_trunk_features(f)
     n_tokens = int(f_post["token_index"].shape[0])
     del lm, lm_given, f, arrays
@@ -812,7 +802,7 @@ def _forward(
     ).num_steps
     batch_size = resolve_sample_batch_size(n_tokens, sampler.num_samples, sampler.batch_size)
     n_batches = 1 if batch_size is None else -(-sampler.num_samples // batch_size)
-    if large_n and objective is None:
+    if large_n:
         sample_args = [fold_params, f_post, x_inputs, token_mask, z, k_sample]
         del z
         coords = run_stage(
@@ -836,7 +826,7 @@ def _forward(
         )
         del z
 
-    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> dict[str, Array]:
+    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> dict[str, Any]:
         nonlocal conf_z, conf_z_host
         if conf_z_host is not None:
             z_for_conf: Any = jnp.asarray(conf_z_host)
@@ -860,6 +850,10 @@ def _forward(
             if (n_real_token is None or n_real_atom is None)
             else (lambda part: _cut_confidence(part, n_real_token, n_real_atom))
         ),
+        to_cpu=False,
     )
     conf_z = conf_z_host = None
+    if n_real_token is not None and n_real_atom is not None:
+        coords, confidence, distogram = _cut(coords, confidence, distogram, n_real_token, n_real_atom)
+    coords, confidence, distogram = to_host_numpy((coords, confidence, distogram))
     return coords, confidence, distogram, report

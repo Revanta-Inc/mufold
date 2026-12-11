@@ -28,10 +28,11 @@ from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     StageCache,
     call_consuming,
-    offload_to_cpu,
     partition_params,
+    slice_stage_array,
     stage_compiler_options,
     staged_executables,
+    to_host_numpy,
 )
 from mufold.options import (
     PredictionOptions,
@@ -42,6 +43,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
+from mufold.prepared import compact_token_pair, is_prefix_mask
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
@@ -294,9 +296,9 @@ class Prediction(RankedPrediction):
             self.distogram_logits,
             bins=distogram_bin_centers(self.distogram_logits.shape[-1]),
             boundaries=distogram_boundaries(self.distogram_logits.shape[-1]),
-            token_mask=self.job.token_mask[: self.job.n_token],
+            token_mask=self.job.token_mask[self.job.token_mask],
             token_index=self.job.token_index,
-            atom_token=self.job.atom_token[self.job.atom_mask],
+            atom_token=self.job.compact_atom_token,
             asym_id=self.job.asym_id,
         )
 
@@ -307,7 +309,7 @@ class Prediction(RankedPrediction):
                 index=i,
                 atoms=p.atom_array,
                 coords=np.asarray(xyz)[p.atom_mask],
-                atom_token=p.atom_token[p.atom_mask],
+                atom_token=p.compact_atom_token,
                 token_mol_type=p.token_mol_type,
                 summary={"mode": self.mode, "lag_time_ns": self.lag_time_ns},
             )
@@ -479,16 +481,13 @@ def predict(
     params, _ = partition_params(_model_bundle(loaded, settings))
     trunk = run_stage("trunk", trunk_stage, params, feats, total=settings["recycling_steps"] + 1, unit="recycles")
     n_tokens = len(feats["token_pad_mask"])
-    distogram: Any
+    n_disto = unpadded.n_token if is_prefix_mask(unpadded.token_mask) else unpadded.n_allocated_token
+    distogram = compact_token_pair(
+        np.asarray(to_host_numpy(slice_stage_array(trunk.distogram, slice(0, n_disto), slice(0, n_disto)))),
+        unpadded.token_mask,
+    )
     if n_tokens > stream_above():
-        disto_raw = trunk.distogram
-        disto = disto_raw[: unpadded.n_token, : unpadded.n_token] if isinstance(disto_raw, jax.Array) else disto_raw
-        distogram = offload_to_cpu(disto)
-        if distogram.shape[0] != unpadded.n_token:
-            distogram = distogram[: unpadded.n_token, : unpadded.n_token]
         trunk = eqx.tree_at(lambda t: t.distogram, trunk, jnp.empty((0,), trunk.distogram.dtype))
-    else:
-        distogram = trunk.distogram[: unpadded.n_token, : unpadded.n_token]
     sampler_cfg: SamplerConfig = settings["sampler"]
     batch_size = min(sampler_cfg.sample_batch_size, settings["num_samples"])
     n_batches = 1 if sampler_cfg.algorithm != "edm" else -(-settings["num_samples"] // max(batch_size, 1))
@@ -505,7 +504,7 @@ def predict(
         total=settings["sampling_steps"] * n_batches,
         unit="steps",
     )
-    coords = coords[:, : unpadded.n_allocated_atom]
+    coords = np.asarray(to_host_numpy(slice_stage_array(coords, slice(None), slice(0, unpadded.n_allocated_atom))))
     return Prediction(unpadded, coords, distogram, mode, lag, rounded_residues=rounded)
 
 

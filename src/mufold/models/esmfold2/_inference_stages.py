@@ -24,6 +24,7 @@ from mufold.nn.stages import (
     StageArgs,
     StageCache,
     map_samples,
+    slice_stage_array,
     stage_compiler_options,
     staged_executables,
     streamed_coords_spec,
@@ -50,29 +51,29 @@ def _without_esmc(tree: Any) -> Any:
     return eqx.tree_at(lambda m: m.esmc, tree, None, is_leaf=lambda x: x is None)
 
 
-def _cut_confidence(confidence: Mapping[str, Array], n_token: int, n_atom: int) -> dict[str, Array]:
+def _cut_confidence(confidence: Mapping[str, Any], n_token: int, n_atom: int) -> dict[str, Any]:
     """Trim padded confidence outputs to ``(n_token, n_atom)``, skipping already-trimmed arrays."""
 
-    def one(name: str, value: Array) -> Array:
-        if name in _ATOM_OUTPUTS:
-            return value if value.shape[1] == n_atom else value[:, :n_atom]
-        if name in _PAIR_OUTPUTS:
-            return value if (value.shape[1] == n_token and value.shape[2] == n_token) else value[:, :n_token, :n_token]
+    def one(name: str, value: Any) -> Any:
+        if name in _ATOM_OUTPUTS and value.shape[1] != n_atom:
+            return slice_stage_array(value, slice(None), slice(0, n_atom))
+        if name in _PAIR_OUTPUTS and value.shape[1:3] != (n_token, n_token):
+            return slice_stage_array(value, slice(None), slice(0, n_token), slice(0, n_token))
         return value
 
     return {name: one(name, value) for name, value in confidence.items()}
 
 
 def _cut(
-    coords: Array, confidence: Mapping[str, Array], distogram: Array, n_token: int, n_atom: int
-) -> tuple[Array, dict[str, Array], Array]:
+    coords: Any, confidence: Mapping[str, Any], distogram: Any, n_token: int, n_atom: int
+) -> tuple[Any, dict[str, Any], Any]:
     """The outputs of a padded run at the job's own sizes (a no-op when already trimmed)."""
     return (
-        coords if coords.shape[1] == n_atom else coords[:, :n_atom],
+        coords if coords.shape[1] == n_atom else slice_stage_array(coords, slice(None), slice(0, n_atom)),
         _cut_confidence(confidence, n_token, n_atom),
         distogram
-        if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
-        else distogram[:n_token, :n_token],
+        if distogram.shape[:2] == (n_token, n_token)
+        else slice_stage_array(distogram, slice(0, n_token), slice(0, n_token)),
     )
 
 

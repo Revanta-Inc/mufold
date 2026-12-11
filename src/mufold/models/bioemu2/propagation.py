@@ -25,7 +25,7 @@ from mufold.models.bioemu2.predict import EmbeddedSystem, _inputs, _model_bundle
 from mufold.models.bioemu2.sampler import SamplerConfig, sampler_from_preset
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
-from mufold.nn.stages import partition_params
+from mufold.nn.stages import partition_params, to_host_numpy
 from mufold.padding import PadTo
 from mufold.soft import SoftInputs
 
@@ -205,7 +205,7 @@ def propagate_with_embeddings(
             loaded = model.result() if isinstance(model, Pending) else model
         params, _ = partition_params(_model_bundle(loaded, options))
         result = executable(params, features, embeddings.trunk, chunk_key)
-        result = np.asarray(result)[:, padded_prepared.atom_mask]
+        result = np.asarray(to_host_numpy(result))[:, padded_prepared.atom_mask]
         if not np.isfinite(result).all():
             raise ValueError("propagation produced non-finite endpoint coordinates")
         endpoints.append(result)

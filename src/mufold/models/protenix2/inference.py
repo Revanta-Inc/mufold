@@ -34,6 +34,7 @@ from mufold.models.protenix2.summary import (
 from mufold.nn.alphafold3.confidence import (
     ReducedAf3Confidence,
     build_af3_confidence_outputs,
+    compact_af3_outputs,
     cut_af3_confidence,
     prepare_af3_summary_inputs,
 )
@@ -43,6 +44,7 @@ from mufold.nn.precision import (
     Precision,
     autocast,
     bf16_pair_carry,
+    large_n_above,
     precision_dtype,
     resolve_precision,
 )
@@ -50,11 +52,14 @@ from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     StageArgs,
     StageCache,
+    call_consuming,
+    offload_distogram,
     partition_params,
     run_confidence_samples,
     stage_compiler_options,
     staged_executables,
     streamed_coords_spec,
+    to_host_numpy,
     to_jax_arrays,
     widen_float32,
 )
@@ -70,6 +75,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
+from mufold.prepared import is_prefix_mask
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
@@ -145,9 +151,9 @@ def prepare(model: Protenix, *, dtype: Any = None) -> Protenix:
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
     name: str
-    coords: Float[Array, "n_sample n_atom 3"]
+    coords: np.ndarray | Float[Array, "n_sample n_atom 3"]
     confidence: ConfidenceOutputs
-    distogram_logits: Float[Array, "n_token n_token 64"]
+    distogram_logits: np.ndarray | Float[Array, "n_token n_token 64"]
     summaries: tuple[SummaryConfidence, ...]
     job: JobFeatures | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
@@ -162,9 +168,9 @@ class Prediction(RankedPrediction):
             return _distogram_distribution(self.distogram_logits)
         return _distogram_distribution(
             self.distogram_logits,
-            token_mask=self.job.token_mask[: self.job.n_token],
+            token_mask=self.job.token_mask[self.job.token_mask],
             token_index=self.job.token_index,
-            atom_token=self.job.atom_token[self.job.atom_mask],
+            atom_token=self.job.compact_atom_token,
             asym_id=self.job.asym_id,
         )
 
@@ -187,7 +193,7 @@ class Prediction(RankedPrediction):
                 index=i,
                 atoms=self.job.atom_array,
                 coords=coords[i],
-                atom_token=self.job.atom_token[self.job.atom_mask],
+                atom_token=self.job.compact_atom_token,
                 token_mol_type=self.job.token_mol_type,
                 plddt_atom=None if self.confidence.plddt_atom is None else np.asarray(self.confidence.plddt_atom[i]),
                 plddt_token=None if self.confidence.plddt_token is None else np.asarray(self.confidence.plddt_token[i]),
@@ -371,21 +377,23 @@ def _predict[M: Protenix](
     if loading:
         _executables(shape, arrays, statics)  # while the weights arrive
     network = model.result() if loading else model
+    token_mask, atom_mask = job.token_mask, job.atom_mask
+    prefix = is_prefix_mask(token_mask) and is_prefix_mask(atom_mask)
     coords, raw_conf, distogram, report = _forward(
         network,
         arrays,
         statics,
-        n_token=job.n_token,
-        n_atom=job.n_atom,
+        n_token=job.n_token if prefix else None,
+        n_atom=job.n_atom if prefix else None,
         objective=objective,
         config=config,
     )
-    coords, raw_conf, distogram = _cut(coords, raw_conf, distogram, job.n_token, job.n_atom)
+    coords, raw_conf, distogram = to_host_numpy(compact_af3_outputs(coords, raw_conf, distogram, token_mask, atom_mask))
     summaries = _summarize(job, coords, raw_conf, distogram, statics["n_cycle"])
     return Prediction(
         name=job.name,
         coords=coords,
-        confidence=build_af3_confidence_outputs(summaries, job.atom_token[job.atom_mask], job.n_token, raw_conf),
+        confidence=build_af3_confidence_outputs(summaries, job.compact_atom_token, job.n_token, raw_conf),
         distogram_logits=distogram,
         summaries=summaries,
         job=job,
@@ -463,34 +471,18 @@ def _prepare(
     return (batch, k_trunk, k_sample), statics
 
 
-def _cut(
-    coords: Array,
-    confidence: ConfidencePredictions | ReducedAf3Confidence,
-    distogram: Array,
-    n_token: int,
-    n_atom: int,
-) -> tuple[Array, ConfidencePredictions | ReducedAf3Confidence, Array]:
-    return (
-        coords if coords.shape[1] == n_atom else coords[:, :n_atom],
-        cut_af3_confidence(confidence, n_token, n_atom),
-        distogram
-        if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
-        else distogram[:n_token, :n_token],
-    )
-
-
 def _summarize(
     job: JobFeatures,
-    coords: Array,
+    coords: Any,
     raw_conf: ConfidencePredictions | ReducedAf3Confidence,
-    distogram: Array,
+    distogram: Any,
     n_cycle: int,
 ) -> tuple[SummaryConfidence, ...]:
     """Score each sample on the host, where the chain layout is plain data."""
     f = job.features
     asym_id = job.asym_id
     has_frame = np.asarray(f["has_frame"], bool)[job.token_mask]
-    atom_token = job.atom_token[job.atom_mask]
+    atom_token = job.compact_atom_token
     is_ligand = np.asarray(f["is_ligand"])[job.atom_mask]
     contact, coords_h, sample_scores = prepare_af3_summary_inputs(
         distogram=distogram,
@@ -556,19 +548,47 @@ def _forward(
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
         del adapter, embedded, released, distribution
-    coords = run_stage(
-        "diffusion",
-        lambda: sample_stage(params, batch, trunk, k_sample),
-        total=statics["sampler"].num_steps,
-        unit="steps",
-    )
+    n_tokens = int(batch["asym_id"].shape[0])
+    distogram = offload_distogram(distogram, n_tokens, n_token)
+    conf_offloaded: tuple[Any, Any, np.ndarray] | None = None
+    if n_tokens > large_n_above():
+        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(to_host_numpy(conf_trunk.z)))
+        conf_trunk = None
+
+    def _run_diffusion() -> Any:
+        nonlocal trunk
+        if conf_offloaded is not None or conf_trunk is not trunk:
+            sample_args = [params, batch, trunk, k_sample]
+            trunk = None
+            return call_consuming(sample_stage, sample_args)
+        return sample_stage(params, batch, trunk, k_sample)
+
+    coords = run_stage("diffusion", _run_diffusion, total=statics["sampler"].num_steps, unit="steps")
+    trunk = None
+
+    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> ConfidencePredictions | ReducedAf3Confidence:
+        nonlocal conf_trunk, conf_offloaded
+        consume = is_last or conf_offloaded is not None
+        if conf_offloaded is not None:
+            s_inputs, s, z_host = conf_offloaded
+            args = [params, batch, TrunkOutputs(s_inputs=s_inputs, s=s, z=jnp.asarray(z_host)), coords_slice]
+            if is_last:
+                conf_offloaded = None
+        else:
+            args = [params, batch, conf_trunk, coords_slice]
+            if is_last:
+                conf_trunk = None
+        return call_consuming(confidence_stage, args) if consume else confidence_stage(*args)
+
     confidence: ConfidencePredictions | ReducedAf3Confidence
     confidence, _ = run_confidence_samples(
         coords,
-        lambda coords_slice, _is_last: confidence_stage(params, batch, conf_trunk, coords_slice),
-        n_tokens=int(batch["asym_id"].shape[0]),
+        _run_conf_chunk,
+        n_tokens=n_tokens,
+        single_sample=True,
         trim=None if (n_token is None or n_atom is None) else (lambda part: cut_af3_confidence(part, n_token, n_atom)),
     )
+    conf_trunk = conf_offloaded = None
     return coords, confidence, distogram, report
 
 
@@ -597,7 +617,7 @@ def _stage_args(params: Any, arrays: tuple[Any, ...]) -> tuple[StageArgs, ...]:
     n_tokens = int(batch["asym_id"].shape[0])
 
     def conf_args(outs: Sequence[Any]) -> tuple[Any, ...]:
-        return (params, batch, outs[0][0], streamed_coords_spec(outs[1], n_tokens))
+        return (params, batch, outs[0][0], streamed_coords_spec(outs[1], n_tokens, single_sample=True))
 
     return (
         lambda outs: (params, batch, k_trunk),
@@ -626,18 +646,19 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
         )
         with autocast(dtype):
             out = model.embed_trunk(batch, draws, n_cycle=statics["n_cycle"], padded=padded, **kernels)
-            # Return bfloat16 logits as float32 without losing precision.
-            return out, model.distogram(out).astype(jnp.float32)
+            disto = model.distogram(out)
+        # Return bfloat16 logits as float32 at normal N, avoiding a 20 GiB fp32 spike at large N.
+        return out, (
+            disto
+            if bf16_pair_carry(int(batch["asym_id"].shape[0]), precision=statics["precision"])
+            else disto.astype(jnp.float32)
+        )
 
     def sample(params: Any, batch: Any, trunk: TrunkOutputs, key: Any) -> Array:
         model = eqx.combine(params, static)
         n_tokens = int(batch["asym_id"].shape[0])
         if bf16_pair_carry(n_tokens, precision=statics["precision"]):
-            trunk = TrunkOutputs(
-                s_inputs=trunk.s_inputs.astype(jnp.float32),
-                s=trunk.s.astype(jnp.float32),
-                z=trunk.z,
-            )
+            trunk = TrunkOutputs(s_inputs=widen_float32(trunk.s_inputs), s=widen_float32(trunk.s), z=trunk.z)
         else:
             trunk = widen_float32(trunk)
         with autocast(dtype):

@@ -8,6 +8,7 @@ import pytest
 from tensorferry import exists
 
 from mufold import DNA, RNA, Job, Ligand, Protein
+from mufold.design import PairContacts
 from mufold.models.boltz2.config import (
     Boltz2Config,
     ConfidenceConfig,
@@ -20,9 +21,13 @@ from mufold.models.boltz2.config import (
 )
 from mufold.models.boltz2.data import features_for_job
 from mufold.models.boltz2.data.mols import default_store_path
-from mufold.models.boltz2.inference import PadTo, Prediction, predict
+from mufold.models.boltz2.inference import PadTo, Prediction, _pass_inputs, predict, steered_predict
 from mufold.models.boltz2.model.boltz2 import Boltz2
+from mufold.models.boltz2.steering import embed_inputs
 from mufold.nn.kernels import mlx_available
+from mufold.steering import SteeringConfig
+from mufold.tests._steering import check_prediction
+from mufold.tests.test_stages import patch_fake_stages
 
 pytestmark = pytest.mark.skipif(
     not exists(default_store_path()),
@@ -122,17 +127,15 @@ def test_samples_expose_native_coordinates_and_confidences(result, padding):
     assert tokens.token_res_id.tolist() == [1, 2, 3, 4, 5] * 2 + [1] * 4 + [1, 2, 3, 1, 2]
 
 
-def test_pair_steering_preserves_prediction_and_padding():
-    from mufold.models.boltz2.inference import steered_predict
-    from mufold.tests._steering import check_prediction
-
+def test_pair_steering_preserves_prediction_and_padding(monkeypatch):
+    model = toy_model()
     job = Job("steering", [Protein("ACDE", ids="A")])
-    pad = PadTo.fit([features_for_job(job)])
-    pad = replace(pad, tokens=pad.tokens + 3, atoms=pad.atoms + 32)
+    prepared = features_for_job(job)
+    pad = replace(PadTo.fit([prepared]), tokens=prepared.n_token + 3, atoms=prepared.n_allocated_atom + 32)
     check_prediction(
         predict,
         steered_predict,
-        toy_model(),
+        model,
         job,
         pad_to=pad,
         precision="fp32",
@@ -141,3 +144,33 @@ def test_pair_steering_preserves_prediction_and_padding():
         sampling_steps=2,
         num_samples=1,
     )
+    stats = patch_fake_stages(monkeypatch, predict, "_compiled", pos=2)
+    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
+    cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=2)
+    res = predict(model, prepared, key=1, cfg=cfg, precision="fp32", kernel="xla", pad_to=pad)
+    assert stats["calls"] == [1, 1, 2]
+    assert stats["slice_views"] > 0
+    assert isinstance(res.coords, np.ndarray)
+    assert isinstance(res.distogram_logits, np.ndarray)
+    assert res.coords.shape == (2, prepared.n_atom, 3)
+    assert res.distogram_logits.shape[:2] == (prepared.n_token, prepared.n_token)
+    assert res.confidence.pae is not None
+    assert res.confidence.pae.shape == (2, prepared.n_token, prepared.n_token)
+
+    monkeypatch.undo()
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "1")
+    emb = embed_inputs(model, _pass_inputs(model, prepared.features, cfg, kernel="xla", precision="bf16")[0], "bf16")
+    assert emb.z_init is None
+    assert emb.relpos is None
+    steered, rep = steered_predict(
+        model,
+        prepared,
+        objective=PairContacts([[0, 3]], cutoff=6.0),
+        config=SteeringConfig(steps=1, release=1),
+        key=1,
+        cfg=cfg,
+        precision="fp32",
+        kernel="xla",
+    )
+    assert rep.steps == 1
+    assert np.isfinite(steered.coords).all()

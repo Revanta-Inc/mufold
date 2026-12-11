@@ -10,17 +10,21 @@ from mufold.models.opendde.config import ModelConfig
 from mufold.models.opendde.data.constants import GAP_RESTYPE
 from mufold.models.opendde.model.structural import StructuralTokenExpander
 from mufold.nn.alphafold3.diffusion import DiffusionModule, hoist_token_biases
-from mufold.nn.alphafold3.embedders import InputFeatureEmbedder, RelativePositionEncoding
+from mufold.nn.alphafold3.embedders import (
+    InputFeatureEmbedder,
+    RelativePositionEncoding,
+    recycle_pair,
+)
+from mufold.nn.alphafold3.embedders import initial_pair as af3_initial_pair
 from mufold.nn.alphafold3.heads import ConfidenceHead, DistogramHead
 from mufold.nn.alphafold3.msa import MSAModule
 from mufold.nn.alphafold3.pairformer import PairformerStack
 from mufold.nn.alphafold3.sampler import SamplerConfig, sample_diffusion
 from mufold.nn.alphafold3.template import TemplateEmbedder
-from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, compute_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
@@ -30,7 +34,6 @@ __all__ = [
     "OpenDDE",
     "RecyclingState",
     "TrunkOutputs",
-    "_recycle_pair_z",
     "subsample_msa",
 ]
 
@@ -96,35 +99,6 @@ class TrunkOutputs(eqx.Module):
     @property
     def recycling_state(self) -> RecyclingState:
         return RecyclingState(self.s, self.z)
-
-
-def _recycle_pair_z(
-    z_init: Array,
-    z: Array,
-    z_norm: LayerNorm,
-    z_cycle: Linear,
-    *,
-    row_chunk: int | None = None,
-) -> Array:
-    """Compute ``z_init + z_cycle(z_norm(z))`` row-chunked (in-place over bf16 ``z`` at large N)."""
-    n, c_z = int(z.shape[-2]), int(z.shape[-1])
-    in_place = z.dtype == jnp.bfloat16 and z.ndim == 3 and z_init.dtype == jnp.bfloat16
-    if row_chunk is None and not (in_place and n > large_n_above()):
-        return z_init + z_cycle(z_norm(z))
-    rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * c_z * 4, budget=64 << 20)
-
-    def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
-        zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=-3)
-        return (zi + z_cycle(z_norm(zs))).astype(z.dtype)
-
-    if in_place:
-        return update_rows_inplace(z, add_slab, chunk_size=rc, axis=0)
-    return map_rows(
-        n,
-        lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=-3), i0, sz),
-        chunk_size=rc,
-        axis=-3,
-    )
 
 
 class OpenDDE(eqx.Module):
@@ -282,60 +256,21 @@ class OpenDDE(eqx.Module):
         distance_constraint = batch.get("distance_constraint")
         if distance_constraint is not None and self.constraint_embedder is None:
             raise ValueError("distance_constraint needs a model with the constraint embedder (opendde_v2)")
-        z1 = self.linear_no_bias_zinit1(s_init)
-        z2 = self.linear_no_bias_zinit2(s_init)
-        n = int(s_init.shape[-2])
-        c_z = int(z1.shape[-1])
-        use_chunk = s_init.ndim == 2 and "relp" not in batch and (row_chunk is not None or n > large_n_above())
-        if not use_chunk:
-            z = z1[..., None, :] + z2[..., None, :, :]
-            relp_emb = (
-                self.relative_position_encoding(batch["relp"])
-                if "relp" in batch
-                else self.relative_position_encoding.from_batch(batch)
-            )
-            z = z + relp_emb + self.linear_no_bias_token_bond(batch["token_bonds"][..., None])
-            if distance_constraint is not None:
-                assert self.constraint_embedder is not None
-                z = z + self.constraint_embedder(distance_constraint)
-            return z
-
-        asym, res, ent, tok, sym = (
-            batch["asym_id"],
-            batch["residue_index"],
-            batch["entity_id"],
-            batch["token_index"],
-            batch["sym_id"],
+        extra = (
+            (self.constraint_embedder, distance_constraint)
+            if distance_constraint is not None and self.constraint_embedder is not None
+            else None
         )
-        cyc = batch.get("cyclic_period")
-        bonds = batch["token_bonds"]
-
-        def slab(i0: Array | int, size: int) -> Array:
-            z1_sl = jax.lax.dynamic_slice_in_dim(z1, i0, size, axis=0)
-            rel_sl = self.relative_position_encoding.from_ids(
-                asym,
-                res,
-                ent,
-                tok,
-                sym,
-                cyclic_period=cyc,
-                row_asym_id=jax.lax.dynamic_slice_in_dim(asym, i0, size, axis=0),
-                row_residue_index=jax.lax.dynamic_slice_in_dim(res, i0, size, axis=0),
-                row_entity_id=jax.lax.dynamic_slice_in_dim(ent, i0, size, axis=0),
-                row_token_index=jax.lax.dynamic_slice_in_dim(tok, i0, size, axis=0),
-                row_sym_id=jax.lax.dynamic_slice_in_dim(sym, i0, size, axis=0),
-                row_cyclic_period=None if cyc is None else jax.lax.dynamic_slice_in_dim(cyc, i0, size, axis=0),
-            )
-            tb_sl = jax.lax.dynamic_slice_in_dim(bonds, i0, size, axis=0)
-            z_sl = z1_sl[:, None, :] + z2[None, :, :] + rel_sl + self.linear_no_bias_token_bond(tb_sl[..., None])
-            if distance_constraint is not None:
-                assert self.constraint_embedder is not None
-                dc_sl = jax.lax.dynamic_slice_in_dim(distance_constraint, i0, size, axis=0)
-                z_sl = z_sl + self.constraint_embedder(dc_sl)
-            return z_sl
-
-        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (2 * c_z) * 4, budget=64 << 20)
-        return map_rows(n, slab, chunk_size=rc)
+        return af3_initial_pair(
+            s_init,
+            batch,
+            self.linear_no_bias_zinit1,
+            self.linear_no_bias_zinit2,
+            self.relative_position_encoding,
+            self.linear_no_bias_token_bond,
+            extra=extra,
+            row_chunk=row_chunk,
+        )
 
     def embed_trunk(
         self,
@@ -396,7 +331,7 @@ class OpenDDE(eqx.Module):
 
         def cycle(carry: tuple[Array, Array], cycle_key: PRNGKeyArray | None) -> tuple[Array, Array]:
             s, z = carry
-            z = _recycle_pair_z(z_init, z, self.layernorm_z_cycle, self.linear_no_bias_z_cycle)
+            z = recycle_pair(z_init, z, self.layernorm_z_cycle, self.linear_no_bias_z_cycle)
             if template_features is not None and has_templates:
                 z = z + self.template_embedder(
                     template_features,
