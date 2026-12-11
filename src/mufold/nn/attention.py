@@ -12,10 +12,10 @@ from mufold.nn.chunk import map_rows
 from mufold.nn.kernels import (
     TriangleKernel,
     cuda_dt,
-    cuda_rt_available,
-    mlx_available,
     resolve_kernel,
     stage_backend_available,
+    supports_biased_attention,
+    windowed_biased_attention_op,
 )
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
@@ -29,7 +29,42 @@ __all__ = [
     "project_pair_bias",
     "trunk_indices",
     "trunk_pad_mask",
+    "windowed_biased_attention",
 ]
+
+
+def windowed_biased_attention(
+    q: Array,
+    k: Array,
+    v: Array,
+    bias: Array,
+    mask: Array | None,
+    *,
+    window_queries: int,
+    window_keys: int,
+    scale: float,
+    q_bias: Array | None = None,
+    gate: Array | None = None,
+    pad_to_window: bool = False,
+) -> Array:
+    """Run ``hpf_jax.windowed_biased_attention``, optionally padding axis -3 to a multiple of ``window_queries``."""
+    wba_fn = windowed_biased_attention_op()
+    assert wba_fn is not None
+    n = int(q.shape[-3])
+    q_pad = (-n) % window_queries if pad_to_window else 0
+    if q_pad:
+        pad_cfg = [(0, 0)] * q.ndim
+        pad_cfg[-3] = (0, q_pad)
+        q, k, v = (jnp.pad(t, pad_cfg) for t in (q, k, v))
+        if gate is not None:
+            gate = jnp.pad(gate, pad_cfg)
+    kwargs: dict[str, Any] = {}
+    if q_bias is not None:
+        kwargs["q_bias"] = q_bias
+    if gate is not None:
+        kwargs["gate"] = gate
+    out = wba_fn(q, k, v, bias, mask, window_queries=window_queries, window_keys=window_keys, scale=scale, **kwargs)
+    return out[..., :n, :, :] if q_pad else out
 
 
 def _valid_grid(n: int, q_pad: int, pad_left: int, pad_right: int) -> Array:
@@ -85,11 +120,7 @@ def dot_product_attention(
     out = None
     if (
         bias_flat is not None
-        and (
-            (mlx_available() and head_dim <= 128)
-            or (cuda_rt_available() and hpf_jax.supports_triangle_attention(work, head_dim))
-        )
-        and jax.config.jax_default_matmul_precision is None
+        and supports_biased_attention(work, head_dim)
         and (mask_flat is None or (mask_flat.shape[-3] == 1 and mask_flat.shape[-2] == 1))
     ):
         out = hpf_jax.biased_attention(*args, bias_flat, mask_flat, scale=1.0)
@@ -261,40 +292,29 @@ class Attention(eqx.Module):
             and n_queries % 2 == 0
             and n_keys % 2 == 0
             and n_keys >= n_queries
-            and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
+            and windowed_biased_attention_op() is not None
         ):
             n = q_x.shape[-2]
-            q_pad = (-n) % n_queries
-            n_pad = n + q_pad
+            n_pad = n + ((-n) % n_queries)
             q = self.split_heads(self.linear_q(q_x)).astype(work)
             k = self.split_heads(self.linear_k(kv_x)).astype(work)
             v = self.split_heads(self.linear_v(kv_x)).astype(work)
             g = None if self.linear_g is None else self.split_heads(self.linear_g(q_x)).astype(work)
-            if q_pad:
-                pad_cfg = [(0, 0)] * q.ndim
-                pad_cfg[-3] = (0, q_pad)
-                q = jnp.pad(q, pad_cfg)
-                k = jnp.pad(k, pad_cfg)
-                v = jnp.pad(v, pad_cfg)
-                if g is not None:
-                    g = jnp.pad(g, pad_cfg)
             bias = jnp.swapaxes(trunked_attn_bias, -4, -3)
             if bias.ndim == 5 and bias.shape[0] == 1 and q.ndim == 4:
                 bias = bias[0]
-            mask = jnp.arange(n_pad) < n
-            out = wba_fn(
+            out = windowed_biased_attention(
                 q,
                 k,
                 v,
                 bias,
-                mask,
+                jnp.arange(n_pad) < n,
                 window_queries=n_queries,
                 window_keys=n_keys,
                 scale=self.c_hidden**-0.5,
                 gate=g,
+                pad_to_window=True,
             )
-            if q_pad:
-                out = out[..., :n, :, :]
             return self.linear_o(out.reshape(*out.shape[:-2], -1))
 
         q = self.split_heads(self.linear_q(q_x)) / math.sqrt(self.c_hidden)
@@ -460,10 +480,9 @@ class AttentionPairBias(eqx.Module):
             to_keys is not None
             and compute_dtype() == jnp.bfloat16
             and (
-                _cudnn_attention_enabled(head_dim)
-                or (cuda_rt_available() and hpf_jax.supports_triangle_attention(jnp.bfloat16, head_dim))
+                (_cudnn_attention_enabled(head_dim) and jax.config.jax_default_matmul_precision is None)
+                or supports_biased_attention(jnp.bfloat16, head_dim, allow_mlx=False)
             )
-            and jax.config.jax_default_matmul_precision is None
         ):
             f32 = jnp.float32
             # The fused kernels take one bias shared by every batch row.

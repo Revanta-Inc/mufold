@@ -8,7 +8,7 @@ from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, Int
 
 from mufold.nn.attention import _cudnn_attention_enabled
-from mufold.nn.kernels import cuda_rt_available
+from mufold.nn.kernels import cuda_rt_available, supports_biased_attention
 from mufold.nn.precision import compute_dtype
 
 CHAR_VOCAB_SIZE = 64
@@ -64,11 +64,6 @@ def _inv_freq(base: float, n: int) -> np.ndarray:
     exponent = (np.arange(n, dtype=np.float32) / np.float32(n)).astype(np.float64)
     power = np.power(np.float64(base), exponent).astype(np.float32)
     return np.float32(1.0) / power
-
-
-def rotate_half(x: Float[Array, "... d"]) -> Float[Array, "... d"]:
-    x1, x2 = jnp.split(x, 2, axis=-1)
-    return jnp.concatenate([-x2, x1], axis=-1)
 
 
 def apply_rotary_emb_3d(
@@ -200,7 +195,7 @@ def _attend(
     ):
         if _cudnn_attention_enabled(int(q.shape[-1])):
             return _attend_cudnn_op(q, k, v, allowed, float(scale))
-        if cuda_rt_available() and hpf_jax.supports_triangle_attention(q.dtype, int(q.shape[-1])):
+        if supports_biased_attention(q.dtype, int(q.shape[-1]), allow_mlx=False):
             bias_1 = (
                 allowed_bias
                 if allowed_bias is not None

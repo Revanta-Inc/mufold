@@ -3,7 +3,34 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, DTypeLike, Float
 
-__all__ = ["LayerNorm"]
+__all__ = ["LayerNorm", "layer_norm"]
+
+
+def layer_norm(
+    x: Float[Array, "... c"],
+    weight: Float[Array, " c"] | None,
+    bias: Float[Array, " c"] | None,
+    eps: float = 1e-5,
+    *,
+    fast_variance: bool = False,
+    axis: int = -1,
+) -> Float[Array, "... c"]:
+    """Functional form of ``LayerNorm``, float32 statistics included."""
+    x32 = x.astype(jnp.float32)
+    mean = x32.mean(axis=axis, keepdims=True)
+    centered = x32 - mean
+    if fast_variance:
+        variance = jnp.mean(jnp.square(x32), axis, keepdims=True) - jnp.square(mean)
+    else:
+        variance = jnp.mean(jnp.square(centered), axis, keepdims=True)
+    out = centered * jax.lax.rsqrt(variance + eps)
+    shape = [1] * x.ndim
+    shape[axis] = -1
+    if weight is not None:
+        out = out * weight.astype(jnp.float32).reshape(shape)
+    if bias is not None:
+        out = out + bias.astype(jnp.float32).reshape(shape)
+    return out.astype(x.dtype)
 
 
 class LayerNorm(eqx.Module):
@@ -27,13 +54,4 @@ class LayerNorm(eqx.Module):
         self.eps = eps
 
     def __call__(self, x: Float[Array, "... c"]) -> Float[Array, "... c"]:
-        x32 = x.astype(jnp.float32)
-        mean = x32.mean(axis=-1, keepdims=True)
-        centered = x32 - mean
-        variance = jnp.mean(jnp.square(centered), axis=-1, keepdims=True)
-        out = centered * jax.lax.rsqrt(variance + self.eps)
-        if self.weight is not None:
-            out = out * self.weight.astype(jnp.float32)
-        if self.bias is not None:
-            out = out + self.bias.astype(jnp.float32)
-        return out.astype(x.dtype)
+        return layer_norm(x, self.weight, self.bias, self.eps)

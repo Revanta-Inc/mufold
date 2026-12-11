@@ -17,6 +17,7 @@ __all__ = [
     "prestack",
     "scan_blocks",
     "scan_stacked",
+    "scan_steps",
     "stack_blocks",
 ]
 
@@ -124,6 +125,39 @@ def stack_blocks[B](blocks: Sequence[B] | Stacked, what: str) -> tuple[B, B]:
     return jax.tree.map(lambda *leaves: xp.stack(leaves), *arrays), static[0]
 
 
+def scan_steps[C](
+    step_fn: Callable[[C, Any], C],
+    carry: C,
+    xs: Any,
+    *,
+    remat: bool = False,
+    unroll: int = 1,
+    on_step: Callable[[Any, C], None] | None = None,
+    n_steps: int | None = None,
+) -> C:
+    """Scan ``carry = step_fn(carry, x)`` over ``xs`` with optional rematerialization and per-step callback."""
+    if on_step is None:
+
+        def body(c: C, x: Any) -> tuple[C, None]:
+            return step_fn(c, x), None
+
+        out, _ = jax.lax.scan(jax.checkpoint(body) if remat else body, carry, xs, unroll=unroll)
+        return out
+
+    n = jax.tree.leaves(xs)[0].shape[0] if n_steps is None else n_steps
+
+    def tracked_body(c: C, item: tuple[Any, Any]) -> tuple[C, None]:
+        x, idx = item
+        out = step_fn(c, x)
+        on_step(idx, out)
+        return out, None
+
+    out, _ = jax.lax.scan(
+        jax.checkpoint(tracked_body) if remat else tracked_body, carry, (xs, jnp.arange(n)), unroll=unroll
+    )
+    return out
+
+
 def scan_blocks[B: eqx.Module, C](
     blocks: Sequence[B] | Stacked,
     carry: C,
@@ -137,25 +171,13 @@ def scan_blocks[B: eqx.Module, C](
     if not blocks:
         return carry
     stacked, static = stack_blocks(blocks, what)
-
-    if on_step is None:
-
-        def step(c: C, params: B) -> tuple[C, None]:
-            return apply(eqx.combine(params, static), c), None
-
-        carry, _ = jax.lax.scan(step, carry, stacked, unroll=unroll)
-        return carry
-
-    n = jax.tree.leaves(stacked)[0].shape[0]
-
-    def step_with_idx(c: C, item: tuple[B, Any]) -> tuple[C, None]:
-        params, idx = item
-        out = apply(eqx.combine(params, static), c)
-        on_step(idx, out)
-        return out, None
-
-    carry, _ = jax.lax.scan(step_with_idx, carry, (stacked, jnp.arange(n)), unroll=unroll)
-    return carry
+    return scan_steps(
+        lambda c, params: apply(eqx.combine(params, static), c),
+        carry,
+        stacked,
+        unroll=unroll,
+        on_step=on_step,
+    )
 
 
 def scan_stacked[B: eqx.Module, C](stacked: B, carry: C, apply: Callable[[B, C], C], *, unroll: int = 1) -> C:

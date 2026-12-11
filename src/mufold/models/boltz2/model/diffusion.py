@@ -26,6 +26,7 @@ from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available, stage_ba
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
+from mufold.sampling import edm_c_noise, edm_denoised, edm_input
 
 __all__ = [
     "AtomDiffusion",
@@ -322,12 +323,8 @@ class AtomDiffusion(eqx.Module):
         sigma = sigma.astype(_f32)
         sig = sigma[:, None, None]
         x = noised_atom_coords.astype(_f32)
-        c_skip = sd**2 / (sig**2 + sd**2)
-        c_out = sig * sd / jnp.sqrt(sd**2 + sig**2)
-        c_in = 1 / jnp.sqrt(sig**2 + sd**2)
-        c_noise = jnp.log(jnp.maximum(sigma / sd, 1e-20)) * 0.25
-        r_update = self.score_model(ctx, c_in * x, c_noise).astype(_f32)
-        return c_skip * x + c_out * r_update
+        r_update = self.score_model(ctx, edm_input(x, sig, sd), edm_c_noise(sigma, sd)).astype(_f32)
+        return edm_denoised(x, r_update, sig, sd)
 
 
 def score_model_blocks(diffusion: AtomDiffusion) -> tuple:

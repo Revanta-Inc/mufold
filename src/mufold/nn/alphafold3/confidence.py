@@ -10,7 +10,7 @@ import numpy as np
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.chunk import map_rows
 from mufold.nn.precision import large_n_above
-from mufold.nn.stages import to_host_numpy
+from mufold.nn.stages import concat_host_tree, to_host_numpy
 from mufold.prediction import ConfidenceOutputs
 
 __all__ = [
@@ -489,13 +489,7 @@ def cut_af3_confidence(
 
 def concat_af3_confidence[T](parts: Sequence[T]) -> T:
     """Concatenate streamed single-sample AF3 confidence outputs onto host CPU arrays."""
-    cpus = jax.devices("cpu")
-
-    def cat(*xs: Any) -> Any:
-        arr = np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
-        return jax.device_put(arr, cpus[0]) if cpus else jnp.asarray(arr)
-
-    return jax.tree.map(cat, *parts)
+    return concat_host_tree(parts, to_cpu=True)
 
 
 def prepare_af3_summary_inputs(

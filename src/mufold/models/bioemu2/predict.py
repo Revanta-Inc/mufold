@@ -56,11 +56,6 @@ from mufold.weights import checkpoint_path
 
 _AA_COLUMNS = tuple(TOKEN_IDS[a] for a in AMINO_ACIDS)
 
-
-def _offload_distogram(n_tokens: int) -> bool:
-    return n_tokens > stream_above()
-
-
 compilation_cache = StageCache()
 
 
@@ -129,7 +124,7 @@ def _executables(model: BioEmu2, features: dict, key: Any, options: dict[str, An
     check_weight_precision(model.sequence_embedder, options.get("precision", "fp32"))
     check_weight_precision(model.structure_module, options.get("sampler_precision", "fp32"))
     n_tokens = len(features["token_pad_mask"])
-    offload_disto = _offload_distogram(n_tokens)
+    offload_disto = n_tokens > stream_above()
     statics = {name: value for name, value in options.items() if name != "potentials"}
     statics["offload_distogram"] = offload_disto
     return staged_executables(
@@ -485,7 +480,7 @@ def predict(
     trunk = run_stage("trunk", trunk_stage, params, feats, total=settings["recycling_steps"] + 1, unit="recycles")
     n_tokens = len(feats["token_pad_mask"])
     distogram: Any
-    if _offload_distogram(n_tokens):
+    if n_tokens > stream_above():
         disto_raw = trunk.distogram
         disto = disto_raw[: unpadded.n_token, : unpadded.n_token] if isinstance(disto_raw, jax.Array) else disto_raw
         distogram = offload_to_cpu(disto)

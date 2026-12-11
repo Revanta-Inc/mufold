@@ -253,3 +253,80 @@ def test_alphafold2_triangle_attention_mlx_matches_xla(orientation: str, dtype: 
 
     tol = 2e-2 if dtype == jnp.bfloat16 else 2e-4
     np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(want, np.float32), atol=tol, rtol=tol)
+
+
+@requires_mlx
+@pytest.mark.parametrize("variant", ["v1", "v2"])
+def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str) -> None:
+    """Shape-only trace audit: verify OpenDDE v1/v2 MLX fused kernels, scan compilability, and OPM chunk scan."""
+    from mufold.models.opendde.config import opendde_v1, opendde_v2
+    from mufold.models.opendde.inference import _bind_stages, prepare
+    from mufold.models.opendde.model.opendde import OpenDDE
+    from mufold.nn.stages import partition_params
+
+    factory = opendde_v1 if variant == "v1" else opendde_v2
+    cfg = factory().evolve(n_blocks=2, n_cycle=2, msa_n_blocks=2, template_n_blocks=1)
+    shape = eqx.filter_eval_shape(OpenDDE, cfg, key=jax.random.key(0))
+    model = prepare(
+        jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype) if isinstance(s, jax.ShapeDtypeStruct) else s, shape)
+    )
+    params, static = partition_params(model)
+    n_tok, n_atom, n_msa, n_templ = 500, 1024, 64, 2
+    n_win = (n_atom + cfg.n_queries - 1) // cfg.n_queries
+    f32, i32 = jnp.float32, jnp.int32
+    residue_batch = {
+        "ref_pos": jax.ShapeDtypeStruct((n_atom, 3), f32),
+        "ref_charge": jax.ShapeDtypeStruct((n_atom,), i32),
+        "ref_mask": jax.ShapeDtypeStruct((n_atom,), i32),
+        "ref_element": jax.ShapeDtypeStruct((n_atom, 128), i32),
+        "ref_atom_name_chars": jax.ShapeDtypeStruct((n_atom, 4, 64), i32),
+        "d_lm": jax.ShapeDtypeStruct((n_win, cfg.n_queries, cfg.n_keys, 3), f32),
+        "v_lm": jax.ShapeDtypeStruct((n_win, cfg.n_queries, cfg.n_keys, 1), f32),
+        "atom_to_token_idx": jax.ShapeDtypeStruct((n_atom,), i32),
+        "restype": jax.ShapeDtypeStruct((n_tok, 32), f32),
+        "profile": jax.ShapeDtypeStruct((n_tok, 32), f32),
+        "deletion_mean": jax.ShapeDtypeStruct((n_tok, 1), f32),
+        "token_bonds": jax.ShapeDtypeStruct((n_tok, n_tok), f32),
+        "asym_id": jax.ShapeDtypeStruct((n_tok,), i32),
+        "residue_index": jax.ShapeDtypeStruct((n_tok,), i32),
+        "entity_id": jax.ShapeDtypeStruct((n_tok,), i32),
+        "token_index": jax.ShapeDtypeStruct((n_tok,), i32),
+        "sym_id": jax.ShapeDtypeStruct((n_tok,), i32),
+    }
+    msa = {
+        "msa": jax.ShapeDtypeStruct((n_msa, n_tok), jnp.int8),
+        "has_deletion": jax.ShapeDtypeStruct((n_msa, n_tok, 1), f32),
+        "deletion_value": jax.ShapeDtypeStruct((n_msa, n_tok, 1), f32),
+    }
+    raw_templ = {
+        "template_distogram": jax.ShapeDtypeStruct((n_templ, n_tok, n_tok, 39), jnp.uint8),
+        "template_pseudo_beta_mask": jax.ShapeDtypeStruct((n_templ, n_tok, n_tok), f32),
+        "template_aatype": jax.ShapeDtypeStruct((n_templ, n_tok), i32),
+        "template_unit_vector": jax.ShapeDtypeStruct((n_templ, n_tok, n_tok, 3), f32),
+        "template_backbone_frame_mask": jax.ShapeDtypeStruct((n_templ, n_tok, n_tok), f32),
+    }
+    templates = ((raw_templ, jax.ShapeDtypeStruct((n_templ, n_tok, n_tok), f32)), jax.ShapeDtypeStruct((n_templ,), f32))
+    key = jax.ShapeDtypeStruct((), jax.random.key(0).dtype)
+    statics = {
+        "n_token": n_tok,
+        "n_cycle": cfg.n_cycle,
+        "sampler": None,
+        "role_pairs": (),
+        "trimul_kernel": "auto",
+        "triattn_kernel": "auto",
+        "precision": "bf16",
+        "msa_sampling": False,
+        "msa_depth": None,
+    }
+    trunk_fn, *_ = _bind_stages(static, statics)
+    exe = hpf_mlx.compile_stage(trunk_fn, (params, residue_batch, msa, templates, key))
+    scans = _collect_scans(exe._closed.jaxpr, exe._cache)
+    _assert_trunk_scan(
+        scans,
+        exact={"hpf_mlx_trimul_*_res": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
+        at_least={"hpf_mlx_ln_": 3},
+        predicate=lambda hs: any(h.startswith("hpf_mlx_biased_attn_") for h in hs),
+    )
+    opm_scans = [(length, cost) for length, cost, _, _ in scans if length == 7]
+    assert opm_scans
+    assert all(cost is not None for _, cost in opm_scans)

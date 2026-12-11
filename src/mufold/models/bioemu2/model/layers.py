@@ -7,10 +7,10 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array
 
-from mufold.nn.attention import dot_product_attention, project_pair_bias
+from mufold.nn.attention import dot_product_attention, project_pair_bias, windowed_biased_attention
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, stage_backend_available
+from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, stage_backend_available, windowed_biased_attention_op
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -238,9 +238,9 @@ class AttentionPairBias(eqx.Module):
             and stage_backend_available()
             and d == 32
             and n % w == 0
-            and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
+            and windowed_biased_attention_op() is not None
         ):
-            out = wba_fn(
+            out = windowed_biased_attention(
                 q.reshape(n, heads, d),
                 k.reshape(n, heads, d),
                 v.reshape(n, heads, d),
@@ -400,14 +400,14 @@ class ConditionedTransformerLayer(eqx.Module):
                     and attn.num_heads == 4
                     and attn.window is not None
                     and x.shape[0] % attn.window[0] == 0
-                    and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
+                    and windowed_biased_attention_op() is not None
                 ):
                     w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
                     w_up, w_dn = tr_w
                     q, k, v, g = be2_pre(x, modulation, atom_ids, w_qkvg, lns_scale)
                     bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
                     w_q, w_k = attn.window
-                    attn_out = wba_fn(
+                    attn_out = windowed_biased_attention(
                         q,
                         k,
                         v,

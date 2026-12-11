@@ -11,7 +11,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, compute_dtype
-from mufold.nn.scan import Grouped, Stacked, cast_stacked_bf16, group_blocks, stack_blocks
+from mufold.nn.scan import Grouped, Stacked, cast_stacked_bf16, group_blocks, scan_steps, stack_blocks
 from mufold.nn.triangle import TriangleAttention
 from mufold.nn.trimul import TriangleMultiplicativeUpdate
 from mufold.progress import active_recycle, emit_trunk_block
@@ -415,47 +415,25 @@ class PairformerStack(eqx.Module):
         else:
             stacked, static, plan, prepared = PairformerStack._prepare_group(blocks, z, trimul_kernel, triattn_kernel)
 
-        if progress_total > 0:
-
-            def tracked_step(carry: tuple[Array | None, Array], xs: tuple[PairformerBlock, Any, Any]) -> tuple:
-                params, q_params, idx = xs
-                block = eqx.combine(params, static)
-                s_, z_ = carry
-                out = block(
-                    s_,
-                    z_,
-                    pair_mask,
-                    trimul_kernel=trimul_kernel,
-                    triattn_kernel=triattn_kernel,
-                    extra_attn_bias=extra_attn_bias,
-                    pair_plan=plan,
-                    prepared_pair=q_params,
-                )
-                emit_trunk_block(idx, progress_total, out, offset=progress_offset)
-                return out, None
-
-            (s, z), _ = jax.lax.scan(
-                jax.checkpoint(tracked_step) if remat else tracked_step,
-                (s, z),
-                (stacked, prepared, jnp.arange(len(blocks))),
-                unroll=1,
-            )
-            return s, z
-
-        def step(carry: tuple[Array | None, Array], xs: tuple[PairformerBlock, Any]) -> tuple:
-            params, q_params = xs
-            block = eqx.combine(params, static)
-            s, z = carry
-            return block(
-                s,
-                z,
+        return scan_steps(
+            lambda carry, xs: eqx.combine(xs[0], static)(
+                carry[0],
+                carry[1],
                 pair_mask,
                 trimul_kernel=trimul_kernel,
                 triattn_kernel=triattn_kernel,
                 extra_attn_bias=extra_attn_bias,
                 pair_plan=plan,
-                prepared_pair=q_params,
-            ), None
-
-        (s, z), _ = jax.lax.scan(jax.checkpoint(step) if remat else step, (s, z), (stacked, prepared), unroll=1)
-        return s, z
+                prepared_pair=xs[1],
+            ),
+            (s, z),
+            (stacked, prepared),
+            remat=remat,
+            unroll=1,
+            n_steps=len(blocks),
+            on_step=(
+                (lambda idx, out: emit_trunk_block(idx, progress_total, out, offset=progress_offset))
+                if progress_total > 0
+                else None
+            ),
+        )

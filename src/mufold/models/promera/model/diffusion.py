@@ -22,6 +22,7 @@ from mufold.nn.diffusion_transformer import DtWeights
 from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
+from mufold.sampling import edm_c_noise, edm_denoised, edm_input
 
 __all__ = ["AtomDiffusion", "DiffusionModule", "ScoreContext"]
 
@@ -194,9 +195,5 @@ class AtomDiffusion(eqx.Module):
         """`sigma` is per sample, or ``[1]`` for a level all samples share."""
         sd = self.sigma_data
         sig = sigma[:, None, None]
-        c_skip = sd**2 / (sig**2 + sd**2)
-        c_out = sig * sd / jnp.sqrt(sd**2 + sig**2)
-        c_in = 1 / jnp.sqrt(sig**2 + sd**2)
-        c_noise = jnp.log(jnp.maximum(sigma / sd, 1e-20)) * 0.25
-        r_update = self.score_model(feats, ctx, c_in * noised_atom_coords, c_noise)
-        return c_skip * noised_atom_coords + c_out * r_update
+        r_update = self.score_model(feats, ctx, edm_input(noised_atom_coords, sig, sd), edm_c_noise(sigma, sd))
+        return edm_denoised(noised_atom_coords, r_update, sig, sd)

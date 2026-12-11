@@ -23,7 +23,6 @@ from mufold.models.esmfold2._inference_stages import (
     _cut_confidence,
     _executables,
     _post_trunk_features,
-    _stream_confidence,
     _without_esmc,
     compilation_cache,
 )
@@ -32,9 +31,6 @@ from mufold.models.esmfold2._inference_stages import (
 )
 from mufold.models.esmfold2._inference_stages import (
     _stage_args as _stage_args,
-)
-from mufold.models.esmfold2._inference_stages import (
-    _tm_expected_jax as _tm_expected_jax,
 )
 from mufold.models.esmfold2.catalog import CATALOG
 from mufold.models.esmfold2.config import ModelConfig, esmfold2
@@ -55,13 +51,14 @@ from mufold.models.esmfold2.summary import (
     rank_samples,
     summarize_confidence,
 )
-from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision, stream_above
+from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     call_consuming,
-    offload_to_cpu,
+    offload_distogram,
     partition_params,
     release_device_weights,
+    run_confidence_samples,
     stage_compiler_options,
     staged_executables,
     to_host_numpy,
@@ -78,7 +75,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
-from mufold.progress import run_stage, stage_scope
+from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -805,9 +802,7 @@ def _forward(
     n_tokens = int(f_post["token_index"].shape[0])
     del lm, lm_given, f, arrays
     # Distogram is unused by sample/confidence; offload at large N so it doesn't sit in GPU RAM.
-    if n_tokens > stream_above():
-        disto = distogram[:n_real_token, :n_real_token] if n_real_token is not None else distogram
-        distogram = offload_to_cpu(disto)
+    distogram = offload_distogram(distogram, n_tokens, n_real_token)
     sampler = statics["sampler"]
     eff_steps = model.structure_head.schedule(
         sampler.num_steps,
@@ -840,41 +835,31 @@ def _forward(
             unit="steps",
         )
         del z
-    n_out = int(coords.shape[0])
-    if _stream_confidence(n_tokens, n_out):
-        parts = []
-        with stage_scope("confidence", total=n_out, unit="samples") as step:
-            for i in range(n_out):
-                if conf_z_host is not None:
-                    z_for_conf: Any = jnp.asarray(conf_z_host)
-                    if i == n_out - 1:
-                        conf_z_host = None
-                else:
-                    z_for_conf = conf_z
-                    if i == n_out - 1:
-                        conf_z = None
-                conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords[i : i + 1], intra]
-                del z_for_conf
-                part = call_consuming(confidence_stage, conf_args)
-                if n_real_token is not None and n_real_atom is not None:
-                    part = _cut_confidence(part, n_real_token, n_real_atom)
-                parts.append(to_host_numpy(part))
-                step(i + 1)
-        conf_z = None
-        conf_z_host = None
-        confidence = {
-            name: offload_to_cpu(np.concatenate([np.asarray(p[name]) for p in parts], axis=0)) for name in parts[0]
-        }
-    else:
-        z_for_conf = jnp.asarray(conf_z_host) if conf_z_host is not None else conf_z
-        conf_z_host = None
-        conf_z = None
-        conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords, intra]
+
+    def _run_conf_chunk(coords_slice: Any, is_last: bool) -> dict[str, Array]:
+        nonlocal conf_z, conf_z_host
+        if conf_z_host is not None:
+            z_for_conf: Any = jnp.asarray(conf_z_host)
+            if is_last:
+                conf_z_host = None
+        else:
+            z_for_conf = conf_z
+            if is_last:
+                conf_z = None
+        conf_args = [fold_params, f_post, x_inputs, token_mask, z_for_conf, coords_slice, intra]
         del z_for_conf
-        confidence = run_stage(
-            "confidence",
-            lambda: call_consuming(confidence_stage, conf_args),
-            total=n_out,
-            unit="samples",
-        )
+        return call_consuming(confidence_stage, conf_args)
+
+    confidence, _ = run_confidence_samples(
+        coords,
+        _run_conf_chunk,
+        n_tokens=n_tokens,
+        single_sample=True,
+        trim=(
+            None
+            if (n_real_token is None or n_real_atom is None)
+            else (lambda part: _cut_confidence(part, n_real_token, n_real_atom))
+        ),
+    )
+    conf_z = conf_z_host = None
     return coords, confidence, distogram, report

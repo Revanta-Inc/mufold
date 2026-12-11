@@ -115,13 +115,7 @@ class EsmcMultiHeadAttention(eqx.Module):
         shape = (*x.shape[:2], self.n_heads, x.shape[-1] // self.n_heads)
         q, k = self.rotary(self.q_ln(q).reshape(shape), self.k_ln(k).reshape(shape), cos_sin=rotary_cos_sin)
         v = v.reshape(shape)
-        if (
-            not output_attentions
-            and cuda_rt_available()
-            and q.dtype in (jnp.bfloat16, jnp.float16)
-            and jax.config.jax_default_matmul_precision is None
-            and hpf_jax.supports_triangle_attention(q.dtype, shape[-1])
-        ):
+        if not output_attentions and _cuda_attn_supported(q.dtype, shape[-1]):
             if attn_bias is None and any_valid is None:
                 attn_bias, any_valid = _cuda_attn_inputs(
                     x, seq_id, output_attentions=False, attn_dtype=q.dtype, head_dim=shape[-1]
@@ -194,6 +188,15 @@ class EsmcUnifiedTransformerBlock(eqx.Module):
         return x, attention
 
 
+def _cuda_attn_supported(dtype: Any, head_dim: int | None) -> bool:
+    return (
+        cuda_rt_available()
+        and dtype in (jnp.bfloat16, jnp.float16)
+        and jax.config.jax_default_matmul_precision is None
+        and (head_dim is None or hpf_jax.supports_triangle_attention(dtype, head_dim))
+    )
+
+
 def _cuda_attn_inputs(
     x: Array,
     sequence_id: Array | None,
@@ -203,13 +206,7 @@ def _cuda_attn_inputs(
     head_dim: int | None = None,
 ) -> tuple[Array | None, Array | None]:
     dtype = x.dtype if attn_dtype is None else attn_dtype
-    if (
-        output_attentions
-        or not cuda_rt_available()
-        or dtype not in (jnp.bfloat16, jnp.float16)
-        or jax.config.jax_default_matmul_precision is not None
-        or (head_dim is not None and not hpf_jax.supports_triangle_attention(dtype, head_dim))
-    ):
+    if output_attentions or not _cuda_attn_supported(dtype, head_dim):
         return None, None
     b_sz, seq_len = x.shape[:2]
     unbiased_ok = bool(getattr(hpf_jax, "supports_unbiased_attention", lambda: False)())

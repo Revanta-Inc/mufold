@@ -11,15 +11,15 @@ from mufold.convert import check_weight_precision
 from mufold.models.opendde.model.opendde import OpenDDE, TrunkOutputs
 from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, reduce_af3_confidence
 from mufold.nn.alphafold3.heads import ConfidencePredictions
-from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import autocast, large_n_above, precision_dtype, stream_confidence
+from mufold.nn.precision import autocast, large_n_above, precision_dtype
 from mufold.nn.stages import (
     StageArgs,
     StageCache,
     map_samples,
     stage_compiler_options,
     staged_executables,
+    streamed_coords_spec,
     widen_float32,
 )
 
@@ -63,9 +63,7 @@ def _stage_args(
     token_mask = batch.get("token_mask")
 
     def conf_coords(coords_out: Any) -> Any:
-        if stream_confidence(n_token, coords_out.shape[0]):
-            return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
-        return coords_out
+        return streamed_coords_spec(coords_out, n_token)
 
     if split_expand:
         return (
@@ -183,12 +181,8 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
 
     def expand(params: Any, trunk: Any, structural: Any) -> Any:
         with autocast(dtype):
-            return _expand_stage(
-                eqx.combine(params, static),
-                trunk,
-                structural,
-                role_pairs=statics["role_pairs"],
-                **kernels,
+            return eqx.combine(params, static).expand_structural_tokens(
+                trunk, structural, role_pairs=statics["role_pairs"], **kernels
             )
 
     def sample(params: Any, batch: Any, expanded: Any, attn_bias: Any, key: Any) -> Any:
@@ -196,8 +190,8 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
         if sampler_dtype is None:
             expanded, attn_bias = widen_float32((expanded, attn_bias))
         with autocast(sampler_dtype):
-            return _sample_stage(
-                eqx.combine(params, static), batch, expanded, attn_bias, key, sampler=statics["sampler"]
+            return eqx.combine(params, static).sample_coordinates(
+                batch, expanded, key=key, config=statics["sampler"], extra_attn_bias=attn_bias
             )
 
     return trunk, expand, sample, confidence
@@ -233,36 +227,6 @@ def _trunk_stage(
             triattn_kernel=triattn_kernel,
         )
     return trunk, model.distogram_head(trunk.z)
-
-
-def _expand_stage(
-    model: OpenDDE,
-    trunk: TrunkOutputs,
-    structural: dict[str, Any],
-    *,
-    role_pairs: tuple[int, ...],
-    trimul_kernel: TriangleKernel,
-    triattn_kernel: TriangleKernel,
-) -> tuple[TrunkOutputs, Float[Array, "n n"]]:
-    return model.expand_structural_tokens(
-        trunk,
-        structural,
-        role_pairs=role_pairs,
-        trimul_kernel=trimul_kernel,
-        triattn_kernel=triattn_kernel,
-    )
-
-
-def _sample_stage(
-    model: OpenDDE,
-    structural_batch: dict[str, Any],
-    expanded: TrunkOutputs,
-    attn_bias: Float[Array, "n n"],
-    key: PRNGKeyArray,
-    *,
-    sampler: SamplerConfig,
-) -> Float[Array, "n_sample n_atom 3"]:
-    return model.sample_coordinates(structural_batch, expanded, key=key, config=sampler, extra_attn_bias=attn_bias)
 
 
 def _confidence_stage(

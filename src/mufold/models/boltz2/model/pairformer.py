@@ -10,7 +10,7 @@ from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, cuda_rt_available,
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
-from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
 from mufold.progress import active_recycle, emit_trunk_block
@@ -218,45 +218,23 @@ class PairformerModule(eqx.Module):
         else:
             stacked, static, plan, prepared, qkvg = self.prepare_pair(carry[1], kernel)
 
-        if active_recycle() is not None:
-            n_blocks = len(self.layers)
-
-            def tracked_step(
-                carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any, Any]
-            ) -> tuple[tuple[Array, Array], None]:
-                params, q_params, qkvg_i, idx = xs
-                layer = eqx.combine(params, static)
-                out_ = layer(
-                    *carry_, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params, qkvg_weight=qkvg_i
-                )
-                emit_trunk_block(idx, n_blocks, out_)
-                return out_, None
-
-            out, _ = jax.lax.scan(
-                jax.checkpoint(tracked_step) if remat else tracked_step,
-                carry,
-                (stacked, prepared, qkvg, jnp.arange(n_blocks)),
-            )
-            return out
-
-        def step(carry_: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any]) -> tuple[tuple[Array, Array], None]:
-            params, q_params, qkvg_i = xs
-            layer = eqx.combine(params, static)
-            return (
-                layer(
-                    *carry_,
-                    mask,
-                    pair_mask,
-                    kernel=kernel,
-                    pair_plan=plan,
-                    prepared_pair=q_params,
-                    qkvg_weight=qkvg_i,
-                ),
-                None,
-            )
-
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, carry, (stacked, prepared, qkvg))
-        return out
+        n_blocks = len(self.layers)
+        return scan_steps(
+            lambda carry_, xs: eqx.combine(xs[0], static)(
+                *carry_,
+                mask,
+                pair_mask,
+                kernel=kernel,
+                pair_plan=plan,
+                prepared_pair=xs[1],
+                qkvg_weight=xs[2],
+            ),
+            carry,
+            (stacked, prepared, qkvg),
+            remat=remat,
+            n_steps=n_blocks,
+            on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if active_recycle() is not None else None,
+        )
 
 
 class PairformerNoSeqLayer(eqx.Module):

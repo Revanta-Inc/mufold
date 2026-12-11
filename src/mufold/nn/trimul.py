@@ -9,7 +9,7 @@ from mufold.nn._init import InitName
 from mufold.nn.kernels import TriangleKernel, resolve_trimul_kernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.triangle import triangle_multiplicative_update
+from mufold.nn.triangle import TriangleWeights, _cast_trimul_inputs, _fused_update
 
 __all__ = ["TriangleMultiplicativeUpdate"]
 
@@ -96,7 +96,8 @@ class TriangleMultiplicativeUpdate(eqx.Module):
             kernel, z, c_hidden=self.c_hidden, has_bias=self.use_bias, supported=has_ln and no_prec
         )
         if which == "highpairformer":
-            return self._fused(z, mask, which)
+            z_in, weights = _cast_trimul_inputs(z, self.fused_weights())
+            return _fused_update(z_in, mask, weights, outgoing=self.outgoing, eps=self.layer_norm_in.eps)
 
         z_norm = self.layer_norm_in(z)
         gate = mask[..., None] if mask is not None else 1.0
@@ -111,43 +112,33 @@ class TriangleMultiplicativeUpdate(eqx.Module):
         x = self.linear_z(self.layer_norm_out(x))
         return x * jax.nn.sigmoid(self.linear_g(z_norm))
 
-    def _fused(
-        self,
-        z: Float[Array, "... n n c_z"],
-        mask: Float[Array, "... n n"] | None,
-        which: TriangleKernel,
-    ) -> Float[Array, "... n n c_z"]:
-        # The shared kernel takes cuequivariance's fused layout, in which the `a`
-        # and `b` projections are concatenated -- stacked from this port's
-        # checkpoint-named halves.
+    def fused_weights(self) -> TriangleWeights:
+        """Weights in the fused ``[a; b]`` layout (works on both unstacked and stacked modules)."""
         assert self.layer_norm_in.weight is not None
         assert self.layer_norm_out.weight is not None
-        return triangle_multiplicative_update(
-            z,
-            mask,
-            outgoing=self.outgoing,
+        p_in_w = (
+            jnp.concatenate([self.linear_a_p.weight, self.linear_b_p.weight], axis=-2)
+            if self.stacked_p_in is None
+            else self.stacked_p_in
+        )
+        g_in_w = (
+            jnp.concatenate([self.linear_a_g.weight, self.linear_b_g.weight], axis=-2)
+            if self.stacked_g_in is None
+            else self.stacked_g_in
+        )
+        return TriangleWeights(
             norm_in_weight=self.layer_norm_in.weight,
             norm_in_bias=_norm_bias(self.layer_norm_in),
-            p_in_weight=(
-                jnp.concatenate([self.linear_a_p.weight, self.linear_b_p.weight], axis=0)
-                if self.stacked_p_in is None
-                else self.stacked_p_in
-            ),
-            g_in_weight=(
-                jnp.concatenate([self.linear_a_g.weight, self.linear_b_g.weight], axis=0)
-                if self.stacked_g_in is None
-                else self.stacked_g_in
-            ),
-            p_in_bias=_stacked_bias(self.linear_a_p, self.linear_b_p),
-            g_in_bias=_stacked_bias(self.linear_a_g, self.linear_b_g),
-            p_out_bias=self.linear_z.bias,
-            g_out_bias=self.linear_g.bias,
+            p_in_weight=p_in_w,
+            g_in_weight=g_in_w,
             norm_out_weight=self.layer_norm_out.weight,
             norm_out_bias=_norm_bias(self.layer_norm_out),
             p_out_weight=self.linear_z.weight,
             g_out_weight=self.linear_g.weight,
-            eps=self.layer_norm_in.eps,
-            kernel=which,
+            p_in_bias=_stacked_bias(self.linear_a_p, self.linear_b_p),
+            g_in_bias=_stacked_bias(self.linear_a_g, self.linear_b_g),
+            p_out_bias=self.linear_z.bias,
+            g_out_bias=self.linear_g.bias,
         )
 
 
@@ -161,4 +152,4 @@ def _stacked_bias(a: Linear, b: Linear) -> Array | None:
     if a.bias is None:
         return None
     assert b.bias is not None
-    return jnp.concatenate([a.bias, b.bias])
+    return jnp.concatenate([a.bias, b.bias], axis=-1)

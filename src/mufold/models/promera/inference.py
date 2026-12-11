@@ -23,6 +23,7 @@ from mufold.models.promera.data.msa import Taxonomy
 from mufold.models.promera.metrics import Summary, rank_samples, summarize_sample
 from mufold.models.promera.model import PromeraModel, TrunkOutputs
 from mufold.models.promera.sampler import sample_diffusion
+from mufold.nn.alphafold3.confidence import pae_tm_matrices
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
@@ -225,27 +226,14 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
 
     def score(params: Any, feats: dict, trunk: TrunkOutputs, coords: jax.Array) -> tuple[dict, dict]:
         model = eqx.combine(params, static)
-        pae_bins = jnp.arange(0.25, 32.0, 0.5, dtype=jnp.float32)
-        tok_mask = feats["token_pad_mask"].astype(jnp.float32)
-        n_res = jnp.sum(tok_mask)
+        tok_mask = feats["token_pad_mask"]
         aid = feats["asym_id"]
-        same_chain = (aid[:, None] == aid[None, :]) & ((tok_mask[:, None] * tok_mask[None, :]) > 0)
-        chain_len = jnp.sum(same_chain.astype(jnp.float32), axis=-1)
-        pair_sz = jnp.where(aid[:, None] == aid[None, :], chain_len[:, None], chain_len[:, None] + chain_len[None, :])
-
-        def _tm_mat(pae_probs: jax.Array, sz: jax.Array) -> jax.Array:
-            d0 = jnp.float32(1.24) * jnp.power(
-                jnp.maximum(sz, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
-            ) - jnp.float32(1.8)
-            w = jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(pae_bins / d0[..., None]))
-            return jnp.sum(pae_probs * w, axis=-1)
 
         # Score samples sequentially to bound peak activation memory.
         def one(x: jax.Array) -> tuple[dict, dict]:
             conf = model.sm_confidence_module(feats, trunk, x, kernel=kernel)
             pae_probs = jax.nn.softmax(conf["pae_logits"].astype(jnp.float32), axis=-1)
-            conf["ptm_arr"] = _tm_mat(pae_probs, n_res)
-            conf["pair_ptm_arr"] = _tm_mat(pae_probs, pair_sz)
+            conf["ptm_arr"], conf["pair_ptm_arr"] = pae_tm_matrices(pae_probs, aid, tok_mask)
             if not keep_logits:
                 conf = {k: v for k, v in conf.items() if k not in ("plddt_logits", "pae_logits", "pde_logits")}
             return conf, model.contact_module(feats, trunk, x, kernel=kernel)
