@@ -39,6 +39,8 @@ dependencies = [
   "highpairformer>=0.7.1",
   "jaxtyping>=0.2.36",
   "numpy>=2.0",
+  "pydantic>=2.9",
+  "pyyaml>=6.0",
   "scipy>=1.14",
   "rdkit>=2024.3",
   "httpx>=0.28",
@@ -68,7 +70,7 @@ cuda13-fractional = [
   "highpairformer[cuda]; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
 mlx = ["highpairformer[mlx]; platform_system == 'Darwin' and platform_machine == 'arm64'"]
-cli = ["pydantic>=2.9", "rich>=13.9", "pyyaml>=6.0"]
+cli = ["rich>=13.9"]
 # Offline torch checkpoint conversion.
 convert = ["torch>=2.7.1", "safetensors>=0.4.5"]
 

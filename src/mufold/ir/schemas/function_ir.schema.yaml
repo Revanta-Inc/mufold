@@ -1,0 +1,1859 @@
+$defs:
+  ArgExtremaOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        enum:
+        - argmax
+        - argmin
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/ArgExtremaParams'
+    required:
+    - op
+    - args
+    - params
+    - out
+    type: object
+  ArgExtremaParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+      index_dtype:
+        $ref: '#/$defs/IndexDType'
+        default: i32
+    required:
+    - axis
+    type: object
+  Axes:
+    items:
+      $ref: '#/$defs/Axis'
+    maxItems: 8
+    type: array
+  Axis:
+    maximum: 7
+    minimum: 0
+    type: integer
+  AxisPadding:
+    maxItems: 3
+    minItems: 3
+    prefixItems:
+    - $ref: '#/$defs/PadWidth'
+    - $ref: '#/$defs/PadWidth'
+    - $ref: '#/$defs/DimSize'
+    type: array
+  BinaryOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarPair'
+      op:
+        $ref: '#/$defs/BinaryOpName'
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - op
+    - args
+    - out
+    type: object
+  BinaryOpName:
+    enum:
+    - add
+    - sub
+    - mul
+    - div
+    - rem
+    - pow
+    - atan2
+    - max
+    - min
+    - nextafter
+    - eq
+    - ne
+    - lt
+    - le
+    - gt
+    - ge
+    - and
+    - or
+    - xor
+    - shift_left
+    - shift_right_logical
+    - shift_right_arithmetic
+    - random_fold_in
+    type: string
+  BitcastConvertTypeOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: bitcast_convert_type
+        default: bitcast_convert_type
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/BitcastParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  BitcastParams:
+    additionalProperties: false
+    properties:
+      new_dtype:
+        $ref: '#/$defs/NumericDType'
+    required:
+    - new_dtype
+    type: object
+  BroadcastInDimOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: broadcast_in_dim
+        default: broadcast_in_dim
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/BroadcastInDimParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  BroadcastInDimParams:
+    additionalProperties: false
+    properties:
+      broadcast_dimensions:
+        $ref: '#/$defs/Axes'
+      shape:
+        $ref: '#/$defs/Shape'
+    required:
+    - shape
+    - broadcast_dimensions
+    type: object
+  BytesConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: base64_le
+        default: base64_le
+        type: string
+      value:
+        maxLength: 700000
+        type: string
+    required:
+    - value
+    type: object
+  CastParams:
+    additionalProperties: false
+    properties:
+      new_dtype:
+        $ref: '#/$defs/ScalarDType'
+    required:
+    - new_dtype
+    type: object
+  ClampOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarTriple'
+      op:
+        const: clamp
+        default: clamp
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - args
+    - out
+    type: object
+  ConcatenateOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 256
+        minItems: 1
+        type: array
+      op:
+        const: concatenate
+        default: concatenate
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/ConcatenateParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  ConcatenateParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+    required:
+    - axis
+    type: object
+  CondOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        minItems: 1
+        type: array
+      op:
+        const: cond
+        default: cond
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      params:
+        $ref: '#/$defs/CondParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  CondParams:
+    additionalProperties: false
+    properties:
+      branches:
+        items:
+          $ref: '#/$defs/FunctionSkeleton'
+        maxItems: 16
+        minItems: 2
+        type: array
+    required:
+    - branches
+    type: object
+  ConstValue:
+    discriminator:
+      mapping:
+        base64_le: '#/$defs/BytesConst'
+        non_finite: '#/$defs/NonFiniteConst'
+        scalar: '#/$defs/ScalarConst'
+      propertyName: encoding
+    oneOf:
+    - $ref: '#/$defs/ScalarConst'
+    - $ref: '#/$defs/NonFiniteConst'
+    - $ref: '#/$defs/BytesConst'
+  ConstValueMap:
+    additionalProperties:
+      $ref: '#/$defs/ConstValue'
+    propertyNames:
+      $ref: '#/$defs/VarId'
+    type: object
+  ConvertElementTypeOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: convert_element_type
+        default: convert_element_type
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/CastParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  Count:
+    maximum: 65536
+    minimum: 0
+    type: integer
+  CumReduceOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        enum:
+        - cumsum
+        - cumprod
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/CumReduceParams'
+    required:
+    - op
+    - args
+    - params
+    - out
+    type: object
+  CumReduceParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+      reverse:
+        default: false
+        type: boolean
+    required:
+    - axis
+    type: object
+  CustomJvpOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarList'
+      op:
+        const: custom_jvp
+        default: custom_jvp
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      params:
+        $ref: '#/$defs/CustomJvpParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  CustomJvpParams:
+    additionalProperties: false
+    properties:
+      jvp:
+        $ref: '#/$defs/FunctionSkeleton'
+      num_consts:
+        $ref: '#/$defs/Count'
+        default: 0
+      primal:
+        $ref: '#/$defs/FunctionSkeleton'
+    required:
+    - primal
+    - jvp
+    type: object
+  CustomVjpOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarList'
+      op:
+        const: custom_vjp
+        default: custom_vjp
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      params:
+        $ref: '#/$defs/CustomVjpParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  CustomVjpParams:
+    additionalProperties: false
+    properties:
+      bwd:
+        $ref: '#/$defs/FunctionSkeleton'
+      fwd:
+        $ref: '#/$defs/FunctionSkeleton'
+      num_consts:
+        $ref: '#/$defs/Count'
+        default: 0
+      primal:
+        $ref: '#/$defs/FunctionSkeleton'
+    required:
+    - primal
+    - fwd
+    - bwd
+    type: object
+  DType:
+    enum:
+    - bool
+    - i8
+    - u8
+    - i16
+    - u16
+    - i32
+    - u32
+    - f16
+    - bf16
+    - f32
+    - prng_key
+    type: string
+  DimSize:
+    maximum: 67108864
+    minimum: 0
+    type: integer
+  DotGeneralOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarPair'
+      op:
+        const: dot_general
+        default: dot_general
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/DotGeneralParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  DotGeneralParams:
+    additionalProperties: false
+    properties:
+      lhs_batch_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+      lhs_contracting_dims:
+        $ref: '#/$defs/Axes'
+      precision:
+        anyOf:
+        - $ref: '#/$defs/PrecisionLevel'
+        - $ref: '#/$defs/PrecisionPair'
+      preferred_element_type:
+        $ref: '#/$defs/NumericDType'
+      rhs_batch_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+      rhs_contracting_dims:
+        $ref: '#/$defs/Axes'
+    required:
+    - lhs_contracting_dims
+    - rhs_contracting_dims
+    type: object
+  DynamicSliceOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 9
+        minItems: 1
+        type: array
+      op:
+        const: dynamic_slice
+        default: dynamic_slice
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/DynamicSliceParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  DynamicSliceParams:
+    additionalProperties: false
+    properties:
+      slice_sizes:
+        $ref: '#/$defs/Shape'
+    required:
+    - slice_sizes
+    type: object
+  DynamicUpdateSliceOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 10
+        minItems: 2
+        type: array
+      op:
+        const: dynamic_update_slice
+        default: dynamic_update_slice
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - args
+    - out
+    type: object
+  EighOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: eigh
+        default: eigh
+        type: string
+      out:
+        $ref: '#/$defs/VarPair'
+      params:
+        $ref: '#/$defs/EighParams'
+    required:
+    - args
+    - out
+    type: object
+  EighParams:
+    additionalProperties: false
+    properties:
+      lower:
+        default: true
+        type: boolean
+      sort_eigenvalues:
+        default: true
+        type: boolean
+    type: object
+  ErrorIfOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        minItems: 2
+        type: array
+      op:
+        const: error_if
+        default: error_if
+        type: string
+      out:
+        items:
+          $ref: '#/$defs/VarId'
+        minItems: 1
+        type: array
+      params:
+        $ref: '#/$defs/ErrorIfParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  ErrorIfParams:
+    additionalProperties: false
+    properties:
+      message:
+        maxLength: 512
+        type: string
+    required:
+    - message
+    type: object
+  FnName:
+    maxLength: 32
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  FunctionSkeleton:
+    additionalProperties: false
+    properties:
+      consts:
+        $ref: '#/$defs/TensorSpecList'
+        default: []
+      inputs:
+        $ref: '#/$defs/TensorSpecList'
+        default: []
+      ops:
+        default: []
+        items:
+          $ref: '#/$defs/TensorOp'
+        maxItems: 16384
+        type: array
+      outputs:
+        $ref: '#/$defs/VarList'
+        default: []
+    type: object
+  GatherOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 3
+        minItems: 2
+        type: array
+      op:
+        const: gather
+        default: gather
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/GatherParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  GatherParams:
+    additionalProperties: false
+    properties:
+      collapsed_slice_dims:
+        $ref: '#/$defs/Axes'
+      offset_dims:
+        $ref: '#/$defs/Axes'
+      oob_mode:
+        $ref: '#/$defs/OobMode'
+        default: clip
+      operand_batching_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+      slice_sizes:
+        $ref: '#/$defs/Shape'
+      start_index_map:
+        $ref: '#/$defs/Axes'
+      start_indices_batching_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+    required:
+    - offset_dims
+    - collapsed_slice_dims
+    - start_index_map
+    - slice_sizes
+    type: object
+  IndexDType:
+    enum:
+    - i32
+    - u32
+    type: string
+  IndexList:
+    items:
+      $ref: '#/$defs/DimSize'
+    maxItems: 8
+    type: array
+  IntegerPowOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: integer_pow
+        default: integer_pow
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/IntegerPowParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  IntegerPowParams:
+    additionalProperties: false
+    properties:
+      exponent:
+        maximum: 1024
+        minimum: -1024
+        type: integer
+    required:
+    - exponent
+    type: object
+  IotaOp:
+    additionalProperties: false
+    properties:
+      args:
+        default: []
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 0
+        type: array
+      op:
+        const: iota
+        default: iota
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/IotaParams'
+    required:
+    - params
+    - out
+    type: object
+  IotaParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+      dtype:
+        $ref: '#/$defs/NumericDType'
+      shape:
+        $ref: '#/$defs/Shape'
+    required:
+    - dtype
+    - shape
+    - axis
+    type: object
+  LuOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: lu
+        default: lu
+        type: string
+      out:
+        $ref: '#/$defs/VarTriple'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - args
+    - out
+    type: object
+  NoParams:
+    additionalProperties: false
+    properties: {}
+    type: object
+  NonFiniteConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: non_finite
+        default: non_finite
+        type: string
+      value:
+        enum:
+        - -inf
+        - inf
+        - nan
+        type: string
+    required:
+    - value
+    type: object
+  NumericDType:
+    enum:
+    - i8
+    - u8
+    - i16
+    - u16
+    - i32
+    - u32
+    - f16
+    - bf16
+    - f32
+    type: string
+  OobMode:
+    enum:
+    - clip
+    - fill_or_drop
+    type: string
+  PadOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarPair'
+      op:
+        const: pad
+        default: pad
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/PadParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  PadParams:
+    additionalProperties: false
+    properties:
+      padding_config:
+        items:
+          $ref: '#/$defs/AxisPadding'
+        maxItems: 8
+        type: array
+    required:
+    - padding_config
+    type: object
+  PadWidth:
+    maximum: 67108864
+    minimum: -67108864
+    type: integer
+  PrecisionLevel:
+    enum:
+    - default
+    - high
+    - highest
+    type: string
+  PrecisionPair:
+    maxItems: 2
+    minItems: 2
+    prefixItems:
+    - $ref: '#/$defs/PrecisionLevel'
+    - $ref: '#/$defs/PrecisionLevel'
+    type: array
+  RandomBitsOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: random_bits
+        default: random_bits
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/RandomBitsParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  RandomBitsParams:
+    additionalProperties: false
+    properties:
+      bit_width:
+        default: 32
+        enum:
+        - 8
+        - 16
+        - 32
+        type: integer
+      shape:
+        $ref: '#/$defs/Shape'
+    required:
+    - shape
+    type: object
+  RandomSplitOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: random_split
+        default: random_split
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/RandomSplitParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  RandomSplitParams:
+    additionalProperties: false
+    properties:
+      shape:
+        $ref: '#/$defs/Shape'
+    required:
+    - shape
+    type: object
+  ReduceOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        $ref: '#/$defs/ReduceOpName'
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/ReduceParams'
+    required:
+    - op
+    - args
+    - params
+    - out
+    type: object
+  ReduceOpName:
+    enum:
+    - reduce_sum
+    - reduce_max
+    - reduce_min
+    - reduce_prod
+    - reduce_and
+    - reduce_or
+    - reduce_xor
+    type: string
+  ReduceParams:
+    additionalProperties: false
+    properties:
+      axes:
+        $ref: '#/$defs/Axes'
+    required:
+    - axes
+    type: object
+  RematOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarList'
+      op:
+        const: remat
+        default: remat
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      params:
+        $ref: '#/$defs/RematParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  RematParams:
+    additionalProperties: false
+    properties:
+      body:
+        $ref: '#/$defs/FunctionSkeleton'
+      prevent_cse:
+        default: true
+        type: boolean
+    required:
+    - body
+    type: object
+  ReshapeOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: reshape
+        default: reshape
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/ReshapeParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  ReshapeParams:
+    additionalProperties: false
+    properties:
+      dimensions:
+        $ref: '#/$defs/Axes'
+      new_sizes:
+        $ref: '#/$defs/Shape'
+    required:
+    - new_sizes
+    type: object
+  RevOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: rev
+        default: rev
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/RevParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  RevParams:
+    additionalProperties: false
+    properties:
+      axes:
+        $ref: '#/$defs/Axes'
+    required:
+    - axes
+    type: object
+  RoundOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: round
+        default: round
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/RoundParams'
+    required:
+    - args
+    - out
+    type: object
+  RoundParams:
+    additionalProperties: false
+    properties:
+      mode:
+        $ref: '#/$defs/RoundingMode'
+        default: to_nearest_even
+    type: object
+  RoundingMode:
+    enum:
+    - away_from_zero
+    - to_nearest_even
+    type: string
+  ScalarConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: scalar
+        default: scalar
+        type: string
+      value:
+        anyOf:
+        - type: boolean
+        - type: integer
+        - type: number
+    required:
+    - value
+    type: object
+  ScalarDType:
+    enum:
+    - bool
+    - i8
+    - u8
+    - i16
+    - u16
+    - i32
+    - u32
+    - f16
+    - bf16
+    - f32
+    type: string
+  ScanOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarList'
+      op:
+        const: scan
+        default: scan
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      params:
+        $ref: '#/$defs/ScanParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  ScanParams:
+    additionalProperties: false
+    properties:
+      body:
+        $ref: '#/$defs/FunctionSkeleton'
+      length:
+        $ref: '#/$defs/DimSize'
+      num_carry:
+        $ref: '#/$defs/Count'
+      num_consts:
+        $ref: '#/$defs/Count'
+        default: 0
+      reverse:
+        default: false
+        type: boolean
+      unroll:
+        default: 1
+        maximum: 64
+        minimum: 1
+        type: integer
+    required:
+    - body
+    - length
+    - num_carry
+    type: object
+  ScatterOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarTriple'
+      op:
+        $ref: '#/$defs/ScatterOpName'
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/ScatterParams'
+    required:
+    - op
+    - args
+    - params
+    - out
+    type: object
+  ScatterOpName:
+    enum:
+    - scatter_set
+    - scatter_add
+    - scatter_max
+    - scatter_min
+    - scatter_mul
+    type: string
+  ScatterParams:
+    additionalProperties: false
+    properties:
+      inserted_window_dims:
+        $ref: '#/$defs/Axes'
+      oob_mode:
+        $ref: '#/$defs/OobMode'
+        default: clip
+      operand_batching_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+      scatter_dims_to_operand_dims:
+        $ref: '#/$defs/Axes'
+      scatter_indices_batching_dims:
+        $ref: '#/$defs/Axes'
+        default: []
+      update_window_dims:
+        $ref: '#/$defs/Axes'
+    required:
+    - update_window_dims
+    - inserted_window_dims
+    - scatter_dims_to_operand_dims
+    type: object
+  SelectNOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 65
+        minItems: 2
+        type: array
+      op:
+        const: select_n
+        default: select_n
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - args
+    - out
+    type: object
+  Shape:
+    items:
+      $ref: '#/$defs/DimSize'
+    maxItems: 8
+    type: array
+  SignedAxis:
+    maximum: 7
+    minimum: -8
+    type: integer
+  SliceOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: slice
+        default: slice
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/SliceParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  SliceParams:
+    additionalProperties: false
+    properties:
+      limit_indices:
+        $ref: '#/$defs/IndexList'
+      start_indices:
+        $ref: '#/$defs/IndexList'
+      strides:
+        $ref: '#/$defs/IndexList'
+    required:
+    - start_indices
+    - limit_indices
+    type: object
+  SortOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 16
+        minItems: 1
+        type: array
+      op:
+        const: sort
+        default: sort
+        type: string
+      out:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 16
+        minItems: 1
+        type: array
+      params:
+        $ref: '#/$defs/SortParams'
+    required:
+    - args
+    - out
+    type: object
+  SortParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/SignedAxis'
+        default: -1
+      is_stable:
+        default: true
+        type: boolean
+      num_keys:
+        default: 1
+        maximum: 16
+        minimum: 1
+        type: integer
+    type: object
+  SplitOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: split
+        default: split
+        type: string
+      out:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 256
+        minItems: 1
+        type: array
+      params:
+        $ref: '#/$defs/SplitParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  SplitParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+      sizes:
+        items:
+          $ref: '#/$defs/DimSize'
+        maxItems: 256
+        minItems: 1
+        type: array
+    required:
+    - sizes
+    - axis
+    type: object
+  SqueezeOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: squeeze
+        default: squeeze
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/SqueezeParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  SqueezeParams:
+    additionalProperties: false
+    properties:
+      axes:
+        $ref: '#/$defs/Axes'
+    required:
+    - axes
+    type: object
+  StackOp:
+    additionalProperties: false
+    properties:
+      args:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 256
+        minItems: 1
+        type: array
+      op:
+        const: stack
+        default: stack
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/StackParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  StackParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+    required:
+    - axis
+    type: object
+  SvdOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: svd
+        default: svd
+        type: string
+      out:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 3
+        minItems: 1
+        type: array
+      params:
+        $ref: '#/$defs/SvdParams'
+    required:
+    - args
+    - out
+    type: object
+  SvdParams:
+    additionalProperties: false
+    properties:
+      compute_uv:
+        default: true
+        type: boolean
+      full_matrices:
+        default: true
+        type: boolean
+    type: object
+  TensorOp:
+    discriminator:
+      mapping:
+        abs: '#/$defs/UnaryOp'
+        acos: '#/$defs/UnaryOp'
+        acosh: '#/$defs/UnaryOp'
+        add: '#/$defs/BinaryOp'
+        and: '#/$defs/BinaryOp'
+        argmax: '#/$defs/ArgExtremaOp'
+        argmin: '#/$defs/ArgExtremaOp'
+        asin: '#/$defs/UnaryOp'
+        asinh: '#/$defs/UnaryOp'
+        atan: '#/$defs/UnaryOp'
+        atan2: '#/$defs/BinaryOp'
+        atanh: '#/$defs/UnaryOp'
+        bitcast_convert_type: '#/$defs/BitcastConvertTypeOp'
+        broadcast_in_dim: '#/$defs/BroadcastInDimOp'
+        cbrt: '#/$defs/UnaryOp'
+        ceil: '#/$defs/UnaryOp'
+        clamp: '#/$defs/ClampOp'
+        concatenate: '#/$defs/ConcatenateOp'
+        cond: '#/$defs/CondOp'
+        convert_element_type: '#/$defs/ConvertElementTypeOp'
+        copy: '#/$defs/UnaryOp'
+        cos: '#/$defs/UnaryOp'
+        cosh: '#/$defs/UnaryOp'
+        cumprod: '#/$defs/CumReduceOp'
+        cumsum: '#/$defs/CumReduceOp'
+        custom_jvp: '#/$defs/CustomJvpOp'
+        custom_vjp: '#/$defs/CustomVjpOp'
+        div: '#/$defs/BinaryOp'
+        dot_general: '#/$defs/DotGeneralOp'
+        dynamic_slice: '#/$defs/DynamicSliceOp'
+        dynamic_update_slice: '#/$defs/DynamicUpdateSliceOp'
+        eigh: '#/$defs/EighOp'
+        eq: '#/$defs/BinaryOp'
+        erf: '#/$defs/UnaryOp'
+        erf_inv: '#/$defs/UnaryOp'
+        erfc: '#/$defs/UnaryOp'
+        error_if: '#/$defs/ErrorIfOp'
+        exp: '#/$defs/UnaryOp'
+        expm1: '#/$defs/UnaryOp'
+        floor: '#/$defs/UnaryOp'
+        gather: '#/$defs/GatherOp'
+        ge: '#/$defs/BinaryOp'
+        gt: '#/$defs/BinaryOp'
+        integer_pow: '#/$defs/IntegerPowOp'
+        iota: '#/$defs/IotaOp'
+        is_finite: '#/$defs/UnaryOp'
+        le: '#/$defs/BinaryOp'
+        log: '#/$defs/UnaryOp'
+        log1p: '#/$defs/UnaryOp'
+        logistic: '#/$defs/UnaryOp'
+        lt: '#/$defs/BinaryOp'
+        lu: '#/$defs/LuOp'
+        max: '#/$defs/BinaryOp'
+        min: '#/$defs/BinaryOp'
+        mul: '#/$defs/BinaryOp'
+        ne: '#/$defs/BinaryOp'
+        neg: '#/$defs/UnaryOp'
+        nextafter: '#/$defs/BinaryOp'
+        not: '#/$defs/UnaryOp'
+        or: '#/$defs/BinaryOp'
+        pad: '#/$defs/PadOp'
+        pow: '#/$defs/BinaryOp'
+        random_bits: '#/$defs/RandomBitsOp'
+        random_fold_in: '#/$defs/BinaryOp'
+        random_seed: '#/$defs/UnaryOp'
+        random_split: '#/$defs/RandomSplitOp'
+        random_unwrap: '#/$defs/UnaryOp'
+        random_wrap: '#/$defs/UnaryOp'
+        reduce_and: '#/$defs/ReduceOp'
+        reduce_max: '#/$defs/ReduceOp'
+        reduce_min: '#/$defs/ReduceOp'
+        reduce_or: '#/$defs/ReduceOp'
+        reduce_prod: '#/$defs/ReduceOp'
+        reduce_sum: '#/$defs/ReduceOp'
+        reduce_xor: '#/$defs/ReduceOp'
+        rem: '#/$defs/BinaryOp'
+        remat: '#/$defs/RematOp'
+        reshape: '#/$defs/ReshapeOp'
+        rev: '#/$defs/RevOp'
+        round: '#/$defs/RoundOp'
+        rsqrt: '#/$defs/UnaryOp'
+        scan: '#/$defs/ScanOp'
+        scatter_add: '#/$defs/ScatterOp'
+        scatter_max: '#/$defs/ScatterOp'
+        scatter_min: '#/$defs/ScatterOp'
+        scatter_mul: '#/$defs/ScatterOp'
+        scatter_set: '#/$defs/ScatterOp'
+        select_n: '#/$defs/SelectNOp'
+        shift_left: '#/$defs/BinaryOp'
+        shift_right_arithmetic: '#/$defs/BinaryOp'
+        shift_right_logical: '#/$defs/BinaryOp'
+        sign: '#/$defs/UnaryOp'
+        sin: '#/$defs/UnaryOp'
+        sinh: '#/$defs/UnaryOp'
+        slice: '#/$defs/SliceOp'
+        sort: '#/$defs/SortOp'
+        split: '#/$defs/SplitOp'
+        sqrt: '#/$defs/UnaryOp'
+        square: '#/$defs/UnaryOp'
+        squeeze: '#/$defs/SqueezeOp'
+        stack: '#/$defs/StackOp'
+        stop_gradient: '#/$defs/UnaryOp'
+        sub: '#/$defs/BinaryOp'
+        svd: '#/$defs/SvdOp'
+        tan: '#/$defs/UnaryOp'
+        tanh: '#/$defs/UnaryOp'
+        tile: '#/$defs/TileOp'
+        top_k: '#/$defs/TopKOp'
+        transpose: '#/$defs/TransposeOp'
+        triangular_solve: '#/$defs/TriangularSolveOp'
+        unstack: '#/$defs/UnstackOp'
+        xor: '#/$defs/BinaryOp'
+      propertyName: op
+    oneOf:
+    - $ref: '#/$defs/UnaryOp'
+    - $ref: '#/$defs/RoundOp'
+    - $ref: '#/$defs/BinaryOp'
+    - $ref: '#/$defs/ClampOp'
+    - $ref: '#/$defs/SelectNOp'
+    - $ref: '#/$defs/IntegerPowOp'
+    - $ref: '#/$defs/ConvertElementTypeOp'
+    - $ref: '#/$defs/BitcastConvertTypeOp'
+    - $ref: '#/$defs/ReduceOp'
+    - $ref: '#/$defs/ArgExtremaOp'
+    - $ref: '#/$defs/CumReduceOp'
+    - $ref: '#/$defs/SortOp'
+    - $ref: '#/$defs/TopKOp'
+    - $ref: '#/$defs/DotGeneralOp'
+    - $ref: '#/$defs/EighOp'
+    - $ref: '#/$defs/SvdOp'
+    - $ref: '#/$defs/LuOp'
+    - $ref: '#/$defs/TriangularSolveOp'
+    - $ref: '#/$defs/ReshapeOp'
+    - $ref: '#/$defs/BroadcastInDimOp'
+    - $ref: '#/$defs/TransposeOp'
+    - $ref: '#/$defs/SqueezeOp'
+    - $ref: '#/$defs/ConcatenateOp'
+    - $ref: '#/$defs/SplitOp'
+    - $ref: '#/$defs/StackOp'
+    - $ref: '#/$defs/UnstackOp'
+    - $ref: '#/$defs/TileOp'
+    - $ref: '#/$defs/SliceOp'
+    - $ref: '#/$defs/DynamicSliceOp'
+    - $ref: '#/$defs/DynamicUpdateSliceOp'
+    - $ref: '#/$defs/GatherOp'
+    - $ref: '#/$defs/ScatterOp'
+    - $ref: '#/$defs/PadOp'
+    - $ref: '#/$defs/RevOp'
+    - $ref: '#/$defs/IotaOp'
+    - $ref: '#/$defs/RandomSplitOp'
+    - $ref: '#/$defs/RandomBitsOp'
+    - $ref: '#/$defs/ErrorIfOp'
+    - $ref: '#/$defs/CondOp'
+    - $ref: '#/$defs/ScanOp'
+    - $ref: '#/$defs/RematOp'
+    - $ref: '#/$defs/CustomJvpOp'
+    - $ref: '#/$defs/CustomVjpOp'
+  TensorSpec:
+    additionalProperties: false
+    properties:
+      dtype:
+        $ref: '#/$defs/DType'
+      name:
+        $ref: '#/$defs/VarId'
+      shape:
+        $ref: '#/$defs/Shape'
+    required:
+    - name
+    - shape
+    - dtype
+    type: object
+  TensorSpecList:
+    items:
+      $ref: '#/$defs/TensorSpec'
+    type: array
+  TileOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: tile
+        default: tile
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/TileParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  TileParams:
+    additionalProperties: false
+    properties:
+      reps:
+        $ref: '#/$defs/IndexList'
+    required:
+    - reps
+    type: object
+  TopKOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: top_k
+        default: top_k
+        type: string
+      out:
+        $ref: '#/$defs/VarPair'
+      params:
+        $ref: '#/$defs/TopKParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  TopKParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/SignedAxis'
+        default: -1
+      is_stable:
+        default: true
+        type: boolean
+      k:
+        $ref: '#/$defs/DimSize'
+    required:
+    - k
+    type: object
+  TransposeOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: transpose
+        default: transpose
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/TransposeParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  TransposeParams:
+    additionalProperties: false
+    properties:
+      permutation:
+        $ref: '#/$defs/Axes'
+    required:
+    - permutation
+    type: object
+  TreeDict:
+    additionalProperties: false
+    properties:
+      items:
+        additionalProperties:
+          $ref: '#/$defs/TreeNode'
+        type: object
+      kind:
+        const: dict
+        default: dict
+        type: string
+    type: object
+  TreeLeaf:
+    additionalProperties: false
+    properties:
+      index:
+        $ref: '#/$defs/Count'
+      kind:
+        const: leaf
+        default: leaf
+        type: string
+    required:
+    - index
+    type: object
+  TreeList:
+    additionalProperties: false
+    properties:
+      items:
+        $ref: '#/$defs/TreeNodeList'
+        default: []
+      kind:
+        const: list
+        default: list
+        type: string
+    type: object
+  TreeNode:
+    discriminator:
+      mapping:
+        dict: '#/$defs/TreeDict'
+        leaf: '#/$defs/TreeLeaf'
+        list: '#/$defs/TreeList'
+        none: '#/$defs/TreeNone'
+        tuple: '#/$defs/TreeTuple'
+      propertyName: kind
+    oneOf:
+    - $ref: '#/$defs/TreeLeaf'
+    - $ref: '#/$defs/TreeNone'
+    - $ref: '#/$defs/TreeTuple'
+    - $ref: '#/$defs/TreeList'
+    - $ref: '#/$defs/TreeDict'
+  TreeNodeList:
+    items:
+      $ref: '#/$defs/TreeNode'
+    type: array
+  TreeNone:
+    additionalProperties: false
+    properties:
+      kind:
+        const: none
+        default: none
+        type: string
+    type: object
+  TreeTuple:
+    additionalProperties: false
+    properties:
+      items:
+        $ref: '#/$defs/TreeNodeList'
+        default: []
+      kind:
+        const: tuple
+        default: tuple
+        type: string
+    type: object
+  TriangularSolveOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarPair'
+      op:
+        const: triangular_solve
+        default: triangular_solve
+        type: string
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/TriangularSolveParams'
+    required:
+    - args
+    - out
+    type: object
+  TriangularSolveParams:
+    additionalProperties: false
+    properties:
+      conjugate_a:
+        default: false
+        type: boolean
+      left_side:
+        default: true
+        type: boolean
+      lower:
+        default: false
+        type: boolean
+      transpose_a:
+        default: false
+        type: boolean
+      unit_diagonal:
+        default: false
+        type: boolean
+    type: object
+  UnaryOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        $ref: '#/$defs/UnaryOpName'
+      out:
+        $ref: '#/$defs/VarSingle'
+      params:
+        $ref: '#/$defs/NoParams'
+    required:
+    - op
+    - args
+    - out
+    type: object
+  UnaryOpName:
+    enum:
+    - neg
+    - abs
+    - square
+    - exp
+    - log
+    - log1p
+    - expm1
+    - sqrt
+    - rsqrt
+    - cbrt
+    - sin
+    - cos
+    - tan
+    - asin
+    - acos
+    - atan
+    - sinh
+    - cosh
+    - tanh
+    - asinh
+    - acosh
+    - atanh
+    - logistic
+    - erf
+    - erfc
+    - erf_inv
+    - floor
+    - ceil
+    - sign
+    - is_finite
+    - not
+    - copy
+    - stop_gradient
+    - random_seed
+    - random_wrap
+    - random_unwrap
+    type: string
+  UnstackOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarSingle'
+      op:
+        const: unstack
+        default: unstack
+        type: string
+      out:
+        items:
+          $ref: '#/$defs/VarId'
+        maxItems: 256
+        minItems: 1
+        type: array
+      params:
+        $ref: '#/$defs/UnstackParams'
+    required:
+    - args
+    - params
+    - out
+    type: object
+  UnstackParams:
+    additionalProperties: false
+    properties:
+      axis:
+        $ref: '#/$defs/Axis'
+    required:
+    - axis
+    type: object
+  VarId:
+    maxLength: 64
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  VarList:
+    items:
+      $ref: '#/$defs/VarId'
+    type: array
+  VarPair:
+    maxItems: 2
+    minItems: 2
+    prefixItems:
+    - $ref: '#/$defs/VarId'
+    - $ref: '#/$defs/VarId'
+    type: array
+  VarSingle:
+    maxItems: 1
+    minItems: 1
+    prefixItems:
+    - $ref: '#/$defs/VarId'
+    type: array
+  VarTriple:
+    maxItems: 3
+    minItems: 3
+    prefixItems:
+    - $ref: '#/$defs/VarId'
+    - $ref: '#/$defs/VarId'
+    - $ref: '#/$defs/VarId'
+    type: array
+$schema: https://json-schema.org/draft/2020-12/schema
+additionalProperties: false
+properties:
+  const_values:
+    $ref: '#/$defs/ConstValueMap'
+    description: Constant tensor payloads keyed by skeleton const name (const_var
+      -> ConstValue).
+  in_tree:
+    $ref: '#/$defs/TreeNode'
+  ir_version:
+    const: 1
+    default: 1
+    type: integer
+  name:
+    $ref: '#/$defs/FnName'
+    default: fn
+  out_tree:
+    $ref: '#/$defs/TreeNode'
+  skeleton:
+    $ref: '#/$defs/FunctionSkeleton'
+required:
+- skeleton
+title: FunctionIR
+type: object

@@ -1,0 +1,353 @@
+$defs:
+  BindingName:
+    maxLength: 32
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  BytesConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: base64_le
+        default: base64_le
+        type: string
+      value:
+        maxLength: 700000
+        type: string
+    required:
+    - value
+    type: object
+  CallFnOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/VarList'
+        default: []
+      const_values:
+        $ref: '#/$defs/ConstValueMap'
+        description: Optional constant overrides (const_var -> ConstValue).
+      fn:
+        anyOf:
+        - $ref: '#/$defs/FnId'
+        - $ref: '#/$defs/FnName'
+        - $ref: function_ir.schema.yaml
+      op:
+        const: call_fn
+        default: call_fn
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+        default: []
+    required:
+    - fn
+    type: object
+  CallStageOp:
+    additionalProperties: false
+    properties:
+      args:
+        $ref: '#/$defs/PortBindingMap'
+        description: Stage input port bindings (port_name -> arg_var).
+      binding:
+        $ref: '#/$defs/BindingName'
+      op:
+        const: call_stage
+        default: call_stage
+        type: string
+      out:
+        $ref: '#/$defs/PortBindingMap'
+        description: Stage output port bindings (port_name -> out_var).
+        minProperties: 1
+      params:
+        $ref: '#/$defs/StageCallParams'
+      stage:
+        $ref: '#/$defs/StageName'
+    required:
+    - stage
+    - out
+    type: object
+  ConstValue:
+    discriminator:
+      mapping:
+        base64_le: '#/$defs/BytesConst'
+        non_finite: '#/$defs/NonFiniteConst'
+        scalar: '#/$defs/ScalarConst'
+      propertyName: encoding
+    oneOf:
+    - $ref: '#/$defs/ScalarConst'
+    - $ref: '#/$defs/NonFiniteConst'
+    - $ref: '#/$defs/BytesConst'
+  ConstValueMap:
+    additionalProperties:
+      $ref: '#/$defs/ConstValue'
+    propertyNames:
+      $ref: '#/$defs/VarId'
+    type: object
+  DagBody:
+    additionalProperties: false
+    description: Scoped execution block for ``loop`` and ``map`` (excludes top-level
+      session envelope fields).
+    properties:
+      cotangents:
+        $ref: '#/$defs/VarMap'
+        description: Output cotangent seeds for non-scalar VJP (target_var -> cotangent_var).
+      functions:
+        $ref: '#/$defs/FunctionMap'
+        description: DAG-local function table (local_fn_name -> FunctionIR).
+      grad_of:
+        $ref: '#/$defs/VarId'
+      grad_wrt:
+        $ref: '#/$defs/VarList'
+        default: []
+      ops:
+        $ref: '#/$defs/DagOpList'
+        default: []
+      outputs:
+        $ref: '#/$defs/VarList'
+        default: []
+    type: object
+  DagOp:
+    discriminator:
+      mapping:
+        call_fn: '#/$defs/CallFnOp'
+        call_stage: '#/$defs/CallStageOp'
+        loop: '#/$defs/LoopOp'
+        map: '#/$defs/MapOp'
+      propertyName: op
+    oneOf:
+    - $ref: '#/$defs/CallFnOp'
+    - $ref: '#/$defs/CallStageOp'
+    - $ref: '#/$defs/LoopOp'
+    - $ref: '#/$defs/MapOp'
+  DagOpList:
+    items:
+      $ref: '#/$defs/DagOp'
+    maxItems: 4096
+    type: array
+  FnId:
+    maxLength: 41
+    minLength: 10
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]{0,31}:[a-z2-7]{8}$
+    type: string
+  FnName:
+    maxLength: 32
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  FunctionMap:
+    additionalProperties:
+      $ref: function_ir.schema.yaml
+    propertyNames:
+      $ref: '#/$defs/FnName'
+    type: object
+  HandleId:
+    maxLength: 49
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]{0,31}(:[a-z2-7]{6,16})?$
+    type: string
+  HandleList:
+    items:
+      $ref: '#/$defs/HandleId'
+    type: array
+  HandleMap:
+    additionalProperties:
+      $ref: '#/$defs/HandleId'
+    propertyNames:
+      $ref: '#/$defs/VarId'
+    type: object
+  LoopOp:
+    additionalProperties: false
+    properties:
+      body:
+        $ref: '#/$defs/DagBody'
+      carry:
+        $ref: '#/$defs/VarMap'
+        description: Initial loop carry bindings (loop_carry_var -> outer_init_var).
+        minProperties: 1
+      carry_next:
+        $ref: '#/$defs/VarMap'
+        description: Next-iteration carry bindings produced in body (loop_carry_var
+          -> body_var).
+        minProperties: 1
+      history:
+        $ref: '#/$defs/VarList'
+        default: []
+      max_iters:
+        maximum: 10000
+        minimum: 1
+        type: integer
+      op:
+        const: loop
+        default: loop
+        type: string
+      out:
+        $ref: '#/$defs/VarMap'
+        description: Loop output bindings from carry or history (loop_var -> outer_out_var).
+        minProperties: 1
+      stop_if:
+        $ref: '#/$defs/VarId'
+      track_best:
+        $ref: '#/$defs/TrackBest'
+    required:
+    - max_iters
+    - carry
+    - carry_next
+    - body
+    - out
+    type: object
+  MapAxes:
+    additionalProperties:
+      $ref: '#/$defs/SignedAxis'
+    propertyNames:
+      $ref: '#/$defs/VarId'
+    type: object
+  MapOp:
+    additionalProperties: false
+    properties:
+      axes:
+        $ref: '#/$defs/MapAxes'
+        description: Mapped batch axis per body element variable (body_elem_var ->
+          axis).
+      body:
+        $ref: '#/$defs/DagBody'
+      microbatch_size:
+        default: 1
+        maximum: 1024
+        minimum: 1
+        type: integer
+      op:
+        const: map
+        default: map
+        type: string
+      out:
+        $ref: '#/$defs/VarList'
+      xs:
+        $ref: '#/$defs/VarMap'
+        description: Mapped slice bindings (body_elem_var -> outer_batch_var).
+        minProperties: 1
+    required:
+    - xs
+    - body
+    - out
+    type: object
+  NonFiniteConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: non_finite
+        default: non_finite
+        type: string
+      value:
+        enum:
+        - -inf
+        - inf
+        - nan
+        type: string
+    required:
+    - value
+    type: object
+  PortBindingMap:
+    additionalProperties:
+      $ref: '#/$defs/VarId'
+    propertyNames:
+      $ref: '#/$defs/PortName'
+    type: object
+  PortName:
+    maxLength: 64
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  ScalarConst:
+    additionalProperties: false
+    properties:
+      encoding:
+        const: scalar
+        default: scalar
+        type: string
+      value:
+        anyOf:
+        - type: boolean
+        - type: integer
+        - type: number
+    required:
+    - value
+    type: object
+  SignedAxis:
+    maximum: 7
+    minimum: -8
+    type: integer
+  StageCallParams:
+    additionalProperties: false
+    properties:
+      fast_inference:
+        type: boolean
+    type: object
+  StageName:
+    maxLength: 64
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  TrackBest:
+    additionalProperties: false
+    properties:
+      mode:
+        default: min
+        enum:
+        - min
+        - max
+        type: string
+      var:
+        $ref: '#/$defs/VarId'
+    required:
+    - var
+    type: object
+  VarId:
+    maxLength: 64
+    minLength: 1
+    pattern: ^[a-zA-Z_][a-zA-Z0-9_]*$
+    type: string
+  VarList:
+    items:
+      $ref: '#/$defs/VarId'
+    type: array
+  VarMap:
+    additionalProperties:
+      $ref: '#/$defs/VarId'
+    propertyNames:
+      $ref: '#/$defs/VarId'
+    type: object
+$schema: https://json-schema.org/draft/2020-12/schema
+additionalProperties: false
+description: Top-level task-agnostic execution DAG envelope.
+properties:
+  cotangents:
+    $ref: '#/$defs/VarMap'
+    description: Output cotangent seeds for non-scalar VJP (target_var -> cotangent_var).
+  fetch:
+    $ref: '#/$defs/VarList'
+    default: []
+  functions:
+    $ref: '#/$defs/FunctionMap'
+    description: DAG-local function table (local_fn_name -> FunctionIR).
+  grad_of:
+    $ref: '#/$defs/VarId'
+  grad_wrt:
+    $ref: '#/$defs/VarList'
+    default: []
+  inputs:
+    $ref: '#/$defs/HandleMap'
+    description: DAG input bindings (dag_var -> session_handle_id).
+  ir_version:
+    const: 1
+    default: 1
+    type: integer
+  ops:
+    $ref: '#/$defs/DagOpList'
+    default: []
+  outputs:
+    $ref: '#/$defs/VarList'
+    default: []
+  release:
+    $ref: '#/$defs/HandleList'
+    default: []
+title: DagIR
+type: object
