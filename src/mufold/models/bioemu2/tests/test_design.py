@@ -230,7 +230,7 @@ def test_coordinate_gradient_policy_and_finite_differences_through_sampling(mode
         kernel="xla",
         remat=True,
         gradients=GradientPolicy(coordinate_gradients=True),
-        sampler=SamplerConfig(alignment_reverse_diff=False),
+        sampler=SamplerConfig(alignment_reverse_diff=True, step_scale=1.5),
     )
     x, key = soft_sequence(f), jax.random.key(15)
     fn = eqx.filter_jit(lambda loss, p: loss.evaluate_one(p, key=key)[0])

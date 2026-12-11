@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -13,7 +13,7 @@ from mufold.nn.alphafold3.transition import Transition
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import compute_dtype
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 from mufold.sampling import edm_denoised, edm_input
 
 __all__ = [
@@ -46,6 +46,7 @@ class DenoiserContext(eqx.Module):
 class DiffusionConditioning(eqx.Module):
     """AF3 Algorithm 21: build the per-sample single and shared pair conditioning."""
 
+    fp32_weights: ClassVar[bool] = True
     relpe: RelativePositionEncoding
     layernorm_z_trunk: LayerNorm | None
     linear_no_bias_z_trunk: Linear | None
@@ -107,56 +108,57 @@ class DiffusionConditioning(eqx.Module):
         z_trunk: Float[Array, "... n n c_z"],
     ) -> Float[Array, "... n n c_zpd"]:
         """The noise-independent pair conditioning, shared across all samples."""
-
-        def _relpe_slab(i0: Array | int, size: int) -> Array:
-            if isinstance(relp, Mapping):
-                asym = relp["asym_id"]
-                res = relp["residue_index"]
-                ent = relp["entity_id"]
-                tok = relp["token_index"]
-                sym = relp["sym_id"]
-                cyc = relp.get("cyclic_period")
-                return self.relpe.from_ids(
-                    asym,
-                    res,
-                    ent,
-                    tok,
-                    sym,
-                    cyclic_period=cyc,
-                    row_asym_id=jax.lax.dynamic_slice_in_dim(asym, i0, size, axis=-1),
-                    row_residue_index=jax.lax.dynamic_slice_in_dim(res, i0, size, axis=-1),
-                    row_entity_id=jax.lax.dynamic_slice_in_dim(ent, i0, size, axis=-1),
-                    row_token_index=jax.lax.dynamic_slice_in_dim(tok, i0, size, axis=-1),
-                    row_sym_id=jax.lax.dynamic_slice_in_dim(sym, i0, size, axis=-1),
-                    row_cyclic_period=None if cyc is None else jax.lax.dynamic_slice_in_dim(cyc, i0, size, axis=-1),
-                )
-            return self.relpe(jax.lax.dynamic_slice_in_dim(relp, i0, size, axis=-3))
-
-        dt = compute_dtype() or z_trunk.dtype
-
-        def slab(relp_emb: Array, z_i: Array) -> Array:
-            z_pair_trunk = z_i
-            if self.layernorm_z_trunk is not None and self.linear_no_bias_z_trunk is not None:
-                z_pair_trunk = self.linear_no_bias_z_trunk(self.layernorm_z_trunk(z_i))
-            pair_z = jnp.concatenate([z_pair_trunk, relp_emb], axis=-1)
-            pair_z = self.linear_no_bias_z(self.layernorm_z(pair_z))
-            pair_z = pair_z + self.transition_z1(pair_z)
-            return (pair_z + self.transition_z2(pair_z)).astype(dt)
-
         n = z_trunk.shape[-2]
-        c_zpd = self.linear_no_bias_z.out_features
-        lead_size = 1
-        for d in z_trunk.shape[:-3]:
-            lead_size *= d
-        rc = row_chunk_size(
-            n, lead_size * n * (2 * c_zpd) * max(z_trunk.dtype.itemsize, 4), budget=64 << 20, max_chunk=n
-        )
-        return map_rows(
-            n,
-            lambda i0, sz: slab(_relpe_slab(i0, sz), jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=-3)),
-            chunk_size=rc,
-            axis=-3,
-        )
+        out_dtype = (compute_dtype() or jnp.bfloat16) if bf16_pair_carry(n) else jnp.float32
+
+        with autocast(None):
+
+            def _relpe_slab(i0: Array | int, size: int) -> Array:
+                if isinstance(relp, Mapping):
+                    asym = relp["asym_id"]
+                    res = relp["residue_index"]
+                    ent = relp["entity_id"]
+                    tok = relp["token_index"]
+                    sym = relp["sym_id"]
+                    cyc = relp.get("cyclic_period")
+                    return self.relpe.from_ids(
+                        asym,
+                        res,
+                        ent,
+                        tok,
+                        sym,
+                        cyclic_period=cyc,
+                        row_asym_id=jax.lax.dynamic_slice_in_dim(asym, i0, size, axis=-1),
+                        row_residue_index=jax.lax.dynamic_slice_in_dim(res, i0, size, axis=-1),
+                        row_entity_id=jax.lax.dynamic_slice_in_dim(ent, i0, size, axis=-1),
+                        row_token_index=jax.lax.dynamic_slice_in_dim(tok, i0, size, axis=-1),
+                        row_sym_id=jax.lax.dynamic_slice_in_dim(sym, i0, size, axis=-1),
+                        row_cyclic_period=None if cyc is None else jax.lax.dynamic_slice_in_dim(cyc, i0, size, axis=-1),
+                    )
+                return self.relpe(jax.lax.dynamic_slice_in_dim(relp, i0, size, axis=-3))
+
+            def slab(relp_emb: Array, z_i: Array) -> Array:
+                z_pair_trunk = z_i.astype(jnp.float32)
+                if self.layernorm_z_trunk is not None and self.linear_no_bias_z_trunk is not None:
+                    z_pair_trunk = self.linear_no_bias_z_trunk(self.layernorm_z_trunk(z_pair_trunk))
+                pair_z = jnp.concatenate([z_pair_trunk, relp_emb], axis=-1)
+                pair_z = self.linear_no_bias_z(self.layernorm_z(pair_z))
+                pair_z = pair_z + self.transition_z1(pair_z)
+                return (pair_z + self.transition_z2(pair_z)).astype(out_dtype)
+
+            c_zpd = self.linear_no_bias_z.out_features
+            lead_size = 1
+            for d in z_trunk.shape[:-3]:
+                lead_size *= d
+            rc = row_chunk_size(
+                n, lead_size * n * (2 * c_zpd) * max(z_trunk.dtype.itemsize, 4), budget=64 << 20, max_chunk=n
+            )
+            return map_rows(
+                n,
+                lambda i0, sz: slab(_relpe_slab(i0, sz), jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=-3)),
+                chunk_size=rc,
+                axis=-3,
+            )
 
     def __call__(
         self,
@@ -165,16 +167,17 @@ class DiffusionConditioning(eqx.Module):
         s_trunk: Float[Array, "... n c_s"],
         pair_z: Float[Array, "... n n c_zpd"],
     ) -> Float[Array, "... n_sample n c_s"]:
-        single_s = jnp.concatenate([s_trunk, s_inputs], axis=-1)
-        single_s = self.linear_no_bias_s(self.layernorm_s(single_s))
+        with autocast(None):
+            single_s = jnp.concatenate([s_trunk.astype(jnp.float32), s_inputs.astype(jnp.float32)], axis=-1)
+            single_s = self.linear_no_bias_s(self.layernorm_s(single_s))
 
-        # Noise enters as log-sigma relative to the data scale, Fourier-featurized.
-        noise_ratio = jnp.clip(noise_level / self.sigma_data, min=1e-10)
-        noise_n = self.fourier_embedding(jnp.log(noise_ratio) / 4).astype(single_s.dtype)
+            # Noise enters as log-sigma relative to the data scale, Fourier-featurized.
+            noise_ratio = jnp.clip(noise_level.astype(jnp.float32) / self.sigma_data, min=1e-10)
+            noise_n = self.fourier_embedding(jnp.log(noise_ratio) / 4).astype(single_s.dtype)
 
-        single_s = single_s[..., None, :, :] + self.linear_no_bias_n(self.layernorm_n(noise_n))[..., None, :]
-        single_s = single_s + self.transition_s1(single_s)
-        return single_s + self.transition_s2(single_s)
+            single_s = single_s[..., None, :, :] + self.linear_no_bias_n(self.layernorm_n(noise_n))[..., None, :]
+            single_s = single_s + self.transition_s1(single_s)
+            return single_s + self.transition_s2(single_s)
 
 
 class DiffusionModule(eqx.Module):
@@ -329,14 +332,14 @@ class DiffusionModule(eqx.Module):
             decoder, token = context.atoms.decoder, context.token
 
         dt = compute_dtype() or jnp.float32
-        a_token = a_token.astype(dt) + self.linear_no_bias_s(self.layernorm_s(s_single)).astype(dt)
+        a_token = a_token.astype(jnp.float32) + self.linear_no_bias_s(self.layernorm_s(s_single))
         a_token = self.diffusion_transformer(
-            a_token,
+            a_token.astype(dt),
             s_single.astype(dt),
             None if token is not None else pair_z.astype(dt),
             extra_attn_bias=extra_attn_bias,
             prepared=token,
-        )
+        ).astype(jnp.float32)
         a_token = self.layernorm_a(a_token)
         return self.atom_attention_decoder(
             a_token,

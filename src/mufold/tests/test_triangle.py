@@ -61,3 +61,29 @@ def test_fused_triangle_attention_chunked_matches_unchunked() -> None:
                     np.testing.assert_allclose(
                         np.asarray(chunked, np.float32), np.asarray(full, np.float32), rtol=2e-2, atol=2e-2
                     )
+
+
+def test_xla_trimul_keeps_fp32_norm_and_accumulation_under_bf16() -> None:
+    import equinox as eqx
+
+    from mufold.nn.triangle import TriangleMultiplication
+
+    tm = TriangleMultiplication(4, outgoing=True, key=jax.random.key(0))
+    w_a = jnp.array([[200.0, 4.0, 0.0, 0.0], [200.0, -4.0, 0.0, 0.0], [200.0, 4.0, 0.0, 0.0], [200.0, -4.0, 0.0, 0.0]])
+    w_b = jnp.broadcast_to(jnp.array([200.0, 4.0, 0.0, 0.0]), (4, 4))
+    tm = eqx.tree_at(
+        lambda m: (m.p_in.weight, m.g_in.weight, m.p_out.weight, m.g_out.weight),
+        tm,
+        (jnp.concatenate([w_a, w_b]), jnp.zeros((8, 4)), jnp.eye(4), jnp.eye(4)),
+    )
+    mask = jnp.ones((2, 2), jnp.float32)
+    # +1000 offset vanishes if z casts to bf16 before layer_norm_in (ULP=4 > 1); k=0 adds +20000 and
+    # k=1 adds ±8, which vanishes if einsum outputs bf16 before layer_norm_out (ULP=128 > 8).
+    row = jnp.array([[1.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, -1.0]], jnp.float32)
+    z = jnp.broadcast_to(row[None], (2, 2, 4)) + 1000.0
+    with autocast(jnp.bfloat16):
+        out = tm(z, mask, kernel="xla").astype(jnp.float32)
+        g = jax.grad(lambda x: jnp.sum(tm(x, mask, kernel="xla").astype(jnp.float32)))(z)
+    assert float(out[0, 0, 0]) > 0.7
+    assert g.dtype == jnp.float32
+    assert not np.array_equal(np.asarray(g), np.asarray(g.astype(jnp.bfloat16).astype(jnp.float32)))

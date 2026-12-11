@@ -303,7 +303,7 @@ class OpenDDEDesignFeatures(eqx.Module):
             kr, kt = jax.random.split(key)
             rotation = uniform_random_rotation(kr, (len(rows),))
             pos = jnp.einsum("lac,ldc->lad", atoms["ref_pos"][rows], rotation)
-            pos += jax.random.normal(kt, (len(rows), 1, 3))
+            pos += jax.random.uniform(kt, (len(rows), 1, 3), minval=-1.0, maxval=1.0)
             atoms["ref_pos"] = atoms["ref_pos"].at[rows].set(pos)
         n, capacity = len(counts), self.atom_capacity
         starts = jnp.cumsum(counts) - counts

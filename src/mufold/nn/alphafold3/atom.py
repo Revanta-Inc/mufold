@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -15,7 +17,7 @@ from mufold.nn.attention import trunk_pad_mask
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import large_n_above
+from mufold.nn.precision import autocast, large_n_above
 
 __all__ = ["AtomAttentionDecoder", "AtomAttentionEncoder", "AtomConditioning"]
 
@@ -54,6 +56,7 @@ class AtomConditioning(eqx.Module):
 
 
 class AtomAttentionEncoder(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     linear_no_bias_ref_pos: Linear
     linear_no_bias_ref_charge: Linear
     linear_no_bias_f: Linear
@@ -145,60 +148,66 @@ class AtomAttentionEncoder(eqx.Module):
         window_chunk: int | None = None,
     ) -> tuple[Float[Array, "... t q k c_atompair"], Float[Array, "... n_atom c_atom"]]:
         """Build the noise-independent atom and atom-pair features."""
-        n_atom = ref_pos.shape[-2]
+        with autocast(None):
+            n_atom = ref_pos.shape[-2]
+            ref_pos = ref_pos.astype(jnp.float32)
+            ref_charge = ref_charge.astype(jnp.float32)
+            ref_mask = ref_mask.astype(jnp.float32)
+            d_lm = d_lm.astype(jnp.float32)
+            v_lm = v_lm.astype(jnp.float32)
 
-        c_l = self.linear_no_bias_ref_pos(ref_pos) + self.linear_no_bias_ref_charge(
-            # arcsinh keeps formal charges on a comparable scale to the rest.
-            jnp.arcsinh(ref_charge)[..., None]
-        )
-        # Atom names arrive one-hot per character, `[..., n_atom, 4, 64]`; they
-        # are consumed as one flat 256-wide block.
-        name_chars = ref_atom_name_chars.reshape(*ref_atom_name_chars.shape[:-2], -1)
-        features = jnp.concatenate([ref_mask[..., None], ref_element, name_chars], axis=-1)
-        c_l = (c_l + self.linear_no_bias_f(features.astype(c_l.dtype))) * ref_mask[..., None]
+            c_l = self.linear_no_bias_ref_pos(ref_pos) + self.linear_no_bias_ref_charge(
+                # arcsinh keeps formal charges on a comparable scale to the rest.
+                jnp.arcsinh(ref_charge)[..., None]
+            )
+            # Atom names arrive one-hot per character, `[..., n_atom, 4, 64]`; they
+            # are consumed as one flat 256-wide block.
+            name_chars = ref_atom_name_chars.reshape(*ref_atom_name_chars.shape[:-2], -1)
+            features = jnp.concatenate([ref_mask[..., None], ref_element, name_chars], axis=-1)
+            c_l = (c_l + self.linear_no_bias_f(features.astype(c_l.dtype))) * ref_mask[..., None]
 
-        mask = trunk_pad_mask(n_atom, self.n_queries, self.n_keys)[..., None]
-        p_lm = (self.linear_no_bias_d(d_lm) * v_lm) * mask
-        # Inverse square distance, then the validity of the pair itself.
-        inv_sq = 1.0 / (1.0 + jnp.sum(jnp.square(d_lm), axis=-1, keepdims=True))
-        p_lm = p_lm + self.linear_no_bias_invd(inv_sq) * v_lm
-        p_lm = p_lm + self.linear_no_bias_v(v_lm.astype(p_lm.dtype))
+            mask = trunk_pad_mask(n_atom, self.n_queries, self.n_keys)[..., None]
+            p_lm = (self.linear_no_bias_d(d_lm) * v_lm) * mask
+            # Inverse square distance, then the validity of the pair itself.
+            inv_sq = 1.0 / (1.0 + jnp.sum(jnp.square(d_lm), axis=-1, keepdims=True))
+            p_lm = p_lm + self.linear_no_bias_invd(inv_sq) * v_lm
+            p_lm = p_lm + self.linear_no_bias_v(v_lm.astype(p_lm.dtype))
 
-        if z is not None:
-            if self.layernorm_z is None or self.linear_no_bias_z is None:
-                raise ValueError("z was supplied but this encoder was built without coords")
-            idx_q, idx_k = block_qk(atom_to_token_idx, self.n_queries, self.n_keys, axis=-1)
-            n_trunks = int(idx_q.shape[0])
-            layernorm_z, linear_z = self.layernorm_z, self.linear_no_bias_z
+            if z is not None:
+                if self.layernorm_z is None or self.linear_no_bias_z is None:
+                    raise ValueError("z was supplied but this encoder was built without coords")
+                idx_q, idx_k = block_qk(atom_to_token_idx, self.n_queries, self.n_keys, axis=-1)
+                n_trunks = int(idx_q.shape[0])
+                layernorm_z, linear_z = self.layernorm_z, self.linear_no_bias_z
 
-            def _proj_win(iq_sl: Array, ik_sl: Array) -> Array:
-                return linear_z(layernorm_z(gather_pair_in_trunks(z, iq_sl, ik_sl)))
+                def _proj_win(iq_sl: Array, ik_sl: Array) -> Array:
+                    return linear_z(layernorm_z(gather_pair_in_trunks(z, iq_sl, ik_sl).astype(jnp.float32)))
 
-            lead_size = 1
-            for d in z.shape[:-3]:
-                lead_size *= d
-            w_chunk = (
-                min(n_trunks, window_chunk)
-                if window_chunk is not None
-                else row_chunk_size(
-                    n_trunks,
-                    lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4,
-                    budget=64 << 20,
-                    max_chunk=n_trunks,
+                lead_size = 1
+                for d in z.shape[:-3]:
+                    lead_size *= d
+                w_chunk = (
+                    min(n_trunks, window_chunk)
+                    if window_chunk is not None
+                    else row_chunk_size(
+                        n_trunks,
+                        lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4,
+                        budget=64 << 20,
+                        max_chunk=n_trunks,
+                    )
                 )
-            )
-            pair = map_rows(
-                n_trunks,
-                lambda w0, sz: _proj_win(
-                    jax.lax.dynamic_slice_in_dim(idx_q, w0, sz, axis=0),
-                    jax.lax.dynamic_slice_in_dim(idx_k, w0, sz, axis=0),
-                ),
-                chunk_size=w_chunk,
-                threshold=None if (window_chunk is not None or z.shape[-2] > large_n_above()) else n_trunks,
-                axis=-4,
-            )
-            p_lm = p_lm + pair
-        return p_lm, c_l
+                pair = map_rows(
+                    n_trunks,
+                    lambda w0, sz: _proj_win(
+                        jax.lax.dynamic_slice_in_dim(idx_q, w0, sz, axis=0),
+                        jax.lax.dynamic_slice_in_dim(idx_k, w0, sz, axis=0),
+                    ),
+                    chunk_size=w_chunk,
+                    threshold=None if (window_chunk is not None or z.shape[-2] > large_n_above()) else n_trunks,
+                    axis=-4,
+                )
+                p_lm = p_lm + pair
+            return p_lm, c_l
 
     def _condition_on_trunk(self, c_l: Array, s: Float[Array, "... n_token c_s"], atom_to_token_idx: Array) -> Array:
         if self.layernorm_s is None or self.linear_no_bias_s is None:
@@ -224,10 +233,13 @@ class AtomAttentionEncoder(eqx.Module):
         *,
         atom_mask: Array | None = None,
     ) -> AtomConditioning:
-        p_lm, c_l = cache
-        c_l = self._condition_on_trunk(c_l, s, atom_to_token_idx)
-        p_lm = self._condition_pairs(p_lm, c_l)
-        return AtomConditioning(c_l, p_lm, self.atom_transformer.prepare(c_l, p_lm, atom_mask=atom_mask))
+        with autocast(None):
+            p_lm, c_l = cache
+            p_lm = p_lm.astype(jnp.float32)
+            c_l = c_l.astype(jnp.float32)
+            c_l = self._condition_on_trunk(c_l, s.astype(jnp.float32), atom_to_token_idx)
+            p_lm = self._condition_pairs(p_lm, c_l)
+            return AtomConditioning(c_l, p_lm, self.atom_transformer.prepare(c_l, p_lm, atom_mask=atom_mask))
 
     def encode(
         self,
@@ -242,15 +254,16 @@ class AtomAttentionEncoder(eqx.Module):
     ) -> tuple[Array, Array]:
         """The per-step half of the conditioned encoder: `(a, q_l)`."""
         assert self.linear_no_bias_r is not None
-        q_l = conditioning.c_l + self.linear_no_bias_r(r_l)
-        q_l = self.atom_transformer(q_l, None, None, prepared=conditioning.encoder, atom_mask=atom_mask)
-        q_proj = jax.nn.relu(self.linear_no_bias_q(q_l))
-        if token_atom_index is not None and token_atom_mask is not None:
-            a = mean_over_token_atoms(q_proj, token_atom_index, token_atom_mask)
-        else:
-            owner = atom_to_token_idx if atom_mask is None else jnp.where(atom_mask, atom_to_token_idx, n_token)
-            a = aggregate_atom_to_token(q_proj, owner, n_token, reduce="mean")
-        return a, q_l
+        with autocast(None):
+            q_l = conditioning.c_l.astype(jnp.float32) + self.linear_no_bias_r(r_l.astype(jnp.float32))
+            q_l = self.atom_transformer(q_l, None, None, prepared=conditioning.encoder, atom_mask=atom_mask)
+            q_proj = jax.nn.relu(self.linear_no_bias_q(q_l))
+            if token_atom_index is not None and token_atom_mask is not None:
+                a = mean_over_token_atoms(q_proj, token_atom_index, token_atom_mask)
+            else:
+                owner = atom_to_token_idx if atom_mask is None else jnp.where(atom_mask, atom_to_token_idx, n_token)
+                a = aggregate_atom_to_token(q_proj, owner, n_token, reduce="mean")
+            return a, q_l
 
     def __call__(
         self,
@@ -281,40 +294,44 @@ class AtomAttentionEncoder(eqx.Module):
         if s is None and n_token is None:
             raise ValueError("n_token is required when no single embedding is supplied")
 
-        if cache is not None:
-            p_lm, c_l = cache
-        else:
-            p_lm, c_l = self.prepare_cache(
-                ref_pos,
-                ref_charge,
-                ref_mask,
-                ref_element,
-                ref_atom_name_chars,
-                d_lm,
-                v_lm,
-                atom_to_token_idx,
-                z=z if r_l is not None else None,
-            )
+        with autocast(None):
+            if cache is not None:
+                p_lm, c_l = cache
+                p_lm = p_lm.astype(jnp.float32)
+                c_l = c_l.astype(jnp.float32)
+            else:
+                p_lm, c_l = self.prepare_cache(
+                    ref_pos,
+                    ref_charge,
+                    ref_mask,
+                    ref_element,
+                    ref_atom_name_chars,
+                    d_lm,
+                    v_lm,
+                    atom_to_token_idx,
+                    z=z if r_l is not None else None,
+                )
 
-        if r_l is not None:
-            assert s is not None
-            assert self.linear_no_bias_r is not None
-            n_token = s.shape[-2]
-            c_l = self._condition_on_trunk(c_l, s, atom_to_token_idx)
-            q_l = c_l + self.linear_no_bias_r(r_l)
-        else:
-            q_l = c_l
+            if r_l is not None:
+                assert s is not None
+                assert self.linear_no_bias_r is not None
+                n_token = s.shape[-2]
+                c_l = self._condition_on_trunk(c_l, s.astype(jnp.float32), atom_to_token_idx)
+                q_l = c_l + self.linear_no_bias_r(r_l.astype(jnp.float32))
+            else:
+                q_l = c_l
 
-        p_lm = self._condition_pairs(p_lm, c_l)
-        q_l = self.atom_transformer(q_l, c_l, p_lm, atom_mask=atom_mask)
+            p_lm = self._condition_pairs(p_lm, c_l)
+            q_l = self.atom_transformer(q_l, c_l, p_lm, atom_mask=atom_mask)
 
-        assert n_token is not None  # established above
-        owner = atom_to_token_idx if atom_mask is None else jnp.where(atom_mask, atom_to_token_idx, n_token)
-        a = aggregate_atom_to_token(jax.nn.relu(self.linear_no_bias_q(q_l)), owner, n_token, reduce="mean")
-        return a, q_l, c_l, p_lm
+            assert n_token is not None  # established above
+            owner = atom_to_token_idx if atom_mask is None else jnp.where(atom_mask, atom_to_token_idx, n_token)
+            a = aggregate_atom_to_token(jax.nn.relu(self.linear_no_bias_q(q_l)), owner, n_token, reduce="mean")
+            return a, q_l, c_l, p_lm
 
 
 class AtomAttentionDecoder(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
     linear_no_bias_a: Linear
     layernorm_q: LayerNorm
     linear_no_bias_out: Linear
@@ -348,7 +365,10 @@ class AtomAttentionDecoder(eqx.Module):
         )
 
     def prepare(self, c_skip: Array, p_skip: Array, *, atom_mask: Array | None = None) -> Prepared:
-        return self.atom_transformer.prepare(c_skip, p_skip, atom_mask=atom_mask)
+        with autocast(None):
+            return self.atom_transformer.prepare(
+                c_skip.astype(jnp.float32), p_skip.astype(jnp.float32), atom_mask=atom_mask
+            )
 
     def __call__(
         self,
@@ -361,7 +381,12 @@ class AtomAttentionDecoder(eqx.Module):
         prepared: Prepared | None = None,
         atom_mask: Array | None = None,
     ) -> Float[Array, "... n_atom 3"]:
-        q = broadcast_token_to_atom(self.linear_no_bias_a(a), atom_to_token_idx) + q_skip
-        q = self.atom_transformer(q, c_skip, p_skip, prepared=prepared, atom_mask=atom_mask)
-        out = self.linear_no_bias_out(self.layernorm_q(q))
-        return out if atom_mask is None else jnp.where(atom_mask[:, None], out, 0)
+        with autocast(None):
+            q = broadcast_token_to_atom(
+                self.linear_no_bias_a(a.astype(jnp.float32)), atom_to_token_idx
+            ) + q_skip.astype(jnp.float32)
+            c_in = None if c_skip is None else c_skip.astype(jnp.float32)
+            p_in = None if p_skip is None else p_skip.astype(jnp.float32)
+            q = self.atom_transformer(q, c_in, p_in, prepared=prepared, atom_mask=atom_mask)
+            out = self.linear_no_bias_out(self.layernorm_q(q))
+            return out if atom_mask is None else jnp.where(atom_mask[:, None], out, 0)

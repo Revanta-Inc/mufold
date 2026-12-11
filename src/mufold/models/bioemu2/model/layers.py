@@ -33,9 +33,11 @@ def conditioning(c_in: int, c_out: int, key: Array) -> list[Any]:
 
 
 def ada_ln(x: Array, alpha: Array, beta: Array) -> Array:
-    mean = x.mean(-1, keepdims=True)
-    centered = x - mean
-    return centered * jax.lax.rsqrt(jnp.mean(centered**2, axis=-1, keepdims=True) + 1e-5) * (1 + alpha) + beta
+    x32 = x.astype(jnp.float32)
+    mean = x32.mean(-1, keepdims=True)
+    centered = x32 - mean
+    normed = centered * jax.lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + 1e-5)
+    return (normed * (1.0 + alpha.astype(jnp.float32)) + beta.astype(jnp.float32)).astype(x.dtype)
 
 
 class FourierEmbedding(eqx.Module):

@@ -204,48 +204,51 @@ class AtomAttentionEncoder(eqx.Module):
         def to_keys(x: Array) -> Array:
             return single_to_keys(x, matrix, W, H)
 
-        c = self.embed_atom_features(atom_features(feats))
-        q = c
-        p = None
-        if self.atom_encoder_depth > 0:
-            assert self.embed_atompair_ref_pos is not None
-            assert self.embed_atompair_ref_dist is not None
-            assert self.embed_atompair_mask is not None
-            ref_pos = feats["ref_pos"]
-            d = to_keys(ref_pos).reshape(K, 1, H, 3) - ref_pos.reshape(K, W, 1, 3)
-            d_norm = 1 / (1 + jnp.sum(d * d, axis=-1, keepdims=True))
-            mask_q = atom_mask.reshape(K, W, 1)
-            mask_k = to_keys(atom_mask[:, None].astype(jnp.float32)).reshape(K, 1, H).astype(bool)
-            uid = feats["ref_space_uid"]
-            uid_k = to_keys(uid[:, None].astype(jnp.float32)).reshape(K, 1, H).astype(uid.dtype)
-            v = (mask_q & mask_k & (uid.reshape(K, W, 1) == uid_k)).astype(jnp.float32)[..., None]
-            p = self.embed_atompair_ref_pos(d) * v
-            p = p + self.embed_atompair_ref_dist(d_norm) * v
-            p = p + self.embed_atompair_mask(v) * v
+        with autocast(None):
+            c = self.embed_atom_features(atom_features(feats))
+            q = c
+            p = None
+            if self.atom_encoder_depth > 0:
+                assert self.embed_atompair_ref_pos is not None
+                assert self.embed_atompair_ref_dist is not None
+                assert self.embed_atompair_mask is not None
+                ref_pos = feats["ref_pos"].astype(jnp.float32)
+                d = to_keys(ref_pos).reshape(K, 1, H, 3) - ref_pos.reshape(K, W, 1, 3)
+                d_norm = 1 / (1 + jnp.sum(d * d, axis=-1, keepdims=True))
+                mask_q = atom_mask.reshape(K, W, 1)
+                mask_k = to_keys(atom_mask[:, None].astype(jnp.float32)).reshape(K, 1, H).astype(bool)
+                uid = feats["ref_space_uid"]
+                uid_k = to_keys(uid[:, None].astype(jnp.float32)).reshape(K, 1, H).astype(uid.dtype)
+                v = (mask_q & mask_k & (uid.reshape(K, W, 1) == uid_k)).astype(jnp.float32)[..., None]
+                p = self.embed_atompair_ref_pos(d) * v
+                p = p + self.embed_atompair_ref_dist(d_norm) * v
+                p = p + self.embed_atompair_mask(v) * v
 
-        if self.structure_prediction:
-            assert s_trunk is not None
-            assert z is not None
-            assert self.s_to_c_trans is not None
-            assert self.z_to_p_trans is not None
-            assert p is not None
-            c = c + broadcast_to_atoms(_run(self.s_to_c_trans, s_trunk), feats["atom_to_token"], feats["atom_pad_mask"])
-            # A masked gather avoids materializing wide one-hot matrices for the contraction.
-            z_to_p = _run(self.z_to_p_trans, z)
-            tok = feats["atom_to_token"]
-            tok_k = jnp.round(to_keys(tok[:, None].astype(jnp.float32))).astype(tok.dtype)
-            valid_k = to_keys(feats["atom_pad_mask"][:, None].astype(jnp.float32))
-            valid = feats["atom_pad_mask"].reshape(K, W, 1, 1) * valid_k.reshape(K, 1, H, 1)
-            p = p + z_to_p[tok.reshape(K, W, 1), tok_k.reshape(K, 1, H)] * valid
+            if self.structure_prediction:
+                assert s_trunk is not None
+                assert z is not None
+                assert self.s_to_c_trans is not None
+                assert self.z_to_p_trans is not None
+                assert p is not None
+                c = c + broadcast_to_atoms(
+                    _run(self.s_to_c_trans, s_trunk.astype(jnp.float32)), feats["atom_to_token"], feats["atom_pad_mask"]
+                )
+                # A masked gather avoids materializing wide one-hot matrices for the contraction.
+                z_to_p = _run(self.z_to_p_trans, z.astype(jnp.float32))
+                tok = feats["atom_to_token"]
+                tok_k = jnp.round(to_keys(tok[:, None].astype(jnp.float32))).astype(tok.dtype)
+                valid_k = to_keys(feats["atom_pad_mask"][:, None].astype(jnp.float32))
+                valid = feats["atom_pad_mask"].reshape(K, W, 1, 1) * valid_k.reshape(K, 1, H, 1)
+                p = p + z_to_p[tok.reshape(K, W, 1), tok_k.reshape(K, 1, H)] * valid
 
-        if self.atom_encoder_depth > 0:
-            assert self.c_to_p_trans_q is not None
-            assert self.c_to_p_trans_k is not None
-            assert self.p_mlp is not None
-            assert p is not None
-            p = p + _run(self.c_to_p_trans_q, c.reshape(K, W, 1, -1))
-            p = p + _run(self.c_to_p_trans_k, to_keys(c).reshape(K, 1, H, -1))
-            p = p + _run(self.p_mlp, p)
+            if self.atom_encoder_depth > 0:
+                assert self.c_to_p_trans_q is not None
+                assert self.c_to_p_trans_k is not None
+                assert self.p_mlp is not None
+                assert p is not None
+                p = p + _run(self.c_to_p_trans_q, c.reshape(K, W, 1, -1))
+                p = p + _run(self.c_to_p_trans_k, to_keys(c).reshape(K, 1, H, -1))
+                p = p + _run(self.p_mlp, p)
         return AtomContext(q=q, c=c, p=p, matrix=matrix)
 
     def pair_biases(self, ctx: AtomContext, n_samples: int, *, broadcast: bool = False) -> Array:
@@ -268,18 +271,29 @@ class AtomAttentionEncoder(eqx.Module):
             # autocast: late in sampling, bf16 would quantise the scaled
             # input positions to ~0.1 A.
             with autocast(None):
-                q = q + self.r_to_q_trans(r).astype(q.dtype)
+                q = q.astype(jnp.float32) + self.r_to_q_trans(r.astype(jnp.float32))
         if self.atom_encoder_depth > 0:
             assert biases is not None
             q = self.atom_encoder(q, ctx.c[None], biases, feats["atom_pad_mask"], ctx.matrix, conditions)
 
-        q_to_a = _run(self.atom_to_token_trans, q)
+        q_to_a = _run(self.atom_to_token_trans, q).astype(jnp.float32)
         n_tokens = feats["restype"].shape[0]
         a = mean_over_atoms(q_to_a, feats["atom_to_token"], feats["atom_pad_mask"], n_tokens)
         return a, q
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
-        return (self.r_to_q_trans,)
+        return (
+            self.embed_atom_features,
+            self.embed_atompair_ref_pos,
+            self.embed_atompair_ref_dist,
+            self.embed_atompair_mask,
+            self.s_to_c_trans,
+            self.z_to_p_trans,
+            self.r_to_q_trans,
+            self.c_to_p_trans_k,
+            self.c_to_p_trans_q,
+            self.p_mlp,
+        )
 
 
 class AtomAttentionDecoder(eqx.Module):
@@ -322,10 +336,14 @@ class AtomAttentionDecoder(eqx.Module):
         feats: Feats,
         conditions: LayerCondition | None = None,
     ) -> Float[Array, "S N 3"]:
-        q = q + broadcast_to_atoms(self.a_to_q_trans(a), feats["atom_to_token"], feats["atom_pad_mask"])
+        with autocast(None):
+            a_to_q = broadcast_to_atoms(
+                self.a_to_q_trans(a.astype(jnp.float32)), feats["atom_to_token"], feats["atom_pad_mask"]
+            )
+        q = q.astype(jnp.float32) + a_to_q
         q = self.atom_decoder(q, ctx.c[None], biases, feats["atom_pad_mask"], ctx.matrix, conditions)
         with autocast(None):
             return _run(self.atom_feat_to_atom_pos_update, q.astype(jnp.float32))
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
-        return (self.atom_feat_to_atom_pos_update,)
+        return (self.a_to_q_trans, self.atom_feat_to_atom_pos_update)

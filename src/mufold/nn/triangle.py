@@ -103,7 +103,7 @@ def triangle_multiplicative_update(
     which = resolve_trimul_kernel(kernel, z_in, c_hidden=c_hidden, has_bias=has_bias, fast_variance=fast_variance)
     if which == "highpairformer":
         return _fused_update(z_in, mask, weights, outgoing=outgoing, eps=eps)
-    return _xla_update(z_in, mask, weights, outgoing=outgoing, eps=eps, fast_variance=fast_variance)
+    return _xla_update(z, mask, weights, outgoing=outgoing, eps=eps, fast_variance=fast_variance)
 
 
 def _fused_update(z: Array, mask: Array | None, w: TriangleWeights, *, outgoing: bool, eps: float) -> Array:
@@ -135,17 +135,20 @@ def _fused_update(z: Array, mask: Array | None, w: TriangleWeights, *, outgoing:
 def _xla_update(
     z: Array, mask: Array | None, w: TriangleWeights, *, outgoing: bool, eps: float, fast_variance: bool
 ) -> Array:
+    comp = w.p_in_weight.dtype
     if mask is None:
-        mask = jnp.ones(z.shape[:-1], z.dtype)
+        mask = jnp.ones(z.shape[:-1], comp)
     c_hidden = w.p_in_weight.shape[0] // 2
 
     def leading(bias: Array | None, width: int) -> Array:
         """A projection's bias laid along the channel-leading axis (zeros when it has none)."""
-        bias = jnp.zeros((width,), z.dtype) if bias is None else bias
+        bias = jnp.zeros((width,), comp) if bias is None else bias
         return bias[:, None, None]
 
+    # Run layer_norm_in on the un-cast residual stream (keeping fp32 stats and VJP when fp32_residuals=True).
     z_norm = layer_norm(z, w.norm_in_weight, w.norm_in_bias, eps, fast_variance=fast_variance)
-    projected = jnp.einsum("...ijc,oc->...oij", z_norm, jnp.concatenate([w.p_in_weight, w.g_in_weight]))
+    (z_norm_c,) = cast(z_norm)
+    projected = jnp.einsum("...ijc,oc->...oij", z_norm_c, jnp.concatenate([w.p_in_weight, w.g_in_weight]))
     signal = projected[..., : 2 * c_hidden, :, :]
     gate = projected[..., 2 * c_hidden :, :, :]
     if w.p_in_bias is not None or w.g_in_bias is not None:
@@ -156,12 +159,13 @@ def _xla_update(
     # Outgoing contracts over each pair's shared *target*; incoming over its
     # shared *source*.
     spec = "...cik,...cjk->...cij" if outgoing else "...cki,...ckj->...cij"
-    x = jnp.einsum(spec, a, b)
+    x = jnp.einsum(spec, a, b, preferred_element_type=jnp.float32)
     x = layer_norm(x, w.norm_out_weight, w.norm_out_bias, eps, fast_variance=fast_variance, axis=-3)
-    x = jnp.einsum("...hij,ch->...ijc", x, w.p_out_weight)
+    x_c = x.astype(a.dtype)
+    x = jnp.einsum("...hij,ch->...ijc", x_c, w.p_out_weight)
     if w.p_out_bias is not None:
         x = x + w.p_out_bias
-    gate = z_norm @ w.g_out_weight.T
+    gate = z_norm_c @ w.g_out_weight.T
     if w.g_out_bias is not None:
         gate = gate + w.g_out_bias
     return x * jax.nn.sigmoid(gate)

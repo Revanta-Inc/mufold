@@ -156,7 +156,7 @@ def test_trunk_with_highpairformer_kernels_matches_reference(case, model):
         assert_close(getattr(out, attr), ref[f"trunk1.{ref_key}"], rel=2e-2)
 
 
-def test_autocast_keeps_the_pair_residual_float32_like_the_reference():
+def test_autocast_keeps_pair_and_single_residuals_float32():
     from mufold.models.promera.model.trunk import PairformerLayer
     from mufold.nn.precision import autocast
 
@@ -167,7 +167,76 @@ def test_autocast_keeps_the_pair_residual_float32_like_the_reference():
     with autocast(jnp.bfloat16):
         s_out, z_out = layer(s, z, jnp.ones(5), jnp.ones((5, 5)), kernel="xla")
     assert z_out.dtype == jnp.float32
-    assert s_out.dtype == jnp.bfloat16
+    assert s_out.dtype == jnp.float32
+
+
+def test_bf16_atom_encoder_preserves_coordinate_precision():
+    from mufold.convert import cast_projections
+    from mufold.models.promera.model.encoders import AtomAttentionEncoder
+    from mufold.nn.precision import autocast
+
+    enc32 = AtomAttentionEncoder(16, 8, 16, 8, 8, 16, 389, 1, 2, structure_prediction=True, key=jax.random.key(0))
+    enc16 = cast_projections(enc32, jnp.bfloat16)
+    feats = {
+        "ref_pos": jax.random.normal(jax.random.key(1), (8, 3)),
+        "ref_charge": jnp.zeros((8,), jnp.float32),
+        "atom_pad_mask": jnp.ones((8,), jnp.float32),
+        "ref_element": jnp.zeros((8,), jnp.int32),
+        "ref_atom_name_chars": jnp.zeros((8, 4), jnp.int32),
+        "atom_is_std": jnp.ones((8,), jnp.float32),
+        "ref_hydrogens": jnp.zeros((8,), jnp.int32),
+        "ref_space_uid": jnp.arange(8, dtype=jnp.int32) // 2,
+        "atom_to_token": jnp.arange(8, dtype=jnp.int32) // 2,
+        "restype": jnp.zeros((4,), jnp.int32),
+    }
+    s, z = jax.random.normal(jax.random.key(2), (4, 16)), jax.random.normal(jax.random.key(3), (4, 4, 8))
+    r0, dr = (
+        jax.random.normal(jax.random.key(4), (1, 8, 3)) * 2.0,
+        jax.random.normal(jax.random.key(5), (1, 8, 3)) * 1e-3,
+    )
+
+    def run(enc):
+        ctx = enc.context(feats, s, z)
+        b, cond = enc.pair_biases(ctx, 1), enc.atom_encoder.conditions(ctx.c)
+        return enc(feats, ctx, b, r0, cond)[1], enc(feats, ctx, b, r0 + dr, cond)[1]
+
+    with autocast(jnp.bfloat16):
+        q0_16, q1_16 = run(enc16)
+    q0_32, q1_32 = run(enc32)
+    assert q0_16.dtype == jnp.float32
+    dq16, dq32 = np.asarray(q1_16 - q0_16), np.asarray(q1_32 - q0_32)
+    assert float(np.sum(dq16 * dq32) / (np.linalg.norm(dq16) * np.linalg.norm(dq32))) > 0.99
+
+
+def test_sample_diffusion_flows_alignment_gradient():
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from mufold.models.promera.config import DiffusionConfig
+    from mufold.models.promera.sampler import sample_diffusion
+
+    feats = {"atom_pad_mask": jnp.ones((12,), jnp.float32)}
+    probe = jax.random.normal(jax.random.key(10), (1, 12, 3))
+    target = jax.random.normal(jax.random.key(11), (1, 12, 3)) * 5.0
+    d = jax.random.normal(jax.random.key(12), target.shape)
+    d = d / jnp.linalg.norm(d)
+    diff: Any = SimpleNamespace(denoise=lambda _f, ctx, noisy, _s: ctx + 0.05 * noisy)
+
+    def loss(ctx):
+        coords = sample_diffusion(
+            diff,
+            feats,
+            cast(Any, ctx),
+            DiffusionConfig(sigma_max=1.0),
+            num_samples=1,
+            num_steps=2,
+            key=jax.random.key(0),
+        )
+        return jnp.sum(coords * probe)
+
+    eps = 1e-3
+    fd = float((loss(target + eps * d) - loss(target - eps * d)) / (2 * eps))
+    np.testing.assert_allclose(float(jnp.sum(jax.grad(loss)(target) * d)), fd, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(jax.default_backend() == "cpu", reason="bf16 runs on GPU/MPS only")

@@ -106,3 +106,23 @@ def test_checkpointed_rollout_preserves_value_and_conditioning_gradient(on_cpu) 
         assert np.isfinite(actual).all()
         np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=1e-4)
     assert any(np.any(np.asarray(g) != 0) for g in jax.tree.leaves(checkpointed[1]))
+
+
+def test_sample_flows_alignment_gradient(on_cpu) -> None:
+    from types import SimpleNamespace
+    from typing import Any
+
+    probe = jax.random.normal(jax.random.key(20), (1, 12, 3))
+    target = jax.random.normal(jax.random.key(21), (1, 12, 3)) * 5.0
+    d = jax.random.normal(jax.random.key(22), target.shape)
+    d = d / jnp.linalg.norm(d)
+    index = SimpleNamespace(atom_pad_mask=jnp.ones((12,), jnp.float32))
+    diff: Any = SimpleNamespace(denoise=lambda ctx, noisy, _s: ctx.target + 0.05 * noisy)
+
+    def loss(t):
+        ctx: Any = SimpleNamespace(n_atoms=12, index=index, target=t)
+        return jnp.sum(sample(diff, ctx, CFG, num_samples=1, num_steps=2, key=jax.random.key(0)) * probe)
+
+    eps = 1e-3
+    fd = float((loss(target + eps * d) - loss(target - eps * d)) / (2 * eps))
+    np.testing.assert_allclose(float(jnp.sum(jax.grad(loss)(target) * d)), fd, rtol=2e-2, atol=2e-2)

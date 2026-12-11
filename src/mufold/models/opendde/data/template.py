@@ -193,11 +193,11 @@ def template_slots(chains: Sequence[ChainTemplates], columns: np.ndarray) -> dic
 def _chain_slots(chain: ChainTemplates) -> list[EncodedTemplate]:
     """One chain's `MAX_TEMPLATES` slots, before the chains are laid side by side."""
     templates = chain.templates if chain.length > _MIN_TEMPLATE_LENGTH else ()
-    chosen = list(templates[:MAX_TEMPLATES]) or [_blank(chain.length, GAP_RESTYPE)]
-    return chosen + [_blank(chain.length, 0)] * (MAX_TEMPLATES - len(chosen))
+    chosen = list(templates[:MAX_TEMPLATES])
+    return chosen + [_blank(chain.length, GAP_RESTYPE)] * (MAX_TEMPLATES - len(chosen))
 
 
-def _blank(n_res: int, aatype: int) -> EncodedTemplate:
+def _blank(n_res: int, aatype: int = GAP_RESTYPE) -> EncodedTemplate:
     return EncodedTemplate(
         aatype=np.full(n_res, aatype, np.int32),
         atom_positions=np.zeros((n_res, _DENSE_ATOMS, 3), np.float32),

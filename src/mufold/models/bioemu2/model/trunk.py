@@ -16,7 +16,7 @@ from mufold.nn.linear import Linear
 from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
-from mufold.nn.precision import bf16_pair_carry, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.triangle import TriangleMultiplication
@@ -371,12 +371,16 @@ class PairMixerMSAModule(eqx.Module):
         *,
         kernel: TriangleKernel,
         remat: bool,
+        fp32_residuals: bool = False,
         prepared: tuple[Any, Any, Any, Any] | None = None,
     ) -> Array:
         parts = [feats["msa"], feats["has_deletion"][..., None], feats["deletion_value"][..., None]]
         if self.use_paired_feature:
             parts.append(feats["msa_paired"][..., None])
-        m = self.msa_proj(jnp.concatenate(parts, -1)) + self.s_proj(emb)[None, :]
+        with autocast(None if fp32_residuals else compute_dtype()):
+            m = self.msa_proj(jnp.concatenate(parts, -1)) + self.s_proj(emb)[None, :]
+        if fp32_residuals:
+            m = m.astype(jnp.float32)
         mask = feats["token_pad_mask"]
         pair_mask = mask[:, None] & mask[None, :]
         if not self.layers:
@@ -487,6 +491,18 @@ class PairMixerSequenceEmbedder(eqx.Module):
             Transition(cfg.token_z, cfg.token_z * 4, key=next(keys)) if cfg.use_unconditional_branch else None
         )
 
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (
+            self.s_init,
+            self.z_init_1,
+            self.z_init_2,
+            self.token_bonds,
+            self.rel_pos,
+            self.contact_conditioning,
+            self.msa_module.s_proj,
+            self.msa_module.msa_proj,
+        )
+
     def embed_inputs(
         self,
         s_inputs: Array,
@@ -494,17 +510,18 @@ class PairMixerSequenceEmbedder(eqx.Module):
         *,
         fp32_residuals: bool = False,
     ) -> EmbeddedInputs:
-        s_init = self.s_init(s_inputs)
-        z_init = self.z_init_1(s_inputs)[:, None] + self.z_init_2(s_inputs)[None, :]
-        if self.method_conditioning is not None:
-            sm, zm = self.method_conditioning(feats)
-            s_init = s_init + sm
-            z_init = z_init if zm is None else z_init + zm
-        z_init = z_init + self.rel_pos(feats) + self.token_bonds(feats["token_bonds"])
-        if self.contact_conditioning is not None:
-            z_init = z_init + self.contact_conditioning(feats)
-        if fp32_residuals:
-            s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
+        with autocast(None if fp32_residuals else compute_dtype()):
+            s_init = self.s_init(s_inputs)
+            z_init = self.z_init_1(s_inputs)[:, None] + self.z_init_2(s_inputs)[None, :]
+            if self.method_conditioning is not None:
+                sm, zm = self.method_conditioning(feats)
+                s_init = s_init + sm
+                z_init = z_init if zm is None else z_init + zm
+            z_init = z_init + self.rel_pos(feats) + self.token_bonds(feats["token_bonds"])
+            if self.contact_conditioning is not None:
+                z_init = z_init + self.contact_conditioning(feats)
+            if fp32_residuals:
+                s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def __call__(
@@ -535,40 +552,41 @@ class PairMixerSequenceEmbedder(eqx.Module):
             s_inputs = embedded.s_inputs
             c_z = int(z_init.shape[-1])
         else:
-            s_init = self.s_init(s_inputs)
-            z1 = self.z_init_1(s_inputs)
-            z2 = self.z_init_2(s_inputs)
-            method_z_1d: Array | None = None
-            if self.method_conditioning is not None:
-                sm = jnp.where(mask[:, None], self.method_conditioning.embedding(feats["method_feature"]), 0)
-                s_init = s_init + sm
-                if self.method_conditioning.pair_embedding is not None:
-                    method_z_1d = self.method_conditioning.pair_embedding(feats["method_feature"])
-            c_z = int(z1.shape[-1])
+            with autocast(None if fp32_residuals else compute_dtype()):
+                s_init = self.s_init(s_inputs)
+                z1 = self.z_init_1(s_inputs)
+                z2 = self.z_init_2(s_inputs)
+                method_z_1d: Array | None = None
+                if self.method_conditioning is not None:
+                    sm = jnp.where(mask[:, None], self.method_conditioning.embedding(feats["method_feature"]), 0)
+                    s_init = s_init + sm
+                    if self.method_conditioning.pair_embedding is not None:
+                        method_z_1d = self.method_conditioning.pair_embedding(feats["method_feature"])
+                c_z = int(z1.shape[-1])
 
-            def init_pair_slab(i0: Array | int, size: int) -> Array:
-                z1_sl = jax.lax.dynamic_slice_in_dim(z1, i0, size, axis=0)
-                z_sl = z1_sl[:, None] + z2[None, :]
-                if method_z_1d is not None:
-                    z_sl = z_sl + MethodConditioning.pair_row_slice(method_z_1d, mask, i0, size)
-                tb_sl = jax.lax.dynamic_slice_in_dim(feats["token_bonds"], i0, size, axis=0)
-                z_sl = z_sl + self.rel_pos.row_slice(feats, i0, size) + self.token_bonds(tb_sl)
-                if self.contact_conditioning is not None:
-                    z_sl = z_sl + self.contact_conditioning.row_slice(feats, i0, size)
-                return z_sl.astype(z_dtype) if z_dtype is not None else z_sl
+                def init_pair_slab(i0: Array | int, size: int) -> Array:
+                    z1_sl = jax.lax.dynamic_slice_in_dim(z1, i0, size, axis=0)
+                    z_sl = z1_sl[:, None] + z2[None, :]
+                    if method_z_1d is not None:
+                        z_sl = z_sl + MethodConditioning.pair_row_slice(method_z_1d, mask, i0, size)
+                    tb_sl = jax.lax.dynamic_slice_in_dim(feats["token_bonds"], i0, size, axis=0)
+                    z_sl = z_sl + self.rel_pos.row_slice(feats, i0, size) + self.token_bonds(tb_sl)
+                    if self.contact_conditioning is not None:
+                        z_sl = z_sl + self.contact_conditioning.row_slice(feats, i0, size)
+                    return z_sl.astype(z_dtype) if z_dtype is not None else z_sl
 
-            recompute_z_init = not unconditional and not fp32_residuals and n > large_n_above(2.0)
-            if recompute_z_init:
-                slab_fn = init_pair_slab
-            else:
-                z_init = map_rows(
-                    n,
-                    init_pair_slab,
-                    chunk_size=row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20),
-                    threshold=large_n_above(),
-                )
-            if fp32_residuals:
-                s_init = s_init.astype(jnp.float32)
+                recompute_z_init = not unconditional and not fp32_residuals and n > large_n_above(2.0)
+                if recompute_z_init:
+                    slab_fn = init_pair_slab
+                else:
+                    z_init = map_rows(
+                        n,
+                        init_pair_slab,
+                        chunk_size=row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20),
+                        threshold=large_n_above(),
+                    )
+                if fp32_residuals:
+                    s_init = s_init.astype(jnp.float32)
         if unconditional:
             if self.uncond_transition is None:
                 raise ValueError("this checkpoint has no unconditional trunk")
@@ -597,7 +615,9 @@ class PairMixerSequenceEmbedder(eqx.Module):
             s, z = carry_
             s = s_init + self.s_recycle(self.s_norm(s))
             z = _recycle_pair(z_init, z, self.z_norm, self.z_recycle, z_dtype=z_dtype, init_pair_slab=slab_fn)
-            z = self.msa_module(z, s_inputs, feats, kernel=kernel, remat=remat, prepared=q_msa)
+            z = self.msa_module(
+                z, s_inputs, feats, kernel=kernel, remat=remat, fp32_residuals=fp32_residuals, prepared=q_msa
+            )
             return s, self.pairmixer_module(z, pair_mask, kernel=kernel, remat=remat, prepared=q_mixer)
 
         s, z = recycle(

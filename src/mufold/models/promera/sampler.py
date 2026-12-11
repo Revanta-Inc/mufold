@@ -77,7 +77,9 @@ def sample_diffusion(
         step_inputs,
         draw=draw,
         augment=augment,
-        align=lambda noisy, denoised: weighted_rigid_align(noisy, denoised, atom_mask, atom_mask),
+        align=lambda noisy, denoised: weighted_rigid_align(
+            noisy, denoised, atom_mask, atom_mask, stop_alignment_gradient=False
+        ),
         guide=guide,
         noise_first=True,
         remat=remat,

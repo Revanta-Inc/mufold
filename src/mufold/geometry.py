@@ -190,15 +190,58 @@ def _kabsch_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
     return _horn_rotation(cov)
 
 
-def _kabsch_rotation_fwd(cov: Float[Array, "... 3 3"]) -> tuple[Float[Array, "... 3 3"], Float[Array, "... 3 3"]]:
-    return _horn_rotation(cov), cov
+def _kabsch_rotation_fwd(
+    cov: Float[Array, "... 3 3"],
+) -> tuple[Float[Array, "... 3 3"], tuple[Float[Array, "... 3 3"], Float[Array, "... 3 3"]]]:
+    rot = _horn_rotation(cov)
+    return rot, (cov, rot)
 
 
 def _kabsch_rotation_bwd(
-    cov: Float[Array, "... 3 3"], g_rot: Float[Array, "... 3 3"]
+    res: tuple[Float[Array, "... 3 3"], Float[Array, "... 3 3"]], g_rot: Float[Array, "... 3 3"]
 ) -> tuple[Float[Array, "... 3 3"]]:
-    _, vjp_fn = jax.vjp(_svd_rotation, cov)
-    return vjp_fn(g_rot)
+    # Implicit VJP of `R^T C = S = S^T` at forward `rot`: `[M omega]_x = R^T dC - dC^T R`, `M = tr(S) I - S`.
+    cov, rot = res
+    cov_scale = jnp.max(jnp.abs(cov), axis=(-2, -1))
+    degenerate = cov_scale < 1e-30
+    safe_scale = jnp.where(degenerate, 1.0, cov_scale)
+    cov_s = jnp.where(degenerate[..., None, None], 0.0, cov / safe_scale[..., None, None])
+
+    s = jnp.einsum("...ji,...jk->...ik", rot, cov_s, precision=jax.lax.Precision.HIGHEST)
+    s = 0.5 * (s + jnp.swapaxes(s, -1, -2))
+    a = s[..., 1, 1] + s[..., 2, 2]
+    b = s[..., 0, 0] + s[..., 2, 2]
+    c = s[..., 0, 0] + s[..., 1, 1]
+    d, e, f = -s[..., 0, 1], -s[..., 0, 2], -s[..., 1, 2]
+
+    c00 = b * c - f * f
+    c01 = e * f - d * c
+    c02 = d * f - b * e
+    c11 = a * c - e * e
+    c12 = d * e - a * f
+    c22 = a * b - d * d
+    det = a * c00 + d * c01 + e * c02
+    singular = degenerate | (det <= 1e-6)
+    scale_factor = jnp.where(singular, 0.0, 1.0 / jnp.where(singular, 1.0, det)) / safe_scale
+
+    rt_g = jnp.einsum("...ji,...jk->...ik", rot, g_rot, precision=jax.lax.Precision.HIGHEST)
+    r0 = rt_g[..., 2, 1] - rt_g[..., 1, 2]
+    r1 = rt_g[..., 0, 2] - rt_g[..., 2, 0]
+    r2 = rt_g[..., 1, 0] - rt_g[..., 0, 1]
+    u0 = (c00 * r0 + c01 * r1 + c02 * r2) * scale_factor
+    u1 = (c01 * r0 + c11 * r1 + c12 * r2) * scale_factor
+    u2 = (c02 * r0 + c12 * r1 + c22 * r2) * scale_factor
+
+    zeros = jnp.zeros_like(u0)
+    skew = jnp.stack(
+        [
+            jnp.stack([zeros, -u2, u1], axis=-1),
+            jnp.stack([u2, zeros, -u0], axis=-1),
+            jnp.stack([-u1, u0, zeros], axis=-1),
+        ],
+        axis=-2,
+    )
+    return (jnp.einsum("...ij,...jk->...ik", rot, skew, precision=jax.lax.Precision.HIGHEST),)
 
 
 _kabsch_rotation.defvjp(_kabsch_rotation_fwd, _kabsch_rotation_bwd)
@@ -230,7 +273,6 @@ def weighted_rigid_align(
 
     if (
         precision is None
-        and stop_alignment_gradient
         and not is_differentiating()
         and true_coords.ndim >= 2
         and true_coords.shape[-1] == 3

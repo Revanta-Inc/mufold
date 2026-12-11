@@ -20,7 +20,7 @@ from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_ker
 from mufold.nn.linear import Linear
 from mufold.nn.msa import msa_row_update
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
-from mufold.nn.precision import compute_dtype, dropout_residual
+from mufold.nn.precision import autocast, compute_dtype, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.progress import active_recycle, emit_trunk_block
 
@@ -252,7 +252,9 @@ class PairformerLayer(eqx.Module):
     def __init__(self, token_s: int, token_z: int, cfg: PairformerConfig, *, key: PRNGKeyArray) -> None:
         keys = jax.random.split(key, 4)
         update_s = not cfg.no_update_s
-        self.attention = AttentionPairBias(token_s, token_z, cfg.num_heads, key=keys[0]) if update_s else None
+        self.attention = (
+            AttentionPairBias(token_s, token_z, cfg.num_heads, fp32_core=True, key=keys[0]) if update_s else None
+        )
         (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(
             token_z, cfg.pairwise_head_width, cfg.pairwise_num_heads, keys[1]
         )
@@ -284,9 +286,15 @@ class PairformerLayer(eqx.Module):
             z = z + dropout_residual(self.tri_att_end(z, pair_mask, kernel=ta_k))
             z = self.transition_z(z, kernel=tm_k, residual=True)
         if self.attention is not None and self.transition_s is not None:
-            s = s + self.attention(s, self.attention.pair_bias(z), mask)
-            s = s + self.transition_s(s)
+            with autocast(None):
+                s = s.astype(jnp.float32)
+                bias = self.attention.pair_bias(z if z.dtype == jnp.bfloat16 else z.astype(jnp.float32))
+                s = s + self.attention(s, bias, mask.astype(jnp.float32))
+                s = s + self.transition_s(s)
         return s, z
+
+    def _fp32_subtrees(self) -> tuple[Any, ...]:
+        return (self.attention, self.transition_s) if self.attention is not None else ()
 
 
 class PairformerModule(eqx.Module):
@@ -311,6 +319,7 @@ class PairformerModule(eqx.Module):
         z32 = z.astype(jnp.float32)
         stacked, static = stack_blocks(self.layers, "Pairformer")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
+        s_carry = s.astype(jnp.float32) if sample.attention is not None else s
         plan = _plan_pair_layer(sample, sample.transition_z, z32, kernel)
         track_blocks = active_recycle() is not None
         n_blocks = len(self.layers)
@@ -324,7 +333,7 @@ class PairformerModule(eqx.Module):
 
             return scan_blocks(
                 Stacked(stacked, static),
-                (s, z),
+                (s_carry, z32),
                 eqx.filter_checkpoint(apply) if remat else apply,
                 what="Pairformer",
                 on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if track_blocks else None,
@@ -347,7 +356,7 @@ class PairformerModule(eqx.Module):
 
             out, _ = jax.lax.scan(
                 jax.checkpoint(tracked_step) if remat else tracked_step,
-                (s, z32),
+                (s_carry, z32),
                 (stacked, prepared, jnp.arange(n_blocks)),
             )
             return out
@@ -357,7 +366,7 @@ class PairformerModule(eqx.Module):
             layer = eqx.combine(params, static)
             return layer(*carry, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
 
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, (s, z32), (stacked, prepared))
+        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, (s_carry, z32), (stacked, prepared))
         return out
 
 
@@ -369,4 +378,6 @@ class DistogramModule(eqx.Module):
         self.distogram = linear(token_z, num_bins, key, bias=True)
 
     def __call__(self, z: Array) -> Array:
-        return self.distogram(z + jnp.swapaxes(z, 0, 1))
+        with autocast(None):
+            z32 = z.astype(jnp.float32)
+            return self.distogram(z32 + jnp.swapaxes(z32, 0, 1))

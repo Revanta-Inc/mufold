@@ -214,3 +214,28 @@ def test_a_chain_without_alignments_reads_its_query():
     assert (f["msa"][:, :9].argmax(-1) == query).all()
     np.testing.assert_array_equal(f["profile"][:9].argmax(-1), query)
     assert not f["has_deletion"].any()
+
+
+def test_ligand_token_frames_reject_colinear_and_masked_atoms():
+    from biotite.structure import Atom, array
+
+    from mufold.models.opendde.data.features import _token_frames, center_reference_conformers
+    from mufold.models.opendde.data.tokens import Token
+
+    # 3 conformers: bent (valid), colinear (invalid), bent with masked atom (invalid).
+    coords = np.array(
+        [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 0], [1, 0, 0], [2, 0, 0], [0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32
+    )
+    atoms = array(
+        [
+            Atom(c, chain_id="L", res_id=i // 3 + 1, res_name="LIG", atom_name=f"C{i}", element="C")
+            for i, c in enumerate(coords)
+        ]
+    )
+    atoms.set_annotation("mol_type", np.full(9, "ligand"))
+    atoms.set_annotation("ref_space_uid", np.repeat([0, 1, 2], 3))
+    atoms.set_annotation("ref_mask", np.array([1, 1, 1, 1, 1, 1, 1, 0, 1], np.int64))
+    has_frame, _ = _token_frames(atoms, [Token(0, (i,), (f"C{i}",), center_atom_index=i) for i in range(9)], coords)
+    assert has_frame.tolist() == [1, 1, 1, 0, 0, 0, 0, 0, 0]
+    moved = center_reference_conformers(np.zeros((300, 3), np.float32), np.arange(300), rng=np.random.default_rng(0))
+    assert np.all((moved >= -1.0) & (moved <= 1.0))

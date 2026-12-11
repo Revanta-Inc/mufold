@@ -100,6 +100,7 @@ def sample(
                 denoised,
                 atom_mask,
                 atom_mask,
+                stop_alignment_gradient=False,
                 precision=jax.lax.Precision.HIGHEST,
             )
 
