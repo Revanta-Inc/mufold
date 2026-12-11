@@ -512,15 +512,24 @@ def trunk_inputs(
     feats: Feats,
     *,
     return_relpos: bool = True,
+    retain_z_init: bool = True,
     row_chunk: int | None = None,
 ) -> EmbeddedInputs:
     s_init = model.s_init(s_inputs)
-    z1 = model.z_init_1(s_inputs)
-    z2 = model.z_init_2(s_inputs)
     msa_num_mask = None
     if "msa_mask" in feats:
         msa_mask = feats["msa_mask"].astype(jnp.float32)
         msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
+    if not retain_z_init:
+        return EmbeddedInputs(
+            s_inputs=s_inputs,
+            s_init=s_init,
+            z_init=None,
+            relpos=model.rel_pos(feats) if return_relpos else None,
+            msa_num_mask=msa_num_mask,
+        )
+    z1 = model.z_init_1(s_inputs)
+    z2 = model.z_init_2(s_inputs)
     if return_relpos:
         z_init = z1[:, None] + z2[None, :]
         z_init, relpos = add_pair_inputs(

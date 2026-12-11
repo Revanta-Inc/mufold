@@ -16,8 +16,6 @@ from mufold.models.opendde.data.pipeline import JobFeatures, features_for_job
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.models.opendde.model.structural import present_role_pairs
 from mufold.models.opendde.summary import DISTOGRAM_BINS, BinSpec
-from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, cut_af3_confidence
-from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.alphafold3.template import fold_template_slots, template_pair_features
 from mufold.nn.atoms import token_atom_table
@@ -289,19 +287,6 @@ def _apply_soft_inputs(
     return res_out, msa_out
 
 
-def _cut(
-    coords: Array, confidence: ConfidencePredictions | ReducedAf3Confidence, distogram: Array, n_token: int, n_atom: int
-) -> tuple[Array, ConfidencePredictions | ReducedAf3Confidence, Array]:
-    """Trim padded outputs back to the job's real tokens and atoms (a no-op when unpadded)."""
-    return (
-        coords if coords.shape[1] == n_atom else coords[:, :n_atom],
-        cut_af3_confidence(confidence, n_token, n_atom),
-        distogram
-        if (distogram.shape[0] == n_token and distogram.shape[1] == n_token)
-        else distogram[:n_token, :n_token],
-    )
-
-
 def _prepare(
     model: OpenDDE,
     job: JobFeatures,
@@ -422,9 +407,9 @@ def _prepare(
     else:
         structural_batch["token_atom_index"] = _to_stage_array(s_idx, abstract=abstract)
         structural_batch["token_atom_mask"] = _to_stage_array(s_mask, abstract=abstract)
-    rep_atoms = np.flatnonzero(f["distogram_rep_atom_mask"])
-    if len(rep_atoms) < n_token:
-        rep_atoms = np.pad(rep_atoms, (0, n_token - len(rep_atoms)), constant_values=n_atom - 1)
+    rep_idx = np.flatnonzero(np.asarray(f["distogram_rep_atom_mask"], dtype=bool) & atom_mask)
+    rep_atoms = np.full(n_token, n_atom - 1, dtype=np.int64)
+    rep_atoms[np.asarray(f["atom_to_token_idx"], dtype=np.int64)[rep_idx]] = rep_idx
     n_roles = model.structural_token_expander.n_roles
     role_pairs = tuple(range(n_roles * n_roles)) if padded else present_role_pairs(f["subtoken_role_id"], n_roles)
     msa_block = _msa_block(f, padded=padded, abstract=abstract)

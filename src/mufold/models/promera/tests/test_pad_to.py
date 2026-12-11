@@ -18,12 +18,13 @@ from mufold.models.promera.config import (
     PromeraConfig,
     ScoreModelConfig,
 )
-from mufold.models.promera.data import DistanceConditioning, features_for_job, pad_features
+from mufold.models.promera.data import DistanceConditioning, JobFeatures, features_for_job, pad_features
 from mufold.models.promera.inference import precompile, predict, steered_predict
 from mufold.models.promera.model import PromeraModel
 from mufold.models.promera.sampler import sample_diffusion
 from mufold.sampling import SamplerDraws
 from mufold.steering import SteeringConfig
+from mufold.tests.test_stages import patch_fake_stages
 from mufold.weights import repo_path
 
 CCD = repo_path("promera", "ccd_ideal.npz")
@@ -222,7 +223,7 @@ def test_masked_centering_keeps_rollout_invariant_to_atom_padding(tiny_model, jo
     assert _relative(unmasked_padded["coords"][:, :a_real], unmasked_plain["coords"][:, :a_real]) > 1e-2
 
 
-def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, job) -> None:
+def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, job, monkeypatch) -> None:
     small = features_for_job(Job("small", (Protein("ACDEF", ids="A"),)), rng=np.random.RandomState(1))
     pad = PadTo.fit([small, job])
     pad = replace(pad, tokens=pad.tokens + 4, atoms=pad.atoms + 32)
@@ -248,6 +249,15 @@ def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, jo
         assert result.confidence.pae.shape == (2, item.n_token, item.n_token)
         assert np.isfinite(result.coords).all()
     assert len(predict_module.compilation_cache) == before
+    patch_fake_stages(monkeypatch, predict_module, "_compiled", pos=1)
+    res = predict(tiny_model, job, cfg=cfg, kernel="xla", precision="fp32", keep_confidence_logits=True, pad_to=pad)
+    assert isinstance(res.coords, np.ndarray)
+    assert isinstance(res.distogram_logits, np.ndarray)
+    assert isinstance(res.confidence.plddt_logits, np.ndarray)
+    assert res.coords.shape == (2, job.n_atom, 3)
+    assert res.distogram_logits.shape[:2] == (job.n_token, job.n_token)
+    assert res.confidence.pae is not None
+    assert res.confidence.pae.shape == (2, job.n_token, job.n_token)
 
 
 def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) -> None:
@@ -270,3 +280,41 @@ def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) 
     assert padded_report.loss_at_zero_offset == pytest.approx(plain_report.loss_at_zero_offset, abs=1e-4)
     assert padded_report.loss_before_release == pytest.approx(plain_report.loss_before_release, abs=1e-4)
     assert padded_report.loss_after_release == pytest.approx(plain_report.loss_after_release, abs=1e-4)
+
+
+def test_non_prefix_masks_compact_outputs_and_metadata(tiny_model, monkeypatch) -> None:
+    base = features_for_job(Job("np", (Protein("AA", ids="A"),)), rng=np.random.RandomState(2))
+    padded = dict(pad_features(base.features, tokens=4, atoms=base.n_allocated_atom + 32))
+    # Insert an interior False token at index 1 and an interior False atom at index 1.
+    tok_mask = np.array([True, False, True, False])
+    atom_mask = padded["atom_pad_mask"].copy()
+    atom_to_tok = np.where(padded["atom_to_token"] == 1, 2, padded["atom_to_token"])
+    atom_mask[1] = False
+    atom_mask[base.n_atom] = True
+    atom_to_tok[base.n_atom] = 0
+    padded["token_pad_mask"] = tok_mask
+    padded["atom_pad_mask"] = atom_mask
+    padded["atom_to_token"] = atom_to_tok
+    padded["frames_mask"] = np.array([1, 0, 1, 0], dtype=np.int32)
+    padded["token_to_rep_atom"] = np.array([0, 0, int(np.flatnonzero(atom_to_tok == 2)[0]), 0], dtype=np.int32)
+    gapped = JobFeatures("np", padded, base.atom_array, base.structure, base.host, components=base.components)
+
+    stats = patch_fake_stages(monkeypatch, predict_module, "_compiled", pos=1)
+    cfg = InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=2)
+    pad = PadTo(tokens=6, atoms=gapped.n_allocated_atom + 32)
+    res = predict(tiny_model, gapped, cfg=cfg, kernel="xla", precision="fp32", keep_confidence_logits=True, pad_to=pad)
+    dist = res.distogram_distribution
+    assert stats["slice_views"] > 0
+    assert res.coords.shape == (2, base.n_atom, 3)
+    assert res.distogram_logits.shape[:2] == (2, 2)
+    assert res.confidence.pae is not None
+    assert res.confidence.pae.shape == (2, 2, 2)
+    assert res.confidence.plddt_logits is not None
+    assert res.confidence.plddt_logits.shape[:2] == (2, 2)
+    assert res.confidence.pae_logits is not None
+    assert res.confidence.pae_logits.shape[:3] == (2, 2, 2)
+    assert dist.token_mask.tolist() == [True, True]
+    assert dist.atom_token is not None
+    assert int(dist.atom_token.max()) == 1
+    assert len(res.samples()) == 2
+    assert res.samples()[0].n_atom == base.n_atom

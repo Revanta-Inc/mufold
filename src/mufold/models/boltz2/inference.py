@@ -52,6 +52,7 @@ from mufold.nn.stages import (
     call_consuming,
     partition_params,
     run_confidence_samples,
+    slice_stage_array,
     to_host_numpy,
     to_jax_arrays,
 )
@@ -456,8 +457,9 @@ def _run_pass(
     if offload_disto:
         disto = trunk.pdistogram
         if n_token is not None:
-            disto = disto[:n_token, :n_token]
+            disto = slice_stage_array(disto, slice(0, n_token), slice(0, n_token))
         distogram_host = np.asarray(to_host_numpy(disto), dtype=np.float32)
+        del disto
         empty_disto = jnp.empty((0,), trunk.pdistogram.dtype)
         if conf_trunk is trunk:
             trunk = trunk._replace(pdistogram=empty_disto)
@@ -523,13 +525,13 @@ def _run_pass(
     if with_affinity:
         aff = run_stage("affinity", stages[3], params, feats, trunk, coords, conf_iptm)
         aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in to_host_numpy(aff).items()}
-    coords_out = coords if n_atom is None else coords[:, :n_atom]
-    pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else pbfactor[:n_token]
+    coords_out = coords if n_atom is None else slice_stage_array(coords, slice(None), slice(0, n_atom))
+    pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else slice_stage_array(pbfactor, slice(0, n_token))
     if distogram_host is None:
         assert pdistogram_ref is not None
         distogram = pdistogram_ref
         if n_token is not None:
-            distogram = distogram[:n_token, :n_token]
+            distogram = slice_stage_array(distogram, slice(0, n_token), slice(0, n_token))
         distogram_host = np.asarray(to_host_numpy(distogram), dtype=np.float32)
     pdistogram_ref = None
     return (

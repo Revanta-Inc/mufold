@@ -31,6 +31,7 @@ from mufold.nn.stages import (
     StageArgs,
     StageCache,
     partition_params,
+    slice_stage_array,
     stage_compiler_options,
     staged_executables,
     to_host_numpy,
@@ -48,6 +49,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
+from mufold.prepared import compact_token_pair, is_prefix_mask
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
@@ -107,12 +109,11 @@ class Prediction(RankedPrediction):
 
     @property
     def distogram_distribution(self) -> DistanceDistribution:
-        n_tok = self.job.n_token
         return _distogram_distribution(
             self.distogram_logits,
-            token_mask=self.job.token_mask[:n_tok],
+            token_mask=self.job.token_mask[self.job.token_mask],
             token_index=self.job.token_index,
-            atom_token=self.job.atom_token[self.job.atom_mask],
+            atom_token=self.job.compact_atom_token,
             asym_id=self.job.asym_id,
         )
 
@@ -128,7 +129,7 @@ class Prediction(RankedPrediction):
                 index=i,
                 atoms=self.job.atom_array,
                 coords=self.coords[i],
-                atom_token=self.job.atom_token[self.job.atom_mask],
+                atom_token=self.job.compact_atom_token,
                 token_mol_type=self.job.token_mol_type,
                 plddt_token=self.confidence.plddt_token[i],
                 pae=self.confidence.pae[i],
@@ -544,43 +545,43 @@ def _predict(
         "confidence", lambda: score_fn(params, feats, conf_trunk, coords), total=cfg.diffusion_samples, unit="samples"
     )
 
+    token_mask, atom_mask = built.token_mask, built.atom_mask
+    t_idx = None if is_prefix_mask(token_mask) else np.flatnonzero(token_mask)
+    a_idx = None if is_prefix_mask(atom_mask) else np.flatnonzero(atom_mask)
     n_tok = built.n_token
     asym_id = built.token_chain_id
     assert trunk.distogram_logits is not None
-    fetch: list[Any] = [
-        coords[:, : built.n_atom],
-        conf_dev["pae"][:, :n_tok, :n_tok],
-        conf_dev["pde"][:, :n_tok, :n_tok],
-        conf_dev["plddt"][:, :n_tok],
-        conf_dev["ptm_arr"][:, :n_tok, :n_tok],
-        conf_dev["pair_ptm_arr"][:, :n_tok, :n_tok],
-        contact_dev["contact_logits"][:, :n_tok, :n_tok],
-        contact_dev["pred_dist"][:, :n_tok, :n_tok],
-        trunk.distogram_logits[:n_tok, :n_tok],
-    ]
-    if keep_logits:
-        fetch.extend(
-            (
-                conf_dev["plddt_logits"][:, :n_tok],
-                conf_dev["pae_logits"][:, :n_tok, :n_tok],
-                conf_dev["pde_logits"][:, :n_tok, :n_tok],
-            )
-        )
-    fetched = to_host_numpy(tuple(fetch))
-    coords_np = np.asarray(fetched[0])
-    pae = np.asarray(fetched[1], dtype=np.float32)
-    pde = np.asarray(fetched[2], dtype=np.float32)
-    plddt = np.asarray(fetched[3], dtype=np.float32)
-    ptm_arr = np.asarray(fetched[4], dtype=np.float32)
-    pair_ptm_arr = np.asarray(fetched[5], dtype=np.float32)
-    contact_logits = np.asarray(fetched[6])
-    pred_dist = np.asarray(fetched[7])
-    distogram_logits = np.asarray(fetched[8], dtype=np.float32)
-    plddt_logits = np.asarray(fetched[9]) if keep_logits else None
-    pae_logits = np.asarray(fetched[10]) if keep_logits else None
-    pde_logits = np.asarray(fetched[11]) if keep_logits else None
+    tok_s = slice(0, n_tok if t_idx is None else built.n_allocated_token)
+    atom_s = slice(0, built.n_atom if a_idx is None else built.n_allocated_atom)
 
-    frame_mask = np.asarray(host["frames_mask"], dtype=bool)[:n_tok]
+    def fetch_tok(arr: Any, dtype: Any = None) -> np.ndarray:
+        out = np.asarray(to_host_numpy(slice_stage_array(arr, slice(None), tok_s)), dtype=dtype)
+        return out if t_idx is None else out[:, t_idx]
+
+    def fetch_pair(arr: Any, dtype: Any = None) -> np.ndarray:
+        out = np.asarray(to_host_numpy(slice_stage_array(arr, slice(None), tok_s, tok_s)), dtype=dtype)
+        return out if t_idx is None else out[:, t_idx[:, None], t_idx[None, :]]
+
+    coords_np = np.asarray(to_host_numpy(slice_stage_array(coords, slice(None), atom_s)))
+    if a_idx is not None:
+        coords_np = coords_np[:, a_idx]
+    pae = fetch_pair(conf_dev["pae"], np.float32)
+    pde = fetch_pair(conf_dev["pde"], np.float32)
+    plddt = fetch_tok(conf_dev["plddt"], np.float32)
+    ptm_arr = fetch_pair(conf_dev["ptm_arr"], np.float32)
+    pair_ptm_arr = fetch_pair(conf_dev["pair_ptm_arr"], np.float32)
+    contact_logits = fetch_pair(contact_dev["contact_logits"])
+    pred_dist = fetch_pair(contact_dev["pred_dist"])
+    distogram_logits = compact_token_pair(
+        np.asarray(to_host_numpy(slice_stage_array(trunk.distogram_logits, tok_s, tok_s)), dtype=np.float32),
+        token_mask,
+    )
+    plddt_logits = fetch_tok(conf_dev["plddt_logits"]) if keep_logits else None
+    pae_logits = fetch_pair(conf_dev["pae_logits"]) if keep_logits else None
+    pde_logits = fetch_pair(conf_dev["pde_logits"]) if keep_logits else None
+
+    raw_frames = np.asarray(built.features.get("frames_mask", host["frames_mask"]), dtype=bool)
+    frame_mask = raw_frames[token_mask] if len(raw_frames) == len(token_mask) else raw_frames[:n_tok]
     summaries = tuple(
         summarize_sample(
             pae=pae[i],

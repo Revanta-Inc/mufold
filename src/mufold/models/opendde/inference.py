@@ -19,7 +19,6 @@ from mufold.models.opendde._inference_features import (
     FoldOptions as FoldOptions,
 )
 from mufold.models.opendde._inference_features import (
-    _cut,
     _distogram_distribution,
     _prepare,
     _resolve_job,
@@ -61,6 +60,7 @@ from mufold.models.opendde.summary import (
 from mufold.nn.alphafold3.confidence import (
     ReducedAf3Confidence,
     build_af3_confidence_outputs,
+    compact_af3_outputs,
     cut_af3_confidence,
     prepare_af3_summary_inputs,
 )
@@ -79,6 +79,7 @@ from mufold.nn.stages import (
 from mufold.options import RandomKey
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
+from mufold.prepared import is_prefix_mask
 from mufold.progress import run_stage
 from mufold.soft import RoundedResidue, rounded_metadata
 from mufold.steering import (
@@ -154,9 +155,9 @@ def prepare(model: OpenDDE, *, dtype: Any = None) -> OpenDDE:
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
     name: str
-    coords: Float[Array, "n_sample n_atom 3"]
+    coords: np.ndarray | Float[Array, "n_sample n_atom 3"]
     confidence: ConfidenceOutputs
-    distogram_logits: Float[Array, "n_token n_token K"]
+    distogram_logits: np.ndarray | Float[Array, "n_token n_token K"]
     summaries: tuple[SummaryConfidence, ...]
     job: JobFeatures | None = None
     rounded_residues: tuple[RoundedResidue, ...] = ()
@@ -173,7 +174,7 @@ class Prediction(RankedPrediction):
             self.distogram_logits,
             token_mask=self.job.token_mask[self.job.token_mask],
             token_index=self.job.token_index,
-            atom_token=self.job.atom_token[self.job.atom_mask],
+            atom_token=self.job.compact_atom_token,
             asym_id=self.job.asym_id,
         )
 
@@ -200,7 +201,7 @@ class Prediction(RankedPrediction):
                 index=i,
                 atoms=self.job.atom_array,
                 coords=coords[i],
-                atom_token=self.job.atom_token[self.job.atom_mask],
+                atom_token=self.job.compact_atom_token,
                 token_mol_type=self.job.token_mol_type,
                 plddt_token=(
                     None
@@ -286,22 +287,26 @@ def _predict(
     if loading:
         _executables(shape, arrays, statics, autotune_gemms)  # while the weights arrive
     network = model.result() if loading else model
+    token_mask, atom_mask = job.token_mask, job.atom_mask
+    prefix = is_prefix_mask(token_mask) and is_prefix_mask(atom_mask)
     coords, confidence, distogram_logits, report = _forward(
         network,
         *arrays,
         **statics,
-        n_real_token=job.n_token,
-        n_real_atom=job.n_atom,
+        n_real_token=job.n_token if prefix else None,
+        n_real_atom=job.n_atom if prefix else None,
         autotune_gemms=autotune_gemms,
         objective=objective,
         config=config,
     )
-    coords, confidence, distogram_logits = _cut(coords, confidence, distogram_logits, job.n_token, job.n_atom)
+    coords, confidence, distogram_logits = to_host_numpy(
+        compact_af3_outputs(coords, confidence, distogram_logits, token_mask, atom_mask)
+    )
     summaries = _summarize(job, coords, confidence, distogram_logits, statics["n_cycle"])
     return Prediction(
         name=job.name,
         coords=coords,
-        confidence=build_af3_confidence_outputs(summaries, job.atom_token[job.atom_mask], job.n_token, confidence),
+        confidence=build_af3_confidence_outputs(summaries, job.compact_atom_token, job.n_token, confidence),
         distogram_logits=distogram_logits,
         summaries=summaries,
         job=job,
@@ -327,15 +332,15 @@ def precompile(
 
 def _summarize(
     job: JobFeatures,
-    coords: Float[Array, "n_sample n_atom 3"],
+    coords: Any,
     confidence: ConfidencePredictions | ReducedAf3Confidence,
-    distogram_logits: Float[Array, "n_token n_token K"],
+    distogram_logits: Any,
     n_cycle: int,
 ) -> tuple[SummaryConfidence, ...]:
     """Score each sample on the host, where the chain layout is plain data."""
     f = job.features
     asym_id = job.asym_id
-    atom_token = job.atom_token[job.atom_mask]
+    atom_token = job.compact_atom_token
     has_frame = np.asarray(f["has_frame"])[job.token_mask]
     is_ligand = np.asarray(f["is_ligand"])[job.atom_mask]
     breaks = np.linspace(DISTOGRAM_BINS.min_bin, DISTOGRAM_BINS.max_bin, DISTOGRAM_BINS.no_bins - 1, dtype=np.float32)
@@ -470,11 +475,11 @@ def _forward(
     struct_ref: Any = structural
     s_batch_ref: Any = structural_batch
     del structural, structural_batch
+    conf_offloaded: tuple[Any, Any, np.ndarray] | None = None
     if split_expand:
         expand_init_stage, refine_cond_stage, sample_stage = stages[1], stages[2], stages[3]
         # Host-offload conf_trunk.z and drop GPU trunk before structural expansion allocates [2N, 2N, C] pairs.
-        conf_z_host = np.asarray(to_host_numpy(conf_trunk.z))
-        conf_s_inputs, conf_s = conf_trunk.s_inputs, conf_trunk.s
+        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(to_host_numpy(conf_trunk.z)))
         conf_trunk = None
         expand_args = [params, trunk, struct_ref]
         trunk = None
@@ -491,8 +496,6 @@ def _forward(
 
         coords = run_stage("diffusion", _run_split_diffusion, total=sampler.num_steps, unit="steps")
         struct_ref = s_batch_ref = None
-        conf_trunk = TrunkOutputs(s_inputs=conf_s_inputs, s=conf_s, z=jnp.asarray(conf_z_host))
-        del conf_z_host, conf_s_inputs, conf_s
     else:
         expand_stage, sample_stage = stages[1], stages[2]
 
@@ -514,21 +517,19 @@ def _forward(
     del residue_batch
 
     def _run_conf_chunk(coords_slice: Any, is_last: bool) -> ConfidencePredictions | ReducedAf3Confidence:
-        nonlocal conf_trunk
-        args = [
-            params,
-            conf_trunk,
-            coords_slice,
-            rep_atoms,
-            atom_to_token_idx,
-            atom_to_tokatom_idx,
-            token_mask,
-            asym_id,
-        ]
-        if is_last:
-            conf_trunk = None
-            return call_consuming(confidence_stage, args)
-        return confidence_stage(*args)
+        nonlocal conf_trunk, conf_offloaded
+        consume = is_last or conf_offloaded is not None
+        if conf_offloaded is not None:
+            s_inputs, s, z_host = conf_offloaded
+            args = [params, TrunkOutputs(s_inputs=s_inputs, s=s, z=jnp.asarray(z_host))]
+            if is_last:
+                conf_offloaded = None
+        else:
+            args = [params, conf_trunk]
+            if is_last:
+                conf_trunk = None
+        args.extend((coords_slice, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask, asym_id))
+        return call_consuming(confidence_stage, args) if consume else confidence_stage(*args)
 
     confidence, _ = run_confidence_samples(
         coords,
@@ -540,4 +541,5 @@ def _forward(
             else (lambda part: cut_af3_confidence(part, n_real_token, n_real_atom))
         ),
     )
+    conf_trunk = conf_offloaded = None
     return coords, confidence, distogram, report

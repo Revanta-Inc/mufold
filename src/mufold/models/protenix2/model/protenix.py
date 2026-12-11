@@ -9,7 +9,8 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 from mufold.models.protenix2.config import ModelConfig
 from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, reduce_af3_confidence
 from mufold.nn.alphafold3.diffusion import DiffusionModule, hoist_token_biases
-from mufold.nn.alphafold3.embedders import InputFeatureEmbedder, RelativePositionEncoding
+from mufold.nn.alphafold3.embedders import InputFeatureEmbedder, RelativePositionEncoding, recycle_pair
+from mufold.nn.alphafold3.embedders import initial_pair as af3_initial_pair
 from mufold.nn.alphafold3.heads import ConfidenceHead, ConfidencePredictions, DistogramHead
 from mufold.nn.alphafold3.msa import MSAModule
 from mufold.nn.alphafold3.pairformer import PairformerStack
@@ -18,8 +19,9 @@ from mufold.nn.alphafold3.template import TemplateEmbedder, template_pair_featur
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.stages import map_samples
 from mufold.sampling import SamplerDraws
 
 __all__ = ["EmbeddedInputs", "Protenix", "RecyclingState", "TrunkDraws", "TrunkOutputs", "draw_trunk", "key_mask_bias"]
@@ -218,11 +220,19 @@ class Protenix(eqx.Module):
         z_init = self.initial_pair(s_init, batch)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
-    def initial_pair(self, s_init: Float[Array, "n c_s"], batch: dict[str, Any]) -> Float[Array, "n n c_z"]:
+    def initial_pair(
+        self, s_init: Float[Array, "n c_s"], batch: dict[str, Any], *, row_chunk: int | None = None
+    ) -> Float[Array, "n n c_z"]:
         """Algorithm 1 lines 3-5: the pair representation before any recycling."""
-        z = self.linear_no_bias_zinit1(s_init)[..., None, :] + self.linear_no_bias_zinit2(s_init)[..., None, :, :]
-        z = z + self.relative_position_encoding.from_batch(batch)
-        return z + self.linear_no_bias_token_bond(batch["token_bonds"][..., None])
+        return af3_initial_pair(
+            s_init,
+            batch,
+            self.linear_no_bias_zinit1,
+            self.linear_no_bias_zinit2,
+            self.relative_position_encoding,
+            self.linear_no_bias_token_bond,
+            row_chunk=row_chunk,
+        )
 
     def relative_positions(self, batch: dict[str, Any]) -> Float[Array, "n n 139"]:
         """Algorithm 3's one-hot block, built on the device from the token ids (it is quadratic)."""
@@ -264,12 +274,15 @@ class Protenix(eqx.Module):
         pairs = pair_mask(token_mask) if padded else None
         attn_bias = key_mask_bias(token_mask) if padded else None
 
+        use_bf16_z = not fp32_residuals and bf16_pair_carry(int(token_mask.shape[0]))
         with autocast(None if fp32_residuals else compute_dtype()):
             if embedded is None:
                 embedded = self.embed_inputs(batch)
             s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
             assert s_init is not None
             assert z_init is not None
+        if use_bf16_z:
+            z_init = z_init.astype(jnp.bfloat16)
         # Match the residual stream dtype to avoid widening bfloat16 activations.
         pairs = None if pairs is None else pairs.astype(z_init.dtype)
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
@@ -280,7 +293,13 @@ class Protenix(eqx.Module):
         else:
             templates = None
         rate = self.config.mc_dropout_rate
-        s, z = initial_carry(initial_state, s_init, z_init, dtype=jnp.float32 if fp32_residuals else None)
+        s, z = initial_carry(
+            initial_state,
+            s_init,
+            z_init,
+            dtype=jnp.float32 if fp32_residuals else None,
+            z_dtype=jnp.bfloat16 if use_bf16_z else None,
+        )
         msa = batch["msa"]
         msa_in = msa.astype(s_inputs.dtype) if msa.ndim == 3 else msa
         msa_prepared = self.msa_module.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
@@ -291,13 +310,16 @@ class Protenix(eqx.Module):
         def cycle(carry: tuple[Array, Array], drawn: tuple) -> tuple[Array, Array]:
             s, z = carry
             rows, order, depth, dropout_key, dropout_mask = drawn
-            update = self.linear_no_bias_z_cycle(self.layernorm_z_cycle(z))
-            if dropout_mask is None and dropout_key is not None:
-                dropout_mask = jax.random.bernoulli(dropout_key, 1 - rate, update.shape)
-            if dropout_mask is not None:
-                dropped = jnp.where(dropout_mask, update / (1 - rate), 0.0).astype(update.dtype)
-                update = jnp.where(draws.mc_dropout, dropped, update)
-            z = z_init + update
+            z = recycle_pair(
+                z_init,
+                z,
+                self.layernorm_z_cycle,
+                self.linear_no_bias_z_cycle,
+                dropout_key=dropout_key,
+                dropout_mask=dropout_mask,
+                mc_dropout=draws.mc_dropout,
+                dropout_rate=rate,
+            )
 
             if templates is not None:
                 z = z + self.template_embedder(
@@ -495,9 +517,9 @@ class Protenix(eqx.Module):
         """Algorithm 31 for every sample; the trunk conditioning is shared, the stack runs per sample."""
         head = self.confidence_head
         token_mask = batch["token_mask"]
-        pairs = pair_mask(token_mask) if padded else None
-        attn_bias = key_mask_bias(token_mask) if padded else None
         s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+        pairs = pair_mask(token_mask).astype(z.dtype) if padded else None
+        attn_bias = key_mask_bias(token_mask) if padded else None
         rep = batch["rep_atom_idx"]
         compute = None if keep_logits else {"plddt", "pae", "pde"}
         asym_id = batch["asym_id"]
@@ -517,7 +539,7 @@ class Protenix(eqx.Module):
             )
             return preds if keep_logits else reduce_af3_confidence(preds, asym_id, token_mask if padded else None)
 
-        return jax.lax.map(score, coords)
+        return map_samples(score, coords)
 
 
 def pair_mask(token_mask: Bool[Array, " n"]) -> Float[Array, "n n"]:
