@@ -68,6 +68,30 @@ def _audit_bf16_scans(
     return _collect_scans(exe._closed.jaxpr, exe._cache)
 
 
+def _assert_trunk_scan(
+    scans: list,
+    *,
+    exact: dict[str, int],
+    at_least: dict[str, int] | None = None,
+    require_cost: bool = True,
+    predicate=None,
+) -> None:
+    matched = [e for e in scans if e[0] == 2 and (predicate is None or predicate(e[2]))]
+    assert len(matched) == 1
+    _, cost, handlers, plan = matched[0]
+    if require_cost:
+        assert cost is not None
+    for prefix, count in exact.items():
+        if prefix.endswith("*_res"):
+            stem = prefix[:-5]
+            assert sum(h.startswith(stem) and h.endswith("_res") for h in handlers) == count
+        else:
+            assert sum(h.startswith(prefix) for h in handlers) == count
+    for prefix, minimum in (at_least or {}).items():
+        assert sum(h.startswith(prefix) for h in handlers) >= minimum
+    assert plan.release_after
+
+
 @requires_mlx
 def test_boltz2_pairformer_mlx_jaxpr_audit():
     from mufold.models.boltz2.model.pairformer import PairformerModule
@@ -92,16 +116,12 @@ def test_boltz2_pairformer_mlx_jaxpr_audit():
         ),
         lambda mod, s, z, m, pm: mod(s, z, m, pm, kernel="auto"),
     )
-    pf = [entry for entry in scans if entry[0] == 2]
-    assert len(pf) == 1
-    _, cost, handlers, plan = pf[0]
-    assert cost is not None
-    assert sum(h.startswith("hpf_mlx_trimul_") for h in handlers) == 2
     # 2x TriangleAttention + 1x fp32_core AttentionPairBias (routed via unified _fused_core).
-    assert sum(h.startswith("hpf_mlx_triattn_") for h in handlers) == 3
-    assert sum(h.startswith("hpf_mlx_swiglu_") for h in handlers) == 1
-    assert sum(h.startswith("hpf_mlx_ln_") for h in handlers) >= 4
-    assert plan.release_after
+    _assert_trunk_scan(
+        scans,
+        exact={"hpf_mlx_trimul_": 2, "hpf_mlx_triattn_": 3, "hpf_mlx_swiglu_": 1},
+        at_least={"hpf_mlx_ln_": 4},
+    )
 
 
 @requires_mlx
@@ -127,16 +147,11 @@ def test_protenix2_pairformer_mlx_jaxpr_audit():
         ),
         lambda mod, s, z, pm: mod(s, z, pm, trimul_kernel="auto", triattn_kernel="auto"),
     )
-    pf = [entry for entry in scans if entry[0] == 2]
-    assert len(pf) == 1
-    _, cost, handlers, plan = pf[0]
-    assert cost is not None
-    assert sum(h.startswith("hpf_mlx_trimul_") and h.endswith("_res") for h in handlers) == 2
-    assert sum(h.startswith("hpf_mlx_triattn_") for h in handlers) == 2
-    assert sum(h.startswith("hpf_mlx_swiglu_") for h in handlers) == 1
-    assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
-    assert sum(h.startswith("hpf_mlx_ln_") for h in handlers) >= 3
-    assert plan.release_after
+    _assert_trunk_scan(
+        scans,
+        exact={"hpf_mlx_trimul_*_res": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
+        at_least={"hpf_mlx_ln_": 3},
+    )
 
 
 @requires_mlx
@@ -153,13 +168,7 @@ def test_esmfold2_folding_trunk_mlx_jaxpr_audit(d_pair: int):
         ),
         lambda mod, z, pm: mod(z, pm, kernel="auto"),
     )
-    pf = [entry for entry in scans if entry[0] == 2]
-    assert len(pf) == 1
-    _, cost, handlers, plan = pf[0]
-    assert cost is not None
-    assert sum(h.startswith("hpf_mlx_trimul_") for h in handlers) == 2
-    assert sum(h.startswith("hpf_mlx_swiglu_") for h in handlers) == 1
-    assert plan.release_after
+    _assert_trunk_scan(scans, exact={"hpf_mlx_trimul_": 2, "hpf_mlx_swiglu_": 1})
 
 
 @requires_mlx
@@ -175,13 +184,7 @@ def test_bioemu2_pair_mixer_mlx_jaxpr_audit():
         ),
         lambda mod, z, pm: mod(z, pm, kernel="auto"),
     )
-    pf = [entry for entry in scans if entry[0] == 2]
-    assert len(pf) == 1
-    _, cost, handlers, plan = pf[0]
-    assert cost is not None
-    assert sum(h.startswith("hpf_mlx_trimul_") and h.endswith("_res") for h in handlers) == 2
-    assert sum(h.startswith("hpf_mlx_swiglu_") for h in handlers) == 1
-    assert plan.release_after
+    _assert_trunk_scan(scans, exact={"hpf_mlx_trimul_*_res": 2, "hpf_mlx_swiglu_": 1})
 
 
 @requires_mlx
@@ -209,12 +212,12 @@ def test_alphafold2_evoformer_mlx_jaxpr_audit():
         ),
         lambda st, m, z, mm, pm: run_evoformer_stack(st, m, z, mm, pm, kernel="auto"),
     )
-    evo = [entry for entry in scans if entry[0] == 2 and any(h.startswith("hpf_mlx_triattn_") for h in entry[2])]
-    assert len(evo) == 1
-    _, _cost, handlers, plan = evo[0]
-    assert sum(h.startswith("hpf_mlx_triattn_") for h in handlers) == 2
-    assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
-    assert plan.release_after
+    _assert_trunk_scan(
+        scans,
+        exact={"hpf_mlx_triattn_": 2, "hpf_mlx_biased_attn_": 1},
+        require_cost=False,
+        predicate=lambda hs: any(h.startswith("hpf_mlx_triattn_") for h in hs),
+    )
 
 
 @requires_mlx

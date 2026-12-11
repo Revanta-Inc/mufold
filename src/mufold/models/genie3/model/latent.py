@@ -1,5 +1,3 @@
-from typing import Any
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -16,49 +14,10 @@ from mufold.models.genie3.nn import (
 from mufold.nn.kernels import cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import compute_dtype
+from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.trimul import TriangleMultiplicativeUpdate
 
 __all__ = ["LatentTransformer", "LatentTransformerBlock"]
-
-
-def _tm_weights(tm: TriangleMultiplicativeUpdate, infer: Any) -> Any:
-    wg = (
-        jnp.concatenate([tm.linear_a_g.weight, tm.linear_b_g.weight], axis=-2)
-        if tm.stacked_g_in is None
-        else tm.stacked_g_in
-    )
-    wp = (
-        jnp.concatenate([tm.linear_a_p.weight, tm.linear_b_p.weight], axis=-2)
-        if tm.stacked_p_in is None
-        else tm.stacked_p_in
-    )
-    bg_in = bp_in = bo = bg_out = None
-    if tm.use_bias:
-        assert tm.linear_a_g.bias is not None
-        assert tm.linear_b_g.bias is not None
-        assert tm.linear_a_p.bias is not None
-        assert tm.linear_b_p.bias is not None
-        assert tm.linear_z.bias is not None
-        assert tm.linear_g.bias is not None
-        bg_in = jnp.concatenate([tm.linear_a_g.bias, tm.linear_b_g.bias], axis=-1)
-        bp_in = jnp.concatenate([tm.linear_a_p.bias, tm.linear_b_p.bias], axis=-1)
-        bo = tm.linear_z.bias
-        bg_out = tm.linear_g.bias
-    return infer.TriMulWeights(
-        wg_in=wg,
-        wp_in=wp,
-        wo=tm.linear_z.weight,
-        wg_out=tm.linear_g.weight,
-        nw_in=tm.layer_norm_in.weight,
-        nb_in=tm.layer_norm_in.bias,
-        nw_out=tm.layer_norm_out.weight,
-        nb_out=tm.layer_norm_out.bias,
-        bg_in=bg_in,
-        bp_in=bp_in,
-        bo=bo,
-        bg_out=bg_out,
-    )
 
 
 class LatentTransformerBlock(eqx.Module):
@@ -116,23 +75,18 @@ class LatentTransformerBlock(eqx.Module):
         p = p + self.linear_p(pi[:, None, :] + pj[None, :, :])
 
         kernel = trimul_kernel()
-        infer = cuda_infer(kernel)
-        plan = (
-            infer.plan_pair_block(
-                p,
-                c_hidden=self.tri_mul_out.c_hidden,
-                trimul_bias=self.tri_mul_out.use_bias,
-                eps_tm=self.tri_mul_out.layer_norm_in.eps,
-            )
-            if infer is not None and (compute_dtype() == jnp.bfloat16 or p.dtype == jnp.bfloat16)
-            else None
+        plan = plan_pair_block(
+            p,
+            tri_mul_out=self.tri_mul_out,
+            tri_mul_in=self.tri_mul_in,
+            kernel=kernel,
+            allow_bf16_z=True,
+            allow_trimul_bias=True,
         )
         if plan is not None:
+            infer = cuda_infer(kernel)
             assert infer is not None
-            prepared = plan.prepare(
-                tri_mul_out=_tm_weights(self.tri_mul_out, infer),
-                tri_mul_in=_tm_weights(self.tri_mul_in, infer),
-            )
+            prepared = prepare_pair_block(plan, infer, tri_mul_out=self.tri_mul_out, tri_mul_in=self.tri_mul_in)
             p = plan.apply(p, pair_mask, prepared)
         else:
             p = p + self.tri_mul_out(p, pair_mask, kernel=kernel)

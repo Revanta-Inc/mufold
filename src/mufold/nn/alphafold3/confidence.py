@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.nn.alphafold3.heads import ConfidencePredictions
+from mufold.nn.chunk import map_rows
 from mufold.nn.precision import large_n_above
 from mufold.nn.stages import to_host_numpy
 from mufold.prediction import ConfidenceOutputs
@@ -318,46 +319,30 @@ def _pae_summary_body(
         pair_ptm = jnp.sum(probs * w_pair, axis=-1)
         return pae, ptm, pair_ptm
 
-    n = pae_logits.shape[0]
-    if n <= 256:
-        return slab(pae_logits, asym_id, chain_len)
-    chunk = 256
-    full = (n // chunk) * chunk
-    starts = jnp.arange(0, full, chunk, dtype=jnp.int32)
-    pae_c, ptm_c, pair_c = jax.lax.map(
-        lambda i0: slab(
-            jax.lax.dynamic_slice_in_dim(pae_logits, i0, chunk, axis=0),
-            jax.lax.dynamic_slice_in_dim(asym_id, i0, chunk, axis=0),
-            jax.lax.dynamic_slice_in_dim(chain_len, i0, chunk, axis=0),
+    return map_rows(
+        pae_logits.shape[0],
+        lambda i0, size: slab(
+            jax.lax.dynamic_slice_in_dim(pae_logits, i0, size, axis=0),
+            jax.lax.dynamic_slice_in_dim(asym_id, i0, size, axis=0),
+            jax.lax.dynamic_slice_in_dim(chain_len, i0, size, axis=0),
         ),
-        starts,
+        chunk_size=256,
+        remat=False,
     )
-    pae_out = pae_c.reshape(full, n)
-    ptm_out = ptm_c.reshape(full, n)
-    pair_out = pair_c.reshape(full, n)
-    if full != n:
-        pae_t, ptm_t, pair_t = slab(pae_logits[full:], asym_id[full:], chain_len[full:])
-        pae_out = jnp.concatenate((pae_out, pae_t), axis=0)
-        ptm_out = jnp.concatenate((ptm_out, ptm_t), axis=0)
-        pair_out = jnp.concatenate((pair_out, pair_t), axis=0)
-    return pae_out, ptm_out, pair_out
 
 
 def _softmax_proj_body(logits: jax.Array, proj: jax.Array) -> jax.Array:
     def slab(x: jax.Array) -> jax.Array:
         return jnp.matmul(jax.nn.softmax(x.astype(jnp.float32), axis=-1), proj, precision=jax.lax.Precision.HIGHEST)
 
-    if logits.ndim != 3 or logits.shape[0] <= 256:
+    if logits.ndim != 3:
         return slab(logits)
-    n = logits.shape[0]
-    chunk = 256
-    full = (n // chunk) * chunk
-    starts = jnp.arange(0, full, chunk, dtype=jnp.int32)
-    out = jax.lax.map(lambda i0: slab(jax.lax.dynamic_slice_in_dim(logits, i0, chunk, axis=0)), starts)
-    out = out.reshape(full, *out.shape[2:])
-    if full != n:
-        out = jnp.concatenate((out, slab(logits[full:])), axis=0)
-    return out
+    return map_rows(
+        logits.shape[0],
+        lambda i0, size: slab(jax.lax.dynamic_slice_in_dim(logits, i0, size, axis=0)),
+        chunk_size=256,
+        remat=False,
+    )
 
 
 @jax.jit

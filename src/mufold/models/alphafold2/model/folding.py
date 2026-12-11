@@ -11,6 +11,7 @@ from mufold.models.alphafold2.config import Config
 from mufold.models.alphafold2.model import all_atom, r3
 from mufold.models.alphafold2.model.quat_affine import QuatAffine
 from mufold.models.alphafold2.nn import LayerNorm, Linear
+from mufold.nn.chunk import map_rows, row_chunk_size
 
 __all__ = [
     "FoldIteration",
@@ -127,22 +128,15 @@ class InvariantPointAttention(eqx.Module):
             ]
             return -0.5 * jnp.sum(point_weights[:, None, None, :] * (d2[0] + d2[1] + d2[2]), axis=-1)
 
-        per_q = num_head * num_residues * num_point_qk * 3 * 4
-        raw_q = max(1, (64 << 20) // max(1, per_q))
-        q_chunk = min(num_residues, 1 << (raw_q.bit_length() - 1))
-        if num_residues <= q_chunk:
-            attn_qk_point = point_logits_slab(q_point)
-        else:
-            full_q = (num_residues // q_chunk) * q_chunk
-            starts_q = jnp.arange(0, full_q, q_chunk, dtype=jnp.int32)
-            body_q = jax.checkpoint(
-                lambda i0: point_logits_slab([jax.lax.dynamic_slice_in_dim(qx, i0, q_chunk, axis=1) for qx in q_point]),
-                prevent_cse=False,
-            )
-            attn_qk_point = jnp.moveaxis(jax.lax.map(body_q, starts_q), 0, 1).reshape(num_head, full_q, num_residues)
-            if full_q != num_residues:
-                tail_q = point_logits_slab([qx[:, full_q:, :] for qx in q_point])
-                attn_qk_point = jnp.concatenate((attn_qk_point, tail_q), axis=1)
+        q_chunk = row_chunk_size(
+            num_residues, num_head * num_residues * num_point_qk * 12, budget=64 << 20, max_chunk=None
+        )
+        attn_qk_point = map_rows(
+            num_residues,
+            lambda i0, size: point_logits_slab([jax.lax.dynamic_slice_in_dim(qx, i0, size, axis=1) for qx in q_point]),
+            chunk_size=q_chunk,
+            axis=1,
+        )
 
         v = jnp.swapaxes(v_scalar, -2, -3)
         q = jnp.swapaxes(scalar_weights * q_scalar, -2, -3)
@@ -167,25 +161,15 @@ class InvariantPointAttention(eqx.Module):
         def point_val_slab(attn_slab: Array) -> list[Array]:
             return [jnp.sum(attn_slab[:, :, :, None] * vx[:, None, :, :], axis=-2) for vx in v_point]
 
-        per_qv = num_head * num_residues * num_point_v * 3 * 4
-        raw_qv = max(1, (64 << 20) // max(1, per_qv))
-        qv_chunk = min(num_residues, 1 << (raw_qv.bit_length() - 1))
-        if num_residues <= qv_chunk:
-            result_point_global = point_val_slab(attn)
-        else:
-            full_qv = (num_residues // qv_chunk) * qv_chunk
-            starts_qv = jnp.arange(0, full_qv, qv_chunk, dtype=jnp.int32)
-            body_qv = jax.checkpoint(
-                lambda i0: point_val_slab(jax.lax.dynamic_slice_in_dim(attn, i0, qv_chunk, axis=1)),
-                prevent_cse=False,
-            )
-            slabs_qv = jax.lax.map(body_qv, starts_qv)
-            result_point_global = [jnp.moveaxis(s, 0, 1).reshape(num_head, full_qv, num_point_v) for s in slabs_qv]
-            if full_qv != num_residues:
-                tail_qv = point_val_slab(attn[:, full_qv:, :])
-                result_point_global = [
-                    jnp.concatenate((r, t), axis=1) for r, t in zip(result_point_global, tail_qv, strict=True)
-                ]
+        qv_chunk = row_chunk_size(
+            num_residues, num_head * num_residues * num_point_v * 12, budget=64 << 20, max_chunk=None
+        )
+        result_point_global = map_rows(
+            num_residues,
+            lambda i0, size: point_val_slab(jax.lax.dynamic_slice_in_dim(attn, i0, size, axis=1)),
+            chunk_size=qv_chunk,
+            axis=1,
+        )
 
         # [n_query, h, v]
         result_scalar = jnp.swapaxes(result_scalar, -2, -3)

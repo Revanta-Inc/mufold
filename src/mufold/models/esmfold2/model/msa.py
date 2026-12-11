@@ -15,8 +15,9 @@ from mufold.models.esmfold2.model.pair import (
 )
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_infer
+from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
+from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype, large_n_above
 from mufold.nn.scan import Stacked, prestack, scan_blocks, stack_blocks
@@ -75,23 +76,8 @@ class OuterProductMean(eqx.Module):
             if self.Wout.bias is not None:
                 out = out + self.Wout.bias.astype(out.dtype)
             return out / n_valid
-        if (
-            a.ndim == 3
-            and a.shape[-1] == 32
-            and a.dtype == jnp.bfloat16
-            and b.dtype == jnp.bfloat16
-            and self.Wout.precision is None
-            and jax.config.jax_default_matmul_precision is None
-            and (opm_fn := cuda_dt_op("supports_outer_product_mean", "outer_product_mean")) is not None
-        ):
-            denom = n_valid[..., 0].astype(jnp.float32)
-            flat = opm_fn(jnp.swapaxes(a, 0, 1), jnp.swapaxes(b, 0, 1), denom)
-            if self.divide_outer_before_proj:
-                return self.Wout(flat)
-            out = flat @ self.Wout.weight.astype(flat.dtype).T
-            if self.Wout.bias is not None:
-                out = out + (self.Wout.bias.astype(jnp.float32) / denom[..., None]).astype(out.dtype)
-            return out
+        if (opm_fn := resolve_opm_kernel(a, b, self.Wout, allowed=(a.ndim == 3))) is not None:
+            return self._project_opm_sn(jnp.swapaxes(a, 0, 1), jnp.swapaxes(b, 0, 1), n_valid, opm_fn)
         outer = jnp.einsum("...mc,jmd->...jcd", a, b)
         outer = outer.reshape(*outer.shape[:-2], -1)
         if self.divide_outer_before_proj:
@@ -125,18 +111,7 @@ class OuterProductMean(eqx.Module):
         if chunk_size == 0 or (chunk_size is None and a.shape[1] == 1):
             return self._project(a, b, n_valid)
         n, _, d_h = a.shape
-        opm_fn = (
-            cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
-            if (
-                a.ndim == 3
-                and d_h == 32
-                and a.dtype == jnp.bfloat16
-                and b.dtype == jnp.bfloat16
-                and self.Wout.precision is None
-                and jax.config.jax_default_matmul_precision is None
-            )
-            else None
-        )
+        opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(a.ndim == 3))
         if opm_fn is not None:
             # Hoist the [N, S, 32] -> [S, N, 32] transpose once outside the row-chunk loop.
             a_sn = jnp.swapaxes(a, 0, 1)
@@ -185,19 +160,7 @@ class OuterProductMean(eqx.Module):
         mask = msa_attention_mask.astype(m_norm.dtype)
         a, b = jnp.split(self.W(m_norm) * mask[..., None], 2, axis=-1)
         n, s_rows, d_h = a.shape
-        opm_fn = (
-            cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
-            if (
-                s_rows > 1
-                and a.ndim == 3
-                and d_h == 32
-                and a.dtype == jnp.bfloat16
-                and b.dtype == jnp.bfloat16
-                and self.Wout.precision is None
-                and jax.config.jax_default_matmul_precision is None
-            )
-            else None
-        )
+        opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(s_rows > 1 and a.ndim == 3))
         a_sn = jnp.swapaxes(a, 0, 1) if opm_fn is not None else None
         b_sn = jnp.swapaxes(b, 0, 1) if opm_fn is not None else None
         if chunk_size is None or chunk_size <= 0:
@@ -266,39 +229,18 @@ class MSAPairWeightedAveraging(eqx.Module):
         h, dh = self.n_heads, self.head_width
         attn = self.attention_weights(pair_repr, pair_attention_mask)
 
-        pwa_fn = (
-            cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging")
-            if dh == 32
-            else (
-                cuda_dt_op(
-                    "supports_msa_pair_weighted_averaging",
-                    "msa_pair_weighted_averaging",
-                    flag_kwargs={"head_dim": 16},
-                )
-                if dh == 16
-                else None
-            )
-        )
-        use_pwa = (
-            pwa_fn is not None
-            and attn.dtype == jnp.bfloat16
-            and self.Wv.bias is None
-            and self.Wgate.bias is None
-            and self.Wv.precision is None
-            and self.Wgate.precision is None
-            and jax.config.jax_default_matmul_precision is None
-        )
+        pwa = prepare_pwa_cuda(dh, attn.dtype, self.Wv, self.Wgate)
+        use_pwa = pwa is not None
+        w_hnn = jnp.moveaxis(attn, -1, 0) if use_pwa else None
 
         def apply_slab(slab: Array) -> Array:
             s_cur = slab.shape[1]
             msa_normed = self.norm_single(slab)
-            if use_pwa:
-                assert pwa_fn is not None
+            if pwa is not None and w_hnn is not None:
+                pwa_fn, w_vg = pwa
                 # Transpose [N, S, C] -> [S, N, C] so fused msa_pwa_bf16 runs zero-transpose packed [v|g].
                 m_sn = jnp.swapaxes(msa_normed, 0, 1).astype(jnp.bfloat16)
-                w_vg = jnp.concatenate([self.Wv.weight, self.Wgate.weight], axis=0).astype(jnp.bfloat16)
                 vg = (m_sn @ w_vg.T).reshape(s_cur, n, 2, h, dh)
-                w_hnn = jnp.moveaxis(attn, -1, 0)
                 go = jnp.swapaxes(pwa_fn(vg, w_hnn, None), 0, 1)
                 return self.Wout(go)
             v = self.Wv(msa_normed).reshape(n, s_cur, h, dh)

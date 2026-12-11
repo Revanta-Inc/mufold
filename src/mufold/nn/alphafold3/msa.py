@@ -10,8 +10,10 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 from mufold.nn.alphafold3.pairformer import PairformerBlock, _plan_pair_block, _prepare_pair_block
 from mufold.nn.alphafold3.transition import INTERMEDIATE_BUDGET, Transition
 from mufold.nn.attention import project_pair_bias
-from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_infer, cuda_rt_available
+from mufold.nn.chunk import map_rows, row_chunk_size
+from mufold.nn.kernels import TriangleKernel, cuda_infer, cuda_rt_available
 from mufold.nn.linear import Linear
+from mufold.nn.msa import resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import stack_blocks
@@ -31,15 +33,6 @@ MSA_FEATURE_WIDTHS = {"msa": 32, "has_deletion": 1, "deletion_value": 1}
 # Sequence-chunk budget for OuterProductMean's [s_chunk, n_tok, c] projections.
 # Keeps peak ab workspace around ~1-1.5 GiB while keeping linear_out projection count small.
 _OPM_SEQ_BUDGET: int = 2 << 30
-
-
-def _pow2_chunk(n: int, per_unit_bytes: int, chunk_size: int | None, *, budget: int = INTERMEDIATE_BUDGET) -> int:
-    if chunk_size is not None:
-        if chunk_size < 0:
-            raise ValueError("chunk_size must be non-negative")
-        return n if chunk_size == 0 else chunk_size
-    limit = max(1, budget // max(1, per_unit_bytes))
-    return 1 << (limit.bit_length() - 1)
 
 
 def _map_seq_chunks(
@@ -136,18 +129,7 @@ class OuterProductMean(eqx.Module):
             return (x.astype(lin.precision) @ lin.weight.astype(lin.precision).T).astype(x.dtype)
 
         def outer_for_ab(a_s: Array, b_s: Array, *, normalize: bool) -> Array:
-            opm_fn = (
-                cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
-                if (
-                    not lead
-                    and c_hidden == 32
-                    and a_s.dtype == jnp.bfloat16
-                    and b_s.dtype == jnp.bfloat16
-                    and self.linear_out.precision is None
-                    and jax.config.jax_default_matmul_precision is None
-                )
-                else None
-            )
+            opm_fn = resolve_opm_kernel(a_s, b_s, self.linear_out, allowed=not lead)
 
             def outer_slab(a_i: Array, norm_i: Array | None) -> Array:
                 if opm_fn is not None:
@@ -169,27 +151,22 @@ class OuterProductMean(eqx.Module):
                 return proj_out_linear(flat)
 
             elem_bytes = 2 if opm_fn is not None else a_s.dtype.itemsize
-            i_chunk = _pow2_chunk(n_tok, math.prod(lead) * n_tok * c_hidden * c_hidden * elem_bytes, chunk_size)
-            if n_tok <= i_chunk:
-                return outer_slab(a_s, norm if normalize else None)
-            full = (n_tok // i_chunk) * i_chunk
-            n_chunks = full // i_chunk
-            a_chunks = jnp.moveaxis(a_s[..., :full, :].reshape(*a_s.shape[:-2], n_chunks, i_chunk, c_hidden), -3, 0)
-            if normalize:
-                norm_chunks = jnp.moveaxis(norm[..., :full, :, :].reshape(*lead, n_chunks, i_chunk, n_tok, 1), -4, 0)
-                body = jax.checkpoint(lambda xs: outer_slab(xs[0], xs[1]), prevent_cse=False)
-                slabs = jax.lax.map(body, (a_chunks, norm_chunks))
-            else:
-                body = jax.checkpoint(lambda a_i: outer_slab(a_i, None), prevent_cse=False)
-                slabs = jax.lax.map(body, a_chunks)
-            # lax.map stacks chunks along axis 0; place them back on axis -3 (`i`).
-            if lead:
-                slabs = jnp.moveaxis(slabs, 0, -4)
-            out = slabs.reshape(*lead, full, n_tok, -1)
-            if full != n_tok:
-                tail = outer_slab(a_s[..., full:, :], norm[..., full:, :, :] if normalize else None)
-                out = jnp.concatenate((out, tail), axis=-3)
-            return out
+            i_chunk = row_chunk_size(
+                n_tok,
+                math.prod(lead) * n_tok * c_hidden * c_hidden * elem_bytes,
+                budget=INTERMEDIATE_BUDGET,
+                max_chunk=None,
+                chunk_size=chunk_size,
+            )
+            return map_rows(
+                n_tok,
+                lambda i0, size: outer_slab(
+                    jax.lax.dynamic_slice_in_dim(a_s, i0, size, axis=-2),
+                    jax.lax.dynamic_slice_in_dim(norm, i0, size, axis=-3) if normalize else None,
+                ),
+                chunk_size=i_chunk,
+                axis=-3,
+            )
 
         ab_dtype = (
             m.dtype
@@ -205,7 +182,7 @@ class OuterProductMean(eqx.Module):
             return outer_for_ab(self.linear_1(ln) * gate, self.linear_2(ln) * gate, normalize=normalize)
 
         per_seq = math.prod(lead) * n_tok * (c_m + 2 * c_hidden) * m.dtype.itemsize
-        s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size, budget=_OPM_SEQ_BUDGET)
+        s_chunk = row_chunk_size(n_seq, per_seq, budget=_OPM_SEQ_BUDGET, max_chunk=None, chunk_size=chunk_size)
         if active_seqs is not None and chunk_size is None and n_seq >= 2048:
             # Cap chunk size to ~1/16 of n_seq (min 256) so inactive prefix-packed tails can be skipped.
             s_chunk = min(s_chunk, max(256, 1 << ((n_seq // 16).bit_length() - 1)))
@@ -346,7 +323,7 @@ class MSAPairWeightedAveraging(eqx.Module):
             else (compute_dtype() or jnp.result_type(m.dtype, self.linear_no_bias_mv.weight.dtype))
         )
         per_seq = math.prod(lead) * n_tok * (3 * inner * jnp.dtype(v_dtype).itemsize + c_m * m.dtype.itemsize)
-        s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size)
+        s_chunk = row_chunk_size(n_seq, per_seq, budget=INTERMEDIATE_BUDGET, max_chunk=None, chunk_size=chunk_size)
         return _map_seq_chunks(lambda m_c: self.apply_with_weights(m_c, w, eqn), m, (), s_chunk)
 
 
@@ -389,7 +366,7 @@ class MSAStack(eqx.Module):
             * (max(3 * inner, 2 * hidden) * jnp.dtype(v_dtype).itemsize + 2 * c_m * m.dtype.itemsize)
         )
         budget = (512 << 20) if cuda_rt_available() else INTERMEDIATE_BUDGET
-        s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size, budget=budget)
+        s_chunk = row_chunk_size(n_seq, per_seq, budget=budget, max_chunk=None, chunk_size=chunk_size)
         return _map_seq_chunks(update_chunk, m, (), s_chunk, active_seqs=active_seqs)
 
 

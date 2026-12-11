@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
+from mufold.nn.chunk import map_flat_rows
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -92,26 +93,12 @@ class Transition(eqx.Module):
     def _chunked(
         self, x: Float[Array, "... c"], chunk_size: int | None, *, residual: bool = False
     ) -> Float[Array, "... c"]:
-        rows = x.size // x.shape[-1]
-        if chunk_size is None:
-            hidden = self.linear_no_bias_a.out_features
-            dtype = jnp.dtype(
-                compute_dtype()
-                or jnp.result_type(x.dtype, self.linear_no_bias_a.weight.dtype, self.linear_no_bias_b.weight.dtype)
-            )
-            limit = max(1, INTERMEDIATE_BUDGET // (2 * hidden * dtype.itemsize))
-            chunk_size = 1 << (limit.bit_length() - 1)
-        if rows <= chunk_size:
-            update = self._apply(x)
-            return x + update if residual else update
-        flat = x.reshape(rows, x.shape[-1])
-        full_rows = rows // chunk_size * chunk_size
-        chunks = flat[:full_rows].reshape(-1, chunk_size, x.shape[-1])
-        body = jax.checkpoint(
-            (lambda a: a + self._apply(a)) if residual else (lambda a: self._apply(a)),
-            prevent_cse=False,
+        hidden = self.linear_no_bias_a.out_features
+        dtype = jnp.dtype(
+            compute_dtype()
+            or jnp.result_type(x.dtype, self.linear_no_bias_a.weight.dtype, self.linear_no_bias_b.weight.dtype)
         )
-        out = jax.lax.map(body, chunks).reshape(full_rows, x.shape[-1])
-        if full_rows != rows:
-            out = jnp.concatenate((out, body(flat[full_rows:])), axis=0)
-        return out.reshape(x.shape)
+        fn = (lambda a: a + self._apply(a)) if residual else self._apply
+        return map_flat_rows(
+            x, fn, bytes_per_row=2 * hidden * dtype.itemsize, chunk_size=chunk_size, budget=INTERMEDIATE_BUDGET
+        )

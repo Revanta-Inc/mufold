@@ -9,6 +9,7 @@ from mufold.nn.alphafold3.transformer import AttentionPairBias
 from mufold.nn.alphafold3.transition import Transition
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
+from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, compute_dtype
 from mufold.nn.scan import Grouped, Stacked, cast_stacked_bf16, group_blocks, stack_blocks
 from mufold.nn.triangle import TriangleAttention
@@ -25,123 +26,27 @@ def _plan_pair_block(
     triattn_kernel: TriangleKernel,
 ) -> Any:
     """Return a CUDA ``PairBlockPlan`` when this pair block can run on accelerated inference kernels."""
-    if compute_dtype() != jnp.bfloat16 or z.dtype not in (jnp.bfloat16, jnp.float32):
-        return None
-    infer = cuda_infer(trimul_kernel)
-    if infer is None:
-        return None
-    c_z = int(z.shape[-1])
-    for tm in (sample.tri_mul_out, sample.tri_mul_in):
-        if (
-            tm.use_bias
-            or tm.c_z != c_z
-            or tm.c_hidden != c_z
-            or tm.layer_norm_in.weight is None
-            or tm.layer_norm_in.bias is None
-            or tm.layer_norm_out.weight is None
-            or tm.layer_norm_out.bias is None
-        ):
-            return None
-    n_heads: int | None = None
-    allow_triattn = sample.tri_att_start is not None and cuda_infer(triattn_kernel) is not None
-    if allow_triattn:
-        for ta in (sample.tri_att_start, sample.tri_att_end):
-            if (
-                ta is None
-                or ta.mha.c_hidden != 32
-                or ta.mha.num_heads * 32 != c_z
-                or ta.mha.linear_g is None
-                or ta.mha.linear_q.bias is not None
-                or ta.layer_norm.weight is None
-                or ta.layer_norm.bias is None
-            ):
-                allow_triattn = False
-                break
-        if allow_triattn:
-            assert sample.tri_att_start is not None
-            n_heads = int(sample.tri_att_start.mha.num_heads)
-    pt = sample.pair_transition
-    allow_swiglu = (
-        pt.layernorm1.weight is not None
-        and pt.layernorm1.bias is not None
-        and pt.linear_no_bias_a.precision is None
-        and pt.linear_no_bias_b.precision is None
-        and pt.linear_no_bias.precision is None
-    )
-    return infer.plan_pair_block(
+    return plan_pair_block(
         z,
-        n_heads=n_heads,
-        swiglu_hidden=int(pt.linear_no_bias_a.out_features) if allow_swiglu else None,
-        allow_triattn=allow_triattn,
-        allow_swiglu=allow_swiglu,
-        eps_tm=sample.tri_mul_out.layer_norm_in.eps,
-        eps_ta=sample.tri_att_start.layer_norm.eps if sample.tri_att_start is not None else 1e-5,
-        eps_sw=pt.layernorm1.eps,
-    )
-
-
-def _trimul_weights(tm: TriangleMultiplicativeUpdate, infer: Any) -> Any:
-    wp = (
-        jnp.concatenate([tm.linear_a_p.weight, tm.linear_b_p.weight], axis=-2)
-        if tm.stacked_p_in is None
-        else tm.stacked_p_in
-    )
-    wg = (
-        jnp.concatenate([tm.linear_a_g.weight, tm.linear_b_g.weight], axis=-2)
-        if tm.stacked_g_in is None
-        else tm.stacked_g_in
-    )
-    return infer.TriMulWeights(
-        wg_in=wg,
-        wp_in=wp,
-        wo=tm.linear_z.weight,
-        wg_out=tm.linear_g.weight,
-        nw_in=tm.layer_norm_in.weight,
-        nb_in=tm.layer_norm_in.bias,
-        nw_out=tm.layer_norm_out.weight,
-        nb_out=tm.layer_norm_out.bias,
-    )
-
-
-def _triattn_weights(ta: TriangleAttention, infer: Any) -> Any:
-    assert ta.mha.linear_g is not None
-    return infer.TriAttnWeights(
-        wq=ta.mha.linear_q.weight,
-        wk=ta.mha.linear_k.weight,
-        wv=ta.mha.linear_v.weight,
-        wb=ta.linear.weight,
-        wg=ta.mha.linear_g.weight,
-        wo=ta.mha.linear_o.weight,
-        nw=ta.layer_norm.weight,
-        nb=ta.layer_norm.bias,
+        tri_mul_out=sample.tri_mul_out,
+        tri_mul_in=sample.tri_mul_in,
+        tri_att_start=sample.tri_att_start,
+        tri_att_end=sample.tri_att_end,
+        transition=sample.pair_transition,
+        kernel=(trimul_kernel, triattn_kernel),
+        require_c_z_match=True,
     )
 
 
 def _prepare_pair_block(block: "PairformerBlock", plan: Any, infer: Any) -> Any:
-    pt = block.pair_transition
-    sw = (
-        infer.SwiGluWeights(
-            w1=pt.linear_no_bias_a.weight,
-            w2=pt.linear_no_bias_b.weight,
-            w3=pt.linear_no_bias.weight,
-            nw=pt.layernorm1.weight,
-            nb=pt.layernorm1.bias,
-        )
-        if plan.use_swiglu
-        else None
-    )
-    return plan.prepare(
-        tri_mul_out=_trimul_weights(block.tri_mul_out, infer),
-        tri_mul_in=_trimul_weights(block.tri_mul_in, infer),
-        tri_att_start=(
-            _triattn_weights(block.tri_att_start, infer)
-            if plan.use_triattn and block.tri_att_start is not None
-            else None
-        ),
-        tri_att_end=(
-            _triattn_weights(block.tri_att_end, infer) if plan.use_triattn and block.tri_att_end is not None else None
-        ),
-        swiglu=sw,
+    return prepare_pair_block(
+        plan,
+        infer,
+        tri_mul_out=block.tri_mul_out,
+        tri_mul_in=block.tri_mul_in,
+        tri_att_start=block.tri_att_start,
+        tri_att_end=block.tri_att_end,
+        transition=block.pair_transition,
     )
 
 

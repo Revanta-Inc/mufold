@@ -50,30 +50,18 @@ class DistogramHead(eqx.Module):
                 z_col = z_col.astype(jnp.float32)
             return self.linear(z_row) + jnp.swapaxes(self.linear(z_col), -2, -3)
 
-        lead = z.shape[:-3]
         lead_size = 1
-        for d in lead:
+        for d in z.shape[:-3]:
             lead_size *= d
-        if row_chunk is None:
-            per_row = lead_size * n * (c_z + no_bins) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
+        rc = row_chunk_size(
+            n, lead_size * n * (c_z + no_bins) * 4, budget=64 << 20, max_chunk=256, chunk_size=row_chunk
+        )
+        if n <= rc:
             z_in = z.astype(jnp.float32) if cast_fp32 else z
             logits = self.linear(z_in)
             # Distances are symmetric, so the head symmetrizes its own output.
             return logits + jnp.swapaxes(logits, -2, -3)
-
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-        slabs = jax.lax.map(body, starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, no_bins)
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=-3)
-        return out
+        return map_rows(n, slab, chunk_size=rc, axis=-3)
 
 
 class ConfidencePredictions(eqx.Module):

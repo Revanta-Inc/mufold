@@ -75,7 +75,7 @@ def test_bf16_is_refused_on_the_cpu_backend_and_the_default_on_a_gpu(monkeypatch
     from mufold.nn import precision
 
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
-    monkeypatch.setattr(precision, "mlx_available", lambda: False)
+    monkeypatch.setattr(precision, "stage_backend_available", lambda: False)
     assert default_precision() == "fp32"
     with pytest.raises(ValueError, match="CPU backend"):
         predict(
@@ -87,11 +87,11 @@ def test_bf16_is_refused_on_the_cpu_backend_and_the_default_on_a_gpu(monkeypatch
     check_precision("fp32")
     with pytest.raises(ValueError, match="MLX"):
         check_precision("fp16")
-    monkeypatch.setattr(precision, "mlx_available", lambda: True)
+    monkeypatch.setattr(precision, "stage_backend_available", lambda: True)
     assert default_precision() == "bf16"
     check_precision("fp16")
     check_precision("bf16")
-    monkeypatch.setattr(precision, "mlx_available", lambda: False)
+    monkeypatch.setattr(precision, "stage_backend_available", lambda: False)
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     assert default_precision() == "bf16"
     check_precision("bf16")
@@ -104,8 +104,8 @@ def test_with_precision_honors_autocast_none_and_explicit_fp32(monkeypatch):
     from mufold.nn.precision import with_precision
 
     fn = with_precision(lambda: compute_dtype())
-    for mlx in (False, True):
-        monkeypatch.setattr(precision, "mlx_available", lambda m=mlx: m)
+    for staged in (False, True):
+        monkeypatch.setattr(precision, "stage_backend_available", lambda s=staged: s)
         assert fn(precision="fp32") == jnp.float32
         with autocast(None):
             assert fn() is None

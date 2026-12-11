@@ -9,6 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import dot_product_attention, project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.diffusion_transformer import prepare_dt_bundle
 from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -315,31 +316,19 @@ class DiffusionTransformer(eqx.Module):
         return blocks.map(lambda block: block.pair_bias(z))
 
     def prepare_dt_weights(self) -> DtWeights | None:
-        dt = cuda_dt()
-        if dt is None or compute_dtype() != jnp.bfloat16 or not self.attn_blocks:
+        if not self.attn_blocks or cuda_dt() is None or compute_dtype() != jnp.bfloat16:
             return None
         attn_st, attn_static = stack_blocks(self.attn_blocks, "DiffusionTransformer.attn_blocks")
         tr_st, tr_static = stack_blocks(self.transition_blocks, "DiffusionTransformer.transition_blocks")
         a0 = eqx.combine(jax.tree.map(lambda x: x[0], attn_st), attn_static)
         t0 = eqx.combine(jax.tree.map(lambda x: x[0], tr_st), tr_static)
-        if (
-            a0.num_heads != 16
-            or a0.q_proj.in_features != 768
-            or a0.q_proj.out_features != 768
-            or a0.q_proj.bias is None
-            or a0.out_gate.bias is None
-            or a0.adaln.s_gate.bias is None
-            or a0.adaln.s_shift.bias is not None
-            or t0.adaln.s_gate.bias is None
-            or t0.adaln.s_shift.bias is not None
-            or t0.output_gate.bias is None
-            or t0.lin_out.in_features != 1536
-        ):
-            return None
-
         ast: Any = attn_st
         tst: Any = tr_st
-        return dt.prepare_diffusion_transformer(
+        return prepare_dt_bundle(
+            num_heads=a0.num_heads,
+            d_in=a0.q_proj.in_features,
+            d_out=a0.q_proj.out_features,
+            d_ffn=t0.lin_out.in_features,
             w_sn1=ast.adaln.s_scale,
             w_sc1=ast.adaln.s_gate.weight,
             b_sc1=ast.adaln.s_gate.bias,
@@ -357,6 +346,7 @@ class DiffusionTransformer(eqx.Module):
             wo=ast.out_proj.weight,
             wup=tst.lin_swish.weight,
             wdn=tst.lin_out.weight,
+            allowed=(a0.adaln.s_shift.bias is None and t0.adaln.s_shift.bias is None),
         )
 
     @staticmethod

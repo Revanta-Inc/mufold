@@ -34,6 +34,7 @@ from mufold.nn.stages import (
     staged_executables,
     to_host_numpy,
     to_jax_arrays,
+    widen_float32,
 )
 from mufold.options import (
     PredictionOptions,
@@ -183,10 +184,6 @@ def prepare(
     )
 
 
-def _widen(tree: Any) -> Any:
-    return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
-
-
 def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
     cfg = statics["cfg"]
     kernel = statics["kernel"]
@@ -200,7 +197,7 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
         model = eqx.combine(params, static)
         with autocast(network_dtype):
             out = model.pairformer_forward(feats, cfg.recycling_steps + 1, key=key, kernel=kernel)
-        return _widen(out)
+        return widen_float32(out)
 
     def sample(params: Any, feats: dict, trunk: TrunkOutputs, key: jax.Array) -> jax.Array:
         model = eqx.combine(params, static)
@@ -254,7 +251,7 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
             return conf, model.contact_module(feats, trunk, x, kernel=kernel)
 
         with autocast(network_dtype):
-            return _widen(jax.lax.map(one, coords))
+            return widen_float32(jax.lax.map(one, coords))
 
     return trunk, sample, score
 

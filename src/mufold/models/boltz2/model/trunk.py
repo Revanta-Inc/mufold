@@ -419,19 +419,10 @@ class DistogramModule(eqx.Module):
             z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=1)
             return self.distogram(z_row + jnp.swapaxes(z_col, 0, 1))
 
-        if row_chunk is None:
-            per_row = n * (c_z + self.num_distograms * self.num_bins) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            out = self.distogram(z + jnp.swapaxes(z, 0, 1))
-        else:
-            full = (n // row_chunk) * row_chunk
-            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-            out = jax.lax.map(body, starts).reshape(full, n, -1)
-            if full != n:
-                out = jnp.concatenate((out, slab(full, n - full)), axis=0)
+        rc = row_chunk_size(
+            n, n * (c_z + self.num_distograms * self.num_bins) * 4, budget=64 << 20, max_chunk=256, chunk_size=row_chunk
+        )
+        out = map_rows(n, slab, chunk_size=rc)
         return out.reshape(*z.shape[:2], self.num_distograms, self.num_bins)
 
 

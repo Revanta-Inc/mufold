@@ -45,7 +45,6 @@ from mufold.models.opendde._inference_stages import (
 from mufold.models.opendde._inference_stages import (
     _executables,
     _split_expand,
-    _stream_confidence,
     compilation_cache,
 )
 from mufold.models.opendde.catalog import CATALOG, DEFAULT_WEIGHTS
@@ -69,7 +68,7 @@ from mufold.nn.alphafold3.confidence import (
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import Precision, default_precision, stream_above
+from mufold.nn.precision import Precision, default_precision, stream_above, stream_confidence
 from mufold.nn.stages import call_consuming, offload_to_cpu, partition_params, to_host_numpy, to_jax_arrays
 from mufold.options import RandomKey
 from mufold.padding import PadTo
@@ -510,7 +509,7 @@ def _forward(
     asym_id = residue_batch["asym_id"]
     del residue_batch
     n_out = int(coords.shape[0])
-    if _stream_confidence(n_token, n_out):
+    if stream_confidence(n_token, n_out):
         parts = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):

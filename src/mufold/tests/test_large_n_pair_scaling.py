@@ -67,7 +67,7 @@ def test_project_pair_bias_chunked_and_cuda_dispatch(monkeypatch):
 
     called: list[bool] = []
     fake_dt = SimpleNamespace(
-        has_pair_bias_ln=lambda *_a: True,
+        supports_pair_bias_ln=lambda *_a: True,
         pair_bias_ln=lambda z_in, *_a, **_kw: (called.append(True), jnp.zeros((4, z_in.shape[0], z_in.shape[1])))[1],
     )
     monkeypatch.setattr(attention_mod, "cuda_dt", lambda: fake_dt)

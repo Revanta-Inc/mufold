@@ -30,6 +30,7 @@ from mufold.nn.stages import (
     partition_params,
     stage_compiler_options,
     staged_executables,
+    widen_float32,
 )
 from mufold.options import RandomKey, random_seed
 from mufold.progress import run_stage
@@ -158,11 +159,6 @@ def crop_size(config: NessoConfig, feats: dict[str, Any]) -> int | None:
     return refine_crop_size(feats, max_tokens=inference.refine_protein_tokens_budget)
 
 
-def _widen(tree: Any) -> Any:
-    """Floating leaves to float32: stage outputs are float32 at any precision."""
-    return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
-
-
 def _run(
     network: Nesso1,
     feats: dict[str, Array],
@@ -173,7 +169,7 @@ def _run(
 ) -> dict[str, Array]:
     with autocast(precision_dtype(precision)):
         out = network(feats, crop_size=size, kernel=kernel, reference_gradients=reference_gradients)
-    return _widen(out)
+    return widen_float32(out)
 
 
 compilation_cache = StageCache()
@@ -214,12 +210,14 @@ def _stages(static: Nesso1, statics: Mapping[str, Any]) -> tuple[Callable[..., A
 
     def trunk(params: Any, feats: dict[str, Array]) -> Any:
         with autocast(compute_dtype):
-            return _widen(eqx.combine(params, static).trunk_forward(feats, crop_size=statics["size"], kernel=kernel))
+            return widen_float32(
+                eqx.combine(params, static).trunk_forward(feats, crop_size=statics["size"], kernel=kernel)
+            )
 
     def affinity(params: Any, trunk_result: Any) -> dict[str, Array]:
         s_inputs, masked_feats, out = trunk_result
         with autocast(compute_dtype):
-            return _widen(
+            return widen_float32(
                 eqx.combine(params, static).affinity_forward(
                     s_inputs,
                     masked_feats,

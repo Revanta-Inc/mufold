@@ -11,9 +11,11 @@ from mufold.models.bioemu2.model.layers import FourierEmbedding, FusedRelativePo
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_infer
+from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
+from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
+from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import bf16_pair_carry, compute_dtype, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
@@ -21,34 +23,13 @@ from mufold.nn.triangle import TriangleMultiplication
 
 
 def _plan_mixer(sample: "PairMixerLayer | PairMixerMSALayer", z: Array, kernel: TriangleKernel) -> Any:
-    if compute_dtype() != jnp.bfloat16:
-        return None
-    infer = cuda_infer(kernel)
-    if infer is None:
-        return None
     # Keep BioEmu-2's PairMixer SwiGLU in BF16 (PackedTransition): real pair activations have
     # >1,000x channel outliers across 48 layers x 4 recycles that degrade under low-precision SwiGLU.
-    return infer.plan_pair_block(z, eps_tm=sample.tri_mul_out.norm_in.eps)
-
-
-def _tm_weights(tm: TriangleMultiplication, infer: Any) -> Any:
-    return infer.TriMulWeights(
-        wg_in=tm.g_in.weight,
-        wp_in=tm.p_in.weight,
-        wo=tm.p_out.weight,
-        wg_out=tm.g_out.weight,
-        nw_in=tm.norm_in.weight,
-        nb_in=tm.norm_in.bias,
-        nw_out=tm.norm_out.weight,
-        nb_out=tm.norm_out.bias,
-    )
+    return plan_pair_block(z, tri_mul_out=sample.tri_mul_out, tri_mul_in=sample.tri_mul_in, kernel=kernel)
 
 
 def _prepare_mixer(layer: "PairMixerLayer | PairMixerMSALayer", plan: Any, infer: Any) -> Any:
-    return plan.prepare(
-        tri_mul_out=_tm_weights(layer.tri_mul_out, infer),
-        tri_mul_in=_tm_weights(layer.tri_mul_in, infer),
-    )
+    return prepare_pair_block(plan, infer, tri_mul_out=layer.tri_mul_out, tri_mul_in=layer.tri_mul_in)
 
 
 class ContactConditioning(eqx.Module):
@@ -140,17 +121,7 @@ class OuterProductMeanVanilla(eqx.Module):
         # Normalize by the number of valid rows, including rows where this residue is absent.
         denom = jnp.maximum(mask.any(-1).sum(), 1)
         n, c_h = a.shape[1], a.shape[2]
-        opm_fn = (
-            cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
-            if (
-                c_h == 32
-                and a.dtype == jnp.bfloat16
-                and b.dtype == jnp.bfloat16
-                and self.proj_o.precision is None
-                and jax.config.jax_default_matmul_precision is None
-            )
-            else None
-        )
+        opm_fn = resolve_opm_kernel(a, b, self.proj_o)
 
         def outer_slab(a_i: Array) -> Array:
             if opm_fn is not None:
@@ -201,30 +172,14 @@ class PairWeightedAveraging(eqx.Module):
         weights_h = jax.nn.softmax(jnp.where(mask[None], bias_h, -1e6), axis=-1)
 
         v_dtype = compute_dtype() or jnp.result_type(m.dtype, self.proj_m.weight.dtype)
-        pwa_fn = (
-            cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging")
-            if (
-                self.c_h == 32
-                and v_dtype == jnp.bfloat16
-                and self.proj_m.bias is None
-                and self.proj_g.bias is None
-                and self.proj_m.precision is None
-                and self.proj_g.precision is None
-                and jax.config.jax_default_matmul_precision is None
-            )
-            else None
-        )
-        w_mg = (
-            jnp.concatenate([self.proj_m.weight, self.proj_g.weight], axis=0).astype(jnp.bfloat16)
-            if pwa_fn is not None
-            else None
-        )
-        weights_bf16 = weights_h.astype(jnp.bfloat16) if pwa_fn is not None else None
-        weights_ijh = jnp.moveaxis(weights_h, 0, -1) if pwa_fn is None else None
+        pwa = prepare_pwa_cuda(self.c_h, v_dtype, self.proj_m, self.proj_g, allowed=(self.c_h == 32))
+        weights_bf16 = weights_h.astype(jnp.bfloat16) if pwa is not None else None
+        weights_ijh = jnp.moveaxis(weights_h, 0, -1) if pwa is None else None
 
         def apply_slab(m_s: Array) -> Array:
             m_norm = self.norm_m(m_s)
-            if pwa_fn is not None and w_mg is not None and weights_bf16 is not None:
+            if pwa is not None and weights_bf16 is not None:
+                pwa_fn, w_mg = pwa
                 vg = (m_norm.astype(jnp.bfloat16) @ w_mg.T).reshape(*m_norm.shape[:2], 2, self.num_heads, self.c_h)
                 return self.proj_o(pwa_fn(vg, weights_bf16, None))
             assert weights_ijh is not None

@@ -7,6 +7,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.genie3.frames import T, masked_pair
 from mufold.nn._init import InitName
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.transition import PairTransition
@@ -208,21 +209,12 @@ class InvariantPointAttention(eqx.Module):
             disp = q_slab[:, None] - k_pts[None, :]
             return jnp.sum(jnp.sum(disp**2, axis=-1) * head_weights[:, None], axis=-1) * (-0.5)
 
-        per_row = n * self.no_heads * self.no_qk_points * 3 * 4
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            pt_att = pt_slab(q_pts)
-        else:
-            full = (n // row_chunk) * row_chunk
-            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(
-                lambda i0: pt_slab(jax.lax.dynamic_slice_in_dim(q_pts, i0, row_chunk, axis=0)),
-                prevent_cse=False,
-            )
-            pt_att = jax.lax.map(body, starts).reshape(full, n, self.no_heads)
-            if full != n:
-                pt_att = jnp.concatenate((pt_att, pt_slab(q_pts[full:])), axis=0)
+        row_chunk = row_chunk_size(n, n * self.no_heads * self.no_qk_points * 12, budget=64 << 20, max_chunk=None)
+        pt_att = map_rows(
+            n,
+            lambda i0, size: pt_slab(jax.lax.dynamic_slice_in_dim(q_pts, i0, size, axis=0)),
+            chunk_size=row_chunk,
+        )
 
         square_mask = self.inf * (masked_pair(mask) - 1)
         a = a + jnp.moveaxis(pt_att, -1, -3) + square_mask[None]

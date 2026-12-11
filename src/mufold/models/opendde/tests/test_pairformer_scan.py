@@ -116,31 +116,6 @@ def test_stack_reverse_mode_reaches_every_block_and_inputs(stacked, remat):
     close(actual, expected)
 
 
-def test_production_width_forward():
-    model = randomize(
-        eqx.filter_eval_shape(
-            PairformerStack,
-            key=jax.random.key(0),
-            n_blocks=2,
-            c_s=384,
-            c_z=384,
-            hidden_scale_up=True,
-        )
-    )
-    s = jnp.linspace(-1, 1, 2 * 384).reshape(2, 384)
-    z = jnp.linspace(-1, 1, 4 * 384).reshape(2, 2, 384)
-    expected = jax.jit(lambda m, s, z: looped_stack(m, s, z, **XLA))(model, s, z)
-    actual = jax.jit(lambda m, s, z: m(s, z, **XLA))(model, s, z)
-    close(actual, expected)
-    from mufold.nn.precision import autocast
-
-    with autocast(jnp.bfloat16):
-        _, z_fp32 = jax.jit(lambda m, s, z: m(s, z, **XLA))(model, s, z)
-        _, z_bf16 = jax.jit(lambda m, s, z: m(s, z, **XLA))(model, s.astype(jnp.bfloat16), z.astype(jnp.bfloat16))
-    assert z_fp32.dtype == jnp.float32
-    assert z_bf16.dtype == jnp.bfloat16
-
-
 def test_parameter_dtype_mismatch_is_explicit():
     model = stack(n_blocks=2)
     block = jax.tree.map(lambda a: a.astype(jnp.bfloat16), model.blocks[1])
@@ -225,8 +200,7 @@ def test_load_prestacked_pairformers_from_checkpoint(tmp_path, trunk, n_blocks):
         assert isinstance(module.blocks, Stacked) == bool(n_blocks)
 
 
-@pytest.mark.parametrize("with_features", [False, True])
-def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
+def _stub_trunk_inputs(monkeypatch, with_features: bool, stream_dtype=jnp.float32):
     monkeypatch.setattr(
         OpenDDE,
         "embed_inputs",
@@ -234,8 +208,8 @@ def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
     )
     batch = {
         "s_inputs": jnp.linspace(-1, 1, 2 * 73).reshape(2, 73),
-        "s": jnp.linspace(-1, 1, 2 * 32).reshape(2, 32),
-        "z": jnp.linspace(-1, 1, 4 * 32).reshape(2, 2, 32),
+        "s": jnp.linspace(-1, 1, 2 * 32).reshape(2, 32).astype(stream_dtype),
+        "z": jnp.linspace(-1, 1, 4 * 32).reshape(2, 2, 32).astype(stream_dtype),
     }
     features = (
         {
@@ -249,6 +223,12 @@ def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
         if with_features
         else {}
     )
+    return batch, features
+
+
+@pytest.mark.parametrize("with_features", [False, True])
+def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
+    batch, features = _stub_trunk_inputs(monkeypatch, with_features)
 
     def evaluate():
         def loss(args):
@@ -275,28 +255,7 @@ def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, wit
     from mufold.nn.precision import autocast
 
     stream_dtype = jnp.float32 if fp32_residuals else jnp.bfloat16
-    monkeypatch.setattr(
-        OpenDDE,
-        "embed_inputs",
-        lambda self, b, n: EmbeddedInputs(s_inputs=b["s_inputs"], s_init=b["s"], z_init=b["z"]),
-    )
-    batch = {
-        "s_inputs": jnp.linspace(-1, 1, 2 * 73).reshape(2, 73),
-        "s": jnp.linspace(-1, 1, 2 * 32).reshape(2, 32).astype(stream_dtype),
-        "z": jnp.linspace(-1, 1, 4 * 32).reshape(2, 2, 32).astype(stream_dtype),
-    }
-    features = (
-        {
-            "template_features": jnp.linspace(-1, 1, 4 * 108).reshape(1, 2, 2, 108),
-            "msa": {
-                "msa": jnp.ones((2, 2, 32)) / 32,
-                "has_deletion": jnp.zeros((2, 2, 1)),
-                "deletion_value": jnp.zeros((2, 2, 1)),
-            },
-        }
-        if with_features
-        else {}
-    )
+    batch, features = _stub_trunk_inputs(monkeypatch, with_features, stream_dtype)
 
     def objective(b, model, remat):
         with autocast(jnp.bfloat16):

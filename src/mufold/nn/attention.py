@@ -338,17 +338,12 @@ def project_pair_bias(
         and lin_z.precision is None
         and jax.config.jax_default_matmul_precision is None
         and (dt := cuda_dt()) is not None
-        and dt.has_pair_bias_ln(z.dtype, eff_dtype, int(z.shape[-1]), num_heads)
     ):
-        out = dt.pair_bias_ln(
-            z,
-            norm_z.weight,
-            norm_z.bias,
-            lin_z.weight,
-            eps=norm_z.eps,
-            out_dtype=eff_dtype,
-        )
-        return out if heads_first else jnp.moveaxis(out, -3, -1)
+        pred = getattr(dt, "supports_pair_bias_ln", None) or getattr(dt, "has_pair_bias_ln", None)
+        op = getattr(dt, "pair_bias_ln", None)
+        if callable(pred) and callable(op) and pred(z.dtype, eff_dtype, int(z.shape[-1]), num_heads):
+            out = op(z, norm_z.weight, norm_z.bias, lin_z.weight, eps=norm_z.eps, out_dtype=eff_dtype)
+            return out if heads_first else jnp.moveaxis(out, -3, -1)
     if z.ndim >= 3:
         out = map_rows(
             int(z.shape[-3]),
