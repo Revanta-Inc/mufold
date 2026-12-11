@@ -248,14 +248,15 @@ def test_prepare_dt_weights_allow_fp8_flag_and_legacy_fallback(monkeypatch):
     from mufold.nn import diffusion_transformer as dt_mod
 
     t = DiffusionTransformer(1, 16, 768, 384, None, compute_pair_bias=False, key=jax.random.key(0))
-    seen: list[bool] = []
+    seen: list[bool | None] = []
     modern = SimpleNamespace(
-        prepare_diffusion_transformer=lambda *, allow_fp8=True, **_kw: seen.append(allow_fp8) or "ok"
+        prepare_diffusion_transformer=lambda *, allow_fp8=None, **_kw: seen.append(allow_fp8) or "ok"
     )
     legacy = SimpleNamespace(prepare_diffusion_transformer=lambda *, w_sn1, **_kw: "bad")
     with autocast(jnp.bfloat16):
         monkeypatch.setattr(dt_mod, "cuda_dt", lambda: modern)
-        assert t.prepare_dt_weights(allow_fp8=False) == "ok"
-        assert seen == [False]
+        assert t.prepare_dt_weights() == "ok"
+        assert t.prepare_dt_weights(allow_fp8=True) == "ok"
+        assert seen == [False, True]
         monkeypatch.setattr(dt_mod, "cuda_dt", lambda: legacy)
-        assert t.prepare_dt_weights(allow_fp8=False) is None
+        assert t.prepare_dt_weights() is None

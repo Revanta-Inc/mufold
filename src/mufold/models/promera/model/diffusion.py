@@ -128,9 +128,8 @@ class DiffusionModule(eqx.Module):
         token_biases = self.token_transformer.pair_biases(z)
         n_tok = int(z.shape[-2])
         dt = cuda_dt_for_attention(48)
-        # Cubic FFN + folded AdaLN degrades under E4M3 FP8.
         token_dt = (
-            self.token_transformer.prepare_dt_weights(allow_fp8=False)
+            self.token_transformer.prepare_dt_weights()
             if compute_dtype() == jnp.bfloat16 and dt is not None and n_samples * n_tok <= dt.MAX_DT_TOKENS
             else None
         )
