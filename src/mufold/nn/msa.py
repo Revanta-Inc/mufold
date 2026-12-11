@@ -6,8 +6,9 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.attention import _pair_bias_row_chunked
-from mufold.nn.kernels import TriangleKernel, cuda_dt, cuda_dt_op, cuda_rt_available
+from mufold.nn.attention import project_pair_bias
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_rt_available
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype, dropout_residual
@@ -77,6 +78,7 @@ class OuterProductMean(eqx.Module):
         *,
         chunk_size: int | None = None,
         num_mask: Float[Array, "n n"] | None = None,
+        add_to: Float[Array, "n n c_out"] | None = None,
     ) -> Float[Array, "n n c_out"]:
         mask = mask.astype(m.dtype)
         n_seq, n_tok, c_in = m.shape
@@ -110,31 +112,31 @@ class OuterProductMean(eqx.Module):
             # Row-chunk along i so large N never materializes a full [n, n, c_out] fp32 intermediate.
             c_out = self.proj_o.out_features
             i_chunk = _pow2_chunk(n_tok, n_tok * c_out * 4, chunk_size)
-            if n_tok <= i_chunk:
-                return shallow_slab(a, num_mask)
-            full = (n_tok // i_chunk) * i_chunk
-            starts = jnp.arange(0, full, i_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(
-                lambda i0: shallow_slab(
-                    jax.lax.dynamic_slice_in_dim(a, i0, i_chunk, axis=1),
-                    jax.lax.dynamic_slice_in_dim(num_mask, i0, i_chunk, axis=0),
+            if add_to is not None:
+                return update_rows_inplace(
+                    add_to,
+                    lambda z_sl, i0, sz: (
+                        z_sl
+                        + shallow_slab(
+                            jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=1),
+                            jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
+                        ).astype(add_to.dtype)
+                    ),
+                    chunk_size=i_chunk,
+                )
+            return map_rows(
+                n_tok,
+                lambda i0, sz: shallow_slab(
+                    jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=1),
+                    jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
                 ),
-                prevent_cse=False,
+                chunk_size=i_chunk,
             )
-            out = jax.lax.map(body, starts).reshape(full, n_tok, c_out)
-            if full != n_tok:
-                out = jnp.concatenate((out, shallow_slab(a[:, full:], num_mask[full:])), axis=0)
-            return out
 
-        def outer_for_ab(a_s: Array, b_s: Array, *, with_bias: bool) -> Array:
+        def outer_for_ab(a_s: Array, b_s: Array, *, with_bias: bool, target: Array | None = None) -> Array:
             proj = self.proj_o if with_bias else self._proj_o_linear
             opm_fn = (
-                cuda_dt_op(
-                    "supports_outer_product_mean",
-                    "outer_product_mean",
-                    fallback_flag="has_opm_outer_bf16",
-                    fallback_op="opm_outer_bf16",
-                )
+                cuda_dt_op("supports_outer_product_mean", "outer_product_mean")
                 if (
                     c == 32
                     and a_s.dtype == jnp.bfloat16
@@ -156,23 +158,27 @@ class OuterProductMean(eqx.Module):
 
             elem_bytes = 2 if opm_fn is not None else 4
             i_chunk = _pow2_chunk(n_tok, n_tok * c * c * elem_bytes, chunk_size)
-            if n_tok <= i_chunk:
-                return outer_slab(a_s, num_mask)
             # Walk left-token slabs without copying [s, n, c] into [n, s, c].
-            full = (n_tok // i_chunk) * i_chunk
-            starts = jnp.arange(0, full, i_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(
-                lambda i0: outer_slab(
-                    jax.lax.dynamic_slice_in_dim(a_s, i0, i_chunk, axis=1),
-                    jax.lax.dynamic_slice_in_dim(num_mask, i0, i_chunk, axis=0),
+            if target is not None:
+                return update_rows_inplace(
+                    target,
+                    lambda z_sl, i0, sz: (
+                        z_sl
+                        + outer_slab(
+                            jax.lax.dynamic_slice_in_dim(a_s, i0, sz, axis=1),
+                            jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
+                        ).astype(target.dtype)
+                    ),
+                    chunk_size=i_chunk,
+                )
+            return map_rows(
+                n_tok,
+                lambda i0, sz: outer_slab(
+                    jax.lax.dynamic_slice_in_dim(a_s, i0, sz, axis=1),
+                    jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
                 ),
-                prevent_cse=False,
+                chunk_size=i_chunk,
             )
-            out = jax.lax.map(body, starts).reshape(full, n_tok, -1)
-            if full != n_tok:
-                tail = outer_slab(a_s[:, full:], num_mask[full:])
-                out = jnp.concatenate((out, tail), axis=0)
-            return out
 
         ab_dtype = (
             m.dtype
@@ -180,16 +186,31 @@ class OuterProductMean(eqx.Module):
             else (compute_dtype() or jnp.result_type(m.dtype, self.proj_a.weight.dtype))
         )
 
-        def slab_for_seq(m_s: Array, mask_s: Array, *, with_bias: bool) -> Array:
+        def proj_seq(m_s: Array, mask_s: Array) -> tuple[Array, Array]:
             ln = self.norm(m_s)
             if self.proj_a.precision is None and self.proj_b.precision is None and ln.dtype != ab_dtype:
                 ln = ln.astype(ab_dtype)
             a_s = self.proj_a(ln)
             b_s = self.proj_b(ln)
             g = mask_s[..., None].astype(a_s.dtype)
-            return outer_for_ab(a_s * g, b_s * g, with_bias=with_bias)
+            return a_s * g, b_s * g
+
+        def slab_for_seq(m_s: Array, mask_s: Array, *, with_bias: bool) -> Array:
+            a_s, b_s = proj_seq(m_s, mask_s)
+            return outer_for_ab(a_s, b_s, with_bias=with_bias)
 
         per_seq = n_tok * (c_in * m.dtype.itemsize + 2 * c * jnp.dtype(ab_dtype).itemsize)
+        if add_to is not None:
+            s_chunk = row_chunk_size(n_seq, per_seq, budget=MSA_INTERMEDIATE_BUDGET, max_chunk=n_seq)
+            a_all, b_all = map_rows(
+                n_seq,
+                lambda s0, sz: proj_seq(
+                    jax.lax.dynamic_slice_in_dim(m, s0, sz, axis=0),
+                    jax.lax.dynamic_slice_in_dim(mask, s0, sz, axis=0),
+                ),
+                chunk_size=s_chunk,
+            )
+            return outer_for_ab(a_all, b_all, with_bias=True, target=add_to)
         s_chunk = _pow2_chunk(n_seq, per_seq, chunk_size, budget=_OPM_SEQ_BUDGET)
         if n_seq <= s_chunk:
             return slab_for_seq(m, mask, with_bias=True)
@@ -245,26 +266,7 @@ class PairWeightedAveraging(eqx.Module):
         *,
         m_dtype: Any = jnp.float32,
     ) -> Float[Array, "h n n"]:
-        if (
-            z.ndim >= 3
-            and z.shape[-3] == z.shape[-2]
-            and self.norm_z.weight is not None
-            and self.proj_z.bias is None
-            and self.proj_z.precision is None
-            and jax.config.jax_default_matmul_precision is None
-            and (dt := cuda_dt()) is not None
-            and dt.has_pair_bias_ln(z.dtype, jnp.float32, int(z.shape[-1]), self.num_heads)
-        ):
-            b = dt.pair_bias_ln(
-                z,
-                self.norm_z.weight,
-                self.norm_z.bias,
-                self.proj_z.weight,
-                eps=self.norm_z.eps,
-                out_dtype=jnp.float32,
-            )
-        else:
-            b = _pair_bias_row_chunked(z, self.norm_z, self.proj_z, heads_first=True)
+        b = project_pair_bias(z, self.norm_z, self.proj_z, out_dtype=jnp.float32, heads_first=True)
         if mask is not None:
             b = b + (1 - mask[None]) * -self.inf
         # float32 softmax, as torch autocast does; the average itself runs in
@@ -284,23 +286,12 @@ class PairWeightedAveraging(eqx.Module):
         w_mg: Array | None = None,
     ) -> Float[Array, "s n c_m"]:
         m_c = self.norm_m(m_c)
-        if (
-            w_mg is not None
-            and m_c.ndim == 3
-            and w.ndim == 3
-            and self.c_h == 32
-            and w.dtype == jnp.bfloat16
-            and jax.config.jax_default_matmul_precision is None
-            and (
-                pwa_fn := cuda_dt_op(
-                    "supports_msa_pair_weighted_averaging",
-                    "msa_pair_weighted_averaging",
-                    fallback_flag="has_msa_pwa_bf16",
-                    fallback_op="msa_pwa_bf16",
-                )
-            )
-            is not None
-        ):
+        pwa_fn = (
+            cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging")
+            if self.c_h == 32 and w.ndim == 3 and jax.config.jax_default_matmul_precision is None
+            else None
+        )
+        if w_mg is not None and m_c.ndim == 3 and w.dtype == jnp.bfloat16 and pwa_fn is not None:
             m_bf16 = m_c.astype(jnp.bfloat16)
             vg = (m_bf16 @ w_mg.T).reshape(*m_c.shape[:2], 2, self.num_heads, self.c_h)
             go = pwa_fn(vg, w, None)
@@ -309,22 +300,7 @@ class PairWeightedAveraging(eqx.Module):
             m_c = m_c.astype(dt_c)
         v = self.proj_m(m_c).reshape(*m_c.shape[:2], self.num_heads, self.c_h)
         g_logits = self.proj_g(m_c)
-        if (
-            v.ndim == 4
-            and w.ndim == 3
-            and self.c_h == 32
-            and v.dtype == jnp.bfloat16
-            and jax.config.jax_default_matmul_precision is None
-            and (
-                pwa_fn := cuda_dt_op(
-                    "supports_msa_pair_weighted_averaging",
-                    "msa_pair_weighted_averaging",
-                    fallback_flag="has_msa_pwa_bf16",
-                    fallback_op="msa_pwa_bf16",
-                )
-            )
-            is not None
-        ):
+        if v.ndim == 4 and v.dtype == jnp.bfloat16 and pwa_fn is not None:
             go = pwa_fn(v, w.astype(v.dtype), g_logits)
             return self.proj_o(go)
         g = jax.nn.sigmoid(g_logits)
@@ -341,13 +317,7 @@ class PairWeightedAveraging(eqx.Module):
             and self.proj_m.precision is None
             and self.proj_g.precision is None
             and jax.config.jax_default_matmul_precision is None
-            and cuda_dt_op(
-                "supports_msa_pair_weighted_averaging",
-                "msa_pair_weighted_averaging",
-                fallback_flag="has_msa_pwa_bf16",
-                fallback_op="msa_pwa_bf16",
-            )
-            is not None
+            and cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging") is not None
         ):
             return jnp.concatenate([self.proj_m.weight, self.proj_g.weight], axis=0).astype(jnp.bfloat16)
         return None

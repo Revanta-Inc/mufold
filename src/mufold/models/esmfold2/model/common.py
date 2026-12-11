@@ -14,6 +14,7 @@ from mufold.models.esmfold2.model.embedders import LanguageModelShim, ResIdxAsym
 from mufold.models.esmfold2.model.heads import ConfidenceHead, ExperimentalConfidenceHead
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.models.esmfold2.model.structure_head import AtomFeatures, DiffusionStructureHead
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.precision import Precision, autocast, compute_dtype, precision_dtype
@@ -229,23 +230,12 @@ class ESMFold2Common(eqx.Module):
             out_dtype if out_dtype is not None else (jnp.bfloat16 if compute_dtype() == jnp.bfloat16 else jnp.float32)
         )
         n, c = int(z1.shape[0]), int(z1.shape[-1])
-        if row_chunk is None:
-            per_row = n * (3 * c) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self.embed_pair_init_slab(z1, z2, f, 0, n, out_dtype=target_dtype)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: self.embed_pair_init_slab(z1, z2, f, i0, row_chunk, out_dtype=target_dtype),
-            prevent_cse=False,
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (3 * c) * 4, budget=64 << 20)
+        return map_rows(
+            n,
+            lambda i0, sz: self.embed_pair_init_slab(z1, z2, f, i0, sz, out_dtype=target_dtype),
+            chunk_size=rc,
         )
-        out = jax.lax.map(body, starts).reshape(full, n, c)
-        if full != n:
-            tail = self.embed_pair_init_slab(z1, z2, f, full, n - full, out_dtype=target_dtype)
-            out = jnp.concatenate((out, tail), axis=0)
-        return out
 
     def embed_inputs(
         self,
@@ -429,20 +419,9 @@ class ESMFold2Common(eqx.Module):
             z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=1).astype(jnp.float32)
             return self.distogram_head(z_row + jnp.swapaxes(z_col, 0, 1))
 
-        if row_chunk is None:
-            per_row = n * (c + bins) * 4
-            budget = (256 << 20) if z.dtype == jnp.bfloat16 else (64 << 20)
-            raw = max(1, budget // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(0, n)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-        out = jax.lax.map(body, starts).reshape(full, n, bins)
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=0)
-        return out
+        budget = (256 << 20) if z.dtype == jnp.bfloat16 else (64 << 20)
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (c + bins) * 4, budget=budget)
+        return map_rows(n, slab, chunk_size=rc)
 
     # ------------------------------------------------------------ structure
 

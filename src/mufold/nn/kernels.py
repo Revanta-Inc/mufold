@@ -13,6 +13,7 @@ __all__ = [
     "TriangleKernelSpec",
     "check_kernel",
     "cuda_dt",
+    "cuda_dt_for_attention",
     "cuda_dt_op",
     "cuda_infer",
     "cuda_rt_available",
@@ -173,12 +174,17 @@ def cuda_dt() -> ModuleType | None:
     return mod if _dt_available(mod) else None
 
 
+def cuda_dt_for_attention(head_dim: int = 48) -> ModuleType | None:
+    """Return ``cuda_dt()`` when fused DT attention can run (cuDNN on GPU or CUDA stage runtime)."""
+    if not ((jax.default_backend() == "gpu" and head_dim % 8 == 0 and head_dim <= 128) or cuda_rt_available()):
+        return None
+    return cuda_dt()
+
+
 def cuda_dt_op(
     flag: str,
     op: str,
     *,
-    fallback_flag: str | None = None,
-    fallback_op: str | None = None,
     flag_kwargs: dict[str, Any] | None = None,
 ) -> Any | None:
     """Return an optional fused op from ``cuda_dt()`` when its capability predicate is present and True."""
@@ -189,11 +195,6 @@ def cuda_dt_op(
     fn = getattr(dt, op, None)
     if callable(pred) and callable(fn):
         return fn if (pred(**flag_kwargs) if flag_kwargs else pred()) else None
-    if fallback_flag is not None:
-        fb_pred = getattr(dt, fallback_flag, None)
-        fb_fn = getattr(dt, fallback_op or op, None)
-        if callable(fb_pred) and callable(fb_fn) and fb_pred():
-            return fb_fn
     return None
 
 

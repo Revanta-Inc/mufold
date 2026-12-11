@@ -16,10 +16,11 @@ from mufold.nn.alphafold3.msa import MSAModule
 from mufold.nn.alphafold3.pairformer import PairformerStack
 from mufold.nn.alphafold3.sampler import SamplerConfig, sample_diffusion
 from mufold.nn.alphafold3.template import TemplateEmbedder
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, compute_dtype, env_threshold
+from mufold.nn.precision import autocast, compute_dtype, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
@@ -106,43 +107,24 @@ def _recycle_pair_z(
     row_chunk: int | None = None,
 ) -> Array:
     """Compute ``z_init + z_cycle(z_norm(z))`` row-chunked (in-place over bf16 ``z`` at large N)."""
-    n = z.shape[-2]
-    c_z = z.shape[-1]
+    n, c_z = int(z.shape[-2]), int(z.shape[-1])
     in_place = z.dtype == jnp.bfloat16 and z.ndim == 3 and z_init.dtype == jnp.bfloat16
-    if row_chunk is None:
-        if not (in_place and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)):
-            return z_init + z_cycle(z_norm(z))
-        per_row = n * c_z * 4
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-    if n <= row_chunk:
+    if row_chunk is None and not (in_place and n > large_n_above()):
         return z_init + z_cycle(z_norm(z))
+    rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * c_z * 4, budget=64 << 20)
 
-    def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+    def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
         zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=-3)
-        zs = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=-3)
-        return (zi + z_cycle(z_norm(zs))).astype(z_src.dtype)
+        return (zi + z_cycle(z_norm(zs))).astype(z.dtype)
 
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
     if in_place:
-
-        def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-            return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
-
-        z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z, starts)
-        if full != n:
-            z_out = jax.lax.dynamic_update_slice_in_dim(z_out, slab(z_out, full, n - full), full, axis=0)
-        return z_out
-    body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
-    slabs = jax.lax.map(body, starts)
-    lead = z.shape[:-3]
-    if lead:
-        slabs = jnp.moveaxis(slabs, 0, -4)
-    out = slabs.reshape(*lead, full, n, c_z)
-    if full != n:
-        out = jnp.concatenate((out, slab(z, full, n - full)), axis=-3)
-    return out
+        return update_rows_inplace(z, add_slab, chunk_size=rc, axis=0)
+    return map_rows(
+        n,
+        lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=-3), i0, sz),
+        chunk_size=rc,
+        axis=-3,
+    )
 
 
 class OpenDDE(eqx.Module):
@@ -304,11 +286,7 @@ class OpenDDE(eqx.Module):
         z2 = self.linear_no_bias_zinit2(s_init)
         n = int(s_init.shape[-2])
         c_z = int(z1.shape[-1])
-        use_chunk = (
-            s_init.ndim == 2
-            and "relp" not in batch
-            and (row_chunk is not None or n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE))
-        )
+        use_chunk = s_init.ndim == 2 and "relp" not in batch and (row_chunk is not None or n > large_n_above())
         if not use_chunk:
             z = z1[..., None, :] + z2[..., None, :, :]
             relp_emb = (
@@ -356,20 +334,8 @@ class OpenDDE(eqx.Module):
                 z_sl = z_sl + self.constraint_embedder(dc_sl)
             return z_sl
 
-        if row_chunk is None:
-            per_row = n * (2 * c_z) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(0, n)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        out = jax.lax.map(jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False), starts).reshape(
-            full, n, c_z
-        )
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=0)
-        return out
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (2 * c_z) * 4, budget=64 << 20)
+        return map_rows(n, slab, chunk_size=rc)
 
     def embed_trunk(
         self,

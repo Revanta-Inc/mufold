@@ -8,18 +8,13 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
 
-from mufold.models.esmfold2.model._host_stash import (
-    alloc_host_stash,
-    load_host_slab,
-    release_host_state,
-    stash_pair_to_host,
-)
 from mufold.models.esmfold2.model.pair import FoldingTrunk
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel, is_differentiating, mlx_available
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, compute_dtype, env_threshold
+from mufold.nn.precision import autocast, compute_dtype, large_n_above
 
 __all__ = [
     "MAX_ATOMS_PER_TOKEN",
@@ -95,22 +90,8 @@ class RowAttentionPooling(eqx.Module):
             weights = jax.nn.softmax(scores, axis=-1)
             return self.out_proj(jnp.einsum("rm,rmd->rd", weights, z32))
 
-        if row_chunk is None:
-            per_row = n * c * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(z)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: slab(jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0)),
-            prevent_cse=False,
-        )
-        out = jax.lax.map(body, starts).reshape(full, -1)
-        if full != n:
-            out = jnp.concatenate((out, slab(z[full:])), axis=0)
-        return out
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * c * 4, budget=64 << 20)
+        return map_rows(n, lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0)), chunk_size=rc)
 
 
 def _tm_per_bin(n_bins: int, token_attention_mask: Array) -> Float[Array, " bins"]:
@@ -121,28 +102,6 @@ def _tm_per_bin(n_bins: int, token_attention_mask: Array) -> Float[Array, " bins
         jnp.maximum(n_res, jnp.float32(19.0)) - jnp.float32(15.0), jnp.float32(1.0 / 3.0)
     ) - jnp.float32(1.8)
     return jnp.float32(1.0) / (jnp.float32(1.0) + jnp.square(centers / d0))
-
-
-def _add_stashed_pair_inplace(delta: Array, tok: Array, row_chunk: int = 256) -> Array:
-    n, _, c = delta.shape
-    rc = min(n, row_chunk)
-
-    if n <= rc:
-        out = load_host_slab(tok, 0, n, n, c, delta.dtype, "pair") + delta
-    else:
-        full = (n // rc) * rc
-
-        def step(d_acc: Array, i0: Array) -> tuple[Array, None]:
-            d_sl = jax.lax.dynamic_slice_in_dim(d_acc, i0, rc, axis=0)
-            upd = load_host_slab(tok, i0, rc, n, c, delta.dtype, "pair") + d_sl
-            return jax.lax.dynamic_update_slice_in_dim(d_acc, upd, i0, axis=0), None
-
-        out, _ = jax.lax.scan(step, delta, jnp.arange(0, full, rc, dtype=jnp.int32))
-        if full != n:
-            upd_tail = load_host_slab(tok, full, n - full, n, c, delta.dtype, "pair") + out[full:]
-            out = jax.lax.dynamic_update_slice_in_dim(out, upd_tail, full, axis=0)
-
-    return release_host_state(out, tok)
 
 
 def _project_pair_head(
@@ -158,9 +117,7 @@ def _project_pair_head(
     """Row-chunked pair head projection + streaming softmax expectation (and optional TM expectation)."""
     n, _, c = pair.shape
     n_bins = head.out_features
-    compact_logits = (
-        keep_logits and pair.dtype == jnp.bfloat16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
-    )
+    compact_logits = keep_logits and pair.dtype == jnp.bfloat16 and n > large_n_above()
 
     def slab(p_sl: Array) -> tuple[Array | None, Array, Array | None]:
         x = p_sl.astype(jnp.float32)
@@ -173,31 +130,9 @@ def _project_pair_head(
         kept = (logits_sl.astype(jnp.bfloat16) if compact_logits else logits_sl) if keep_logits else None
         return kept, mean_sl, tm_sl
 
-    if row_chunk is None:
-        per_row = n * (c + 2 * n_bins) * 4
-        budget = (256 << 20) if pair.dtype == jnp.bfloat16 else (64 << 20)
-        raw = max(1, budget // max(1, per_row))
-        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-    if n <= row_chunk:
-        return slab(pair)
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-    body = jax.checkpoint(
-        lambda i0: slab(jax.lax.dynamic_slice_in_dim(pair, i0, row_chunk, axis=0)),
-        prevent_cse=False,
-    )
-    logits_slabs, mean_slabs, tm_slabs = jax.lax.map(body, starts)
-    logits = None if logits_slabs is None else logits_slabs.reshape(full, n, n_bins)
-    mean = mean_slabs.reshape(full, n)
-    tm = None if tm_slabs is None else tm_slabs.reshape(full, n)
-    if full != n:
-        t_logits, t_mean, t_tm = slab(pair[full:])
-        if logits is not None and t_logits is not None:
-            logits = jnp.concatenate((logits, t_logits), axis=0)
-        mean = jnp.concatenate((mean, t_mean), axis=0)
-        if tm is not None and t_tm is not None:
-            tm = jnp.concatenate((tm, t_tm), axis=0)
-    return logits, mean, tm
+    budget = (256 << 20) if pair.dtype == jnp.bfloat16 else (64 << 20)
+    rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (c + 2 * n_bins) * 4, budget=budget)
+    return map_rows(n, lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(pair, i0, sz, axis=0)), chunk_size=rc)
 
 
 def _slot_logits(
@@ -323,67 +258,30 @@ class _ConfidenceHeadBase(eqx.Module):
 
         n, c = z.shape[0], z.shape[-1]
         in_place = z.dtype == jnp.bfloat16 and target_dtype == jnp.bfloat16
-        if row_chunk is None:
-            per_row = n * (2 * c) * 4
-            budget = (512 << 20) if in_place else (64 << 20)
-            raw = max(1, budget // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(0, n, z, sz1, p1, relative_position_encoding, token_bonds_encoding, rep)
+        budget = (512 << 20) if in_place else (64 << 20)
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (2 * c) * 4, budget=budget)
 
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-
-        def slab_at(z_src: Array, i0: Array) -> Array:
+        def slab_for(z_sl: Array, i0: Array | int, size: int) -> Array:
             return slab(
                 i0,
-                row_chunk,
-                jax.lax.dynamic_slice_in_dim(z_src, i0, row_chunk, axis=0),
-                jax.lax.dynamic_slice_in_dim(sz1, i0, row_chunk, axis=0),
-                jax.lax.dynamic_slice_in_dim(p1, i0, row_chunk, axis=0),
+                size,
+                z_sl,
+                jax.lax.dynamic_slice_in_dim(sz1, i0, size, axis=0),
+                jax.lax.dynamic_slice_in_dim(p1, i0, size, axis=0),
                 None
                 if relative_position_encoding is None
-                else jax.lax.dynamic_slice_in_dim(relative_position_encoding, i0, row_chunk, axis=0),
+                else jax.lax.dynamic_slice_in_dim(relative_position_encoding, i0, size, axis=0),
                 None
                 if token_bonds_encoding is None
-                else jax.lax.dynamic_slice_in_dim(token_bonds_encoding, i0, row_chunk, axis=0),
-                None if rep is None else jax.lax.dynamic_slice_in_dim(rep, i0, row_chunk, axis=0),
+                else jax.lax.dynamic_slice_in_dim(token_bonds_encoding, i0, size, axis=0),
+                None if rep is None else jax.lax.dynamic_slice_in_dim(rep, i0, size, axis=0),
             )
 
         if in_place:
-
-            def step(z_acc: Array, i0: Array) -> tuple[Array, None]:
-                return jax.lax.dynamic_update_slice_in_dim(z_acc, slab_at(z_acc, i0), i0, axis=0), None
-
-            out, _ = jax.lax.scan(step, z, starts)
-            if full != n:
-                tail = slab(
-                    full,
-                    n - full,
-                    out[full:],
-                    sz1[full:],
-                    p1[full:],
-                    None if relative_position_encoding is None else relative_position_encoding[full:],
-                    None if token_bonds_encoding is None else token_bonds_encoding[full:],
-                    None if rep is None else rep[full:],
-                )
-                out = jax.lax.dynamic_update_slice_in_dim(out, tail, full, axis=0)
-            return out
-
-        out = jax.lax.map(jax.checkpoint(lambda i0: slab_at(z, i0), prevent_cse=False), starts).reshape(full, n, c)
-        if full != n:
-            tail = slab(
-                full,
-                n - full,
-                z[full:],
-                sz1[full:],
-                p1[full:],
-                None if relative_position_encoding is None else relative_position_encoding[full:],
-                None if token_bonds_encoding is None else token_bonds_encoding[full:],
-                None if rep is None else rep[full:],
-            )
-            out = jnp.concatenate((out, tail), axis=0)
-        return out
+            return update_rows_inplace(z, slab_for, chunk_size=rc, remat=False)
+        return map_rows(
+            n, lambda i0, sz: slab_for(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0), i0, sz), chunk_size=rc
+        )
 
     def _distance_embedding_slab(self, rep_i: Array, rep_j: Array, dtype: DTypeLike) -> Array:
         distances = jnp.sqrt(jnp.sum(jnp.square(rep_i[:, None, :] - rep_j[None, :, :]), axis=-1))
@@ -408,39 +306,21 @@ class _ConfidenceHeadBase(eqx.Module):
         rep = x_pred[distogram_atom_idx]
         n, c = pair.shape[0], pair.shape[-1]
         dtype = pair.dtype
-        if row_chunk is None:
-            per_row = n * c * max(pair.dtype.itemsize, 4)
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return pair + self._distance_embedding_slab(rep, rep, dtype)
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, n * c * max(pair.dtype.itemsize, 4), budget=64 << 20, max_chunk=n)
+        )
 
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        if dtype == jnp.bfloat16:
-
-            def dist_step(p_acc: Array, i0: Array) -> tuple[Array, None]:
-                p_sl = jax.lax.dynamic_slice_in_dim(p_acc, i0, row_chunk, axis=0)
-                r_sl = jax.lax.dynamic_slice_in_dim(rep, i0, row_chunk, axis=0)
-                upd = p_sl + self._distance_embedding_slab(r_sl, rep, dtype)
-                return jax.lax.dynamic_update_slice_in_dim(p_acc, upd, i0, axis=0), None
-
-            out, _ = jax.lax.scan(dist_step, pair, starts)
-            if full != n:
-                tail = out[full:] + self._distance_embedding_slab(rep[full:], rep, dtype)
-                out = jax.lax.dynamic_update_slice_in_dim(out, tail, full, axis=0)
-            return out
-
-        def body(i0: Array) -> Array:
-            p_sl = jax.lax.dynamic_slice_in_dim(pair, i0, row_chunk, axis=0)
-            r_sl = jax.lax.dynamic_slice_in_dim(rep, i0, row_chunk, axis=0)
+        def add_slab(p_sl: Array, i0: Array | int, size: int) -> Array:
+            r_sl = jax.lax.dynamic_slice_in_dim(rep, i0, size, axis=0)
             return p_sl + self._distance_embedding_slab(r_sl, rep, dtype)
 
-        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, c)
-        if full != n:
-            tail = pair[full:] + self._distance_embedding_slab(rep[full:], rep, dtype)
-            out = jnp.concatenate((out, tail), axis=0)
-        return out
+        if dtype == jnp.bfloat16:
+            return update_rows_inplace(pair, add_slab, chunk_size=rc, remat=False)
+        return map_rows(
+            n, lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(pair, i0, sz, axis=0), i0, sz), chunk_size=rc
+        )
 
     def plddt_logits(
         self, single_at_atoms: Float[Array, "atoms d_single"], intra_token_idx: Int[Array, " atoms"]
@@ -481,7 +361,7 @@ class _ConfidenceHeadBase(eqx.Module):
         compute_tm_expected: bool = False,
     ) -> dict[str, Array]:
         n = int(z.shape[0])
-        use_bf16_pair = trunk_dtype == jnp.bfloat16 and n > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
+        use_bf16_pair = trunk_dtype == jnp.bfloat16 and n > large_n_above()
         if initial_pair is None:
             pair = self.initial_pair(
                 s_inputs,
@@ -497,22 +377,9 @@ class _ConfidenceHeadBase(eqx.Module):
         else:
             pair = self._add_distance_embedding(initial_pair, x_pred, distogram_atom_idx)
         pmask = _pair_mask(token_attention_mask)
-        if (
-            use_bf16_pair
-            and not is_differentiating()
-            and not mlx_available()
-            and n > env_threshold("MUFOLD_HOST_PARCAE_CARRY_ABOVE", 6144)
-        ):
-            stash_id = alloc_host_stash(pair[0, 0, 0])
-            tok = stash_pair_to_host(pair, stash_id, "pair")
-            tok, pmask = jax.lax.optimization_barrier((tok, pmask))
-            with autocast(trunk_dtype):
-                delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
-            pair = _add_stashed_pair_inplace(delta, tok)
-        else:
-            with autocast(trunk_dtype):
-                delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
-            pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
+        with autocast(trunk_dtype):
+            delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
+        pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
         single_at_atoms = self.row_attention_pooling(pair, token_attention_mask)[atom_to_token]
         plddt_logits = self.plddt_logits(single_at_atoms, intra_token_idx)
         out: dict[str, Array] = {

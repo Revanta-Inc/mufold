@@ -100,15 +100,7 @@ def mean_over_token_atoms(
         and mask.shape == index.shape
         and 1 <= int(index.shape[1]) <= 64
         and q.dtype in (jnp.float32, jnp.bfloat16)
-        and (
-            mean_fn := cuda_dt_op(
-                "supports_token_atom_mean",
-                "token_atom_mean",
-                fallback_flag="has_token_atom_mean",
-                fallback_op="token_atom_mean",
-            )
-        )
-        is not None
+        and (mean_fn := cuda_dt_op("supports_token_atom_mean", "token_atom_mean")) is not None
     ):
         return mean_fn(q, index, mask, fallback=_ref)
     return _ref(q, index, mask)

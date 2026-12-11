@@ -8,8 +8,8 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.norm import AdaptiveLayerNorm
-from mufold.nn.attention import Attention, _cudnn_attention_enabled, _pair_bias_row_chunked
-from mufold.nn.kernels import cuda_dt, cuda_rt_available
+from mufold.nn.attention import Attention, project_pair_bias
+from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -178,29 +178,10 @@ class AttentionPairBias(eqx.Module):
         extra_attn_bias: Float[Array, "... n n"] | None = None,
     ) -> Array:
         """The per-head logit bias, heads in front of the pair axes."""
-        out_dtype = compute_dtype() or jnp.result_type(z.dtype, self.linear_nobias_z.weight.dtype)
-        if (
-            not local
-            and z.ndim >= 3
-            and z.shape[-3] == z.shape[-2]
-            and self.layernorm_z.weight is not None
-            and self.linear_nobias_z.bias is None
-            and self.linear_nobias_z.precision is None
-            and (dt := cuda_dt()) is not None
-            and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), self.n_heads)
-        ):
-            bias = dt.pair_bias_ln(
-                z,
-                self.layernorm_z.weight,
-                self.layernorm_z.bias,
-                self.linear_nobias_z.weight,
-                eps=self.layernorm_z.eps,
-                out_dtype=out_dtype,
-            )
-        elif local:
+        if local:
             bias = jnp.moveaxis(self.linear_nobias_z(self.layernorm_z(z)), -1, -4)
         else:
-            bias = _pair_bias_row_chunked(z, self.layernorm_z, self.linear_nobias_z, heads_first=True)
+            bias = project_pair_bias(z, self.layernorm_z, self.linear_nobias_z, heads_first=True)
         if extra_attn_bias is not None:
             if local:
                 raise ValueError("extra_attn_bias is not supported on the local path")
@@ -544,8 +525,7 @@ class DiffusionTransformer(eqx.Module):
             and prepared.condition is None
             and s is not None
             and not (n_queries and n_keys)
-            and (dt := cuda_dt()) is not None
-            and (_cudnn_attention_enabled(48) or cuda_rt_available())
+            and (dt := cuda_dt_for_attention(48)) is not None
             and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
             and (prepared.bias.ndim == 4 or (prepared.bias.ndim == 5 and prepared.bias.shape[1] in (1, s_batch)))
             and math.prod(s.shape[:-2]) in (1, s_batch)

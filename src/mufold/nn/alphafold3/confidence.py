@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.nn.alphafold3.heads import ConfidencePredictions
-from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
+from mufold.nn.precision import large_n_above
 from mufold.nn.stages import to_host_numpy
 from mufold.prediction import ConfidenceOutputs
 
@@ -378,7 +378,7 @@ def _map_pae_summary(logits: jax.Array, asym_id: jax.Array) -> tuple[jax.Array, 
 def _host_distogram_contact(distogram: Any, mask_f32: np.ndarray, *, row_chunk: int = 256) -> np.ndarray:
     """Compute ``softmax(distogram) @ mask_f32`` on host, row-chunking large N to avoid 65 GiB FP32 spikes."""
     arr = np.asarray(to_host_numpy(distogram))
-    if arr.ndim == 3 and arr.shape[0] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+    if arr.ndim == 3 and arr.shape[0] > large_n_above():
         n = arr.shape[0]
         out = np.empty((n, arr.shape[1]), dtype=np.float32)
         for i0 in range(0, n, row_chunk):

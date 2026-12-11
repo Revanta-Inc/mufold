@@ -6,9 +6,10 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, env_threshold
+from mufold.nn.precision import autocast, large_n_above
 from mufold.nn.transition import Transition
 
 __all__ = ["FourierEmbedding", "PairwiseConditioning", "SingleConditioning"]
@@ -112,34 +113,21 @@ class PairwiseConditioning(eqx.Module):
 
         n, _, c_z = z_trunk.shape
         c_in = self.dim_pairwise_init_proj[1].in_features
-        if row_chunk is None:
-            if n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-                row_chunk = n
-            else:
-                per_row = n * max(c_in, 4 * c_z) * 4
-                raw = max(1, (64 << 20) // max(1, per_row))
-                row_chunk = min(n, 1 << (raw.bit_length() - 1))
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, n * max(c_in, 4 * c_z) * 4, budget=64 << 20, max_chunk=n)
+        )
         if relpos is not None:
-            get_rel: Callable[[Array | int, int], Array] = lambda i0, sz: jax.lax.dynamic_slice_in_dim(  # noqa: E731
-                relpos, i0, sz, axis=0
-            )
+
+            def get_rel(i0: Array | int, sz: int) -> Array:
+                return jax.lax.dynamic_slice_in_dim(relpos, i0, sz, axis=0)
         else:
             assert relpos_slice is not None
             get_rel = relpos_slice
-
-        if n <= row_chunk:
-            rel = relpos if relpos is not None else get_rel(0, n)
-            return slab(z_trunk, rel)
-
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-
-        def body(i0: Array) -> Array:
-            z_sl = jax.lax.dynamic_slice_in_dim(z_trunk, i0, row_chunk, axis=0)
-            return slab(z_sl, get_rel(i0, row_chunk))
-
-        out = jax.lax.map(jax.checkpoint(body, prevent_cse=False), starts).reshape(full, n, -1)
-        if full != n:
-            rel_tail = relpos[full:] if relpos is not None else get_rel(full, n - full)
-            out = jnp.concatenate((out, slab(z_trunk[full:], rel_tail)), axis=0)
-        return out
+        return map_rows(
+            n,
+            lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=0), get_rel(i0, sz)),
+            chunk_size=rc,
+            threshold=None if row_chunk is not None else large_n_above(),
+        )

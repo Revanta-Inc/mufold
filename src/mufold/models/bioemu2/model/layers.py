@@ -7,9 +7,10 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array
 
-from mufold.nn.attention import dot_product_attention
+from mufold.nn.attention import dot_product_attention, project_pair_bias
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import cuda_dt, cuda_dt_op, cuda_rt_available, stage_backend_available
+from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -144,19 +145,8 @@ class FusedRelativePositionEncoder(eqx.Module):
             return self.row_slice(feats, start, size)
         n = int(feats["asym_id"].shape[0])
         c_z = int(self.embed_rel_pos.weight.shape[-1])
-        if row_chunk is None:
-            per_row = n * c_z * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self.row_slice(feats, 0, n)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: self.row_slice(feats, i0, row_chunk), prevent_cse=False)
-        out = jax.lax.map(body, starts).reshape(full, n, c_z)
-        if full != n:
-            out = jnp.concatenate((out, self.row_slice(feats, full, n - full)), axis=0)
-        return out
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * c_z * 4, budget=64 << 20)
+        return map_rows(n, lambda i0, sz: self.row_slice(feats, i0, sz), chunk_size=rc)
 
 
 def window_indices(n: int, w: int, h: int) -> tuple[Array, Array]:
@@ -216,39 +206,7 @@ class AttentionPairBias(eqx.Module):
 
     def compute_pair_bias(self, z: Array) -> Array:
         if self.window is None and z.ndim == 3:
-            out_dtype = compute_dtype() or jnp.result_type(z.dtype, self.proj_z.weight.dtype)
-            if (
-                z.shape[0] == z.shape[1]
-                and self.norm_z.weight is not None
-                and self.proj_z.bias is None
-                and self.proj_z.precision is None
-                and jax.config.jax_default_matmul_precision is None
-                and (dt := cuda_dt()) is not None
-                and dt.has_pair_bias_ln(z.dtype, out_dtype, int(z.shape[-1]), self.num_heads)
-            ):
-                return dt.pair_bias_ln(
-                    z,
-                    self.norm_z.weight,
-                    self.norm_z.bias,
-                    self.proj_z.weight,
-                    eps=self.norm_z.eps,
-                    out_dtype=out_dtype,
-                )
-            n, _, c_z = z.shape
-            per_row = n * c_z * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 1 << (raw.bit_length() - 1))
-            if n > row_chunk:
-                full = (n // row_chunk) * row_chunk
-                starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-                body = jax.checkpoint(
-                    lambda i0: self.proj_z(self.norm_z(jax.lax.dynamic_slice_in_dim(z, i0, row_chunk, axis=0))),
-                    prevent_cse=False,
-                )
-                out = jax.lax.map(body, starts).reshape(full, n, -1)
-                if full != n:
-                    out = jnp.concatenate((out, self.proj_z(self.norm_z(z[full:]))), axis=0)
-                return jnp.moveaxis(out, -1, 0)
+            return project_pair_bias(z, self.norm_z, self.proj_z, heads_first=True)
         return jnp.moveaxis(self.proj_z(self.norm_z(z)), -1, 0 if self.window is None else 1)
 
     def __call__(self, s: Array, z: Array, mask: Array, *, pair_bias: Array | None = None) -> Array:
@@ -286,8 +244,14 @@ class AttentionPairBias(eqx.Module):
             return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
         w, h = self.window
         bias = self.compute_pair_bias(z) if pair_bias is None else pair_bias
-        if use_fused and stage_backend_available() and d == 32 and n % w == 0:
-            out = hpf_jax.windowed_biased_attention(
+        if (
+            use_fused
+            and stage_backend_available()
+            and d == 32
+            and n % w == 0
+            and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
+        ):
+            out = wba_fn(
                 q.reshape(n, heads, d),
                 k.reshape(n, heads, d),
                 v.reshape(n, heads, d),
@@ -430,6 +394,7 @@ class ConditionedTransformerLayer(eqx.Module):
                     and attn.proj_qkv.bias is None
                     and attn.proj_g.bias is None
                     and attn.proj_o.bias is None
+                    and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
                 ):
                     w_qkvg = (
                         packed_w_qkvg
@@ -440,7 +405,7 @@ class ConditionedTransformerLayer(eqx.Module):
                     q, k, v, g = be2_pre(x, modulation, atom_ids, w_qkvg, lns_scale)
                     bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
                     w_q, w_k = attn.window
-                    attn_out = hpf_jax.windowed_biased_attention(
+                    attn_out = wba_fn(
                         q,
                         k,
                         v,

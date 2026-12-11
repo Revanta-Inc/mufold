@@ -108,12 +108,7 @@ class SWA3DRoPEAttention(eqx.Module):
         ):
             w_qkvg = jnp.concatenate([self.Wqkv.weight, self.gate_proj.weight], axis=0).astype(jnp.bfloat16)
             qkvg = (x.astype(jnp.bfloat16) @ w_qkvg.T).reshape(n, 4, self.n_heads, self.head_dim)
-            rope_fn = cuda_dt_op(
-                "supports_rmsnorm_rope_3d_qkvg",
-                "rmsnorm_rope_3d_qkvg",
-                fallback_flag="has_rmsnorm_rope_3d_qkvg_bf16",
-                fallback_op="rmsnorm_rope_3d_qkvg_bf16",
-            )
+            rope_fn = cuda_dt_op("supports_rmsnorm_rope_3d_qkvg", "rmsnorm_rope_3d_qkvg")
             if rope_fn is not None:
                 q, k, v, g = rope_fn(qkvg, params.cos, params.sin, eps=RMS_EPS)
             else:
@@ -228,18 +223,8 @@ def _fused_swa_ops(
         and hasattr(hpf_jax, "windowed_biased_attention")
     ):
         return None
-    pre_fn = cuda_dt_op(
-        "supports_swa_atom",
-        "swa_atom_pre",
-        fallback_flag="has_dt_swa_atom_bf16",
-        fallback_op="dt_swa_atom_pre_bf16",
-    )
-    post_fn = cuda_dt_op(
-        "supports_swa_atom",
-        "swa_atom_post",
-        fallback_flag="has_dt_swa_atom_bf16",
-        fallback_op="dt_swa_atom_post_bf16",
-    )
+    pre_fn = cuda_dt_op("supports_swa_atom", "swa_atom_pre")
+    post_fn = cuda_dt_op("supports_swa_atom", "swa_atom_post")
     if pre_fn is None or post_fn is None:
         return None
     return pre_fn, post_fn
@@ -314,7 +299,9 @@ class SWAAtomBlock(eqx.Module):
                 else jnp.concatenate([self.attn.Wqkv.weight, self.attn.gate_proj.weight], axis=0).astype(jnp.bfloat16)
             )
             q, k, v, g = pre_fn(x, modulation, w_packed, wi.cos_compacted_pad, wi.sin_compacted_pad, eps=RMS_EPS)
-            out = hpf_jax.windowed_biased_attention(
+            wba_fn = getattr(hpf_jax, "windowed_biased_attention", None)
+            assert wba_fn is not None
+            out = wba_fn(
                 q,
                 k,
                 v,

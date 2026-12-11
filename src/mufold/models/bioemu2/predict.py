@@ -23,9 +23,16 @@ from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
 from mufold.models.bioemu2.potentials import Potential, get_default_potentials
 from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures, sampler_from_preset
 from mufold.nn.kernels import TriangleKernel, stage_backend_available
-from mufold.nn.precision import Precision, autocast, bf16_pair_carry, env_threshold, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision, stream_above
 from mufold.nn.recycling import resolve_recycling_steps
-from mufold.nn.stages import StageCache, partition_params, stage_compiler_options, staged_executables, to_host_numpy
+from mufold.nn.stages import (
+    StageCache,
+    call_consuming,
+    offload_to_cpu,
+    partition_params,
+    stage_compiler_options,
+    staged_executables,
+)
 from mufold.options import (
     PredictionOptions,
     RandomKey,
@@ -49,11 +56,9 @@ from mufold.weights import checkpoint_path
 
 _AA_COLUMNS = tuple(TOKEN_IDS[a] for a in AMINO_ACIDS)
 
-OFFLOAD_DISTOGRAM_ABOVE = 1536
-
 
 def _offload_distogram(n_tokens: int) -> bool:
-    return n_tokens > env_threshold("MUFOLD_OFFLOAD_DISTOGRAM_ABOVE", OFFLOAD_DISTOGRAM_ABOVE)
+    return n_tokens > stream_above()
 
 
 compilation_cache = StageCache()
@@ -482,12 +487,10 @@ def predict(
     distogram: Any
     if _offload_distogram(n_tokens):
         disto_raw = trunk.distogram
-        if isinstance(disto_raw, jax.Array):
-            disto_host = np.asarray(to_host_numpy(disto_raw[: unpadded.n_token, : unpadded.n_token]))
-        else:
-            disto_host = np.asarray(to_host_numpy(disto_raw))[: unpadded.n_token, : unpadded.n_token].copy()
-        cpus = jax.devices("cpu")
-        distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
+        disto = disto_raw[: unpadded.n_token, : unpadded.n_token] if isinstance(disto_raw, jax.Array) else disto_raw
+        distogram = offload_to_cpu(disto)
+        if distogram.shape[0] != unpadded.n_token:
+            distogram = distogram[: unpadded.n_token, : unpadded.n_token]
         trunk = eqx.tree_at(lambda t: t.distogram, trunk, jnp.empty((0,), trunk.distogram.dtype))
     else:
         distogram = trunk.distogram[: unpadded.n_token, : unpadded.n_token]
@@ -497,16 +500,9 @@ def predict(
 
     def _run_sample() -> Any:
         nonlocal trunk, feats
-        consume = getattr(sample_stage, "call_consuming", None)
-        if consume is not None:
-            sample_args = [params, feats, trunk, resolved_key]
-            trunk = None
-            feats = None
-            return consume(sample_args)
-        out = sample_stage(params, feats, trunk, resolved_key)
-        trunk = None
-        feats = None
-        return out
+        sample_args = [params, feats, trunk, resolved_key]
+        trunk = feats = None
+        return call_consuming(sample_stage, sample_args)
 
     coords = run_stage(
         "diffusion",

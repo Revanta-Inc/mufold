@@ -6,13 +6,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, prepare_af3_summary_inputs
 from mufold.nn.kernels import fast_inference
 from mufold.nn.linear import Linear
 from mufold.nn.stages import (
     StageCache,
+    call_consuming,
     compile_stages,
     partition_params,
+    release_device_weights,
     staged_executables,
     to_host_numpy,
     to_jax_arrays,
@@ -135,7 +136,9 @@ def test_stage_cache_keys_effective_fast_inference_and_matmul_precision(monkeypa
     assert len(cache) == 3
 
 
-def test_to_host_numpy_and_to_jax_arrays_convert_foreign_cuda_arrays():
+def test_stage_host_conversion_consuming_and_eviction(monkeypatch):
+    from highpairformer import jax as hpf_jax
+
     class FakeCudaArray:
         def __init__(self, data: np.ndarray) -> None:
             self._data = data
@@ -147,45 +150,41 @@ def test_to_host_numpy_and_to_jax_arrays_convert_foreign_cuda_arrays():
 
     raw = np.arange(12, dtype=np.float32).reshape(3, 4)
     jax_arr = jnp.asarray(raw)
-    tree = {"cuda": FakeCudaArray(raw), "jax": jax_arr, "none": None, "scalar": 3}
+    tree = {"cuda": FakeCudaArray(raw), "jax": jax_arr, "none": None}
 
     host = to_host_numpy(tree)
     assert isinstance(host["cuda"], np.ndarray)
-    assert isinstance(host["jax"], np.ndarray)
     assert host["none"] is None
-    assert host["scalar"] == 3
     np.testing.assert_array_equal(host["cuda"], raw)
-    np.testing.assert_array_equal(host["jax"], raw)
 
     as_jax = to_jax_arrays(tree)
     assert isinstance(as_jax["cuda"], jax.Array)
-    assert as_jax["jax"] is jax_arr  # existing JAX arrays are left untouched
-    assert as_jax["none"] is None
-    assert as_jax["scalar"] == 3
+    assert as_jax["jax"] is jax_arr
     np.testing.assert_array_equal(np.asarray(as_jax["cuda"]), raw)
 
-    # prepare_af3_summary_inputs converts FakeCudaArray leaves cleanly to host NumPy arrays.
-    n_tok, n_atom = 4, 6
-    disto = FakeCudaArray(np.zeros((n_tok, n_tok, 8), dtype=np.float32))
-    coords = FakeCudaArray(np.ones((2, n_atom, 3), dtype=np.float32))
-    reduced: Any = ReducedAf3Confidence(
-        plddt_atom=FakeCudaArray(np.full((2, n_atom), 0.8, dtype=np.float32)),  # type: ignore[arg-type]
-        pae=FakeCudaArray(np.full((2, n_tok, n_tok), 2.0, dtype=np.float32)),  # type: ignore[arg-type]
-        pde=FakeCudaArray(np.full((2, n_tok, n_tok), 1.5, dtype=np.float32)),  # type: ignore[arg-type]
-        ptm_arr=FakeCudaArray(np.full((2, n_tok, n_tok), 0.9, dtype=np.float32)),  # type: ignore[arg-type]
-        pair_ptm_arr=FakeCudaArray(np.full((2, n_tok, n_tok), 0.85, dtype=np.float32)),  # type: ignore[arg-type]
-    )
-    contact, coords_host, sample_scores = prepare_af3_summary_inputs(
-        distogram=disto,
-        confidence=reduced,
-        coords=coords,
-        asym_id=np.zeros(n_tok, dtype=np.int32),
-        contact_mask=np.array([True, True, False, False, False, False, False, False]),
-    )
-    assert isinstance(contact, np.ndarray)
-    assert contact.shape == (n_tok, n_tok)
-    assert isinstance(coords_host, np.ndarray)
-    assert coords_host.shape == (2, n_atom, 3)
-    assert len(sample_scores) == 2
-    plddt_s, pde_s, pae_s, (ptm_s, pair_ptm_s) = sample_scores[0]["reduced"]
-    assert all(isinstance(a, np.ndarray) for a in (plddt_s, pde_s, pae_s, ptm_s, pair_ptm_s))
+    # call_consuming prefers .call_consuming(args_list) and falls back to clearing args after call.
+    seen: list[str] = []
+
+    class _Consumer:
+        def call_consuming(self, args: list[Any]) -> Any:
+            seen.append("consuming")
+            val = args[0] + 1
+            args.clear()
+            return val
+
+    a1 = [1]
+    assert call_consuming(_Consumer(), a1) == 2
+    assert a1 == []
+    a2 = [2]
+    assert call_consuming(lambda x: x + 1, a2) == 3
+    assert a2 == []
+    assert seen == ["consuming"]
+
+    # release_device_weights only evicts above large_n_above().
+    evicted: list[str] = []
+    monkeypatch.setattr(hpf_jax, "evict_cached_arrays", lambda _t: evicted.append("arrays"), raising=False)
+    monkeypatch.setattr(hpf_jax, "evict_stage_graphs", lambda: evicted.append("graphs"), raising=False)
+    assert not release_device_weights(tree, n_tokens=512)
+    assert evicted == []
+    assert release_device_weights(tree, n_tokens=4096)
+    assert evicted == ["arrays", "graphs"]

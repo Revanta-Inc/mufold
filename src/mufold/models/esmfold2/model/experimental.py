@@ -12,11 +12,11 @@ from mufold.models.esmfold2.model.embedders import lm_dropout_keep
 from mufold.models.esmfold2.model.heads import ExperimentalConfidenceHead
 from mufold.models.esmfold2.model.msa import ExperimentalMSAEncoder
 from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, scan_loops, starting_pair
-from mufold.models.esmfold2.model.release import RECOMPUTE_Z_INIT_ABOVE
+from mufold.nn.chunk import update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, autocast, env_threshold
+from mufold.nn.precision import autocast, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["ESMFold2Experimental"]
@@ -76,7 +76,7 @@ class ESMFold2Experimental(ESMFold2Common):
         keep = None
         keys = None
         if rate_lm > 0:
-            if n_tokens > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
+            if n_tokens > large_n_above():
                 keys = k_lm[None]
             else:
                 keep = lm_dropout_keep(k_lm, (n_tokens, n_tokens, cfg.pairwise_hidden_size), rate_lm)
@@ -125,10 +125,8 @@ class ESMFold2Experimental(ESMFold2Common):
         pair_mask = inputs.pair_mask
         n_tokens = int(inputs.token_mask.shape[0])
         rate_lm = cfg.lm_dropout if lm_dropout is None else lm_dropout
-        large_n = n_tokens > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
-        recompute_z_init = inputs.z_init is None or n_tokens > env_threshold(
-            "MUFOLD_RECOMPUTE_Z_INIT_ABOVE", RECOMPUTE_Z_INIT_ABOVE
-        )
+        large_n = n_tokens > large_n_above()
+        recompute_z_init = inputs.z_init is None or n_tokens > large_n_above(2.0)
         keep_bf16_out = compute == jnp.bfloat16 and not fp32_residuals and large_n
         work_dtype = (
             jnp.dtype(compute)
@@ -189,11 +187,7 @@ class ESMFold2Experimental(ESMFold2Common):
                     update = layer(update)
                 return z_init + update
 
-            n, _, _ = z_carry.shape
-            row_chunk = min(n, 128)
-
-            def slab(z_acc: Array, i0: Array | int, size: int) -> Array:
-                upd = jax.lax.dynamic_slice_in_dim(z_acc, i0, size, axis=0)
+            def slab(upd: Array, i0: Array | int, size: int) -> Array:
                 for layer in self.pair_loop_proj:
                     upd = layer(upd)
                 if z_init is not None:
@@ -212,20 +206,9 @@ class ESMFold2Experimental(ESMFold2Common):
                             lm_dropout=rate_lm,
                         )
                         base_sl = base_sl + lm_sl.astype(base_sl.dtype)
-                return (base_sl.astype(z_acc.dtype) + upd.astype(z_acc.dtype)).astype(z_acc.dtype)
+                return base_sl.astype(z_carry.dtype) + upd.astype(z_carry.dtype)
 
-            if n <= row_chunk:
-                return slab(z_carry, 0, n)
-            full = (n // row_chunk) * row_chunk
-            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-
-            def recycle_step(z_acc: Array, i0: Array) -> tuple[Array, None]:
-                return jax.lax.dynamic_update_slice_in_dim(z_acc, slab(z_acc, i0, row_chunk), i0, axis=0), None
-
-            out, _ = jax.lax.scan(recycle_step, z_carry, starts)
-            if full != n:
-                out = jax.lax.dynamic_update_slice_in_dim(out, slab(out, full, n - full), full, axis=0)
-            return out
+            return update_rows_inplace(z_carry, slab, chunk_size=128, remat=False)
 
         def step(z: Array, rows: Array) -> tuple[Array, None]:
             z = _recycle_pair(z)

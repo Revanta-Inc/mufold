@@ -14,13 +14,14 @@ from mufold.models.boltz2.model.pairformer import (
     _plan_pair_layer,
     _prepare_pair_layer,
 )
+from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.conditioning import FourierEmbedding
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernelSpec, cuda_dt_op, cuda_infer, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, bf16_pair_carry, cast, compute_dtype, env_threshold
+from mufold.nn.precision import bf16_pair_carry, cast, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import Transition
@@ -28,7 +29,6 @@ from mufold.nn.transition import Transition
 __all__ = [
     "NUM_BOND_TYPES",
     "NUM_TOKENS",
-    "RECOMPUTE_Z_INIT_ABOVE",
     "BFactorModule",
     "ContactConditioning",
     "DistogramModule",
@@ -53,7 +53,6 @@ NUM_TOKENS = const.num_tokens  # 33
 NUM_CONTACT_CLASSES = len(const.contact_conditioning_info)
 # The bond types plus 0 = no bond.
 NUM_BOND_TYPES = len(const.bond_types) + 1
-RECOMPUTE_Z_INIT_ABOVE: int = 4096
 
 
 def _one_hot_table(weight: Array) -> tuple[Array, jnp.dtype]:
@@ -164,23 +163,12 @@ class RelativePositionEncoder(eqx.Module):
             return self._slab(feats, start, size, table, dtype, has_cyclic, period)
         n = int(feats["asym_id"].shape[0])
         c_z = self.linear_layer.out_features
-        if row_chunk is None:
-            per_row = n * c_z * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self._slab(feats, 0, n, table, dtype, has_cyclic, period)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: self._slab(feats, i0, row_chunk, table, dtype, has_cyclic, period),
-            prevent_cse=False,
+        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * c_z * 4, budget=64 << 20)
+        return map_rows(
+            n,
+            lambda i0, sz: self._slab(feats, i0, sz, table, dtype, has_cyclic, period),
+            chunk_size=rc,
         )
-        out = jax.lax.map(body, starts).reshape(full, n, c_z)
-        if full != n:
-            tail = self._slab(feats, full, n - full, table, dtype, has_cyclic, period)
-            out = jnp.concatenate((out, tail), axis=0)
-        return out
 
 
 class ContactConditioning(eqx.Module):
@@ -223,147 +211,19 @@ class ContactConditioning(eqx.Module):
         threshold = feats["contact_threshold"]
         n = int(cc.shape[0])
         c_z = self.encoder.out_features
-        if row_chunk is None:
-            per_row = n * (2 * c_z + NUM_CONTACT_CLASSES) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self._slab(cc, threshold)
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: self._slab(
-                jax.lax.dynamic_slice_in_dim(cc, i0, row_chunk, axis=0),
-                jax.lax.dynamic_slice_in_dim(threshold, i0, row_chunk, axis=0),
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, n * (2 * c_z + NUM_CONTACT_CLASSES) * 4, budget=64 << 20)
+        )
+        return map_rows(
+            n,
+            lambda i0, sz: self._slab(
+                jax.lax.dynamic_slice_in_dim(cc, i0, sz, axis=0),
+                jax.lax.dynamic_slice_in_dim(threshold, i0, sz, axis=0),
             ),
-            prevent_cse=False,
+            chunk_size=rc,
         )
-        out = jax.lax.map(body, starts).reshape(full, n, c_z)
-        if full != n:
-            out = jnp.concatenate((out, self._slab(cc[full:], threshold[full:])), axis=0)
-        return out
-
-
-def _add_opm_in_place(
-    opm: OuterProductMean,
-    z: Float[Array, "n n c_z"],
-    m: Float[Array, "s n c_m"],
-    msa_mask: Float[Array, "s n"],
-    *,
-    num_mask: Float[Array, "n n"] | None = None,
-    row_chunk: int | None = None,
-) -> Float[Array, "n n c_z"]:
-    """Add ``opm(m, msa_mask, num_mask=num_mask)`` directly into ``z`` per row slab via ``lax.scan``."""
-    mask_dt = msa_mask.astype(m.dtype)
-    n_seq, n_tok, c_in = m.shape
-    c = opm.proj_a.out_features
-    c_out = opm.proj_o.out_features
-    num = jnp.maximum(jnp.einsum("si,sj->ij", mask_dt, mask_dt), 1) if num_mask is None else num_mask.astype(m.dtype)
-
-    if n_seq < c:
-        ln = opm.norm(m)
-        a = opm.proj_a(ln)
-        b = opm.proj_b(ln)
-        g = mask_dt[..., None].astype(a.dtype)
-        a, b, w = cast(a * g, b * g, opm.proj_o.weight.reshape(-1, c, c))
-        t = jnp.einsum("sjd,ocd->sjoc", b, w)
-        assert opm.proj_o.bias is not None
-        bias = opm.proj_o.bias.astype(t.dtype)
-
-        def opm_slab(i0: Array | int, size: int) -> Array:
-            a_i = jax.lax.dynamic_slice_in_dim(a, i0, size, axis=1)
-            num_i = jax.lax.dynamic_slice_in_dim(num, i0, size, axis=0)
-            z_i = (
-                jnp.einsum("sic,sjoc->ijo", a_i, t, preferred_element_type=jnp.float32)
-                / num_i[..., None].astype(jnp.float32)
-            ).astype(t.dtype)
-            return (z_i + bias).astype(z.dtype)
-
-        per_row = n_tok * c_out * 4
-    else:
-        ab_dtype = (
-            m.dtype
-            if opm.proj_a.precision is not None
-            else (compute_dtype() or jnp.result_type(m.dtype, opm.proj_a.weight.dtype))
-        )
-
-        def proj_seq(m_s: Array, mask_s: Array) -> tuple[Array, Array]:
-            ln = opm.norm(m_s)
-            if opm.proj_a.precision is None and opm.proj_b.precision is None and ln.dtype != ab_dtype:
-                ln = ln.astype(ab_dtype)
-            a_s = opm.proj_a(ln)
-            b_s = opm.proj_b(ln)
-            g = mask_s[..., None].astype(a_s.dtype)
-            return a_s * g, b_s * g
-
-        per_seq = n_tok * (c_in * m.dtype.itemsize + 2 * c * jnp.dtype(ab_dtype).itemsize)
-        raw_s = max(1, (256 << 20) // max(1, per_seq))
-        s_chunk = min(n_seq, 1 << (raw_s.bit_length() - 1))
-        if n_seq <= s_chunk:
-            a, b = proj_seq(m, mask_dt)
-        else:
-            full_s = (n_seq // s_chunk) * s_chunk
-            starts_s = jnp.arange(0, full_s, s_chunk, dtype=jnp.int32)
-            body_s = jax.checkpoint(
-                lambda s0: proj_seq(
-                    jax.lax.dynamic_slice_in_dim(m, s0, s_chunk, axis=0),
-                    jax.lax.dynamic_slice_in_dim(mask_dt, s0, s_chunk, axis=0),
-                ),
-                prevent_cse=False,
-            )
-            a_sl, b_sl = jax.lax.map(body_s, starts_s)
-            a, b = a_sl.reshape(full_s, n_tok, c), b_sl.reshape(full_s, n_tok, c)
-            if full_s != n_seq:
-                a_t, b_t = proj_seq(m[full_s:], mask_dt[full_s:])
-                a, b = jnp.concatenate((a, a_t), axis=0), jnp.concatenate((b, b_t), axis=0)
-
-        opm_fn = (
-            cuda_dt_op(
-                "supports_outer_product_mean",
-                "outer_product_mean",
-                fallback_flag="has_opm_outer_bf16",
-                fallback_op="opm_outer_bf16",
-            )
-            if (
-                c == 32
-                and a.dtype == jnp.bfloat16
-                and b.dtype == jnp.bfloat16
-                and opm.proj_o.precision is None
-                and jax.config.jax_default_matmul_precision is None
-            )
-            else None
-        )
-
-        def opm_slab(i0: Array | int, size: int) -> Array:
-            a_i = jax.lax.dynamic_slice_in_dim(a, i0, size, axis=1)
-            num_i = jax.lax.dynamic_slice_in_dim(num, i0, size, axis=0)
-            if opm_fn is not None:
-                return opm.proj_o(opm_fn(a_i, b, num_i)).astype(z.dtype)
-            z_i = jnp.einsum("sic,sjd->ijcd", a_i, b, preferred_element_type=jnp.float32)
-            z_i = z_i.reshape(*z_i.shape[:2], -1) / num_i[..., None]
-            return opm.proj_o(z_i).astype(z.dtype)
-
-        per_row = n_tok * c * c * (2 if opm_fn is not None else 4)
-
-    if row_chunk is None:
-        raw = max(1, (256 << 20) // max(1, per_row))
-        i_chunk = min(n_tok, 1 << (raw.bit_length() - 1))
-    else:
-        i_chunk = min(n_tok, row_chunk)
-    if n_tok <= i_chunk:
-        return z + opm_slab(0, n_tok)
-    full = (n_tok // i_chunk) * i_chunk
-    starts = jnp.arange(0, full, i_chunk, dtype=jnp.int32)
-
-    def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-        z_sl = jax.lax.dynamic_slice_in_dim(z_c, i0, i_chunk, axis=0)
-        return jax.lax.dynamic_update_slice_in_dim(z_c, z_sl + opm_slab(i0, i_chunk), i0, axis=0), None
-
-    z_out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z, starts)
-    if full != n_tok:
-        z_tail = jax.lax.dynamic_slice_in_dim(z_out, full, n_tok - full, axis=0)
-        z_out = jax.lax.dynamic_update_slice_in_dim(z_out, z_tail + opm_slab(full, n_tok - full), full, axis=0)
-    return z_out
 
 
 class MSALayer(eqx.Module):
@@ -409,8 +269,8 @@ class MSALayer(eqx.Module):
             self.msa_transition,
             kernel=split_triangle_kernels(kernel)[0],
         )
-        if z.dtype == jnp.bfloat16 and z.shape[0] > env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-            z = _add_opm_in_place(self.outer_product_mean, z, m, msa_mask, num_mask=num_mask)
+        if z.dtype == jnp.bfloat16 and z.shape[0] > large_n_above():
+            z = self.outer_product_mean(m, msa_mask, num_mask=num_mask, add_to=z)
         else:
             z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask).astype(z.dtype)
         z = self.pairformer_layer(z, token_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
@@ -690,23 +550,12 @@ def trunk_inputs(
 
     n, c_z = int(z1.shape[0]), int(z1.shape[-1])
     out_dtype = jnp.bfloat16 if bf16_pair_carry(n) else None
-
-    def slab(i0: Array | int, size: int) -> Array:
-        return _pair_init_slab(model, z1, z2, feats, i0, size, out_dtype=out_dtype)
-
-    if row_chunk is None:
-        per_row = n * (3 * c_z) * 4
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-    if n <= row_chunk:
-        z_init = slab(0, n)
-    else:
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-        z_init = jax.lax.map(body, starts).reshape(full, n, c_z)
-        if full != n:
-            z_init = jnp.concatenate((z_init, slab(full, n - full)), axis=0)
+    rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20)
+    z_init = map_rows(
+        n,
+        lambda i0, sz: _pair_init_slab(model, z1, z2, feats, i0, sz, out_dtype=out_dtype),
+        chunk_size=rc,
+    )
     return EmbeddedInputs(
         s_inputs=s_inputs,
         s_init=s_init,
@@ -730,50 +579,28 @@ def _recycle_pair(
     if z_init is None and z_init_slab is None:
         raise ValueError("either z_init or z_init_slab must be provided")
     n, _, c_z = z.shape
+    if row_chunk is None and z_init_slab is None and not bf16_pair_carry(n) and n <= large_n_above():
+        assert z_init is not None
+        return z_init + z_recycle(z_norm(z)).astype(z_dtype)
+    if row_chunk is not None:
+        rc = row_chunk
+    elif z_init_slab is not None:
+        rc = row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20)
+    else:
+        rc = row_chunk_size(n, n * c_z * max(z.dtype.itemsize, 2), budget=512 << 20)
 
-    def slab(z_src: Array, i0: Array | int, size: int) -> Array:
+    def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
         if z_init_slab is not None:
             zi = z_init_slab(i0, size)
         else:
             assert z_init is not None
             zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=0)
-        zs = jax.lax.dynamic_slice_in_dim(z_src, i0, size, axis=0)
         return (zi + z_recycle(z_norm(zs)).astype(z_dtype)).astype(z_dtype)
 
-    if row_chunk is None:
-        if (
-            z_init_slab is None
-            and not bf16_pair_carry(n)
-            and n <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE)
-        ):
-            assert z_init is not None
-            return z_init + z_recycle(z_norm(z)).astype(z_dtype)
-        if z_init_slab is not None:
-            per_row = n * (3 * c_z) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-        else:
-            per_row = n * c_z * max(z.dtype.itemsize, 2)
-            raw = max(1, (512 << 20) // max(1, per_row))
-        row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-    if n <= row_chunk:
-        return slab(z, 0, n)
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
     if z.dtype == jnp.bfloat16 or z_init_slab is not None:
         z_work = z if z.dtype == z_dtype else z.astype(z_dtype)
-
-        def step(z_c: Array, i0: Array) -> tuple[Array, None]:
-            return jax.lax.dynamic_update_slice_in_dim(z_c, slab(z_c, i0, row_chunk), i0, axis=0), None
-
-        out, _ = jax.lax.scan(jax.checkpoint(step, prevent_cse=False), z_work, starts)
-        if full != n:
-            out = jax.lax.dynamic_update_slice_in_dim(out, slab(out, full, n - full), full, axis=0)
-        return out
-    body = jax.checkpoint(lambda i0: slab(z, i0, row_chunk), prevent_cse=False)
-    out = jax.lax.map(body, starts).reshape(full, n, c_z)
-    if full != n:
-        out = jnp.concatenate((out, slab(z, full, n - full)), axis=0)
-    return out
+        return update_rows_inplace(z_work, add_slab, chunk_size=rc)
+    return map_rows(n, lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0), i0, sz), chunk_size=rc)
 
 
 def trunk_forward(

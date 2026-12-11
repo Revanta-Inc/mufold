@@ -12,6 +12,7 @@ from mufold.models.bioemu2.model.atoms import InputEmbedder
 from mufold.models.bioemu2.model.diffusion import DualStreamDiffusionModule, StaticContext
 from mufold.models.bioemu2.model.layers import FusedRelativePositionEncoder
 from mufold.models.bioemu2.model.trunk import PairMixerSequenceEmbedder
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.precision import bf16_pair_carry
@@ -47,32 +48,21 @@ class DistogramModule(eqx.Module):
     def __call__(self, z: Array, *, row_chunk: int | None = None) -> Array:
         n, c_z = z.shape[-2], z.shape[-1]
         num_bins = self.distogram.out_features
+        lead_size = 1
+        for d in z.shape[:-3]:
+            lead_size *= d
+        rc = (
+            row_chunk
+            if row_chunk is not None
+            else row_chunk_size(n, lead_size * n * (c_z + num_bins) * 4, budget=64 << 20)
+        )
 
         def slab(i0: Array | int, size: int) -> Array:
             z_row = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-3)
             z_col = jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-2)
             return self.distogram(z_row + z_col.swapaxes(-2, -3))
 
-        lead = z.shape[:-3]
-        lead_size = 1
-        for d in lead:
-            lead_size *= d
-        if row_chunk is None:
-            per_row = lead_size * n * (c_z + num_bins) * 4
-            raw = max(1, (64 << 20) // max(1, per_row))
-            row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return self.distogram(z + z.swapaxes(-2, -3))
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(lambda i0: slab(i0, row_chunk), prevent_cse=False)
-        slabs = jax.lax.map(body, starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, num_bins)
-        if full != n:
-            out = jnp.concatenate((out, slab(full, n - full)), axis=-3)
-        return out
+        return map_rows(n, slab, chunk_size=rc, axis=-3)
 
 
 class BioEmu2(eqx.Module):

@@ -37,23 +37,16 @@ from mufold.models.opendde._inference_stages import (
     BF16_SAMPLER_ABOVE as BF16_SAMPLER_ABOVE,
 )
 from mufold.models.opendde._inference_stages import (
-    OFFLOAD_DISTOGRAM_ABOVE,
-    _executables,
-    _split_expand,
-    _stream_confidence,
-    compilation_cache,
-)
-from mufold.models.opendde._inference_stages import (
-    SPLIT_EXPAND_ABOVE as SPLIT_EXPAND_ABOVE,
-)
-from mufold.models.opendde._inference_stages import (
-    STREAM_CONFIDENCE_ABOVE as STREAM_CONFIDENCE_ABOVE,
-)
-from mufold.models.opendde._inference_stages import (
     _bind_stages as _bind_stages,
 )
 from mufold.models.opendde._inference_stages import (
     _confidence_stage as _confidence_stage,
+)
+from mufold.models.opendde._inference_stages import (
+    _executables,
+    _split_expand,
+    _stream_confidence,
+    compilation_cache,
 )
 from mufold.models.opendde.catalog import CATALOG, DEFAULT_WEIGHTS
 from mufold.models.opendde.config import ModelConfig, opendde_v1
@@ -76,8 +69,8 @@ from mufold.nn.alphafold3.confidence import (
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import Precision, default_precision, env_threshold
-from mufold.nn.stages import partition_params, to_host_numpy, to_jax_arrays
+from mufold.nn.precision import Precision, default_precision, stream_above
+from mufold.nn.stages import call_consuming, offload_to_cpu, partition_params, to_host_numpy, to_jax_arrays
 from mufold.options import RandomKey
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
@@ -467,12 +460,9 @@ def _forward(
     # Template and MSA inputs are dead past the trunk; drop references so BFC can reuse their VRAM.
     del msa, template_features, arrays
     # Distogram is unused by expand/sample/confidence; offload at large N so it does not sit in GPU RAM.
-    if n_token > env_threshold("MUFOLD_OFFLOAD_DISTOGRAM_ABOVE", OFFLOAD_DISTOGRAM_ABOVE):
-        cpus = jax.devices("cpu")
-        disto_host = np.asarray(to_host_numpy(distogram))
-        if n_real_token is not None and disto_host.shape[0] != n_real_token:
-            disto_host = disto_host[:n_real_token, :n_real_token]
-        distogram = jax.device_put(disto_host, cpus[0]) if cpus else jnp.asarray(disto_host)
+    if n_token > stream_above():
+        disto = distogram[:n_real_token, :n_real_token] if n_real_token is not None else distogram
+        distogram = offload_to_cpu(disto)
 
     struct_ref: Any = structural
     s_batch_ref: Any = structural_batch
@@ -483,35 +473,18 @@ def _forward(
         conf_z_host = np.asarray(to_host_numpy(conf_trunk.z))
         conf_s_inputs, conf_s = conf_trunk.s_inputs, conf_trunk.s
         conf_trunk = None
-        consume_expand = getattr(expand_init_stage, "call_consuming", None)
-        if consume_expand is not None:
-            expand_args = [params, trunk, struct_ref]
-            trunk = None
-            expanded_init, attn_bias_init = consume_expand(expand_args)
-        else:
-            expanded_init, attn_bias_init = expand_init_stage(params, trunk, struct_ref)
-            trunk = None
+        expand_args = [params, trunk, struct_ref]
+        trunk = None
+        expanded_init, attn_bias_init = call_consuming(expand_init_stage, expand_args)
 
         def _run_split_diffusion() -> Array:
             nonlocal expanded_init, attn_bias_init, struct_ref, s_batch_ref
-            consume_refine = getattr(refine_cond_stage, "call_consuming", None)
-            if consume_refine is not None:
-                refine_args = [params, expanded_init, attn_bias_init, struct_ref, s_batch_ref]
-                expanded_init = attn_bias_init = struct_ref = None
-                refined_no_z, pair_z, attn_bias = consume_refine(refine_args)
-            else:
-                refined_no_z, pair_z, attn_bias = refine_cond_stage(
-                    params, expanded_init, attn_bias_init, struct_ref, s_batch_ref
-                )
-                expanded_init = attn_bias_init = struct_ref = None
-            consume_sample = getattr(sample_stage, "call_consuming", None)
-            if consume_sample is not None:
-                sample_args = [params, s_batch_ref, refined_no_z, pair_z, attn_bias, key]
-                s_batch_ref = refined_no_z = pair_z = attn_bias = None
-                return consume_sample(sample_args)
-            out_coords = sample_stage(params, s_batch_ref, refined_no_z, pair_z, attn_bias, key)
+            refine_args = [params, expanded_init, attn_bias_init, struct_ref, s_batch_ref]
+            expanded_init = attn_bias_init = struct_ref = None
+            refined_no_z, pair_z, attn_bias = call_consuming(refine_cond_stage, refine_args)
+            sample_args = [params, s_batch_ref, refined_no_z, pair_z, attn_bias, key]
             s_batch_ref = refined_no_z = pair_z = attn_bias = None
-            return out_coords
+            return call_consuming(sample_stage, sample_args)
 
         coords = run_stage("diffusion", _run_split_diffusion, total=sampler.num_steps, unit="steps")
         struct_ref = s_batch_ref = None
@@ -524,14 +497,9 @@ def _forward(
             nonlocal struct_ref, s_batch_ref
             expanded, attn_bias = expand_stage(params, trunk, struct_ref)
             struct_ref = None
-            consume_sample = getattr(sample_stage, "call_consuming", None)
-            if consume_sample is not None:
-                sample_args = [params, s_batch_ref, expanded, attn_bias, key]
-                s_batch_ref = expanded = attn_bias = None
-                return consume_sample(sample_args)
-            out_coords = sample_stage(params, s_batch_ref, expanded, attn_bias, key)
+            sample_args = [params, s_batch_ref, expanded, attn_bias, key]
             s_batch_ref = expanded = attn_bias = None
-            return out_coords
+            return call_consuming(sample_stage, sample_args)
 
         coords = run_stage("diffusion", _run_diffusion, total=sampler.num_steps, unit="steps")
         # The structural representations are dead past the rollout; the confidence
@@ -547,8 +515,7 @@ def _forward(
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
                 coords_i = coords[i : i + 1]
-                consume_conf = getattr(confidence_stage, "call_consuming", None)
-                if i == n_out - 1 and consume_conf is not None:
+                if i == n_out - 1:
                     conf_args = [
                         params,
                         conf_trunk,
@@ -560,7 +527,7 @@ def _forward(
                         asym_id,
                     ]
                     conf_trunk = None
-                    part = consume_conf(conf_args)
+                    part = call_consuming(confidence_stage, conf_args)
                 else:
                     part = confidence_stage(
                         params,
@@ -581,23 +548,18 @@ def _forward(
 
         def _run_confidence() -> ConfidencePredictions | ReducedAf3Confidence:
             nonlocal conf_trunk
-            consume_conf = getattr(confidence_stage, "call_consuming", None)
-            if consume_conf is not None:
-                conf_args = [
-                    params,
-                    conf_trunk,
-                    coords,
-                    rep_atoms,
-                    atom_to_token_idx,
-                    atom_to_tokatom_idx,
-                    token_mask,
-                    asym_id,
-                ]
-                conf_trunk = None
-                return consume_conf(conf_args)
-            return confidence_stage(
-                params, conf_trunk, coords, rep_atoms, atom_to_token_idx, atom_to_tokatom_idx, token_mask, asym_id
-            )
+            conf_args = [
+                params,
+                conf_trunk,
+                coords,
+                rep_atoms,
+                atom_to_token_idx,
+                atom_to_tokatom_idx,
+                token_mask,
+                asym_id,
+            ]
+            conf_trunk = None
+            return call_consuming(confidence_stage, conf_args)
 
         confidence = run_stage(
             "confidence",

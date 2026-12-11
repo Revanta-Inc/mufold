@@ -13,15 +13,16 @@ from mufold.models.boltz2.metrics import distogram_contact_probs
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.precision import Precision, autocast, bf16_pair_carry, env_threshold, precision_dtype
+from mufold.nn.precision import (
+    Precision,
+    autocast,
+    bf16_pair_carry,
+    large_n_above,
+    precision_dtype,
+    stream_above,
+    stream_confidence,
+)
 from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample (avoids S x 2 x N^2 x 256 B peak).
-STREAM_CONFIDENCE_ABOVE = 1536
-STREAM_SINGLE_CONFIDENCE_ABOVE = 4096
-OFFLOAD_DISTOGRAM_ABOVE = 1536
-OFFLOAD_TRUNK_Z_ABOVE = 4096
 
 compilation_cache = StageCache()
 
@@ -64,17 +65,15 @@ class _Plan:
 
 
 def _offload_distogram(n_tokens: int) -> bool:
-    return n_tokens > env_threshold("MUFOLD_OFFLOAD_DISTOGRAM_ABOVE", OFFLOAD_DISTOGRAM_ABOVE)
+    return n_tokens > stream_above()
 
 
 def _offload_trunk_z(n_tokens: int) -> bool:
-    return n_tokens > env_threshold("MUFOLD_OFFLOAD_TRUNK_Z_ABOVE", OFFLOAD_TRUNK_Z_ABOVE)
+    return n_tokens > large_n_above(2.0)
 
 
 def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return (
-        num_samples > 1 and n_tokens > env_threshold("MUFOLD_STREAM_CONFIDENCE_ABOVE", STREAM_CONFIDENCE_ABOVE)
-    ) or n_tokens > env_threshold("MUFOLD_STREAM_SINGLE_CONFIDENCE_ABOVE", STREAM_SINGLE_CONFIDENCE_ABOVE)
+    return stream_confidence(n_tokens, num_samples, single_sample=True)
 
 
 def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:

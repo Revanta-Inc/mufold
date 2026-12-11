@@ -10,6 +10,7 @@ from mufold.nn.alphafold3.atom import AtomAttentionDecoder, AtomAttentionEncoder
 from mufold.nn.alphafold3.embedders import FourierEmbedding, RelativePositionEncoding
 from mufold.nn.alphafold3.transformer import DiffusionTransformer, Prepared
 from mufold.nn.alphafold3.transition import Transition
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -106,11 +107,6 @@ class DiffusionConditioning(eqx.Module):
     ) -> Float[Array, "... n n c_zpd"]:
         """The noise-independent pair conditioning, shared across all samples."""
 
-        def _relpe_all() -> Array:
-            if isinstance(relp, Mapping):
-                return self.relpe.from_batch(dict(relp))
-            return self.relpe(relp)
-
         def _relpe_slab(i0: Array | int, size: int) -> Array:
             if isinstance(relp, Mapping):
                 asym = relp["asym_id"]
@@ -148,31 +144,18 @@ class DiffusionConditioning(eqx.Module):
 
         n = z_trunk.shape[-2]
         c_zpd = self.linear_no_bias_z.out_features
-        lead = z_trunk.shape[:-3]
         lead_size = 1
-        for d in lead:
+        for d in z_trunk.shape[:-3]:
             lead_size *= d
-        per_row = lead_size * n * (2 * c_zpd) * max(z_trunk.dtype.itemsize, 4)
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(n, 1 << (raw.bit_length() - 1))
-        if n <= row_chunk:
-            return slab(_relpe_all(), z_trunk)
-
-        full = (n // row_chunk) * row_chunk
-        starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-        body = jax.checkpoint(
-            lambda i0: slab(_relpe_slab(i0, row_chunk), jax.lax.dynamic_slice_in_dim(z_trunk, i0, row_chunk, axis=-3)),
-            prevent_cse=False,
+        rc = row_chunk_size(
+            n, lead_size * n * (2 * c_zpd) * max(z_trunk.dtype.itemsize, 4), budget=64 << 20, max_chunk=n
         )
-        slabs = jax.lax.map(body, starts)
-        if lead:
-            slabs = jnp.moveaxis(slabs, 0, -4)
-        out = slabs.reshape(*lead, full, n, c_zpd)
-        if full != n:
-            tail_relpe = _relpe_slab(full, n - full)
-            tail = slab(tail_relpe, z_trunk[..., full:, :, :])
-            out = jnp.concatenate((out, tail), axis=-3)
-        return out
+        return map_rows(
+            n,
+            lambda i0, sz: slab(_relpe_slab(i0, sz), jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=-3)),
+            chunk_size=rc,
+            axis=-3,
+        )
 
     def __call__(
         self,

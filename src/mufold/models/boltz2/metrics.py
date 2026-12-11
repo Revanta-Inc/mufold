@@ -7,6 +7,7 @@ import numpy as np
 from jaxtyping import Array, Float, Int
 
 from mufold.models.boltz2.data.const import chain_type_ids
+from mufold.nn.chunk import map_rows, row_chunk_size
 
 __all__ = [
     "CONFIDENCE_KEYS",
@@ -130,49 +131,31 @@ def bin_centers(num_bins: int, end: float) -> np.ndarray:
 def _chunked_weighted_softmax(logits: Float[Array, "n n b"], weights: Float[Array, " b"]) -> Float[Array, "n n"]:
     """Row-chunked ``sum(softmax(logits.astype(f32), -1) * weights, -1)`` without materializing ``[n, n, b]`` probs."""
     n, _, b = logits.shape
-    per_row = n * b * 4
-    raw = max(1, (64 << 20) // max(1, per_row))
-    row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-
-    def slab(x: Array) -> Array:
-        return jnp.sum(jax.nn.softmax(x.astype(jnp.float32), axis=-1) * weights, axis=-1)
-
-    if n <= row_chunk:
-        return slab(logits)
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-    body = jax.checkpoint(
-        lambda i0: slab(jax.lax.dynamic_slice_in_dim(logits, i0, row_chunk, axis=0)),
-        prevent_cse=False,
+    rc = row_chunk_size(n, n * b * 4, budget=64 << 20)
+    return map_rows(
+        n,
+        lambda i0, sz: jnp.sum(
+            jax.nn.softmax(jax.lax.dynamic_slice_in_dim(logits, i0, sz, axis=0).astype(jnp.float32), axis=-1) * weights,
+            axis=-1,
+        ),
+        chunk_size=rc,
     )
-    out = jax.lax.map(body, starts).reshape(full, n)
-    if full != n:
-        out = jnp.concatenate((out, slab(logits[full:])), axis=0)
-    return out
 
 
 def distogram_contact_probs(distogram_logits: Float[Array, "n n b"]) -> Float[Array, "n n"]:
     """Sum of softmax probabilities over the first ``CONTACT_BINS`` distogram bins, row-chunked."""
     n, _, b = distogram_logits.shape
-    per_row = n * b * 4
-    raw = max(1, (64 << 20) // max(1, per_row))
-    row_chunk = min(n, 256, 1 << (raw.bit_length() - 1))
-
-    def slab(x: Array) -> Array:
-        return jnp.sum(jax.nn.softmax(x.astype(jnp.float32), axis=-1)[..., :CONTACT_BINS], axis=-1)
-
-    if n <= row_chunk:
-        return slab(distogram_logits)
-    full = (n // row_chunk) * row_chunk
-    starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-    body = jax.checkpoint(
-        lambda i0: slab(jax.lax.dynamic_slice_in_dim(distogram_logits, i0, row_chunk, axis=0)),
-        prevent_cse=False,
+    rc = row_chunk_size(n, n * b * 4, budget=64 << 20)
+    return map_rows(
+        n,
+        lambda i0, sz: jnp.sum(
+            jax.nn.softmax(jax.lax.dynamic_slice_in_dim(distogram_logits, i0, sz, axis=0).astype(jnp.float32), axis=-1)[
+                ..., :CONTACT_BINS
+            ],
+            axis=-1,
+        ),
+        chunk_size=rc,
     )
-    out = jax.lax.map(body, starts).reshape(full, n)
-    if full != n:
-        out = jnp.concatenate((out, slab(distogram_logits[full:])), axis=0)
-    return out
 
 
 def aggregated_metric(logits: Float[Array, "... b"], end: float = 1.0) -> Float[Array, "..."]:

@@ -12,9 +12,10 @@ from mufold.nn.alphafold3.utils import (
 )
 from mufold.nn.atoms import mean_over_token_atoms
 from mufold.nn.attention import trunk_pad_mask
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
+from mufold.nn.precision import large_n_above
 
 __all__ = ["AtomAttentionDecoder", "AtomAttentionEncoder", "AtomConditioning"]
 
@@ -173,37 +174,29 @@ class AtomAttentionEncoder(eqx.Module):
             def _proj_win(iq_sl: Array, ik_sl: Array) -> Array:
                 return linear_z(layernorm_z(gather_pair_in_trunks(z, iq_sl, ik_sl)))
 
-            if window_chunk is None:
-                if z.shape[-2] <= env_threshold("MUFOLD_BF16_PAIR_ABOVE", BF16_PAIR_ABOVE):
-                    w_chunk = n_trunks
-                else:
-                    lead_size = 1
-                    for d in z.shape[:-3]:
-                        lead_size *= d
-                    per_win = lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4
-                    raw_w = max(1, (64 << 20) // max(1, per_win))
-                    w_chunk = min(n_trunks, 1 << (raw_w.bit_length() - 1))
-            else:
-                w_chunk = min(n_trunks, window_chunk)
-            if n_trunks <= w_chunk:
-                pair = _proj_win(idx_q, idx_k)
-            else:
-                full_w = (n_trunks // w_chunk) * w_chunk
-                starts_w = jnp.arange(0, full_w, w_chunk, dtype=jnp.int32)
-                body_w = jax.checkpoint(
-                    lambda w0: _proj_win(
-                        jax.lax.dynamic_slice_in_dim(idx_q, w0, w_chunk, axis=0),
-                        jax.lax.dynamic_slice_in_dim(idx_k, w0, w_chunk, axis=0),
-                    ),
-                    prevent_cse=False,
+            lead_size = 1
+            for d in z.shape[:-3]:
+                lead_size *= d
+            w_chunk = (
+                min(n_trunks, window_chunk)
+                if window_chunk is not None
+                else row_chunk_size(
+                    n_trunks,
+                    lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4,
+                    budget=64 << 20,
+                    max_chunk=n_trunks,
                 )
-                slabs = jax.lax.map(body_w, starts_w)
-                lead = z.shape[:-3]
-                if lead:
-                    slabs = jnp.moveaxis(slabs, 0, -5)
-                pair = slabs.reshape(*lead, full_w, self.n_queries, self.n_keys, linear_z.out_features)
-                if full_w != n_trunks:
-                    pair = jnp.concatenate((pair, _proj_win(idx_q[full_w:], idx_k[full_w:])), axis=-4)
+            )
+            pair = map_rows(
+                n_trunks,
+                lambda w0, sz: _proj_win(
+                    jax.lax.dynamic_slice_in_dim(idx_q, w0, sz, axis=0),
+                    jax.lax.dynamic_slice_in_dim(idx_k, w0, sz, axis=0),
+                ),
+                chunk_size=w_chunk,
+                threshold=None if (window_chunk is not None or z.shape[-2] > large_n_above()) else n_trunks,
+                axis=-4,
+            )
             p_lm = p_lm + pair
         return p_lm, c_l
 

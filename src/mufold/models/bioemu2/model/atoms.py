@@ -14,6 +14,7 @@ from mufold.models.bioemu2.model.layers import (
     sequential,
     window_keys,
 )
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear
 from mufold.nn.scan import scan_blocks
@@ -119,24 +120,15 @@ class AtomAttentionEncoder(eqx.Module):
             def _proj_win(tq_sl: Array, tk_sl: Array) -> Array:
                 return sequential(z_to_p_trans, z[tq_sl[:, :, None], tk_sl[:, None, :]])
 
-            per_win = w * h * int(z.shape[-1]) * 4
-            raw_w = max(1, (64 << 20) // max(1, per_win))
-            w_chunk = min(nw, 1 << (raw_w.bit_length() - 1))
-            if nw <= w_chunk:
-                mapped = _proj_win(tq, tk)
-            else:
-                full_w = (nw // w_chunk) * w_chunk
-                starts_w = jnp.arange(0, full_w, w_chunk, dtype=jnp.int32)
-                body_w = jax.checkpoint(
-                    lambda w0: _proj_win(
-                        jax.lax.dynamic_slice_in_dim(tq, w0, w_chunk, axis=0),
-                        jax.lax.dynamic_slice_in_dim(tk, w0, w_chunk, axis=0),
-                    ),
-                    prevent_cse=False,
-                )
-                mapped = jax.lax.map(body_w, starts_w).reshape(full_w, w, h, -1)
-                if full_w != nw:
-                    mapped = jnp.concatenate((mapped, _proj_win(tq[full_w:], tk[full_w:])), axis=0)
+            w_chunk = row_chunk_size(nw, w * h * int(z.shape[-1]) * 4, budget=64 << 20, max_chunk=nw)
+            mapped = map_rows(
+                nw,
+                lambda w0, sz: _proj_win(
+                    jax.lax.dynamic_slice_in_dim(tq, w0, sz, axis=0),
+                    jax.lax.dynamic_slice_in_dim(tk, w0, sz, axis=0),
+                ),
+                chunk_size=w_chunk,
+            )
             valid = mask.reshape(nw, w, 1) & window_keys(mask, w, h)[:, None, :]
             p = p + jnp.where(valid[..., None], mapped, 0)
         p = p + sequential(self.c_to_p_trans_q, c.reshape(nw, w, 1, -1))

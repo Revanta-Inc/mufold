@@ -9,7 +9,6 @@ from mufold.models.boltz2.config import Boltz2Config
 from mufold.models.boltz2.model.affinity import AffinityModule, affinity_modules, predict_affinity
 from mufold.models.boltz2.model.confidence import ConfidenceModule, confidence_module
 from mufold.models.boltz2.model.diffusion import (
-    HOIST_TOKEN_BIASES_ABOVE,
     AtomDiffusion,
     ScoreContext,
     score_model_blocks,
@@ -18,7 +17,6 @@ from mufold.models.boltz2.model.diffusion_conditioning import DiffusionCondition
 from mufold.models.boltz2.model.encoders import InputEmbedder
 from mufold.models.boltz2.model.pairformer import PairformerModule
 from mufold.models.boltz2.model.trunk import (
-    RECOMPUTE_Z_INIT_ABOVE,
     BFactorModule,
     ContactConditioning,
     DistogramModule,
@@ -34,7 +32,7 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import BF16_PAIR_ABOVE, env_threshold
+from mufold.nn.precision import large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["Boltz2", "RecyclingState", "TrunkOutput", "block_lists"]
@@ -168,8 +166,8 @@ class Boltz2(eqx.Module):
         if embedded is None:
             s_inputs = self.input_embedder(feats)
             n_tok = int(s_inputs.shape[0])
-            keep_relpos = n_tok <= env_threshold("MUFOLD_DROP_RELPOS_ABOVE", BF16_PAIR_ABOVE)
-            if not keep_relpos and n_tok > env_threshold("MUFOLD_RECOMPUTE_Z_INIT_ABOVE", RECOMPUTE_Z_INIT_ABOVE):
+            keep_relpos = n_tok <= large_n_above()
+            if not keep_relpos and n_tok > large_n_above(2.0):
                 s_init, z_init, relpos = self.s_init(s_inputs), None, None
             else:
                 emb = trunk_inputs(self, s_inputs, feats, return_relpos=keep_relpos)
@@ -205,7 +203,7 @@ class Boltz2(eqx.Module):
 
     def score_context(self, feats: Feats, trunk: TrunkOutput) -> ScoreContext:
         n_tok = int(trunk.z.shape[0])
-        hoist = n_tok <= env_threshold("MUFOLD_HOIST_TOKEN_BIASES_ABOVE", HOIST_TOKEN_BIASES_ABOVE)
+        hoist = n_tok <= large_n_above(1.5)
         conditioning, z_cond = self.diffusion_conditioning.encode_pair_and_atoms(
             trunk.s,
             trunk.z,

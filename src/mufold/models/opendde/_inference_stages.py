@@ -13,20 +13,12 @@ from mufold.nn.alphafold3.confidence import ReducedAf3Confidence, reduce_af3_con
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import autocast, env_threshold, precision_dtype
+from mufold.nn.precision import autocast, large_n_above, precision_dtype, stream_confidence
 from mufold.nn.stages import StageArgs, StageCache, stage_compiler_options, staged_executables
 
 # Under ``precision="bf16"``, all four stages autocast (use ``precision="fp32"`` for full float32).
 BF16_CONFIDENCE_ABOVE = 0
 BF16_SAMPLER_ABOVE = 0
-
-# Above this token count, score multi-sample confidence one sample per call and move each sample's
-# [N, N, 64] PAE/PDE logits off GPU before scoring the next sample.
-STREAM_CONFIDENCE_ABOVE = 1536
-OFFLOAD_DISTOGRAM_ABOVE = 1536
-# At or above this residue token count, split structural expansion from refiner + diffusion conditioning
-# and host-offload trunk.z in between so residue and structural pairs do not coexist on GPU.
-SPLIT_EXPAND_ABOVE = 2048
 
 compilation_cache = StageCache()
 
@@ -37,11 +29,11 @@ def _float32(tree: Any) -> Any:
 
 
 def _split_expand(n_token: int) -> bool:
-    return n_token >= env_threshold("MUFOLD_SPLIT_EXPAND_ABOVE", SPLIT_EXPAND_ABOVE)
+    return n_token >= large_n_above() and large_n_above() >= 0
 
 
 def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return num_samples > 1 and n_tokens > env_threshold("MUFOLD_STREAM_CONFIDENCE_ABOVE", STREAM_CONFIDENCE_ABOVE)
+    return stream_confidence(n_tokens, num_samples)
 
 
 def _executables(
