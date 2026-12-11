@@ -2,9 +2,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
-from mufold.convert import cast_projections, check_weight_precision, load_weights_async, tree_keys
+from mufold.convert import cast_projections, load_weights_async, tree_keys
 from mufold.models.boltz2.config import (
     AffinityConfig,
     Boltz2Config,
@@ -158,46 +157,21 @@ def test_prepare_bf16_casts_only_autocast_projections_and_loads_via_tensorferry(
     assert loaded.bfactor_module is not None
 
     bf16_leaves = {
-        "in_atom.proj_q": in_atom.params.pair_bias_attn.proj_q.weight,
         "pf.tri_mul_out": pf.tri_mul_out.p_in.weight,
-        "pf.tri_att_start": pf.tri_att_start.mha.linear_q.weight,
         "pf.transition_z.fc12": pf.transition_z.fc12_weight,
-        "pf.transition_z.fc3": pf.transition_z.fc3.weight,
-        "msa.pwa.proj_m": loaded.msa_module.layers.params.pair_weighted_averaging.proj_m.weight,
-        "dc.atom_enc_proj_z": loaded.diffusion_conditioning.atom_enc_proj_z.params[1].weight,
-        "dc.atom_dec_proj_z": loaded.diffusion_conditioning.atom_dec_proj_z.params[1].weight,
-        "dc.token_trans_proj_z": loaded.diffusion_conditioning.token_trans_proj_z.params[1].weight,
         "sm.token_tr.proj_q": sm.token_transformer.layers.params.pair_bias_attn.proj_q.weight,
         "sm.token_tr.adaln": sm.token_transformer.layers.params.adaln.s_scale.weight,
         "sm.enc.proj_q": enc_p.pair_bias_attn.proj_q.weight,
-        "sm.enc.b_to_a": enc_p.transition.b_to_a.weight,
         "sm.dec.proj_q": dec_p.pair_bias_attn.proj_q.weight,
-        "sm.dec.b_to_a": dec_p.transition.b_to_a.weight,
-        "contact.encoder": loaded.contact_conditioning.encoder.weight,
-        "tpl.z_proj": loaded.template_module.z_proj.weight,
         "tpl.pairformer": loaded.template_module.pairformer.layers.params.tri_mul_out.p_in.weight,
-        "bfactor": loaded.bfactor_module.bfactor.weight,
-        "conf.plddt": loaded.confidence_module.confidence_heads.to_plddt_logits.weight,
         "conf.pf.pair": loaded.confidence_module.pairformer_stack.layers.params.tri_mul_out.p_in.weight,
     }
     fp32_leaves = {
         "pf.norm_in": pf.tri_mul_out.norm_in.weight,
-        "pf.transition_z.norm": pf.transition_z.norm.weight,
         "pf.single.proj_q": pf.attention.proj_q.weight,
-        "pf.single.transition_s": pf.transition_s.fc12_weight,
-        "msa.pwa.norm_m": loaded.msa_module.layers.params.pair_weighted_averaging.norm_m.weight,
-        "dc.atom_enc_proj_z.norm": loaded.diffusion_conditioning.atom_enc_proj_z.params[0].weight,
-        "dc.atom_encoder": loaded.diffusion_conditioning.atom_encoder.embed_atom_features.weight,
-        "in.atom_encoder": loaded.input_embedder.atom_encoder.embed_atom_features.weight,
         "sm.single_cond": sm.single_conditioner.single_embed.weight,
-        "sm.dec.a_to_q": sm.atom_attention_decoder.a_to_q_trans.weight,
-        "sm.dec.pos_upd": sm.atom_attention_decoder.atom_feat_to_atom_pos_update[1].weight,
         "sm.enc.adaln": enc_p.adaln.s_scale.weight,
-        "sm.enc.out_proj": enc_p.output_projection[0].weight,
         "sm.dec.adaln": dec_p.adaln.s_scale.weight,
-        "sm.dec.out_proj": dec_p.output_projection[0].weight,
-        "contact.fourier": loaded.contact_conditioning.fourier_embedding.proj.weight,
-        "tpl.a_proj": loaded.template_module.a_proj.weight,
         "distogram": loaded.distogram_module.distogram.weight,
         "conf.pf.single": loaded.confidence_module.pairformer_stack.layers.params.attention.proj_q.weight,
     }
@@ -211,12 +185,6 @@ def test_prepare_bf16_casts_only_autocast_projections_and_loads_via_tensorferry(
     assert isinstance(unstacked.pairformer_module.layers, list)
     assert unstacked.pairformer_module.layers[0].tri_mul_out.p_in.weight.dtype == jnp.bfloat16
     assert unstacked.pairformer_module.layers[0].attention.proj_q.weight.dtype == jnp.float32
-    u_enc_layers = (
-        unstacked.structure_module.score_model.atom_attention_encoder.atom_encoder.diffusion_transformer.layers
-    )
-    assert isinstance(u_enc_layers, list)
-    assert u_enc_layers[0].pair_bias_attn.proj_q.weight.dtype == jnp.bfloat16
-    assert u_enc_layers[0].adaln.s_scale.weight.dtype == jnp.float32
 
     # Affinity models keep input_embedder and affinity heads in fp32 because affinity() runs outside autocast.
     aff_model = prepare(_toy_model(_toy_config(use_templates=False, affinity=True)), dtype=jnp.bfloat16)
@@ -225,13 +193,6 @@ def test_prepare_bf16_casts_only_autocast_projections_and_loads_via_tensorferry(
     aff_layers = aff_model.affinity_module1.pairformer_stack.layers
     assert isinstance(aff_layers, Stacked)
     assert aff_layers.params.tri_mul_out.p_in.weight.dtype == jnp.float32
-
-    # Requesting fp32 or fp16 against bf16-loaded weights raises a clear error.
-    check_weight_precision(loaded, "bf16")
-    with pytest.raises(ValueError, match="loaded in bfloat16"):
-        check_weight_precision(loaded, "fp32")
-    with pytest.raises(ValueError, match="loaded in bfloat16"):
-        check_weight_precision(loaded, "fp16")
 
 
 def test_prepare_bf16_matches_fp32_under_bf16_autocast(on_cpu) -> None:

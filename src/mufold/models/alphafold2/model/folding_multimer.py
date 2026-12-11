@@ -11,6 +11,7 @@ from mufold.models.alphafold2.config import Config
 from mufold.models.alphafold2.model import all_atom_multimer, geometry
 from mufold.models.alphafold2.model.all_atom_multimer import make_backbone_affine
 from mufold.models.alphafold2.nn import Initializer, LayerNorm, Linear
+from mufold.nn.chunk import map_rows, row_chunk_size
 
 __all__ = [
     "FoldIteration",
@@ -153,25 +154,14 @@ class InvariantPointAttention(eqx.Module):
             d2 = geometry.square_euclidean_distance(q_slab[:, None, :, :], k_point[None, :, :, :], epsilon=0.0)
             return -0.5 * jnp.sum(point_weights[:, None] * d2, axis=-1)
 
-        per_q = num_res * num_head * num_p * 3 * 4
-        raw_q = max(1, (64 << 20) // max(1, per_q))
-        q_chunk = min(num_res, 1 << (raw_q.bit_length() - 1))
-        if num_res <= q_chunk:
-            attn_qk_point = point_logits_slab(q_point)
-        else:
-            full_q = (num_res // q_chunk) * q_chunk
-            starts_q = jnp.arange(0, full_q, q_chunk, dtype=jnp.int32)
-            body_q = jax.checkpoint(
-                lambda i0: point_logits_slab(
-                    jax.tree.map(lambda a: jax.lax.dynamic_slice_in_dim(a, i0, q_chunk, axis=0), q_point)
-                ),
-                prevent_cse=False,
-            )
-            attn_qk_point = jax.lax.map(body_q, starts_q).reshape(full_q, num_res, num_head)
-            if full_q != num_res:
-                tail_q = point_logits_slab(jax.tree.map(lambda a: a[full_q:], q_point))
-                attn_qk_point = jnp.concatenate((attn_qk_point, tail_q), axis=0)
-        attn_logits += attn_qk_point
+        q_chunk = row_chunk_size(num_res, num_res * num_head * num_p * 12, budget=64 << 20, max_chunk=None)
+        attn_logits += map_rows(
+            num_res,
+            lambda i0, size: point_logits_slab(
+                jax.tree.map(lambda a: jax.lax.dynamic_slice_in_dim(a, i0, size, axis=0), q_point)
+            ),
+            chunk_size=q_chunk,
+        )
 
         # Each scalar pair (q, k) contributes Var q*k = 1.
         scalar_variance = max(self.num_scalar_qk, 1) * 1.0
@@ -198,25 +188,12 @@ class InvariantPointAttention(eqx.Module):
             return jax.tree.map(lambda x: jnp.sum(attn_slab[..., None] * x, axis=-3), v_point[None])
 
         num_pv = v_point.x.shape[-1]
-        per_qv = num_res * num_head * num_pv * 3 * 4
-        raw_qv = max(1, (64 << 20) // max(1, per_qv))
-        qv_chunk = min(num_res, 1 << (raw_qv.bit_length() - 1))
-        if num_res <= qv_chunk:
-            result_point_global = point_val_slab(attn)
-        else:
-            full_qv = (num_res // qv_chunk) * qv_chunk
-            starts_qv = jnp.arange(0, full_qv, qv_chunk, dtype=jnp.int32)
-            body_qv = jax.checkpoint(
-                lambda i0: point_val_slab(jax.lax.dynamic_slice_in_dim(attn, i0, qv_chunk, axis=0)),
-                prevent_cse=False,
-            )
-            mapped_qv = jax.lax.map(body_qv, starts_qv)
-            result_point_global = jax.tree.map(lambda a: a.reshape(full_qv, num_head, num_pv), mapped_qv)
-            if full_qv != num_res:
-                tail_qv = point_val_slab(attn[full_qv:])
-                result_point_global = jax.tree.map(
-                    lambda r, t: jnp.concatenate((r, t), axis=0), result_point_global, tail_qv
-                )
+        qv_chunk = row_chunk_size(num_res, num_res * num_head * num_pv * 12, budget=64 << 20, max_chunk=None)
+        result_point_global = map_rows(
+            num_res,
+            lambda i0, size: point_val_slab(jax.lax.dynamic_slice_in_dim(attn, i0, size, axis=0)),
+            chunk_size=qv_chunk,
+        )
 
         num_query_residues, _ = inputs_1d.shape
         flat_shape = [num_query_residues, -1]

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, DTypeLike
 
-from mufold.nn.kernels import cuda_rt_available, mlx_available
+from mufold.nn.kernels import stage_backend_available
 
 __all__ = [
     "BF16_PAIR_ABOVE",
@@ -105,7 +105,7 @@ def precision_dtype(precision: Precision) -> DTypeLike | None:
 
 def default_precision(*, non_mlx: Precision | None = None) -> Precision:
     """Default model precision, preserving any model-specific default outside MLX / CUDA RT."""
-    if mlx_available() or cuda_rt_available():
+    if stage_backend_available():
         return "bf16"
     return non_mlx or ("fp32" if jax.default_backend() == "cpu" else "bf16")
 
@@ -113,14 +113,9 @@ def default_precision(*, non_mlx: Precision | None = None) -> Precision:
 def check_precision(precision: Precision, *, allow_cpu_bf16: bool = False) -> None:
     """Validate `precision` for the active backend (refusing bf16 on XLA CPU unless `allow_cpu_bf16`)."""
     dtype = precision_dtype(precision)
-    if precision == "fp16" and not (mlx_available() or cuda_rt_available()):
+    if precision == "fp16" and not stage_backend_available():
         raise ValueError("precision='fp16' requires the MLX or CUDA RT backend")
-    if (
-        not allow_cpu_bf16
-        and dtype is not None
-        and jax.default_backend() == "cpu"
-        and not (mlx_available() or cuda_rt_available())
-    ):
+    if not allow_cpu_bf16 and dtype is not None and jax.default_backend() == "cpu" and not stage_backend_available():
         raise ValueError("precision='bf16' produces NaN on XLA's CPU backend; use 'fp32' on the CPU")
 
 

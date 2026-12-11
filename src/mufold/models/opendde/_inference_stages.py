@@ -14,7 +14,14 @@ from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import autocast, large_n_above, precision_dtype, stream_confidence
-from mufold.nn.stages import StageArgs, StageCache, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    StageArgs,
+    StageCache,
+    map_samples,
+    stage_compiler_options,
+    staged_executables,
+    widen_float32,
+)
 
 # Under ``precision="bf16"``, all four stages autocast (use ``precision="fp32"`` for full float32).
 BF16_CONFIDENCE_ABOVE = 0
@@ -23,17 +30,8 @@ BF16_SAMPLER_ABOVE = 0
 compilation_cache = StageCache()
 
 
-def _float32(tree: Any) -> Any:
-    """Every floating array of `tree` as float32."""
-    return jax.tree.map(lambda a: a.astype(jnp.float32) if jnp.issubdtype(a.dtype, jnp.floating) else a, tree)
-
-
 def _split_expand(n_token: int) -> bool:
     return n_token >= large_n_above() and large_n_above() >= 0
-
-
-def _stream_confidence(n_tokens: int, num_samples: int) -> bool:
-    return stream_confidence(n_tokens, num_samples)
 
 
 def _executables(
@@ -65,7 +63,7 @@ def _stage_args(
     token_mask = batch.get("token_mask")
 
     def conf_coords(coords_out: Any) -> Any:
-        if _stream_confidence(n_token, coords_out.shape[0]):
+        if stream_confidence(n_token, coords_out.shape[0]):
             return jax.ShapeDtypeStruct((1, *coords_out.shape[1:]), coords_out.dtype)
         return coords_out
 
@@ -136,7 +134,7 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
 
     def confidence(params: Any, trunk: Any, coords: Any, *atom_maps: Any) -> Any:
         if confidence_dtype is None:
-            trunk = _float32(trunk)
+            trunk = widen_float32(trunk)
         with autocast(confidence_dtype):
             return _confidence_stage(
                 eqx.combine(params, static),
@@ -162,7 +160,7 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
             with autocast(dtype):
                 refined, attn_bias = model.refine_structural_tokens(expanded, attn_bias, structural, **kernels)
             if sampler_dtype is None:
-                refined, attn_bias = _float32((refined, attn_bias))
+                refined, attn_bias = widen_float32((refined, attn_bias))
             with autocast(sampler_dtype):
                 pair_z = model.diffusion_module.diffusion_conditioning.prepare_pair(
                     structural_batch.get("relp", structural_batch), refined.z
@@ -196,7 +194,7 @@ def _bind_stages(static: OpenDDE, statics: Mapping[str, Any]) -> tuple[Callable[
     def sample(params: Any, batch: Any, expanded: Any, attn_bias: Any, key: Any) -> Any:
         # Use float32 inputs for sampling without autocast.
         if sampler_dtype is None:
-            expanded, attn_bias = _float32((expanded, attn_bias))
+            expanded, attn_bias = widen_float32((expanded, attn_bias))
         with autocast(sampler_dtype):
             return _sample_stage(
                 eqx.combine(params, static), batch, expanded, attn_bias, key, sampler=statics["sampler"]
@@ -309,6 +307,4 @@ def _confidence_stage(
         assert asym_id is not None
         return reduce_af3_confidence(preds, asym_id, token_mask)
 
-    if coords.shape[0] == 1:
-        return jax.tree.map(lambda a: a[None], score(coords[0]))
-    return jax.lax.map(score, coords)
+    return map_samples(score, coords)

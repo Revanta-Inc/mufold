@@ -196,7 +196,6 @@ def _fused_swa_ops(
     """Return ``(pre_fn, post_fn)`` iff every fused SWA atom-block precondition holds."""
     if not (
         windowed
-        and cuda_rt_available()
         and window_index is not None
         and window_index.allowed_bias is not None
         and window_index.cos_compacted_pad is not None

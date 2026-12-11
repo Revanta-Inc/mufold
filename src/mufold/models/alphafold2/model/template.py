@@ -11,6 +11,7 @@ from mufold.models.alphafold2.model.attention import Attention, TriangleAttentio
 from mufold.models.alphafold2.model.common import dgram_from_positions, pseudo_beta_fn
 from mufold.models.alphafold2.model.evoformer import Transition, TriangleMultiplication
 from mufold.models.alphafold2.nn import LayerNorm, Linear, stacked
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.scan import scan_stacked
 
@@ -178,24 +179,15 @@ class TemplateEmbedding(eqx.Module):
             return self.attention(fq, ft, mask).reshape(n_r, num_res, query_channels)
 
         per_row = num_res * num_templates * (4 * num_channels) * max(templates.dtype.itemsize, 4)
-        raw = max(1, (64 << 20) // max(1, per_row))
-        row_chunk = min(num_res, 1 << (raw.bit_length() - 1))
-        if num_res <= row_chunk:
-            embedding = attend_rows(query_embedding, templates)
-        else:
-            full = (num_res // row_chunk) * row_chunk
-            starts = jnp.arange(0, full, row_chunk, dtype=jnp.int32)
-            body = jax.checkpoint(
-                lambda i0: attend_rows(
-                    jax.lax.dynamic_slice_in_dim(query_embedding, i0, row_chunk, axis=0),
-                    jax.lax.dynamic_slice_in_dim(templates, i0, row_chunk, axis=1),
-                ),
-                prevent_cse=False,
-            )
-            embedding = jax.lax.map(body, starts).reshape(full, num_res, query_channels)
-            if full != num_res:
-                tail = attend_rows(query_embedding[full:], templates[:, full:])
-                embedding = jnp.concatenate((embedding, tail), axis=0)
+        row_chunk = row_chunk_size(num_res, per_row, budget=64 << 20, max_chunk=None)
+        embedding = map_rows(
+            num_res,
+            lambda i0, size: attend_rows(
+                jax.lax.dynamic_slice_in_dim(query_embedding, i0, size, axis=0),
+                jax.lax.dynamic_slice_in_dim(templates, i0, size, axis=1),
+            ),
+            chunk_size=row_chunk,
+        )
         return embedding * (jnp.sum(template_mask) > 0.0).astype(embedding.dtype)
 
 

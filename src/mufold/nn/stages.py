@@ -26,6 +26,7 @@ __all__ = [
     "StageCache",
     "call_consuming",
     "compile_stages",
+    "map_samples",
     "offload_to_cpu",
     "partition_params",
     "release_device_weights",
@@ -34,6 +35,7 @@ __all__ = [
     "to_host_numpy",
     "to_jax_arrays",
     "trim_host_memory",
+    "widen_float32",
 ]
 
 
@@ -55,6 +57,18 @@ def trim_host_memory() -> None:
     gc.collect()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+def widen_float32[T](tree: T) -> T:
+    """Cast floating-point array leaves of ``tree`` to float32."""
+    return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
+
+
+def map_samples[T](fn: Callable[[jax.Array], T], xs: jax.Array) -> T:
+    """Map ``fn`` across leading sample axis of ``xs``, avoiding ``lax.map`` overhead for a single sample."""
+    if int(xs.shape[0]) == 1:
+        return jax.tree.map(lambda a: a[None], fn(xs[0]))
+    return jax.lax.map(fn, xs)
 
 
 def _leaf_to_host_numpy(leaf: Any) -> Any:

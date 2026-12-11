@@ -1,4 +1,3 @@
-import math
 from typing import Any
 
 import equinox as eqx
@@ -207,12 +206,12 @@ class DiffusionModule(eqx.Module):
             atom_biases_masked = True
         encoder_dt = (
             encoder.diffusion_transformer.prepare_atom_dt_weights()
-            if use_bf16 and atom_biases_masked and encoder_conditions is not None and cuda_rt_available()
+            if use_bf16 and atom_biases_masked and encoder_conditions is not None
             else None
         )
         decoder_dt = (
             decoder.diffusion_transformer.prepare_atom_dt_weights()
-            if use_bf16 and atom_biases_masked and decoder_conditions is not None and cuda_rt_available()
+            if use_bf16 and atom_biases_masked and decoder_conditions is not None
             else None
         )
         if encoder_dt is not None and encoder_conditions is not None:
@@ -259,18 +258,12 @@ class DiffusionModule(eqx.Module):
             atom_dt_bundle=ctx.encoder_dt,
         )
         a = a + self.s_to_a_linear[1](self.s_to_a_linear[0](s))
-        use_dt = (
-            ctx.token_dt is not None
-            and compute_dtype() == jnp.bfloat16
-            and (dt := cuda_dt_for_attention(48)) is not None
-            and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
-        )
         a = self.token_transformer(
             a,
             s,
             ctx.token_biases,
             ctx.index.token_pad_mask,
-            dt_bundle=ctx.token_dt if use_dt else None,
+            dt_bundle=ctx.token_dt,
             projections=ctx.token_projections,
             bias_includes_mask=ctx.token_biases_masked,
             pair_z=ctx.token_pair_z,

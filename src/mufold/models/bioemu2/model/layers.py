@@ -226,24 +226,13 @@ class AttentionPairBias(eqx.Module):
             gate_lin = self.proj_g(s)
         heads, d = self.num_heads, c // self.num_heads
         use_fused = compute_dtype() in (jnp.bfloat16, jnp.float16) and jax.config.jax_default_matmul_precision is None
+        bias = self.compute_pair_bias(z) if pair_bias is None else pair_bias
         if self.window is None:
             q = q + self.proj_q_bias
             q, k, v = (x.reshape(n, heads, d) for x in (q, k, v))
-            bias = self.compute_pair_bias(z) if pair_bias is None else pair_bias
-            if use_fused:
-                k = jnp.where(mask[:, None, None], k, 0.0)
-                v = jnp.where(mask[:, None, None], v, 0.0)
-                attn_bias = bias.astype(jnp.float32) if (bias.dtype == jnp.float16 or cuda_rt_available()) else bias
-                masked_bias = jnp.where(mask[None, None, :], attn_bias, -1e6)
-                out = dot_product_attention(q * d**-0.5, k, v, bias=masked_bias).reshape(n, c)
-            else:
-                attn = jnp.einsum("ihd,jhd->hij", q, k) / d**0.5
-                logits = jnp.where(mask[None, None, :], (attn + bias).astype(jnp.float32), -1e6)
-                weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
-                out = jnp.einsum("hij,jhd->ihd", weights, v).reshape(n, c)
+            out = _masked_pair_attention(q, k, v, bias, mask, d=d, use_fused=use_fused).reshape(n, c)
             return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
         w, h = self.window
-        bias = self.compute_pair_bias(z) if pair_bias is None else pair_bias
         if (
             use_fused
             and stage_backend_available()
@@ -267,18 +256,41 @@ class AttentionPairBias(eqx.Module):
         q = (q + self.proj_q_bias).reshape(n // w, w, heads, d)
         k, v = (window_keys(x, w, h).reshape(n // w, h, heads, d) for x in (k, v))
         valid = window_keys(mask, w, h)
-        if use_fused:
-            k = jnp.where(valid[:, :, None, None], k, 0.0)
-            v = jnp.where(valid[:, :, None, None], v, 0.0)
-            attn_bias = bias.astype(jnp.float32) if (bias.dtype == jnp.float16 or cuda_rt_available()) else bias
-            masked_bias = jnp.where(valid[:, None, None, :], attn_bias, -1e6)
-            out = dot_product_attention(q * d**-0.5, k, v, bias=masked_bias).reshape(n, c)
-        else:
-            attn = jnp.einsum("wihd,wjhd->whij", q, k) / d**0.5
-            logits = jnp.where(valid[:, None, None, :], (attn + bias).astype(jnp.float32), -1e6)
-            weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
-            out = jnp.einsum("whij,wjhd->wihd", weights, v).reshape(n, c)
+        out = _masked_pair_attention(q, k, v, bias, valid, d=d, use_fused=use_fused).reshape(n, c)
         return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
+
+
+def _masked_pair_attention(q: Array, k: Array, v: Array, bias: Array, mask: Array, *, d: int, use_fused: bool) -> Array:
+    if use_fused:
+        k = jnp.where(mask[..., None, None], k, 0.0)
+        v = jnp.where(mask[..., None, None], v, 0.0)
+        attn_bias = bias.astype(jnp.float32) if (bias.dtype == jnp.float16 or cuda_rt_available()) else bias
+        masked_bias = jnp.where(mask[..., None, None, :], attn_bias, -1e6)
+        return dot_product_attention(q * d**-0.5, k, v, bias=masked_bias)
+    attn = jnp.einsum("...ihd,...jhd->...hij", q, k) / d**0.5
+    logits = jnp.where(mask[..., None, None, :], (attn + bias).astype(jnp.float32), -1e6)
+    weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
+    return jnp.einsum("...hij,...jhd->...ihd", weights, v)
+
+
+def _attn_is_fusable(attn: AttentionPairBias) -> bool:
+    return (
+        attn.norm_s is None
+        and attn.proj_qkv.precision is None
+        and attn.proj_g.precision is None
+        and attn.proj_o.precision is None
+        and attn.proj_qkv.bias is None
+        and attn.proj_g.bias is None
+        and attn.proj_o.bias is None
+    )
+
+
+def _pack_qkvg(attn: AttentionPairBias, packed_w_qkvg: Array | None) -> Array:
+    return (
+        packed_w_qkvg
+        if packed_w_qkvg is not None
+        else jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0)
+    )
 
 
 class AttentionLayer(eqx.Module):
@@ -384,23 +396,13 @@ class ConditionedTransformerLayer(eqx.Module):
                     and be2_post is not None
                     and modulation is not None
                     and tr_w is not None
-                    and attn.norm_s is None
+                    and _attn_is_fusable(attn)
                     and attn.num_heads == 4
                     and attn.window is not None
                     and x.shape[0] % attn.window[0] == 0
-                    and attn.proj_qkv.precision is None
-                    and attn.proj_g.precision is None
-                    and attn.proj_o.precision is None
-                    and attn.proj_qkv.bias is None
-                    and attn.proj_g.bias is None
-                    and attn.proj_o.bias is None
                     and (wba_fn := getattr(hpf_jax, "windowed_biased_attention", None)) is not None
                 ):
-                    w_qkvg = (
-                        packed_w_qkvg
-                        if packed_w_qkvg is not None
-                        else jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0)
-                    )
+                    w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
                     w_up, w_dn = tr_w
                     q, k, v, g = be2_pre(x, modulation, atom_ids, w_qkvg, lns_scale)
                     bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
@@ -427,22 +429,12 @@ class ConditionedTransformerLayer(eqx.Module):
                     be2_pre is not None
                     and be2_post is not None
                     and tr_w is not None
-                    and attn.norm_s is None
+                    and _attn_is_fusable(attn)
                     and attn.num_heads == 16
                     and attn.window is None
-                    and attn.proj_qkv.precision is None
-                    and attn.proj_g.precision is None
-                    and attn.proj_o.precision is None
-                    and attn.proj_qkv.bias is None
-                    and attn.proj_g.bias is None
-                    and attn.proj_o.bias is None
                 ):
                     mod = self.compute_modulation(c) if modulation is None else modulation
-                    w_qkvg = (
-                        packed_w_qkvg
-                        if packed_w_qkvg is not None
-                        else jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0)
-                    )
+                    w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
                     w_up, w_dn = tr_w
                     q, k, v, g_sig = be2_pre(x, mod, mask, w_qkvg, attn.proj_q_bias, lns_scale)
                     bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias

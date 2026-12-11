@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Float, PRNGKeyArray
 
+from mufold.nn.chunk import map_flat_rows
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
@@ -36,31 +37,12 @@ def _swiglu_chunked(
     *,
     residual: bool = False,
 ) -> Array:
-    if chunk_size is not None and chunk_size < 0:
-        raise ValueError("chunk_size must be non-negative")
-    if chunk_size == 0:
-        out = _swiglu_apply(x, norm, w12, fc3)
-        return x + out if residual else out
-    rows = x.size // x.shape[-1]
-    if chunk_size is None:
-        hidden = w12.shape[-2] // 2
-        dtype = compute_dtype() or jnp.result_type(x.dtype, w12.dtype)
-        limit = max(1, INTERMEDIATE_BUDGET // (2 * hidden * jnp.dtype(dtype).itemsize))
-        chunk_size = 1 << (limit.bit_length() - 1)
-    if rows <= chunk_size:
-        out = _swiglu_apply(x, norm, w12, fc3)
-        return x + out if residual else out
-    flat = x.reshape(rows, x.shape[-1])
-    full_rows = (rows // chunk_size) * chunk_size
-    chunks = flat[:full_rows].reshape(-1, chunk_size, x.shape[-1])
-    body = jax.checkpoint(
-        (lambda a: a + _swiglu_apply(a, norm, w12, fc3)) if residual else (lambda a: _swiglu_apply(a, norm, w12, fc3)),
-        prevent_cse=False,
+    hidden = w12.shape[-2] // 2
+    dtype = compute_dtype() or jnp.result_type(x.dtype, w12.dtype)
+    fn = (lambda a: a + _swiglu_apply(a, norm, w12, fc3)) if residual else (lambda a: _swiglu_apply(a, norm, w12, fc3))
+    return map_flat_rows(
+        x, fn, bytes_per_row=2 * hidden * jnp.dtype(dtype).itemsize, chunk_size=chunk_size, budget=INTERMEDIATE_BUDGET
     )
-    out = jax.lax.map(body, chunks).reshape(full_rows, -1)
-    if full_rows != rows:
-        out = jnp.concatenate((out, body(flat[full_rows:])), axis=0)
-    return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 class PairTransition(eqx.Module):
@@ -75,32 +57,14 @@ class PairTransition(eqx.Module):
         self.linear_2 = Linear(n * c_z, c_z, key=k2, initializer="final")
 
     def __call__(self, z: Array, mask: Array | None = None, *, chunk_size: int | None = None) -> Array:
-        if chunk_size is not None and chunk_size < 0:
-            raise ValueError("chunk_size must be non-negative")
-
-        def apply_slab(a: Array) -> Array:
-            return self.linear_2(jax.nn.relu(self.linear_1(self.layer_norm(a))))
-
-        rows = z.size // z.shape[-1]
-        if chunk_size == 0:
-            out = apply_slab(z)
-        else:
-            if chunk_size is None:
-                hidden = self.linear_1.out_features
-                dtype = compute_dtype() or jnp.result_type(z.dtype, self.linear_1.weight.dtype)
-                limit = max(1, INTERMEDIATE_BUDGET // max(1, hidden * jnp.dtype(dtype).itemsize))
-                chunk_size = 1 << (limit.bit_length() - 1)
-            if rows <= chunk_size:
-                out = apply_slab(z)
-            else:
-                flat = z.reshape(rows, z.shape[-1])
-                full_rows = (rows // chunk_size) * chunk_size
-                chunks = flat[:full_rows].reshape(-1, chunk_size, z.shape[-1])
-                body = jax.checkpoint(apply_slab, prevent_cse=False)
-                mapped = jax.lax.map(body, chunks).reshape(full_rows, -1)
-                if full_rows != rows:
-                    mapped = jnp.concatenate((mapped, body(flat[full_rows:])), axis=0)
-                out = mapped.reshape(*z.shape[:-1], mapped.shape[-1])
+        dtype = compute_dtype() or jnp.result_type(z.dtype, self.linear_1.weight.dtype)
+        out = map_flat_rows(
+            z,
+            lambda a: self.linear_2(jax.nn.relu(self.linear_1(self.layer_norm(a)))),
+            bytes_per_row=self.linear_1.out_features * jnp.dtype(dtype).itemsize,
+            chunk_size=chunk_size,
+            budget=INTERMEDIATE_BUDGET,
+        )
         return out if mask is None else out * mask[..., None]
 
 

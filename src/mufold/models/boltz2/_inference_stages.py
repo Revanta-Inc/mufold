@@ -22,31 +22,34 @@ from mufold.nn.precision import (
     stream_above,
     stream_confidence,
 )
-from mufold.nn.stages import StageArgs, StageCache, partition_params, stage_compiler_options, staged_executables
+from mufold.nn.stages import (
+    StageArgs,
+    StageCache,
+    partition_params,
+    stage_compiler_options,
+    staged_executables,
+    widen_float32,
+)
 
 compilation_cache = StageCache()
 
 
-def _widen(tree: Any) -> Any:
-    return jax.tree.map(lambda x: x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x, tree)
-
-
 def _widen_trunk(out: TrunkOutput, *, keep_z_dtype: bool) -> TrunkOutput:
     if not keep_z_dtype:
-        return _widen(out)
+        return widen_float32(out)
     return TrunkOutput(
-        s_inputs=_widen(out.s_inputs),
-        s=_widen(out.s),
+        s_inputs=widen_float32(out.s_inputs),
+        s=widen_float32(out.s),
         z=out.z,
-        relpos=_widen(out.relpos),
-        pdistogram=_widen(out.pdistogram),
+        relpos=widen_float32(out.relpos),
+        pdistogram=widen_float32(out.pdistogram),
     )
 
 
 @hpf_jax.filter_jit
 def _bfactor(model: Boltz2, trunk: TrunkOutput, precision: Precision) -> jax.Array | None:
     with autocast(precision_dtype(precision)):
-        return _widen(model.bfactor(trunk))
+        return widen_float32(model.bfactor(trunk))
 
 
 @dataclass(frozen=True)
@@ -130,7 +133,7 @@ def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:
             if not plan.keep_confidence_logits:
                 for name in ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits"):
                     out.pop(name, None)
-            return _widen(out)
+            return widen_float32(out)
 
     def affinity(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array, iptm: jax.Array) -> dict:
         model = eqx.combine(params, static)

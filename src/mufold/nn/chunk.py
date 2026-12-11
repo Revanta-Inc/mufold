@@ -6,16 +6,52 @@ import jax.numpy as jnp
 from jaxtyping import Array
 
 __all__ = [
+    "map_flat_rows",
     "map_rows",
     "row_chunk_size",
     "update_rows_inplace",
 ]
 
 
-def row_chunk_size(n: int, bytes_per_row: int, *, budget: int = 128 << 20, max_chunk: int = 256) -> int:
+def row_chunk_size(
+    n: int,
+    bytes_per_row: int,
+    *,
+    budget: int = 128 << 20,
+    max_chunk: int | None = 256,
+    chunk_size: int | None = None,
+) -> int:
     """Largest power-of-2 chunk fitting in ``budget`` bytes, capped at ``min(n, max_chunk)``."""
+    if chunk_size is not None:
+        if chunk_size < 0:
+            raise ValueError("chunk_size must be non-negative")
+        return n if chunk_size == 0 else chunk_size
     raw = max(1, budget // max(1, bytes_per_row))
-    return min(n, max_chunk, 1 << (raw.bit_length() - 1))
+    cap = n if max_chunk is None else min(n, max_chunk)
+    return min(cap, 1 << (raw.bit_length() - 1))
+
+
+def map_flat_rows(
+    x: Array,
+    fn: Callable[[Array], Array],
+    *,
+    bytes_per_row: int,
+    chunk_size: int | None = None,
+    budget: int = 64 << 20,
+) -> Array:
+    """Apply ``fn`` over flattened leading rows of ``x`` in power-of-2 chunks with rematerialization."""
+    rows = x.size // x.shape[-1]
+    rc = row_chunk_size(rows, bytes_per_row, budget=budget, max_chunk=None, chunk_size=chunk_size)
+    if rows <= rc:
+        return fn(x)
+    flat = x.reshape(rows, x.shape[-1])
+    full = (rows // rc) * rc
+    chunks = flat[:full].reshape(-1, rc, x.shape[-1])
+    body = jax.checkpoint(lambda a: fn(a), prevent_cse=False)
+    out = jax.lax.map(body, chunks).reshape(full, -1)
+    if full != rows:
+        out = jnp.concatenate((out, body(flat[full:])), axis=0)
+    return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 def map_rows[T](

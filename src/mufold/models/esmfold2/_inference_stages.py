@@ -23,7 +23,7 @@ from mufold.nn.precision import (
     precision_dtype,
     stream_confidence,
 )
-from mufold.nn.stages import StageArgs, StageCache, stage_compiler_options, staged_executables
+from mufold.nn.stages import StageArgs, StageCache, map_samples, stage_compiler_options, staged_executables
 
 if TYPE_CHECKING:
     from mufold.models.esmfold2.inference import SamplerConfig
@@ -250,10 +250,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
                 compute_tm_expected=True,
             )
 
-        if int(coords.shape[0]) == 1:
-            out = jax.tree.map(lambda a: a[None], one(coords[0]))
-        else:
-            out = jax.lax.map(one, coords)
+        out = map_samples(one, coords)
         if not keep_logits:
             return {k: out[k] for k in _SUMMARY_KEYS if k in out}
         return out
