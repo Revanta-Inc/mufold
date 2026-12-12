@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "bundle_url": "https://mufold.revanta.bio/v1/perf",
+  "r2_bucket": "mu-fold",
+  "r2_prefix": "v1/perf",
+  "files_sha256": {
+    "msas/ubq.a3m": "ae41dff7b31529d839eb93929f93a867003558fd14d30f5ac8645b601d6e2d26",
+    "msas/tryp.a3m": "5e359dfca8880ffb702124c1c51985c2483b6f4bd06c9afc97698b7065cb5d63",
+    "msas/hba.a3m": "b0db64eac55783a1f5b8bb4caacc7720bff749f5782c953d01c330ad35aa375f",
+    "msas/hba_paired.a3m": "88d5d1af1854078d06c23b8430daed6ea5a523dfa29a6141e7c6524319d7ec4c",
+    "msas/hbb.a3m": "fddf977db361c0f968b54a8553a43d1249d337c7011164ac55d756d0d7732912",
+    "msas/hbb_paired.a3m": "1713bac1873f03a93c54fd0350e0e8e4da25802c5ea4781ca80dfe0a44f6a672"
+  },
+  "targets": {
+    "ubq76": {
+      "tokens": 76,
+      "atoms": 608,
+      "msas": ["msas/ubq.a3m"]
+    },
+    "tryp227": {
+      "tokens": 227,
+      "atoms": 1728,
+      "msas": ["msas/tryp.a3m"]
+    },
+    "hb746": {
+      "tokens": 746,
+      "atoms": 4576,
+      "msas": ["msas/hba.a3m", "msas/hba_paired.a3m", "msas/hbb.a3m", "msas/hbb_paired.a3m"]
+    }
+  }
+}

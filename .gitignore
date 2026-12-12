@@ -33,6 +33,7 @@ venv/
 # Benchmark structures are rebuilt with scripts/benchmarks/build_*.py.
 # Their .json provenance siblings are tracked.
 /benchmarks/**/*.cif
+/benchmarks/accuracy/records/
 /benchmarks/steering/*
 !/benchmarks/steering/README.md
 
