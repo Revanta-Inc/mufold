@@ -169,3 +169,20 @@ def test_protenix_embed_trunk_prefix_skip_matches_masked_path() -> None:
     out_fast = run(model, draws_fast)
     np.testing.assert_allclose(np.asarray(out_fast.z), np.asarray(out_ref.z), rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(np.asarray(out_fast.s), np.asarray(out_ref.s), rtol=1e-4, atol=1e-4)
+
+
+def test_outer_product_mean_bf16_deep_msa_chunked_matches_unchunked() -> None:
+    from mufold.nn.precision import autocast
+
+    n_seq, depth, n_tok, c_m, c_z = 2048, 1900, 6, 8, 8
+    k1, k2, k3 = jax.random.split(jax.random.key(21), 3)
+    opm = _randomize_zeros(OuterProductMean(c_m, c_z, c_hidden=4, key=k1), k2)
+    m = jax.random.normal(k3, (n_seq, n_tok, c_m))
+    mask = (jnp.arange(n_seq) < depth)[:, None].astype(jnp.bfloat16) * jnp.ones((1, n_tok), jnp.bfloat16)
+    with autocast(jnp.bfloat16):
+        unchunked = opm(m.astype(jnp.bfloat16), mask, chunk_size=0)
+        chunked = opm(m.astype(jnp.bfloat16), mask, active_seqs=jnp.int32(depth))
+    ref_fp32 = opm(m, mask.astype(jnp.float32), chunk_size=0)
+    assert chunked.dtype == unchunked.dtype == jnp.bfloat16
+    np.testing.assert_allclose(np.asarray(chunked, np.float32), np.asarray(unchunked, np.float32), atol=1e-2, rtol=2e-2)
+    np.testing.assert_allclose(np.asarray(chunked, np.float32), np.asarray(ref_fp32, np.float32), atol=1e-2, rtol=2e-2)

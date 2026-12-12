@@ -142,6 +142,39 @@ def test_bf16_trunk_gives_design_the_same_step_on_the_released_weights(objective
     assert cosine > (0.97 if objective == "contact" else 0.99), cosine
 
 
+def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(monkeypatch):
+    import equinox as eqx
+
+    from mufold.models.esmfold2._inference_stages import _bind_stages, _without_esmc
+
+    pair_job = features_for_job(Job("pair", [Protein("MKTAYIAK"), Protein("GSHSAKVL")]))
+    model = tiny_model("release")
+    params, static = eqx.partition(model, eqx.is_array)
+    fold_params = _without_esmc(params)
+    f = {k: jnp.asarray(v) for k, v in pair_job.features.items()}
+    hidden = random_lm_states(pair_job.n_token)
+    statics: dict[str, Any] = {
+        "precision": "bf16",
+        "trimul_kernel": "xla",
+        "recycling_steps": 1,
+        "lm_dropout": 0.25,
+        "msa_max_depth": None,
+        "msa_column_mask_rate": None,
+        "padded_msa": False,
+        "sampler": SamplerConfig(num_steps=2, num_samples=1),
+        "keep_confidence_logits": False,
+    }
+    _, trunk_stage, _, _ = _bind_stages(static, statics)
+
+    _, _, z_small, _ = trunk_stage(fold_params, f, hidden, jax.random.key(0))
+    assert z_small.dtype == jnp.float32
+    assert not np.array_equal(np.asarray(z_small), np.asarray(z_small.astype(jnp.bfloat16).astype(jnp.float32)))
+
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")
+    _, _, z_large, _ = trunk_stage(fold_params, f, hidden, jax.random.key(0))
+    assert z_large.dtype == jnp.bfloat16
+
+
 def test_fake_cuda_stage_outputs_and_large_n_steering(monkeypatch):
     job = features_for_job(Job("p", [Protein("MKTAY")]))
     model = tiny_model("release", esmc=True)

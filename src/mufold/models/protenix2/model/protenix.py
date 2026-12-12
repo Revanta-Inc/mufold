@@ -354,7 +354,7 @@ class Protenix(eqx.Module):
                     s_inputs,
                     active_seqs=active_seqs,
                 )
-            msa_mask = (row_mask[:, None] & token_mask[None, :]).astype(z.dtype)
+            msa_mask = (row_mask[:, None] & token_mask[None, :]).astype(jnp.float32)
             z = self.msa_module(
                 embedded_msa,
                 z,

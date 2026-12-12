@@ -242,3 +242,38 @@ def test_converter_reads_leaving_flags_bonds_elements_and_skips_nameless_atoms()
     from rdkit import Chem
 
     assert component_arrays(Chem.AddHs(Chem.MolFromSmiles("CC"))) is None
+
+
+def test_all_gap_paired_rows_are_skipped_without_shifting_pairing_keys():
+    from mufold.models.esmfold2.data import constants as const
+    from mufold.models.esmfold2.data.msa import entry_alignment
+
+    protein_a = Protein(
+        sequence="ACDE",
+        ids="A",
+        paired_msa=">q\nACDE\n>p1\nAAAA\n>p2\n----\n>p3\nCCCC\n",
+        unpaired_msa=">q\nACDE\n>u1\nDDDD\n",
+    )
+    protein_b = Protein(
+        sequence="KLMN",
+        ids="B",
+        paired_msa=">q\nKLMN\n>p1\nKKKK\n>p2\nLLLL\n>p3\nMMMM\n",
+        unpaired_msa=">q\nKLMN\n",
+    )
+    a_align = entry_alignment(protein_a)
+    assert a_align is not None
+    assert a_align.taxonomy.tolist() == [-1, 1, 3, -1]
+    f = features_for_job(Job("x", [protein_a, protein_b])).features
+    msa = f["msa"]
+    a_cols, b_cols = f["asym_id"] == 0, f["asym_id"] == 1
+    assert msa.shape[0] == 4
+    # Row 1 (key=1): AAAA/KKKK; Row 2 (key=3): CCCC/MMMM; Row 3: unpaired A (DDDD) backfilled with unmatched B (LLLL).
+    ala, cys, asp = (const.PROTEIN_RESIDUE_TO_RES_TYPE[r] for r in ("ALA", "CYS", "ASP"))
+    lys, leu, met = (const.PROTEIN_RESIDUE_TO_RES_TYPE[r] for r in ("LYS", "LEU", "MET"))
+    assert (msa[1, a_cols] == ala).all()
+    assert (msa[1, b_cols] == lys).all()
+    assert (msa[2, a_cols] == cys).all()
+    assert (msa[2, b_cols] == met).all()
+    assert (msa[3, a_cols] == asp).all()
+    assert (msa[3, b_cols] == leu).all()
+    assert f["msa_attention_mask"].all()
