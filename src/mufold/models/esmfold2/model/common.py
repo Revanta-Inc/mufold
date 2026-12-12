@@ -262,8 +262,8 @@ class ESMFold2Common(eqx.Module):
         deletion_mean = (
             jnp.zeros((n_tokens,), jnp.float32) if deletion_mean is None else jnp.asarray(deletion_mean, jnp.float32)
         )
-        # Both experimental-fast and release-fast Hub checkpoints set disable_msa_features=True
-        # and have untrained Kaiming-init weights on the profile/deletion_mean input columns.
+        # Experimental-fast checkpoints set disable_msa_features=True (untrained profile/deletion_mean
+        # columns); release-fast checkpoints keep them, matching upstream PyTorch.
         if self.config.disable_msa_features:
             profile, deletion_mean = jnp.zeros_like(profile), jnp.zeros_like(deletion_mean)
         s_inputs = self.inputs_embedder(

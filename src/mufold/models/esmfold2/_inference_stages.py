@@ -157,7 +157,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             msa_max_depth=statics["msa_max_depth"],
             msa_column_mask_rate=statics["msa_column_mask_rate"],
             lm_dropout=statics["lm_dropout"],
-            init_dtype=trunk_dtype,
+            init_dtype=jnp.bfloat16 if keep_bf16_z else jnp.float32,
         )
         z = model.trunk(
             f,
@@ -168,6 +168,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             lm_dropout=statics["lm_dropout"],
             kernel=kernel,
             precision=statics["precision"],
+            fp32_residuals=statics["precision"] != "fp32" and not keep_bf16_z,
         )
         return inputs.s_inputs, inputs.token_mask, z, model.distogram(z)
 

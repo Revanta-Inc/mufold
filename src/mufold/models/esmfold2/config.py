@@ -268,11 +268,10 @@ def esmfold2() -> ModelConfig:
 
 
 def esmfold2_fast() -> ModelConfig:
-    """``biohub/ESMFold2.1-Fast``: 24 trunk blocks, no MSA encoder, MSA features zeroed."""
+    """``biohub/ESMFold2.1-Fast``: 24 trunk blocks, no MSA encoder."""
     return ModelConfig(
         name="esmfold2_fast",
         folding_trunk_num_hidden_layers=24,
-        disable_msa_features=True,
         structure_head=StructureHeadConfig(inference_num_steps=68),
         msa_encoder=MsaEncoderConfig(),
     )
@@ -284,11 +283,10 @@ def esmfold2_0() -> ModelConfig:
 
 
 def esmfold2_0_fast() -> ModelConfig:
-    """``biohub/ESMFold2-Fast`` (2.0): 24 trunk blocks, no MSA encoder, MSA features zeroed."""
+    """``biohub/ESMFold2-Fast`` (2.0): 24 trunk blocks, no MSA encoder."""
     return ModelConfig(
         name="esmfold2_0_fast",
         folding_trunk_num_hidden_layers=24,
-        disable_msa_features=True,
         msa_encoder=MsaEncoderConfig(),
     )
 

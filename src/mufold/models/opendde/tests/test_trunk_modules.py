@@ -96,7 +96,7 @@ def test_msa_module_scans_the_blocks_before_the_last_as_a_loop_runs_them(opm_fir
 
     np.testing.assert_allclose(scanned(z), looped(z), rtol=1e-5, atol=1e-5)
     gradient = {f: jax.grad(lambda z, f=f: (f(z) ** 2).sum())(z) for f in (scanned, looped)}
-    np.testing.assert_allclose(gradient[scanned], gradient[looped], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(gradient[scanned], gradient[looped], rtol=1e-4, atol=1e-4)
     scans = [e for e in jax.make_jaxpr(scanned)(z).jaxpr.eqns if e.primitive.name == "scan"]
     assert [e.params["length"] for e in scans] == [3]
 

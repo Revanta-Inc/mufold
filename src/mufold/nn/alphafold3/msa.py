@@ -118,8 +118,9 @@ class OuterProductMean(eqx.Module):
         n_seq, n_tok, c_m = m.shape[-3:]
         c_hidden = self.linear_1.out_features
 
-        # Normalize by how many sequences actually cover each token pair.
-        norm = jnp.einsum("...si,...sj->...ij", mask, mask)[..., None]
+        # Normalize by how many sequences actually cover each token pair (FP32 so deep MSAs keep exact counts).
+        mask32 = mask.astype(jnp.float32)
+        norm = jnp.einsum("...si,...sj->...ij", mask32, mask32, preferred_element_type=jnp.float32)[..., None]
 
         def proj_out_linear(x: Array) -> Array:
             lin = self.linear_out
@@ -128,27 +129,21 @@ class OuterProductMean(eqx.Module):
                 return xc @ wc.T
             return (x.astype(lin.precision) @ lin.weight.astype(lin.precision).T).astype(x.dtype)
 
-        def outer_for_ab(a_s: Array, b_s: Array, *, normalize: bool) -> Array:
+        def outer_for_ab(a_s: Array, b_s: Array, *, include_bias: bool) -> Array:
             opm_fn = resolve_opm_kernel(a_s, b_s, self.linear_out, allowed=not lead)
 
-            def outer_slab(a_i: Array, norm_i: Array | None) -> Array:
+            def outer_slab(a_i: Array, norm_i: Array) -> Array:
+                denom_i = norm_i + jnp.float32(self.eps)
                 if opm_fn is not None:
-                    if normalize:
-                        assert norm_i is not None
-                        denom = norm_i[..., 0].astype(jnp.float32) + jnp.float32(self.eps)
-                        flat = opm_fn(a_i, b_s, denom)
-                        out = proj_out_linear(flat)
-                        if self.linear_out.bias is not None:
-                            out = out + (self.linear_out.bias.astype(jnp.float32) / denom[..., None]).astype(out.dtype)
-                        return out
-                    ones = jnp.ones((a_i.shape[1], n_tok), jnp.float32)
-                    return proj_out_linear(opm_fn(a_i, b_s, ones))
-                outer_i = jnp.einsum("...sic,...sje->...ijce", a_i, b_s)
-                flat = outer_i.reshape(*outer_i.shape[:-2], -1)
-                if normalize:
-                    assert norm_i is not None
-                    return self.linear_out(flat) / (norm_i + self.eps)
-                return proj_out_linear(flat)
+                    flat = opm_fn(a_i, b_s, denom_i[..., 0])
+                    out = proj_out_linear(flat)
+                else:
+                    outer_i = jnp.einsum("...sic,...sje->...ijce", a_i, b_s, preferred_element_type=jnp.float32)
+                    flat = outer_i.reshape(*outer_i.shape[:-2], -1)
+                    out = proj_out_linear(flat / denom_i)
+                if include_bias and self.linear_out.bias is not None:
+                    out = out + (self.linear_out.bias.astype(jnp.float32) / denom_i).astype(out.dtype)
+                return out
 
             elem_bytes = 2 if opm_fn is not None else a_s.dtype.itemsize
             i_chunk = row_chunk_size(
@@ -162,7 +157,7 @@ class OuterProductMean(eqx.Module):
                 n_tok,
                 lambda i0, size: outer_slab(
                     jax.lax.dynamic_slice_in_dim(a_s, i0, size, axis=-2),
-                    jax.lax.dynamic_slice_in_dim(norm, i0, size, axis=-3) if normalize else None,
+                    jax.lax.dynamic_slice_in_dim(norm, i0, size, axis=-3),
                 ),
                 chunk_size=i_chunk,
                 axis=-3,
@@ -174,12 +169,12 @@ class OuterProductMean(eqx.Module):
             else (compute_dtype() or jnp.result_type(m.dtype, self.linear_1.weight.dtype))
         )
 
-        def slab_for_seq(m_s: Array, mask_s: Array, *, normalize: bool) -> Array:
+        def slab_for_seq(m_s: Array, mask_s: Array, *, include_bias: bool) -> Array:
             ln = self.layer_norm(m_s)
             if self.linear_1.precision is None and self.linear_2.precision is None and ln.dtype != ab_dtype:
                 ln = ln.astype(ab_dtype)
             gate = mask_s[..., None].astype(ab_dtype)
-            return outer_for_ab(self.linear_1(ln) * gate, self.linear_2(ln) * gate, normalize=normalize)
+            return outer_for_ab(self.linear_1(ln) * gate, self.linear_2(ln) * gate, include_bias=include_bias)
 
         per_seq = math.prod(lead) * n_tok * (c_m + 2 * c_hidden) * m.dtype.itemsize
         s_chunk = row_chunk_size(n_seq, per_seq, budget=_OPM_SEQ_BUDGET, max_chunk=None, chunk_size=chunk_size)
@@ -187,7 +182,7 @@ class OuterProductMean(eqx.Module):
             # Cap chunk size to ~1/16 of n_seq (min 256) so inactive prefix-packed tails can be skipped.
             s_chunk = min(s_chunk, max(256, 1 << ((n_seq // 16).bit_length() - 1)))
         if n_seq <= s_chunk:
-            return slab_for_seq(m, mask, normalize=True)
+            return slab_for_seq(m, mask, include_bias=True)
 
         move = m.ndim > 3
         m0 = jnp.moveaxis(m, -3, 0) if move else m
@@ -196,17 +191,16 @@ class OuterProductMean(eqx.Module):
         m_slabs = m0[:full_s].reshape(-1, s_chunk, *m0.shape[1:])
         mask_slabs = mask0[:full_s].reshape(-1, s_chunk, *mask0.shape[1:])
         chunk_fn = jax.checkpoint(
-            (lambda ms, mks: slab_for_seq(jnp.moveaxis(ms, 0, -3), jnp.moveaxis(mks, 0, -2), normalize=False))
+            (lambda ms, mks: slab_for_seq(jnp.moveaxis(ms, 0, -3), jnp.moveaxis(mks, 0, -2), include_bias=False))
             if move
-            else (lambda ms, mks: slab_for_seq(ms, mks, normalize=False)),
+            else (lambda ms, mks: slab_for_seq(ms, mks, include_bias=False)),
             prevent_cse=False,
         )
-        proj_dtype = (
+        out_dtype = (
             m.dtype
             if self.linear_out.precision is not None
             else (compute_dtype() or jnp.result_type(m.dtype, self.linear_out.weight.dtype))
         )
-        out_dtype = jnp.result_type(proj_dtype, norm.dtype)
 
         z_acc = jnp.zeros((*lead, n_tok, n_tok, self.linear_out.out_features), jnp.float32)
         if active_seqs is not None:
@@ -238,8 +232,8 @@ class OuterProductMean(eqx.Module):
             if full_s != n_seq:
                 z_acc = z_acc + chunk_fn(m0[full_s:], mask0[full_s:]).astype(jnp.float32)
         if self.linear_out.bias is not None:
-            z_acc = z_acc + self.linear_out.bias.astype(jnp.float32)
-        return (z_acc / (norm.astype(jnp.float32) + self.eps)).astype(out_dtype)
+            z_acc = z_acc + self.linear_out.bias.astype(jnp.float32) / (norm + jnp.float32(self.eps))
+        return z_acc.astype(out_dtype)
 
 
 class MSAPairWeightedAveraging(eqx.Module):

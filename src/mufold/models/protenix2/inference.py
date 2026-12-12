@@ -644,15 +644,20 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
             mc_dropout=statics["mc_dropout"],
             msa_sampling=statics["msa_sampling"],
         )
+        n_tokens = int(batch["asym_id"].shape[0])
+        keep_bf16_z = bf16_pair_carry(n_tokens, precision=statics["precision"])
         with autocast(dtype):
-            out = model.embed_trunk(batch, draws, n_cycle=statics["n_cycle"], padded=padded, **kernels)
+            out = model.embed_trunk(
+                batch,
+                draws,
+                n_cycle=statics["n_cycle"],
+                padded=padded,
+                fp32_residuals=statics["precision"] != "fp32" and not keep_bf16_z,
+                **kernels,
+            )
             disto = model.distogram(out)
         # Return bfloat16 logits as float32 at normal N, avoiding a 20 GiB fp32 spike at large N.
-        return out, (
-            disto
-            if bf16_pair_carry(int(batch["asym_id"].shape[0]), precision=statics["precision"])
-            else disto.astype(jnp.float32)
-        )
+        return out, (disto if keep_bf16_z else disto.astype(jnp.float32))
 
     def sample(params: Any, batch: Any, trunk: TrunkOutputs, key: Any) -> Array:
         model = eqx.combine(params, static)

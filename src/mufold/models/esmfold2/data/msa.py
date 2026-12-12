@@ -128,8 +128,13 @@ def entry_alignment(entry: Protein, *, species_ids: dict[str, int] | None = None
     paired_sequences, paired_headers = parse_fasta(entry.paired_msa or "")
     head = (unpaired_headers, unpaired_sequences) if unpaired_sequences else (paired_headers, paired_sequences)
     species_map = {} if species_ids is None else species_ids
-    headers = [*head[0][:1], *_keyed_paired_headers(paired_headers[1:], species_map), *unpaired_headers[1:]]
-    sequences = [*head[1][:1], *paired_sequences[1:], *unpaired_sequences[1:]]
+    paired = [
+        (hdr, seq)
+        for hdr, seq in zip(_keyed_paired_headers(paired_headers[1:], species_map), paired_sequences[1:], strict=True)
+        if not (set(seq) <= {"-"})
+    ]
+    headers = [*head[0][:1], *(hdr for hdr, _ in paired), *unpaired_headers[1:]]
+    sequences = [*head[1][:1], *(seq for _, seq in paired), *unpaired_sequences[1:]]
     return alignment_from_records(headers, sequences)
 
 

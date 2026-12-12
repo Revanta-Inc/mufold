@@ -168,9 +168,11 @@ def test_bf16_prediction_is_finite(job) -> None:
     assert np.isfinite(np.asarray(out.distogram_logits)).all()
 
 
-def test_bf16_fp32_residuals_keeps_streams_float32_with_bf16_matmuls(job) -> None:
+def test_bf16_fp32_residuals_keeps_streams_float32_with_bf16_matmuls(job, monkeypatch) -> None:
+    import equinox as eqx
     import jax.numpy as jnp
 
+    from mufold.models.protenix2.inference import _bind_stages
     from mufold.models.protenix2.inputs import model_inputs
     from mufold.models.protenix2.model.protenix import draw_trunk
     from mufold.nn.precision import autocast
@@ -190,6 +192,23 @@ def test_bf16_fp32_residuals_keeps_streams_float32_with_bf16_matmuls(job) -> Non
     out = jax.eval_shape(lambda: run(True))
     assert out.s_inputs.dtype == out.s.dtype == out.z.dtype == jnp.float32
     assert "bf16[" in str(jax.make_jaxpr(lambda: run(True))())
+
+    params, static = eqx.partition(model, eqx.is_array)
+    statics = {
+        "sampler": SamplerConfig(num_steps=2, num_samples=1),
+        "trimul_kernel": "xla",
+        "triattn_kernel": "xla",
+        "precision": "bf16",
+        "padded": False,
+        "keep_logits": False,
+        "n_cycle": 1,
+        "mc_dropout": False,
+        "msa_sampling": False,
+    }
+    trunk_fn, _, _ = _bind_stages(static, statics)
+    assert jax.eval_shape(lambda: trunk_fn(params, batch, jax.random.key(0))[0].z).dtype == jnp.float32
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "0")
+    assert jax.eval_shape(lambda: trunk_fn(params, batch, jax.random.key(0))[0].z).dtype == jnp.bfloat16
 
 
 def test_confidence_fused_reduction_matches_kept_logits_and_skips_resolved(job) -> None:

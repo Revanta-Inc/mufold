@@ -45,8 +45,6 @@ def test_matches_torch_reference_with_real_weights(name, weights_root, on_cpu):
     path = fx_.converted(weights_root, entry.file)
     fx = fx_.load_fixture(AREA, entry.file.removesuffix(".safetensors.index.json"))
     config = entry.config()
-    if config.type == "release":
-        config = config.evolve(disable_msa_features=False)
     cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
     shape = eqx.filter_eval_shape(lambda: cls(config, key=jax.random.key(0)))
     out = forward(
