@@ -8,9 +8,9 @@ paths, or ``file://`` URIs.
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 import numpy as np
@@ -19,7 +19,7 @@ from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
 from mufold.job import DNA, RNA, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
 from mufold.output import sample_mean_plddt, write_confidence, write_distogram
-from mufold.prediction import StructurePrediction
+from mufold.prediction import Sample, StructurePrediction
 from mufold.soft import SoftInputs, SoftSequence
 from mufold.templates import Template
 
@@ -30,25 +30,33 @@ __all__ = [
     "file_uri",
     "prepare_prediction",
     "sample_prefix",
+    "sample_scores",
     "write_result",
 ]
 
 type FileResolver = Callable[[str], Path]
 
-# Model-specific metrics larger than this are left out of the result document.
 _STRUCTURE_SUFFIXES = frozenset({".cif", ".mmcif", ".bcif", ".pdb"})
 
 
-def file_uri(path: Path) -> str:
-    return path.resolve().as_uri()
+def file_uri(path: Path, base: Path | None = None) -> str:
+    """``path`` as a ``file://`` URI, or as a URL relative to the folder ``base``. ``mufold predict`` writes URLs
+    relative to the run folder, which holds its documents, such as ``a0001.cif``, so the folder can move."""
+    if base is None:
+        return path.resolve().as_uri()
+    return quote(path.resolve().relative_to(base.resolve()).as_posix())
 
 
-def file_path(ref: str) -> Path:
-    """Resolve a ``file://`` URI to a path; the file resolver for documents written by ``mufold predict``."""
+def file_path(ref: str, base: Path | None = None) -> Path:
+    """Resolve a ``file://`` URI, or a URL relative to the folder ``base``; the file resolver for documents written
+    by ``mufold predict``."""
     parts = urlsplit(ref)
-    if parts.scheme != "file" or parts.netloc not in ("", "localhost") or not parts.path.startswith("/"):
-        raise ValueError(f"expected a file:// URI with an absolute path, got {ref!r}")
-    return Path(url2pathname(parts.path))
+    if parts.scheme == "file" and parts.netloc in ("", "localhost") and parts.path.startswith("/"):
+        return Path(url2pathname(parts.path))
+    relative = parts.path and not (parts.scheme or parts.netloc or parts.query or parts.fragment)
+    if base is None or not relative or parts.path.startswith("/"):
+        raise ValueError(f"expected a file:// URI{' or a relative URL' if base else ''}, got {ref!r}")
+    return base.joinpath(*PurePosixPath(unquote(parts.path)).parts)
 
 
 def sample_prefix(rank: int) -> str:
@@ -190,8 +198,10 @@ def write_result(
     *,
     name: str,
     output: Mapping[str, Any] | None = None,
+    base: Path | None = None,
 ) -> dict[str, Any]:
-    """Write ranked samples to ``directory`` and return the ``PredictionResult`` with ``file://`` URLs.
+    """Write ranked samples to ``directory`` and return the ``PredictionResult`` with ``file://`` URLs, or URLs
+    relative to the folder ``base``.
 
     Files are named by rank: ``a0001.cif`` (or ``.bcif``), ``a0001_pae.npz``, …, and ``distogram.npz``. ``output``
     is the job input's ``output`` options.
@@ -208,41 +218,61 @@ def write_result(
         prefix = sample_prefix(rank)
         structure = directory / f"{prefix}{'.bcif' if binary else '.cif'}"
         write_structure(sample.atoms, structure, name=f"{name}_{prefix}", components=sample.components or None)
-        entry: dict[str, Any] = {"rank": rank}
-        if (mean_plddt := _bounded(sample_mean_plddt(sample), 100.0)) is not None:
-            entry["mean_plddt"] = mean_plddt
-        if sample.chain_plddt is not None:
-            chain_plddt = {
-                str(chain): value
-                for chain, raw in sample.chain_plddt.items()
-                if (value := _bounded(100.0 * raw, 100.0)) is not None
-            }
-            if chain_plddt:
-                entry["chain_plddt"] = chain_plddt
-        if (ptm := _bounded(sample.ptm, 1.0)) is not None:
-            entry["ptm"] = ptm
-        if (iptm := _bounded(sample.iptm, 1.0)) is not None:
-            entry["iptm"] = iptm
-        if sample.chain_pair_min_pae is not None:
-            pair_pae = {
-                str(c1): {str(c2): max(0.0, float(v)) for c2, v in row.items() if math.isfinite(float(v))}
-                for c1, row in sample.chain_pair_min_pae.items()
-            }
-            if pair_pae := {c1: row for c1, row in pair_pae.items() if row}:
-                entry["chain_pair_min_pae"] = pair_pae
-        entry["structure"] = {"url": file_uri(structure)}
+        entry: dict[str, Any] = {"rank": rank, **sample_scores(sample)}
+        entry["structure"] = {"url": file_uri(structure, base)}
         if include_confidence and any(a is not None for a in (sample.pae, sample.plddt_token, sample.plddt_atom)):
             confidence = directory / f"{prefix}_pae.npz"
             write_confidence(sample, confidence)
-            entry["confidence"] = {"url": file_uri(confidence)}
+            entry["confidence"] = {"url": file_uri(confidence, base)}
         samples.append(entry)
 
     result: dict[str, Any] = {"samples": samples}
     if output.get("include_distogram", False) and (dist := prediction.distogram_distribution) is not None:
         path = directory / "distogram.npz"
         write_distogram(dist, path)
-        result["distogram"] = {"url": file_uri(path)}
+        result["distogram"] = {"url": file_uri(path, base)}
     return result
+
+
+def sample_scores(sample: Sample) -> dict[str, Any]:
+    """The scores of a result document's sample: ``ranking_score``, ``plddt``, ``ptm``, ``iptm``, ``min_ipsae``,
+    ``chains`` (``plddt``, ``ptm``) and ``chain_pairs[aligned][scored]`` (``ipsae``, ``iptm``, ``min_pae``).
+
+    Scores the model does not give are left out. ``ranking_score`` is the model's own and orders the samples.
+    """
+    scores: dict[str, Any] = {}
+    if sample.ranking_score is not None and math.isfinite(sample.ranking_score):
+        scores["ranking_score"] = sample.ranking_score
+    for name, value, upper in (
+        ("plddt", sample_mean_plddt(sample), 100.0),
+        ("ptm", sample.ptm, 1.0),
+        ("iptm", sample.iptm, 1.0),
+        ("min_ipsae", sample.min_ipsae, 1.0),
+    ):
+        if (bounded := _bounded(value, upper)) is not None:
+            scores[name] = bounded
+
+    chains: dict[str, dict[str, float]] = {}
+    chain_plddt = {chain: 100.0 * value for chain, value in (sample.chain_plddt or {}).items()}
+    for name, table, upper in (("plddt", chain_plddt, 100.0), ("ptm", sample.chain_ptm, 1.0)):
+        for chain, value in (table or {}).items():
+            if (bounded := _bounded(value, upper)) is not None:
+                chains.setdefault(str(chain), {})[name] = bounded
+    pairs: dict[str, dict[str, dict[str, float]]] = {}
+    for name, table, upper in (
+        ("ipsae", sample.chain_pair_ipsae, 1.0),
+        ("iptm", sample.chain_pair_iptm, 1.0),
+        ("min_pae", sample.chain_pair_min_pae, math.inf),
+    ):
+        for aligned, row in (table or {}).items():
+            for scored, value in row.items():
+                if aligned != scored and (bounded := _bounded(value, upper)) is not None:
+                    pairs.setdefault(str(aligned), {}).setdefault(str(scored), {})[name] = bounded
+    if chains:
+        scores["chains"] = chains
+    if pairs:
+        scores["chain_pairs"] = pairs
+    return scores
 
 
 def _template(spec: Mapping[str, Any], resolve_file: FileResolver) -> Template:

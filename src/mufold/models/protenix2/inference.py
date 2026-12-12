@@ -35,6 +35,7 @@ from mufold.nn.alphafold3.confidence import (
     ReducedAf3Confidence,
     build_af3_confidence_outputs,
     compact_af3_outputs,
+    contiguous_chain_ids,
     cut_af3_confidence,
     prepare_af3_summary_inputs,
 )
@@ -188,6 +189,7 @@ class Prediction(RankedPrediction):
         if self.confidence.plddt_atom is None and self.confidence.plddt_token is None:
             raise ValueError("samples() needs the pLDDT head, which this prediction did not compute")
         coords = fix_cterminal_carboxyl_oxygens(np.asarray(self.coords, np.float32), self.job.atom_array)
+        token_chain_index = contiguous_chain_ids(self.job.asym_id)
         return [
             make_sample(
                 index=i,
@@ -204,6 +206,9 @@ class Prediction(RankedPrediction):
                 ranking_score=summary.ranking_score,
                 summary=summary.to_json(),
                 components=self.job.components,
+                chain_ptm=summary.chain_ptm,
+                chain_pair_iptm=summary.chain_pair_iptm,
+                token_chain_index=token_chain_index,
             )
             for i, summary in enumerate(self.summaries)
         ]

@@ -70,9 +70,14 @@ def test_prepare_prediction_assigns_chains_and_reads_file_uris_without_server_re
     msa.parent.mkdir()
     msa.write_text(">query\nMKV\n")
     assert file_path(file_uri(msa)) == msa.resolve()
-    for ref in ("file://", "file:query.a3m", "https://example.com/query.a3m"):
+    assert file_uri(msa, tmp_path) == "my%20alignments/query.a3m"
+    assert file_path("my%20alignments/query.a3m", tmp_path) == tmp_path / "my alignments" / "query.a3m"
+    assert file_path(file_uri(msa), tmp_path) == msa.resolve()
+    for ref in ("file://", "file:query.a3m", "file://query.a3m", "https://example.com/query.a3m", "/query.a3m"):
         with pytest.raises(ValueError, match="file:// URI"):
-            file_path(ref)
+            file_path(ref, tmp_path)
+    with pytest.raises(ValueError, match="file:// URI"):
+        file_path("query.a3m")
     job_input = {
         "model": "boltz2",
         "options": {"seed": None},

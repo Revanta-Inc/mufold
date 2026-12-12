@@ -445,6 +445,7 @@ class Prediction(RankedPrediction):
                 iptm=iptm,
                 ranking_score=ranking_score,
                 summary=summary,
+                chain_ptm=summary.get("chains_ptm"),
             )
         ]
 

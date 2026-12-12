@@ -268,6 +268,9 @@ class Prediction(RankedPrediction):
                     if field.name not in {"plddt", "plddt_per_atom", "pae", "pde"}
                 },
                 components=self.job.components,
+                chain_ptm=np.diag(summary.pair_chains_iptm),
+                chain_pair_iptm=summary.pair_chains_iptm.T,
+                token_chain_index=self.job.asym_id,
             )
             for i, summary in enumerate(self.summaries)
         ]

@@ -145,7 +145,7 @@ class Prediction(RankedPrediction):
     def samples(self) -> list[Sample]:
         """Every sample in the form all ports share (`mufold.prediction`), in sampling order."""
         conf = self.confidence
-        chain_ids = np.unique(self.job.asym_id)
+        chain_ids, token_chain_index = np.unique(self.job.asym_id, return_inverse=True)
         summary_inputs: dict[str, Any] = {
             "confidence_score": conf.ranking_score,
             "ptm": conf.ptm,
@@ -168,6 +168,9 @@ class Prediction(RankedPrediction):
                 ranking_score=None if conf.ranking_score is None else float(conf.ranking_score[i]),
                 summary=confidence_summary(summary_inputs, i, chain_ids),
                 components=self.job.components,
+                chain_ptm=None if conf.chain_ptm is None else conf.chain_ptm[i],
+                chain_pair_iptm=None if conf.chain_pair_iptm is None else np.asarray(conf.chain_pair_iptm[i]).T,
+                token_chain_index=token_chain_index.reshape(-1),
             )
             for i in range(len(self.coords))
         ]

@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MODEL,
         help=f"Model spec (<name> or <name>:<variant>). Default: {DEFAULT_MODEL}.",
     )
-    predict.add_argument("-o", "--out", default=".", help="Parent directory for the run folder. Default: current dir.")
+    predict.add_argument("-o", "--out", default="mufold", help="Parent directory for the run folder. Default: mufold.")
     predict.add_argument("--name", default=None, help="Run folder name (defaults to r-<lowercase ULID>).")
     predict.add_argument(
         "--weights", default=None, help="Override checkpoint path or URL (defaults to $MUFOLD_WEIGHTS)."

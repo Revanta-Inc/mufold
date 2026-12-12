@@ -139,9 +139,19 @@ class Prediction(RankedPrediction):
                 ranking_score=summary.ranking_score,
                 summary=summary.to_json(),
                 components=self.job.components,
+                chain_ptm=summary.chain_ptm,
+                chain_pair_iptm=_both_directions(summary.chain_pair_iptm),
             )
             for i, summary in enumerate(self.summaries)
         ]
+
+
+def _both_directions(pairs: Mapping[tuple[str, str], float]) -> dict[str, dict[str, float]]:
+    """``[aligned][scored]`` pair scores from one score per unordered chain pair."""
+    table: dict[str, dict[str, float]] = {}
+    for (a, b), value in pairs.items():
+        table.setdefault(a, {})[b] = table.setdefault(b, {})[a] = value
+    return table
 
 
 def load_model(

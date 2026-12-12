@@ -16,6 +16,7 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
+from rich.table import Column
 from rich.text import Text
 from tensorferry import DownloadProgress, Pending
 
@@ -32,16 +33,29 @@ _REMOTE_UNITS = {"trunk": "passes", "diffusion": "steps", "confidence": "samples
 _JOB_STYLES = {"succeeded": "green", "failed": "red", "canceled": "yellow"}
 
 
+_BYTE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
+# Wide enough for the longest detail, "downloading 786 KiB / 1.2 MiB"; a fixed width keeps the time column in place.
+_STATUS_WIDTH = 30
+
+
 def format_bytes(nbytes: int) -> str:
-    value = float(nbytes)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024.0 or unit == "TB":
-            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
-        value /= 1024.0
-    return f"{nbytes} B"
+    """``nbytes`` with a three-character value, right-aligned so it keeps its width: ``1.2 MiB``, `` 12 MiB``.
+
+    A unit is kept while its value fits in three digits, so 123 MiB reads ``123 MiB`` and 1000 MiB ``1.0 GiB``.
+    """
+    value, unit = float(nbytes), _BYTE_UNITS[0]
+    for unit in _BYTE_UNITS:
+        if round(value) < 1000 or unit == _BYTE_UNITS[-1]:
+            break
+        value /= 1024
+    text = f"{value:.1f}" if unit != "B" and round(value, 1) < 10 else f"{value:.0f}"
+    return f"{text:>3} {unit}"
 
 
 class _StatusColumn(ProgressColumn):
+    def __init__(self) -> None:
+        super().__init__(table_column=Column(width=_STATUS_WIDTH, no_wrap=True, overflow="ellipsis"))
+
     def render(self, task: Task) -> Text:
         return Text(str(task.fields.get("detail", "")), style=str(task.fields.get("detail_style", "dim")))
 
@@ -81,7 +95,7 @@ class RichProgress(ProgressObserver):
         self._poller: Thread | None = None
         self._compile_started = 0.0
         self._compile_active = self._compile_done = 0
-        self._compile_lazy = self._compile_finished = False
+        self._compile_finished = False
         self._stage_started: dict[str, float] = {}
         self._stage_units: dict[str, str] = {}
         self._completed_stages: set[str] = set()
@@ -206,7 +220,7 @@ class RichProgress(ProgressObserver):
                     detail = f"{format_bytes(received)} loaded"
                 elif local_total > 0:
                     total = max(local_total, local_done)
-                    detail = f"cached ({format_bytes(total)})"
+                    detail = f"{format_bytes(total)} cached"
                 else:
                     total, detail = 1, "cached"
                 self._progress.update(
@@ -350,7 +364,7 @@ class RichProgress(ProgressObserver):
 
     def _download_detail(self) -> str:
         done, total = self._downloaded
-        return f"{done}/{total} files · {format_bytes(self._downloaded_bytes)}"
+        return f"{done}/{total} · {format_bytes(self._downloaded_bytes)}"
 
     def on_compile_start(self, stage_names: Sequence[str], *, cached: bool = False, lazy: bool = False) -> None:
         with self._lock:
@@ -358,7 +372,6 @@ class RichProgress(ProgressObserver):
                 return
             self._compile_started = perf_counter()
             self._compile_active = self._compile_done = 0
-            self._compile_lazy = lazy
             if cached:
                 self._compile_finished = True
             if self._live:
@@ -368,13 +381,10 @@ class RichProgress(ProgressObserver):
                     self._progress.stop_task(self._compile_id)
                 else:
                     total = max(len(stage_names), 1)
-                    detail = "preparing MLX (lazy JIT)" if lazy else f"0/{total} stages"
                     self._progress.update(
-                        self._compile_id, total=total, completed=0, detail=detail, detail_style="cyan"
+                        self._compile_id, total=total, completed=0, detail=f"0/{total}", detail_style="cyan"
                     )
-        self._log(
-            "compile", "cached" if cached else ("preparing MLX stages (lazy JIT)..." if lazy else "compiling stages...")
-        )
+        self._log("compile", "cached" if cached else ("preparing..." if lazy else "compiling..."))
 
     def on_compile_stage_start(self, index: int, name: str) -> None:
         with self._lock:
@@ -382,12 +392,11 @@ class RichProgress(ProgressObserver):
             if self._live:
                 prev_total = int(self._progress.tasks[self._compile_id].total or 1)
                 total = max(prev_total, self._compile_active, self._compile_done, 1)
-                verb = "preparing" if self._compile_lazy else "compiling"
                 self._update_bar(
                     self._compile_id,
                     completed=self._compile_done,
                     total=total,
-                    detail=f"{self._compile_done}/{total} · {verb} {name}",
+                    detail=f"{self._compile_done}/{total} · {name}",
                 )
 
     def on_compile_stage_done(self, index: int, name: str, seconds: float) -> None:
@@ -400,7 +409,7 @@ class RichProgress(ProgressObserver):
                     self._compile_id,
                     completed=self._compile_done,
                     total=total,
-                    detail=f"{self._compile_done}/{total} stages",
+                    detail=f"{self._compile_done}/{total}",
                 )
 
     def on_compile_done(self, *, cached: bool = False) -> None:
@@ -411,12 +420,11 @@ class RichProgress(ProgressObserver):
             prev_total = int(self._progress.tasks[self._compile_id].total or 1)
             total = max(prev_total, self._compile_active, self._compile_done, 1)
             if self._live:
-                detail = f"{total}/{total} prepared" if self._compile_lazy else f"{total}/{total} stages"
                 self._progress.update(
-                    self._compile_id, total=total, completed=total, detail=detail, detail_style="green"
+                    self._compile_id, total=total, completed=total, detail=f"{total}/{total}", detail_style="green"
                 )
                 self._progress.stop_task(self._compile_id)
-        self._log("compile", f"{self._compile_done}/{total} stages ({perf_counter() - self._compile_started:.1f}s)")
+        self._log("compile", f"{self._compile_done}/{total} ({perf_counter() - self._compile_started:.1f}s)")
 
     def on_stage_start(self, stage: str, *, total: int | None = None, unit: str = "") -> None:
         self._stage_started[stage] = perf_counter()

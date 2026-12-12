@@ -19,7 +19,14 @@ from tensorferry import DownloadProgress, Pending
 
 from mufold.cli import main
 from mufold.cli.models import MODELS, LoadedModel, resolve_model
-from mufold.cli.predict import PredictRequest, new_ulid, parse_chains, resolve_run_dir, run_predict_command
+from mufold.cli.predict import (
+    PredictRequest,
+    make_run_dir,
+    new_ulid,
+    parse_chains,
+    resolve_run_dir,
+    run_predict_command,
+)
 from mufold.cli.progress import RichProgress
 from mufold.cli.schema import PredictionJob, PredictionJobInput, ProteinComponent
 from mufold.msa_server import fetch_alignments, resolve_msa_cache
@@ -97,6 +104,20 @@ def test_parse_chains_and_run_dir(tmp_path: Path):
 
     with pytest.raises(ValueError, match="--name"):
         resolve_run_dir(str(tmp_path), "nested/bad")
+
+
+def test_an_output_folder_made_for_a_run_is_ignored_by_git(tmp_path: Path):
+    make_run_dir(tmp_path / "out" / "nested" / "r-1")
+    assert (tmp_path / "out" / "nested" / ".gitignore").read_text() == "*\n"
+    assert not (tmp_path / "out" / ".gitignore").exists()
+
+    (tmp_path / "out" / "nested" / ".gitignore").write_text("kept\n")
+    make_run_dir(tmp_path / "out" / "nested" / "r-2")
+    assert (tmp_path / "out" / "nested" / ".gitignore").read_text() == "kept\n"
+
+    make_run_dir(tmp_path / "r-3")
+    assert (tmp_path / "r-3").is_dir()
+    assert not (tmp_path / ".gitignore").exists()
 
 
 def test_msa_disk_cache_avoids_second_network_call(monkeypatch, tmp_path: Path):
@@ -315,9 +336,9 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert result_doc.result is not None
     [sample] = result_doc.result.samples
     assert sample.rank == 0
-    assert sample.structure.url == bcif_path.resolve().as_uri()
+    assert sample.structure.url == bcif_path.name
     assert sample.confidence is not None
-    assert sample.confidence.url == pae_path.resolve().as_uri()
+    assert sample.confidence.url == pae_path.name
     assert sample.ptm == pytest.approx(0.75)
 
     structure = pdbx.get_structure(pdbx.BinaryCIFFile.read(bcif_path), model=1)
@@ -355,9 +376,9 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     multi_run = PredictionJobInput.model_validate(yaml.safe_load((multi_dir / "run.yaml").read_text()))
     assert [c.sequence for c in multi_run.assembly.components] == ["AA", "GG"]
     assert multi_run.metadata is None
-    # Fetched MSAs are stored in the run folder and referenced by file:// URIs.
+    # Fetched MSAs are stored in the run folder and referenced by URLs relative to it.
     msa_refs = [c.msa.unpaired if c.msa else None for c in multi_run.assembly.components]
-    assert msa_refs == [(multi_dir / "msa" / f"{i}_unpaired.a3m").resolve().as_uri() for i in range(2)]
+    assert msa_refs == [f"msa/{i}_unpaired.a3m" for i in range(2)]
     assert (multi_dir / "msa" / "1_unpaired.a3m").read_text() == ">query\nGG\n"
     multi_result = PredictionJob.model_validate(yaml.safe_load((multi_dir / "result.yaml").read_text()))
     assert [(g.component_index, g.kind, g.chain_ids) for g in multi_result.resolved_chains] == [
@@ -381,7 +402,8 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert ref_run.metadata == {"source.0": "pdb:1UBQ:A:1-4", "source.1": "uniprot:P04637-2:1-3"}
     assert multi_result.result is not None
     assert [s.structure.url for s in multi_result.result.samples] == [
-        (multi_dir / name).resolve().as_uri() for name in ("a0001.bcif", "a0002.bcif")
+        "a0001.bcif",
+        "a0002.bcif",
     ]
     assert [s.rank for s in multi_result.result.samples] == [0, 1]
     # a0001 should be the higher-scoring sample index 1 (PAE 2.0).

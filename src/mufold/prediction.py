@@ -11,6 +11,7 @@ from mufold.ccd import Component
 from mufold.distributions import DistanceDistribution
 
 __all__ = [
+    "IPSAE_PAE_CUTOFF",
     "MOL_TYPES",
     "ConfidenceOutputs",
     "MolType",
@@ -23,6 +24,8 @@ __all__ = [
 MolType = Literal["protein", "dna", "rna", "ligand"]
 MOL_TYPES: tuple[MolType, ...] = ("protein", "dna", "rna", "ligand")
 """Integer molecule types index this tuple."""
+
+IPSAE_PAE_CUTOFF = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +70,8 @@ class Sample:
     ranking_score: float | None = None
     summary: Mapping[str, Any] | None = None
     components: Mapping[str, Component] = field(default_factory=dict)
+    chain_ptm: Mapping[str, float] | None = None
+    chain_pair_iptm: Mapping[str, Mapping[str, float]] | None = None
 
     @property
     def n_atom(self) -> int:
@@ -97,6 +102,50 @@ class Sample:
         chains = self.chain_ids
         masks = {chain: self.token_chain_id == chain for chain in chains}
         return {c1: {c2: float(self.pae[np.ix_(masks[c1], masks[c2])].min()) for c2 in chains} for c1 in chains}
+
+    @property
+    def chain_pair_ipsae(self) -> dict[str, dict[str, float]] | None:
+        """ipSAE between polymer chains, ``[aligned][scored]``, or None without a PAE head.
+
+        ipSAE(A→B) (Dunbrack 2025) aligns on each residue of A and scores the residues of B whose PAE is below
+        ``IPSAE_PAE_CUTOFF``, with d0 from their count; it is the best residue of A. A→B and B→A differ.
+        """
+        if self.pae is None:
+            return None
+        chain, res = self.token_chain_id, self.token_res_id
+        # One token per polymer residue: the first, as residues tokenized per atom have several.
+        first = np.r_[True, (chain[1:] != chain[:-1]) | (res[1:] != res[:-1])]
+        residue = first & (self.token_mol_type != "ligand")
+        chains = [c for c in self.chain_ids if residue[chain == c].any()]
+        nucleic = {c: bool(np.isin(self.token_mol_type[residue & (chain == c)], ("dna", "rna")).any()) for c in chains}
+        pairs: dict[str, dict[str, float]] = {}
+        for a in chains:
+            for b in chains:
+                if a == b:
+                    continue
+                pae = self.pae[np.ix_(residue & (chain == a), residue & (chain == b))].astype(np.float64)
+                valid = pae < IPSAE_PAE_CUTOFF
+                count = valid.sum(axis=1)
+                d0 = _ipsae_d0(count, nucleic[a] or nucleic[b])
+                tm = np.where(valid, 1.0 / (1.0 + (pae / d0[:, None]) ** 2), 0.0).sum(axis=1) / np.maximum(count, 1)
+                pairs.setdefault(a, {})[b] = float(tm.max())
+        return pairs
+
+    @property
+    def min_ipsae(self) -> float | None:
+        """The lower of ipSAE(A→B) and ipSAE(B→A) when the sample has exactly two polymer chains A and B."""
+        pairs = self.chain_pair_ipsae
+        if pairs is None or len(pairs) != 2:
+            return None
+        a, b = pairs
+        return min(pairs[a][b], pairs[b][a])
+
+
+def _ipsae_d0(count: np.ndarray, nucleic: bool) -> np.ndarray:
+    """ipSAE's d0 for ``count`` scored residues: the TM-score d0 of at least 27 residues, and at least 1 Å (2 Å
+    when a nucleic acid takes part)."""
+    n = np.maximum(count, 27).astype(np.float64)
+    return np.maximum(1.24 * np.cbrt(n - 15) - 1.8, 2.0 if nucleic else 1.0)
 
 
 class StructurePrediction(Protocol):
@@ -158,7 +207,12 @@ def make_sample(
     ranking_score: float | None = None,
     summary: Mapping[str, Any] | None = None,
     components: Mapping[str, Component] | None = None,
+    chain_ptm: Any = None,
+    chain_pair_iptm: Any = None,
+    token_chain_index: np.ndarray | None = None,
 ) -> Sample:
+    """``chain_ptm[chain]`` and ``chain_pair_iptm[aligned][scored]`` are keyed by chain ID, or by the model's own chain
+    numbers when ``token_chain_index`` gives one per token; arrays and mappings both work."""
     coords = np.asarray(coords, np.float32)
     atom_token = np.asarray(atom_token, np.int64)
     token_mol_type = np.asarray(token_mol_type, dtype=object)
@@ -221,6 +275,7 @@ def make_sample(
     structure.hetero = atom_mol_type == "ligand"
     token_chain_id = np.asarray(atoms.chain_id)[first]
     single_chain = len(np.unique(token_chain_id)) < 2
+    names = _chain_names(token_chain_id, token_chain_index)
     return Sample(
         index=int(index),
         atoms=structure,
@@ -237,4 +292,45 @@ def make_sample(
         ranking_score=None if ranking_score is None else float(ranking_score),
         summary=summary,
         components=dict(components) if components else {},
+        chain_ptm=None
+        if chain_ptm is None
+        else {name: v for key, name in names.items() if (v := _entry(chain_ptm, key)) is not None},
+        chain_pair_iptm=None
+        if chain_pair_iptm is None
+        else {
+            a_name: {
+                b_name: v
+                for b, b_name in names.items()
+                if b != a and (row := _entry(chain_pair_iptm, a, value=False)) is not None
+                if (v := _entry(row, b)) is not None
+            }
+            for a, a_name in names.items()
+        },
     )
+
+
+def _chain_names(token_chain_id: np.ndarray, token_chain_index: np.ndarray | None) -> dict[Any, str]:
+    """The chain ID of each of the model's chain numbers in ``token_chain_index``, or of each chain ID without it."""
+    if token_chain_index is None:
+        return {str(c): str(c) for c in dict.fromkeys(token_chain_id.tolist())}
+    index = np.asarray(token_chain_index)
+    if index.shape != token_chain_id.shape:
+        raise ValueError(f"{index.shape[0] if index.ndim else 0} chain numbers for {len(token_chain_id)} tokens")
+    names: dict[Any, str] = {}
+    for number in dict.fromkeys(index.tolist()):
+        chains = np.unique(token_chain_id[index == number])
+        if len(chains) != 1:
+            raise ValueError(f"chain number {number} covers the chains {chains.tolist()}")
+        names[number] = str(chains[0])
+    return names
+
+
+def _entry(table: Any, key: Any, *, value: bool = True) -> Any:
+    """``table[key]`` (a finite float when ``value``), or None when it is missing."""
+    try:
+        item = table[key]
+    except (KeyError, IndexError):
+        return None
+    if not value:
+        return item
+    return float(item) if item is not None and np.isfinite(float(item)) else None
