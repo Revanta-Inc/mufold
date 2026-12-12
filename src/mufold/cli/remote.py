@@ -2,8 +2,9 @@
 ``result.yaml``, and download the finished samples under the names a local run uses.
 """
 
+import base64
+import hashlib
 import json
-import re
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -19,13 +20,14 @@ from mufold.auth import TOKEN_ENV, AuthError, access_token, token_from_env
 from mufold.cli.progress import RichProgress
 from mufold.cli.schema import PredictionJob, PredictionJobInput, write_document
 
-__all__ = ["MsaFiles", "RemoteJobError", "msa_kinds", "new_client", "request_id_for", "run_remote_job"]
+__all__ = ["MsaFiles", "RemoteJobError", "msa_kinds", "new_client", "run_remote_job"]
 
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "canceled"})
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 ATTEMPTS = 5
 PARALLEL_REQUESTS = 8
-_REQUEST_ID = re.compile(r"r-[0-9a-z]{26}")
+# A guard against creating jobs without end: a rerun moves past each failed or canceled job of its run folder.
+MAX_JOBS_PER_RUN = 100
 
 
 class RemoteJobError(RuntimeError):
@@ -44,11 +46,6 @@ def new_client() -> httpx.Client:
     return httpx.Client(timeout=30.0)
 
 
-def request_id_for(run_name: str, fallback: str) -> str:
-    """The default run name is a valid request ID, so rerunning with ``--name <run>`` returns the same job."""
-    return run_name if _REQUEST_ID.fullmatch(run_name) else fallback
-
-
 def msa_kinds(client: httpx.Client, api_url: str, model: str) -> list[str]:
     """The kinds of MSA (``unpaired``, ``paired``) that ``model`` accepts on the API; raise if it takes none."""
     models = {entry["id"]: entry for entry in _Api(client, api_url).models()}
@@ -65,10 +62,10 @@ class MsaFiles:
 
     def __init__(self, client: httpx.Client, api_url: str) -> None:
         self._api = _Api(client, api_url)
+        if (files := _files_domain(api_url)) is None:
+            raise ValueError(f"--msa needs the API at mu.<domain>, where organizations keep their files; got {api_url}")
         organization = self._api.profile()["organization_id"]
-        scheme, host = urlsplit(api_url)[:2]
-        # The API at mu.<domain> keeps an organization's files at <organization>.files.<domain>.
-        self._url = f"{scheme}://{organization}.files.{host.partition('.')[2]}/tree/mufold/msa"
+        self._url = f"{urlsplit(api_url).scheme}://{organization}.{files}/tree/mufold/msa"
 
     def find(self, paths: Collection[str], on_done: Callable[[int, int], None]) -> dict[str, str | None]:
         """The file ID of each ``mufold/msa/<path>``, or ``None`` where there is no such file."""
@@ -78,6 +75,14 @@ class MsaFiles:
         """Upload each MSA to its ``mufold/msa/<path>`` and return their file IDs."""
         return _parallel(lambda path: self._api.upload(f"{self._url}/{path}", a3ms[path].encode()), a3ms, on_done)
 
+    def read(self, path: str) -> str | None:
+        """The text of ``mufold/msa/<path>``, or ``None`` where there is no such file."""
+        return self._api.text(f"{self._url}/{path}")
+
+    def create(self, path: str, text: str) -> str | None:
+        """Upload ``text`` to ``mufold/msa/<path>`` and return its file ID, or ``None`` if a file is already there."""
+        return self._api.create_file(f"{self._url}/{path}", text.encode())
+
 
 def run_remote_job(
     job_input: PredictionJobInput,
@@ -85,34 +90,78 @@ def run_remote_job(
     *,
     client: httpx.Client,
     api_url: str,
-    request_id: str,
+    run_name: str,
     console: Console,
     progress: RichProgress,
 ) -> tuple[PredictionJob, dict[str, Path]]:
     """Submit ``job_input``, follow it, and download its files; return the job and each file URL's local path.
 
-    Ctrl-C cancels the job. A failed or canceled job raises ``RemoteJobError`` after ``result.yaml`` is written.
+    Running the same input in the same run folder again, within 24 hours, picks up the job the first run made, unless
+    that job failed or was canceled. Ctrl-C cancels the job. A failed or canceled job raises ``RemoteJobError`` after
+    ``result.yaml`` is written; any error leaves the address of the job's page.
     """
     result_yaml = run_dir / "result.yaml"
     api = _Api(client, api_url)
-    document = api.create(job_input.document(), request_id)
-    write_document(document, result_yaml)
+    document = _create(api, job_input.document(), run_name, result_yaml, console)
     job_id = document["id"]
     progress.note(f"Job [bold]{job_id}[/] on {urlsplit(api_url).netloc}")
     try:
-        document = _follow(api, document, result_yaml, progress)
-    except KeyboardInterrupt:
-        _cancel(api, job_id, result_yaml, console)
+        try:
+            document = _follow(api, document, result_yaml, progress)
+        except KeyboardInterrupt:
+            _cancel(api, lambda: job_id, result_yaml, console)
+            raise
+        job = PredictionJob.model_validate(document)
+        if job.status == "failed":
+            error = f": {job.error.message}" if job.error else ""
+            raise RemoteJobError(f"job {job_id} failed{error}")
+        if job.status == "canceled":
+            raise RemoteJobError(f"job {job_id} was canceled")
+        structure_suffix = ".bcif" if job_input.output.structure_format == "bcif" else ".cif"
+        return job, _download_files(api, job, run_dir, structure_suffix, progress)
+    except Exception:
+        console.print(f"See job {job_id} at {api_url}/fold/jobs/{job_id}", highlight=False)
         raise
 
-    job = PredictionJob.model_validate(document)
-    if job.status == "failed":
-        error = f": {job.error.message}" if job.error else ""
-        raise RemoteJobError(f"job {job_id} failed{error}")
-    if job.status == "canceled":
-        raise RemoteJobError(f"job {job_id} was canceled")
-    structure_suffix = ".bcif" if job_input.output.structure_format == "bcif" else ".cif"
-    return job, _download_files(api, job, run_dir, structure_suffix, progress)
+
+def _create(
+    api: "_Api", job_input: dict[str, Any], run_name: str, result_yaml: Path, console: Console
+) -> dict[str, Any]:
+    """Create the job, or find the one an earlier run of ``job_input`` in ``run_name`` made; store its document."""
+    for attempt in range(MAX_JOBS_PER_RUN):
+        request_id = _request_id(run_name, job_input, attempt)
+        try:
+            document = api.create(job_input, request_id)
+        except KeyboardInterrupt:
+            # The job can exist without its create having answered: creating it again with the request ID finds it.
+            _cancel(api, lambda request_id=request_id: api.create(job_input, request_id)["id"], result_yaml, console)
+            raise
+        # A new job starts queued, so a failed or canceled one is an earlier run's: make another.
+        if document["status"] not in ("failed", "canceled"):
+            break
+    write_document(document, result_yaml)
+    return document
+
+
+def _request_id(run_name: str, job_input: dict[str, Any], attempt: int) -> str:
+    """The request ID of the ``attempt``-th job of ``job_input`` in the run folder ``run_name``."""
+    digest = hashlib.sha256(json.dumps([run_name, job_input, attempt], sort_keys=True).encode()).digest()
+    return "r-" + base64.b32encode(digest).decode().lower()[:26]
+
+
+def _files_domain(api_url: str) -> str | None:
+    """``files.<domain>`` for an API at ``mu.<domain>``: each organization keeps its files at a host under it."""
+    label, _, domain = (urlsplit(api_url).hostname or "").partition(".")
+    return f"files.{domain}" if label == "mu" and domain else None
+
+
+def _takes_token(url: str, api_url: str) -> bool:
+    """Whether ``url`` is on the API or one of its organizations' file hosts, the only hosts the token is sent to."""
+    parts, api = urlsplit(url), urlsplit(api_url)
+    if parts.scheme != api.scheme:
+        return False
+    host, files = parts.hostname or "", _files_domain(api_url)
+    return parts.netloc == api.netloc or (files is not None and (host == files or host.endswith(f".{files}")))
 
 
 class _Api:
@@ -157,14 +206,39 @@ class _Api:
 
     def upload(self, url: str, content: bytes) -> str:
         """Upload ``content`` to the file path ``url`` and return its file ID."""
-        headers = {"Content-Type": "application/octet-stream", "Accept": "application/json"}
         try:
-            return self._json("POST", url, content=content, headers=headers)["id"]
+            return self._post_file(url, content)
         except RemoteJobError as error:
             # Another run uploaded the same MSA in the meantime, or a retried upload had already succeeded.
             if error.status_code == 409 and (file_id := self.file_id(url)):
                 return file_id
             raise
+
+    def create_file(self, url: str, content: bytes) -> str | None:
+        """Upload ``content`` to the file path ``url`` and return its ID, or ``None`` if a file is already there."""
+        try:
+            return self._post_file(url, content)
+        except RemoteJobError as error:
+            if error.status_code == 409:
+                return None
+            raise
+
+    def text(self, url: str) -> str | None:
+        """The text of the file at the file path ``url``, or ``None`` if there is none."""
+
+        def send() -> str | None:
+            response = self.client.get(url, headers=self._headers())
+            if response.status_code == 404:
+                return None
+            if response.is_error:
+                raise _error(response)
+            return response.text
+
+        return _retry(send)
+
+    def _post_file(self, url: str, content: bytes) -> str:
+        headers = {"Content-Type": "application/octet-stream", "Accept": "application/json"}
+        return self._json("POST", url, content=content, headers=headers)["id"]
 
     def file_id(self, url: str) -> str | None:
         """The ID of the file at the file path ``url``, or ``None`` if there is none."""
@@ -181,12 +255,12 @@ class _Api:
         return _retry(send)
 
     def download(self, url: str, dest: Path, on_bytes: Callable[[int], None]) -> None:
-        if urlsplit(url).scheme != urlsplit(self.api_url).scheme:
-            raise RemoteJobError(f"refusing to send the access token to {url}")
         partial = dest.with_name(f"{dest.name}.part")
 
         def send() -> None:
-            with self.client.stream("GET", url, headers=self._headers(), timeout=120.0) as response:
+            # A file elsewhere, such as at a signed URL, is fetched without the access token.
+            headers = self._headers() if _takes_token(url, self.api_url) else {}
+            with self.client.stream("GET", url, headers=headers, timeout=120.0) as response:
                 if response.is_error:
                     response.read()
                     raise _error(response)
@@ -243,10 +317,10 @@ def _follow(api: _Api, document: dict[str, Any], result_yaml: Path, progress: Ri
     progress.on_job_status(document["status"])
     failures = 0
     while document["status"] not in TERMINAL_STATUSES:
-        # A stream also ends when its access token expires or after an hour: reconnecting picks up a fresh token.
         try:
+            received = False
             for event, data in api.events(document["id"]):
-                failures = 0
+                received, failures = True, 0
                 if event == "progress":
                     progress.on_prediction_progress(data["stage"], data["completed"], data["total"])
                 elif event == "job" and data != document:
@@ -254,19 +328,28 @@ def _follow(api: _Api, document: dict[str, Any], result_yaml: Path, progress: Ri
                     if data["status"] != document["status"]:
                         progress.on_job_status(data["status"])
                     document = data
+                    if document["status"] in TERMINAL_STATUSES:
+                        break
+            if not received:
+                # Every stream starts with the job, so one that sent nothing is broken.
+                raise _RetryableError(f"the event stream of job {document['id']} ended without any event")
         except (httpx.TransportError, _RetryableError):
             failures += 1
             if failures == ATTEMPTS:
                 raise
+        if document["status"] not in TERMINAL_STATUSES:
+            # A stream also ends when its access token expires or after an hour: reconnecting picks up a fresh token.
             time.sleep(min(2.0**failures, 10.0))
     return document
 
 
-def _cancel(api: _Api, job_id: str, result_yaml: Path, console: Console) -> None:
+def _cancel(api: _Api, find_job_id: Callable[[], str], result_yaml: Path, console: Console) -> None:
+    job_id = ""
     try:
+        job_id = find_job_id()
         write_document(api.cancel(job_id), result_yaml)
     except (httpx.HTTPError, RemoteJobError, AuthError) as exc:
-        console.print(f"[yellow]Could not cancel job {job_id}:[/] {exc}", highlight=False)
+        console.print(f"[yellow]Could not cancel {f'job {job_id}' if job_id else 'the job'}:[/] {exc}", highlight=False)
     else:
         console.print(f"Canceled job {job_id}.", highlight=False)
 

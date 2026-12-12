@@ -42,7 +42,7 @@ mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
 | Option | Default | Description |
 | --- | --- | --- |
 | `-m, --model SPEC` | `boltz2` | Model spec (`<name>` or `<name>:<variant>`). See [Models](#models) below. |
-| `-o, --out DIR` | `.` | Parent directory where the run folder is created. |
+| `-o, --out DIR` | `mufold` | Parent directory where the run folder is created. |
 | `--name NAME` | `r-<lowercase ULID>` | Run folder name created inside `--out` (and entry prefix in BinaryCIF headers). |
 | `--weights SOURCE` | `$MUFOLD_WEIGHTS` | Override the checkpoint path or URL for the selected model. |
 | `--msa` | off | Fetch MSAs from the ColabFold MMseqs2 server (cached on disk). Disabled by default. |
@@ -89,21 +89,31 @@ the URLs of the organization's files, and is rewritten whenever the job
 changes. The finished samples are downloaded next to it under the names a
 local run uses (`a0001.bcif`, `a0001_pae.npz`, ...).
 
-- Rerunning with `--name <run folder>` within 24 hours returns the same job
-  instead of starting a new one, as long as the folder has its default name.
-- Ctrl-C cancels the job.
+- Rerunning the same input with `--name <run folder>` within 24 hours picks
+  up the job the first run started, instead of starting a new one, unless
+  that job failed or was canceled.
+- Ctrl-C cancels the job, even while it is being created.
 - A failed or canceled job writes `result.yaml`, then exits with an error.
+  Any error after the job is created prints the address of its page,
+  `<API URL>/fold/jobs/<job ID>`.
+- The access token is sent only to the API and its organizations' file hosts
+  (`*.files.<domain>` for the API at `mu.<domain>`); files elsewhere are
+  downloaded without it.
 - With `--msa`, `run.yaml` refers to the MSAs by organization file ID. They
   are kept in the organization's files under `mufold/msa/`, named by the same
-  keys and folders as the local MSA cache: `<uu>/<unpaired key>.a3m` for a
-  chain's unpaired MSA, and `<pp>/<paired key>/<unpaired key>.a3m` for its
-  part of the paired search over the complex, where `<uu>` and `<pp>` are the
-  key's first two characters. The CLI looks there first. It searches only for
-  MSAs that are missing, with the same server and disk cache as a local run,
-  and uploads them. MSAs that anyone in the organization searched before are
-  reused.
+  keys and folders as the local MSA cache, where `<uu>` and `<pp>` are a key's
+  first two characters. `<uu>/<unpaired key>.a3m` is a chain's unpaired MSA.
+  A paired search over the complex is uploaded to
+  `<pp>/<paired key>/<search>/<unpaired key>.a3m` and then listed by the
+  manifest `<pp>/<paired key>.json`, which maps each chain's unpaired key to
+  its paired MSA's file ID; paired MSAs are only used through a manifest, so
+  the rows of different searches are never paired. The CLI looks there first. It searches
+  only for MSAs that are missing, with the same server and disk cache as a
+  local run, and uploads them. MSAs that anyone in the organization searched
+  before are reused.
 - The CLI asks the API which kinds of MSA (unpaired, paired) the model takes,
-  and refuses `--msa` before searching for a model that takes none.
+  and refuses `--msa` before searching for a model that takes none, or when
+  the API is not at `mu.<domain>`, where the files' hosts are known.
 - `--weights`, `--precision`, and `--kernel` only apply to local runs.
 - Progress is shown like a local run's, with Job and Download rows in place
   of Weights and Compile. The MSA row covers looking the MSAs up in the
@@ -173,7 +183,11 @@ disk.
 
 Every `mufold predict` invocation writes into a run folder `<out>/<name>/`,
 where `<name>` defaults to `r-<lowercase ULID>` and can be overridden with
-`--name`. Generated assemblies are numbered sequentially in confidence ranking
+`--name`. When `mufold predict` creates `<out>` itself, it puts a
+`.gitignore` with `*` in it, so runs inside a repository stay out of git; an
+existing `<out>` is left as it is. `run.yaml` and `result.yaml` refer to files
+by URLs relative to the run folder, such as `a0001.cif`, so the folder can
+be moved. Generated assemblies are numbered sequentially in confidence ranking
 order using an `a{04d}` prefix starting at `a0001`:
 
 ```text
@@ -197,12 +211,31 @@ The folder contains:
    `assembly.components`, `options`, `output`, and `metadata`, which records
    the `uniprot:` / `pdb:` source of each component as `source.<index>`. With
    `--msa`, the fetched alignments are written to `msa/` and referenced by
-   `file://` URIs where the API uses uploaded file IDs.
+   relative URLs (`msa/0_unpaired.a3m`) where the API uses uploaded file IDs.
 2. **`result.yaml`** — The run's fold API `PredictionJob`
    (`mufold.cli.schema.PredictionJob`): `id` (the run folder name), `status`
    (`running`, `succeeded`, `failed`, or `canceled`), `model`, UTC timestamps,
    `resolved_chains`, `resolved_options`, and `result.samples` in rank order,
-   with metrics and `file://` URLs of each structure and confidence file.
+   with scores and the relative URLs of each structure and confidence file:
+
+   ```yaml
+   - rank: 0
+     ranking_score: 0.86   # the model's own, which orders the samples
+     plddt: 91.2
+     ptm: 0.88
+     iptm: 0.81
+     min_ipsae: 0.66       # the lower direction; exactly two polymer chains only
+     chains:
+       A: {plddt: 92.1, ptm: 0.90}
+       B: {plddt: 88.0, ptm: 0.85}
+     chain_pairs:          # [aligned chain][scored chain]
+       A: {B: {ipsae: 0.74, iptm: 0.81, min_pae: 1.9}}
+       B: {A: {ipsae: 0.66, iptm: 0.79, min_pae: 2.1}}
+   ```
+
+   ipSAE (Dunbrack 2025) is computed from the PAE for every model that predicts
+   one, between protein and nucleic-acid chains, with a 10 Å PAE cutoff. A
+   model's scores it doesn't produce are left out.
 3. **`a{04d}.bcif`** — BinaryCIF structure written via `mufold.cif.write_bcif`.
    Atom B-factors store atom-level pLDDT on a `0–100` scale.
 4. **`a{04d}_pae.npz`** — Compressed NumPy `.npz` archive written via
@@ -212,8 +245,10 @@ The folder contains:
    (`atom_token`, `token_chain_id`, `token_res_id`, `token_mol_type`).
 
 After writing files, the CLI prints a compact `rich` summary to `stderr`
-listing the model, mean pLDDT, pTM (and ipTM for multi-chain inputs), wall
-time, run folder, and output file paths.
+listing the model, wall time, run folder, and each sample's ranking score,
+pLDDT, pTM, ipTM, min ipSAE and output file paths; columns no sample has are
+left out. With three or more chains, it adds the top sample's ipSAE between
+every two chains.
 
 ## Progress bars (`rich`)
 
@@ -225,12 +260,12 @@ with the inference phase explicitly tracking **`trunk`**, **`diffusion`**, and
 ```text
 mufold predict · boltz2 · 76 tokens
 
-  Weights     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.42 / 1.42 GB   118 MB/s   0:12
-  MSA         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ complete (412 seqs)         0:09
-  Compile     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3/3 stages                  0:18
-  Predict     ━━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━ 1/3 · diffusion             0:06
-    ├─ trunk        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4/4 passes                  0:03
-    ├─ diffusion    ━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━ 112/200 steps               0:03
+  Weights     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 1.3 GiB / 1.3 GiB  118 MiB/s   0:12
+  MSA         ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ complete (412 seqs)            0:09
+  Compile     ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 3/3                            0:18
+  Predict     ━━━━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━━━━ 1/3 · diffusion                0:06
+    ├─ trunk        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 4/4 passes                     0:03
+    ├─ diffusion    ━━━━━━━━━━━━━━━━━━╺━━━━━━━━━━━━━━━ 112/200 steps                  0:03
     └─ confidence   ────────────────────────────────── pending
 ```
 
@@ -262,8 +297,8 @@ MuFold overlaps I/O and compilation rather than running everything serially; the
    - Advances deterministically per compiled stage (`trunk`, `diffusion`,
      `confidence`, plus `esm-c` for ESMFold2 or `expand` for OpenDDE).
    - Shows `cached` on warm `StageCache` hits. On Apple Silicon MLX, where
-     HighPairformer's JIT compiles stages lazily on first call, the row reports
-     shape preparation and notes lazy compilation during execution.
+     HighPairformer's JIT compiles stages lazily on first call, the row counts
+     the stages as their shapes are prepared.
 4. **Predict (`[trunk, diffusion, confidence]`)**
    - Driven by a lightweight `ContextVar` progress context (`mufold.progress`,
      modeled on `tensorferry.progress`) so library calls stay clean and incur

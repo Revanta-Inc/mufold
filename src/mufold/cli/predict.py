@@ -1,6 +1,7 @@
 """``mufold predict`` command implementation."""
 
 import importlib.util
+import json
 import os
 import platform
 import time
@@ -8,9 +9,11 @@ from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 from rich.console import Console
@@ -33,6 +36,7 @@ from mufold.cli.schema import (
     PredictionOptions,
     PredictionOutputOptions,
     PredictionResult,
+    PredictionSample,
     ProteinComponent,
     ProteinMsa,
     ResolvedChainGroup,
@@ -65,7 +69,7 @@ def new_ulid(*, timestamp_ms: int | None = None, randomness: bytes | None = None
 class PredictRequest:
     sequences: Sequence[str]
     model: str = "boltz2"
-    out: str = "."
+    out: str = "mufold"
     name: str | None = None
     weights: str | None = None
     msa: bool = False
@@ -116,6 +120,19 @@ def resolve_run_dir(out: str, name: str | None) -> tuple[Path, str]:
     return Path(raw_out) / run_name, run_name
 
 
+def make_run_dir(run_dir: Path) -> None:
+    """Create ``run_dir``; an output folder created for it gets a ``.gitignore`` so git ignores the runs in it."""
+    out = run_dir.parent
+    if not out.is_dir():
+        try:
+            out.mkdir(parents=True)
+        except FileExistsError:
+            pass  # Another run created it first and writes the .gitignore.
+        else:
+            (out / ".gitignore").write_text("*\n")
+    run_dir.mkdir(exist_ok=True)
+
+
 def _source_metadata(sources: Sequence[str | None]) -> dict[str, str] | None:
     """Record where each ``uniprot:`` / ``pdb:`` component came from as job metadata labels."""
     labels = {f"source.{index}": source for index, source in enumerate(sources) if source}
@@ -133,7 +150,7 @@ def _with_msas(job_input: PredictionJobInput, job: Job, run_dir: Path) -> Predic
                 path = run_dir / "msa" / f"{index}_{kind}.a3m"
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(text, encoding="utf-8")
-                refs[kind] = file_uri(path)
+                refs[kind] = file_uri(path, run_dir)
         components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
     return job_input.model_copy(update={"assembly": Assembly(components=components)})
 
@@ -147,36 +164,61 @@ def _with_remote_msas(
 ) -> PredictionJobInput:
     """Reference each component's MSAs by organization file ID, searching and uploading only the missing ones.
 
-    The files are laid out like the local MSA cache, in folders named by a key's first two characters:
-    ``<uu>/<unpaired key>.a3m`` for a chain's unpaired MSA, and ``<pp>/<paired key>/<unpaired key>.a3m`` for its part
-    of the paired search over all chains.
+    The files are laid out like the local MSA cache, in folders named by a key's first two characters.
+    ``<uu>/<unpaired key>.a3m`` is a chain's unpaired MSA. A paired search over all chains is uploaded to a folder of
+    its own, ``<pp>/<paired key>/<search>/<unpaired key>.a3m``, and then named by ``<pp>/<paired key>.json``, which maps
+    each chain's unpaired key to its paired MSA's file ID. Paired MSAs are used only through that file, so a job never
+    paired_ids the rows of different searches.
     """
     sequences = [component.sequence for component in job_input.assembly.components]
     keys = msa_keys(sequences, pairing="paired" in kinds, host_url=request.msa_server)
-    paths = {
-        seq: {"unpaired": f"{unpaired[:2]}/{unpaired}.a3m"}
-        | ({"paired": f"{paired[:2]}/{paired}/{unpaired}.a3m"} if paired else {})
-        for seq, (unpaired, paired) in keys.items()
-    }
-    ids = files.find({path for chain in paths.values() for path in chain.values()}, progress.on_msa_lookup)
-    found_in_files = sum(file_id is not None for file_id in ids.values())
+    unpaired_paths = {seq: f"{unpaired[:2]}/{unpaired}.a3m" for seq, (unpaired, _) in keys.items()}
+    paired_key = next(iter(keys.values()))[1]
+    manifest_path = f"{paired_key[:2]}/{paired_key}.json" if paired_key else None
+    ids = files.find(set(unpaired_paths.values()), progress.on_msa_lookup)
+    paired_ids = _paired_msa_ids(files.read(manifest_path), keys) if manifest_path else None
+    found_in_files = sum(file_id is not None for file_id in ids.values()) + len(paired_ids or ())
+    search_pairs = paired_key is not None and paired_ids is None
     a3ms: dict[str, str] = {}
-    if None in ids.values():
+    if None in ids.values() or search_pairs:
         cache = resolve_msa_cache(None, default=True)
-        found = fetch_alignments(sequences, pairing="paired" in kinds, host_url=request.msa_server, cache=cache)
-        a3ms = {
-            path: a3m
-            for seq, chain in paths.items()
-            for kind, path in chain.items()
-            if ids[path] is None and (a3m := getattr(found[seq], kind))
-        }
+        found = fetch_alignments(sequences, pairing=search_pairs, host_url=request.msa_server, cache=cache)
+        a3ms = {path: a3m for seq, path in unpaired_paths.items() if ids[path] is None and (a3m := found[seq].unpaired)}
+        paired_paths: dict[str, str] = {}
+        if paired_key and search_pairs and all(found[seq].paired for seq in keys):
+            folder = f"{paired_key[:2]}/{paired_key}/{uuid4().hex}"
+            paired_paths = {seq: f"{folder}/{unpaired}.a3m" for seq, (unpaired, _) in keys.items()}
+            a3ms |= {path: a3m for seq, path in paired_paths.items() if (a3m := found[seq].paired)}
         ids |= files.upload(a3ms, progress.on_msa_upload)
+        if manifest_path and paired_paths:
+            ours = {seq: ids[path] for seq, path in paired_paths.items()}
+            listed = json.dumps({keys[seq][0]: file_id for seq, file_id in ours.items()}, separators=(",", ":"))
+            # Another run may have named its search first; use that one whole.
+            paired_ids = (
+                ours
+                if files.create(manifest_path, listed)
+                else _paired_msa_ids(files.read(manifest_path), keys) or ours
+            )
     progress.on_msa_ready(found=found_in_files, uploaded=len(a3ms))
     components = []
     for component in job_input.assembly.components:
-        refs = {kind: file_id for kind, path in paths[component.sequence].items() if (file_id := ids[path])}
+        refs = {
+            "unpaired": ids[unpaired_paths[component.sequence]],
+            "paired": (paired_ids or {}).get(component.sequence),
+        }
+        refs = {kind: file_id for kind, file_id in refs.items() if file_id}
         components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
     return job_input.model_copy(update={"assembly": Assembly(components=components)})
+
+
+def _paired_msa_ids(text: str | None, keys: Mapping[str, tuple[str, str | None]]) -> dict[str, str] | None:
+    """Each sequence's paired MSA file ID from a paired search's manifest, or ``None`` if unusable."""
+    try:
+        listed = json.loads(text) if text else None
+    except ValueError:
+        return None
+    ids = {seq: listed.get(unpaired) for seq, (unpaired, _) in keys.items()} if isinstance(listed, dict) else {}
+    return ids if ids and all(isinstance(file_id, str) for file_id in ids.values()) else None
 
 
 def _job_input(
@@ -201,12 +243,15 @@ def _header(model: str, chains: Sequence[str], run_name: str) -> str:
     return f"mufold predict · {model} · {chain_note}{sum(map(len, chains))} residues · {run_name}"
 
 
-def _local_path(file: JobFile | None, downloaded: Mapping[str, Path]) -> str:
+def _local_path(file: JobFile | None, downloaded: Mapping[str, Path], run_dir: Path) -> str:
     if file is None:
         return "(none)"
     if path := downloaded.get(file.url):
         return str(path)
-    return str(file_path(file.url)) if file.url.startswith("file:") else file.url
+    try:
+        return str(file_path(file.url, run_dir))
+    except ValueError:
+        return file.url
 
 
 def _print_summary(
@@ -220,27 +265,62 @@ def _print_summary(
     if not samples:
         return
     paths = downloaded or {}
-    has_iptm = any(s.iptm is not None for s in samples)
+    scores = [
+        (label, value, digits)
+        for label, value, digits in (
+            ("Ranking", lambda s: s.ranking_score, 2),
+            ("pLDDT", lambda s: s.plddt, 1),
+            ("pTM", lambda s: s.ptm, 3),
+            ("ipTM", lambda s: s.iptm, 3),
+            ("ipSAE", lambda s: s.min_ipsae, 3),
+        )
+        if any(value(s) is not None for s in samples)
+    ]
     table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
-    for col, justify in (("ID", "left"), ("pLDDT", "right"), ("pTM", "right")):
-        table.add_column(col, justify=justify)
-    if has_iptm:
-        table.add_column("ipTM", justify="right")
+    table.add_column("ID")
+    for label, _, _ in scores:
+        table.add_column(label, justify="right")
     table.add_column("Structure")
     table.add_column("PAE")
     for s in samples:
-        row = [
+        table.add_row(
             sample_prefix(s.rank),
-            "-" if s.mean_plddt is None else f"{s.mean_plddt:.1f}",
-            "-" if s.ptm is None else f"{s.ptm:.3f}",
-        ]
-        if has_iptm:
-            row.append("-" if s.iptm is None else f"{s.iptm:.3f}")
-        row.extend(_local_path(file, paths) for file in (s.structure, s.confidence))
-        table.add_row(*row)
+            *(_score(value(s), digits) for _, value, digits in scores),
+            *(_local_path(file, paths, run_dir) for file in (s.structure, s.confidence)),
+        )
     console.print()
     console.print(f"[bold green]Done[/] · {result.model} · {elapsed:.1f}s · {run_dir}", highlight=False)
     console.print(table)
+    if pairs := _ipsae_table(samples[0]):
+        console.print()
+        console.print(f"ipSAE of {sample_prefix(samples[0].rank)} · rows aligned, columns scored", highlight=False)
+        console.print(pairs)
+
+
+def _score(value: float | None, digits: int) -> str:
+    return "-" if value is None else f"{value:.{digits}f}"
+
+
+def _ipsae_table(sample: PredictionSample) -> Table | None:
+    """ipSAE between every two chains of ``sample``, when more than two have it (two show it as min ipSAE)."""
+    pairs = sample.chain_pairs or {}
+    chains = [chain for chain, row in pairs.items() if any(scores.ipsae is not None for scores in row.values())]
+    if len(chains) < 3:
+        return None
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    table.add_column("")
+    for chain in chains:
+        table.add_column(chain, justify="right")
+    for aligned in chains:
+        row = pairs[aligned]
+        table.add_row(
+            aligned,
+            *(
+                "·" if scored == aligned else _score(row[scored].ipsae if scored in row else None, 2)
+                for scored in chains
+            ),
+        )
+    return table
 
 
 def _warn_without_mlx(console: Console) -> None:
@@ -278,8 +358,9 @@ def run_predict_command(
         _warn_without_mlx(out_console)
 
     # run.yaml is written once, as soon as its inputs are final: after fetching MSAs when --msa is set.
-    prepared = prepare_prediction(job_input.document(), name=run_name)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    resolve_file = partial(file_path, base=run_dir)
+    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
+    make_run_dir(run_dir)
     run_yaml, result_yaml = run_dir / "run.yaml", run_dir / "result.yaml"
     run_yaml_written = not request.msa
     if run_yaml_written:
@@ -330,7 +411,7 @@ def run_predict_command(
                     job_input = _with_msas(job_input, fetched, run_dir)
                     job_input.write_yaml(run_yaml)
                     run_yaml_written = True
-                    prepared = prepare_prediction(job_input.document(), name=run_name)
+                    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
                 else:
                     progress.on_msa_complete(skipped=True)
                 prediction = run_predict(
@@ -347,7 +428,7 @@ def run_predict_command(
                 )
                 progress.stop_weights()
             prediction_result = PredictionResult.model_validate(
-                write_result(prediction, run_dir, name=run_name, output=job_input.output.document())
+                write_result(prediction, run_dir, name=run_name, output=job_input.output.document(), base=run_dir)
             )
         except BaseException as exc:
             if not run_yaml_written:
@@ -394,14 +475,14 @@ def _run_remote_command(request: PredictRequest, console: Console) -> Prediction
                 job_input = _with_remote_msas(job_input, request, msa_kinds, remote.MsaFiles(client, api_url), progress)
             else:
                 progress.on_msa_complete(skipped=True)
-            run_dir.mkdir(parents=True, exist_ok=True)
+            make_run_dir(run_dir)
             job_input.write_yaml(run_dir / "run.yaml")
             job, downloaded = remote.run_remote_job(
                 job_input,
                 run_dir,
                 client=client,
                 api_url=api_url,
-                request_id=remote.request_id_for(run_name, f"r-{new_ulid()}"),
+                run_name=run_name,
                 console=console,
                 progress=progress,
             )

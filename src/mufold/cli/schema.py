@@ -1,7 +1,8 @@
 """Pydantic v2 schemas for CLI ``run.yaml`` and ``result.yaml``: the fold API's ``PredictionJobInput`` and
 ``PredictionJob`` (the subset the CLI uses), so either document is valid as the API's request or response.
 
-Local files are referenced by ``file://`` URIs where the API uses artifact file IDs and URLs. Job inputs are strict;
+Local files are referenced by URLs relative to the run folder (``a0001.cif``) where the API uses artifact file
+IDs and URLs. Job inputs are strict;
 job documents ignore fields the CLI does not know, so a newer API keeps working with this CLI.
 """
 
@@ -132,16 +133,29 @@ class ResolvedChainGroup(_Response):
 
 class JobFile(_Response):
     id: str | None = Field(default=None, description="Artifact file ID; absent for local files.")
-    url: str = Field(min_length=1, description="Artifact URL, or a file:// URI for local files.")
+    url: str = Field(min_length=1, description="Artifact URL, or a URL relative to the run folder for local files.")
+
+
+class ChainScores(_Response):
+    plddt: float | None = Field(default=None, ge=0.0, le=100.0)
+    ptm: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class ChainPairScores(_Response):
+    ipsae: float | None = Field(default=None, ge=0.0, le=1.0)
+    iptm: float | None = Field(default=None, ge=0.0, le=1.0)
+    min_pae: float | None = Field(default=None, ge=0.0)
 
 
 class PredictionSample(_Response):
     rank: int = Field(ge=0)
-    mean_plddt: float | None = Field(default=None, ge=0.0, le=100.0)
-    chain_plddt: dict[str, float] | None = None
+    ranking_score: float | None = None
+    plddt: float | None = Field(default=None, ge=0.0, le=100.0)
     ptm: float | None = Field(default=None, ge=0.0, le=1.0)
     iptm: float | None = Field(default=None, ge=0.0, le=1.0)
-    chain_pair_min_pae: dict[str, dict[str, float]] | None = None
+    min_ipsae: float | None = Field(default=None, ge=0.0, le=1.0)
+    chains: dict[str, ChainScores] | None = None
+    chain_pairs: dict[str, dict[str, ChainPairScores]] | None = None
     structure: JobFile
     confidence: JobFile | None = None
 

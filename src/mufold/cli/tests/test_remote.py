@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import Callable, Sequence
 from io import StringIO
 from pathlib import Path
@@ -46,7 +47,7 @@ SUCCEEDED = _job(
         "samples": [
             {
                 "rank": 0,
-                "mean_plddt": 91.5,
+                "plddt": 91.5,
                 "ptm": 0.9,
                 "native": {"ranking_score": 0.9},
                 "structure": {"id": "f-1", "url": f"{FILES}/files/f-1/download"},
@@ -99,6 +100,10 @@ class FakeJobsApi:
             return httpx.Response(200, json={"user_id": "u-1", "handle": "mo", "organization_id": "org-1"})
         if request.method == "HEAD" and path in self.files:
             return httpx.Response(200, headers={"ETag": f'"{self.files[path]}"'})
+        if request.method == "GET" and path in self.uploads:
+            return httpx.Response(200, content=self.uploads[path])
+        if request.method == "POST" and path in self.files:
+            return httpx.Response(409, json={"error": "path_conflict", "body": "Choose another path and upload again."})
         if request.method == "POST" and path.startswith("/tree/"):
             self.files[path] = f"f-{len(self.files) + 1}"
             self.uploads[path] = request.content
@@ -119,10 +124,16 @@ def _use(monkeypatch: pytest.MonkeyPatch, api: Callable[[httpx.Request], httpx.R
     monkeypatch.setattr(remote, "new_client", lambda: httpx.Client(transport=httpx.MockTransport(api)))
 
 
-def _predict(tmp_path: Path, *, sequences: Sequence[str] = ("MKV",), **kwargs: Any) -> tuple[Any, str]:
-    out = StringIO()
+def _predict(
+    tmp_path: Path, *, sequences: Sequence[str] = ("MKV",), out: StringIO | None = None, **kwargs: Any
+) -> tuple[Any, str]:
+    out = out or StringIO()
     request = PredictRequest(sequences=sequences, out=str(tmp_path), remote=True, api_url=API, **kwargs)
     return run_predict_command(request, console=Console(file=out, width=1000)), out.getvalue()
+
+
+def _posted_request_ids(api: FakeJobsApi) -> list[str]:
+    return [r.url.params["request"] for r in api.requests if r.method == "POST" and r.url.path == "/v1/jobs"]
 
 
 def test_remote_predict_stores_api_documents_and_downloads_samples(monkeypatch, tmp_path: Path):
@@ -133,18 +144,22 @@ def test_remote_predict_stores_api_documents_and_downloads_samples(monkeypatch, 
         [[("job", _job("queued")), ("job", running), *trunk], httpx.ReadTimeout("idle"), [("job", SUCCEEDED)]]
     )
     _use(monkeypatch, api)
+    sleeps: list[float] = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
 
     job, output = _predict(tmp_path, name="r-01kc0000000000000000000000")
 
     run_dir = tmp_path / "r-01kc0000000000000000000000"
     create, *streams = [r for r in api.requests if r.url.host == "mu.test"]
-    assert create.url.params["request"] == "r-01kc0000000000000000000000"
+    assert re.fullmatch(r"r-[0-9a-z]{26}", create.url.params["request"])
     assert json.loads(create.content) == yaml.safe_load((run_dir / "run.yaml").read_text())
     assert [r.headers["Accept"] for r in streams] == ["text/event-stream"] * 3
+    # A second wait before following an ended stream again, and longer after one that broke off.
+    assert sleeps == [1.0, 2.0]
     assert all(r.headers["Authorization"] == "Bearer mu_at_test" for r in api.requests)
     for line in ("[job] queued", "[job] running", "[trunk] running (4 passes)...", "[trunk] done", "[job] succeeded"):
         assert line in output
-    assert "[download] 2/2 files · 62 B" in output
+    assert "[download] 2/2 ·  62 B" in output
     # Fields the CLI does not know are kept.
     assert yaml.safe_load((run_dir / "result.yaml").read_text()) == SUCCEEDED
     assert (run_dir / "a0001.bcif").read_bytes() == b"contents of /files/f-1/download"
@@ -174,6 +189,123 @@ def test_ctrl_c_cancels_the_remote_job(monkeypatch, tmp_path: Path):
 
     assert api.requests[-1].url.path == f"/v1/jobs/{JOB_ID}/cancel"
     assert yaml.safe_load((tmp_path / "run" / "result.yaml").read_text())["status"] == "canceled"
+
+
+def test_ctrl_c_while_the_job_is_created_cancels_the_job_the_create_made(monkeypatch, tmp_path: Path):
+    api = FakeJobsApi([])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = api(request)
+        if request.method == "POST" and request.url.path == "/v1/jobs" and len(_posted_request_ids(api)) == 1:
+            raise KeyboardInterrupt  # The job exists, but its create has not answered yet.
+        return response
+
+    _use(monkeypatch, handler)
+    out = StringIO()
+
+    with pytest.raises(KeyboardInterrupt):
+        _predict(tmp_path, name="run", out=out)
+
+    first, again = _posted_request_ids(api)
+    assert first == again
+    assert api.requests[-1].url.path == f"/v1/jobs/{JOB_ID}/cancel"
+    assert yaml.safe_load((tmp_path / "run" / "result.yaml").read_text())["status"] == "canceled"
+    assert f"Canceled job {JOB_ID}." in out.getvalue()
+
+
+def test_a_rerun_picks_up_its_job_and_makes_a_new_one_after_a_failed_or_canceled_one(monkeypatch, tmp_path: Path):
+    api = FakeJobsApi([[("job", SUCCEEDED)] for _ in range(5)])
+    finished: dict[str, dict[str, Any]] = {}  # Jobs, by request ID, that failed or were canceled.
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        is_create = request.method == "POST" and request.url.path == "/v1/jobs"
+        if is_create and (job := finished.get(request.url.params["request"])):
+            api.requests.append(request)
+            return httpx.Response(202, json=job)
+        return api(request)
+
+    _use(monkeypatch, handler)
+
+    _predict(tmp_path, name="run")
+    _predict(tmp_path, name="run")
+    first, again = _posted_request_ids(api)
+    assert first == again
+
+    finished[first] = _job("canceled")
+    _predict(tmp_path, name="run")
+    assert _posted_request_ids(api)[2:] == [first, second := _posted_request_ids(api)[3]]
+    assert second != first
+
+    # Other inputs, or another run folder, make another job.
+    _predict(tmp_path, name="run", seed=7)
+    _predict(tmp_path, name="other")
+    assert len(set(_posted_request_ids(api))) == 4
+
+
+def test_the_access_token_goes_to_the_api_and_its_file_hosts_only(monkeypatch, tmp_path: Path):
+    elsewhere = "https://storage.example/files/f-2/download?signature=s"
+    job = json.loads(json.dumps(SUCCEEDED))
+    job["result"]["samples"][0]["confidence"]["url"] = elsewhere
+    api = FakeJobsApi([[("job", job)]])
+    _use(monkeypatch, api)
+
+    _predict(tmp_path, name="run")
+
+    sent = {str(r.url): r.headers.get("Authorization") for r in api.requests if r.url.path.startswith("/files/")}
+    assert sent == {f"{FILES}/files/f-1/download": "Bearer mu_at_test", elsewhere: None}
+    assert (tmp_path / "run" / "a0001_pae.npz").read_bytes() == b"contents of /files/f-2/download"
+
+
+@pytest.mark.parametrize(
+    ("url", "takes_token"),
+    [
+        (f"{API}/v1/jobs", True),
+        (f"{FILES}/files/f-1/download", True),
+        ("https://files.test/tree/a3m", True),
+        ("http://org-1.files.test/files/f-1/download", False),
+        ("https://org-1.files.test.example/files/f-1/download", False),
+        ("https://org-1-files.test/files/f-1/download", False),
+        ("https://test/files/f-1/download", False),
+    ],
+)
+def test_file_hosts_are_those_under_files_of_the_api_domain(url: str, takes_token: bool):
+    assert remote._takes_token(url, API) is takes_token
+
+
+@pytest.mark.parametrize(
+    "api_url", ["https://revanta.bio", "https://api.mu.revanta.bio", "http://localhost:8787", "http://127.0.0.1:8000"]
+)
+def test_msas_need_the_api_at_mu_of_its_domain(api_url: str):
+    api = FakeJobsApi([])
+    with pytest.raises(ValueError, match=r"--msa needs the API at mu\.<domain>"):
+        remote.MsaFiles(httpx.Client(transport=httpx.MockTransport(api)), api_url)
+    assert api.requests == []
+
+
+def test_a_stream_without_events_is_retried_with_backoff_then_given_up(monkeypatch, tmp_path: Path):
+    api = FakeJobsApi([[] for _ in range(remote.ATTEMPTS)])
+    _use(monkeypatch, api)
+    sleeps: list[float] = []
+    monkeypatch.setattr(remote.time, "sleep", sleeps.append)
+
+    with pytest.raises(RemoteJobError, match="ended without any event"):
+        _predict(tmp_path, name="run")
+
+    assert sleeps == [2.0, 4.0, 8.0, 10.0]
+
+
+def test_an_error_while_following_the_job_leaves_its_address(monkeypatch, tmp_path: Path):
+    api = FakeJobsApi(
+        [[("job", _job("running"))], AuthError("POST https://mu.test/v1/auth/refresh failed with HTTP 503.")]
+    )
+    _use(monkeypatch, api)
+    out = StringIO()
+
+    with pytest.raises(AuthError, match="HTTP 503"):
+        _predict(tmp_path, name="run", out=out)
+
+    assert f"See job {JOB_ID} at {API}/fold/jobs/{JOB_ID}" in out.getvalue()
+    assert not any(r.url.path.endswith("/cancel") for r in api.requests)
 
 
 def test_remote_requests_are_retried_and_api_errors_are_readable(monkeypatch, tmp_path: Path):
@@ -209,6 +341,20 @@ def _cache_key(path: Path | None) -> str:
     return path.name.split(".")[0]
 
 
+def _msa_paths(tmp_path: Path, seqs: Sequence[str]) -> tuple[dict[str, str], str]:
+    """Each sequence's unpaired MSA path in the organization's files, and the paired search's ``.json`` path."""
+    cache = msa_cache_paths(seqs, host_url=DEFAULT_HOST_URL, cache=tmp_path / "cache")
+    unpaired = {seq: _cache_key(paths[0]) for seq, paths in cache.items()}
+    paired = _cache_key(cache[seqs[0]][1])
+    return {seq: f"/tree/mufold/msa/{key[:2]}/{key}.a3m" for seq, key in unpaired.items()}, (
+        f"/tree/mufold/msa/{paired[:2]}/{paired}.json"
+    )
+
+
+def _key(path: str) -> str:
+    return path.rsplit("/", 1)[1].removesuffix(".a3m")
+
+
 def test_remote_msas_are_uploaded_under_their_msa_cache_keys(monkeypatch, tmp_path: Path):
     api = FakeJobsApi([[("job", SUCCEEDED)]])
     _use(monkeypatch, api)
@@ -217,42 +363,70 @@ def test_remote_msas_are_uploaded_under_their_msa_cache_keys(monkeypatch, tmp_pa
 
     _, output = _predict(tmp_path, sequences=("MKV", "MKV", "GGS"), name="run", msa=True)
 
-    # The organization's files are named like the local MSA cache's: by chain, and by complex for the paired search.
-    cache = msa_cache_paths(["MKV", "GGS"], host_url=DEFAULT_HOST_URL, cache=tmp_path / "cache")
-    unpaired, paired = {seq: _cache_key(paths[0]) for seq, paths in cache.items()}, _cache_key(cache["MKV"][1])
-
-    def path(seq: str, kind: str) -> str:
-        return (
-            f"/tree/mufold/msa/{unpaired[seq][:2]}/{unpaired[seq]}.a3m"
-            if kind == "unpaired"
-            else f"/tree/mufold/msa/{paired[:2]}/{paired}/{unpaired[seq]}.a3m"
-        )
-
-    kinds = ("unpaired", "paired")
-    assert api.uploads == {path(seq, kind): f">{kind[0]}\n{seq}\n".encode() for seq in ("MKV", "GGS") for kind in kinds}
+    # The organization's files are named like the local MSA cache's: by chain, and by complex for the paired search,
+    # whose MSAs are named by a JSON file uploaded after them.
+    unpaired, pairs = _msa_paths(tmp_path, ["MKV", "GGS"])
+    folder = pairs.removesuffix(".json")
+    paired = {
+        seq: next(p for p in api.uploads if p.startswith(f"{folder}/") and _key(p) == _key(unpaired[seq]))
+        for seq in unpaired
+    }
+    assert len({path.rsplit("/", 1)[0] for path in paired.values()}) == 1
+    assert json.loads(api.uploads.pop(pairs)) == {_key(unpaired[seq]): api.files[path] for seq, path in paired.items()}
+    assert api.uploads == {
+        path: f">{kind[0]}\n{seq}\n".encode()
+        for kind, paths in (("unpaired", unpaired), ("paired", paired))
+        for seq, path in paths.items()
+    }
     assert {r.url.host for r in api.requests if r.url.path.startswith("/tree/")} == {"org-1.files.test"}
     components = yaml.safe_load((tmp_path / "run" / "run.yaml").read_text())["assembly"]["components"]
-    msas = [{kind: api.files[path(seq, kind)] for kind in kinds} for seq in ("MKV", "MKV", "GGS")]
-    assert [c["msa"] for c in components] == msas
+    msas = {seq: {"unpaired": api.files[unpaired[seq]], "paired": api.files[paired[seq]]} for seq in unpaired}
+    assert [c["msa"] for c in components] == [msas["MKV"], msas["MKV"], msas["GGS"]]
     assert searches == [True]
     assert "[msa] 4 uploaded" in output
 
 
 def test_msas_the_organization_has_are_neither_searched_nor_uploaded(monkeypatch, tmp_path: Path):
     api = FakeJobsApi([[("job", SUCCEEDED)]])
-    unpaired = _cache_key(msa_cache_paths(["MKV"], cache=tmp_path / "cache")["MKV"][0])
-    api.files[f"/tree/mufold/msa/{unpaired[:2]}/{unpaired}.a3m"] = "f-shared"
+    unpaired, pairs = _msa_paths(tmp_path, ["MKV", "GGS"])
+    api.files |= {path: f"f-{seq}" for seq, path in unpaired.items()}
+    # Paired MSAs left by a search whose list was never uploaded are not used.
+    api.files[f"{pairs.removesuffix('.json')}/stale/{_key(unpaired['MKV'])}.a3m"] = "f-stale"
+    api.uploads[pairs] = json.dumps({_key(path): f"f-{seq}-paired" for seq, path in unpaired.items()}).encode()
     _use(monkeypatch, api)
     searches: list[bool] = []
     monkeypatch.setattr(predict_mod, "fetch_alignments", _fake_alignments(searches))
 
-    _, output = _predict(tmp_path, name="run", msa=True)
+    _, output = _predict(tmp_path, sequences=("MKV", "GGS"), name="run", msa=True)
 
     components = yaml.safe_load((tmp_path / "run" / "run.yaml").read_text())["assembly"]["components"]
-    assert components[0]["msa"] == {"unpaired": "f-shared"}
+    assert [c["msa"] for c in components] == [
+        {"unpaired": f"f-{seq}", "paired": f"f-{seq}-paired"} for seq in ("MKV", "GGS")
+    ]
     assert searches == []
-    assert api.uploads == {}
-    assert "[msa] 1 found" in output
+    assert list(api.uploads) == [pairs]
+    assert "[msa] 4 found" in output
+
+
+def test_a_paired_search_named_first_by_a_parallel_run_is_used_whole(monkeypatch, tmp_path: Path):
+    api = FakeJobsApi([[("job", SUCCEEDED)]])
+    unpaired, pairs = _msa_paths(tmp_path, ["MKV", "GGS"])
+    theirs = {seq: f"f-{seq}-theirs" for seq in unpaired}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == pairs:
+            # The other run's search was named while this run uploaded its own.
+            api.files[pairs] = "f-their-list"
+            api.uploads[pairs] = json.dumps({_key(unpaired[seq]): file_id for seq, file_id in theirs.items()}).encode()
+        return api(request)
+
+    _use(monkeypatch, handler)
+    monkeypatch.setattr(predict_mod, "fetch_alignments", _fake_alignments([]))
+
+    _predict(tmp_path, sequences=("MKV", "GGS"), name="run", msa=True)
+
+    components = yaml.safe_load((tmp_path / "run" / "run.yaml").read_text())["assembly"]["components"]
+    assert [c["msa"]["paired"] for c in components] == [theirs["MKV"], theirs["GGS"]]
 
 
 def test_an_msa_uploaded_by_a_parallel_run_is_reused(monkeypatch, tmp_path: Path):
@@ -303,7 +477,7 @@ def test_a_failed_msa_lookup_drops_the_lookups_not_yet_sent(monkeypatch, tmp_pat
     with pytest.raises(RemoteJobError, match="No access to these files"):
         _predict(tmp_path, sequences=sequences, name="run", msa=True)
 
-    # 5 chains have 10 MSAs to look up; one more may already have been sent when the first failed.
+    # 5 chains have 5 unpaired MSAs to look up; one more may already have been sent when the first failed.
     assert len(lookups) <= 2
 
 
