@@ -82,12 +82,12 @@ def recycle[T](step: Callable[[T, Any], T], carry: T, steps: int, xs: Any = None
     def body(c: T, item: Any) -> tuple[T, None]:
         return run_step(c, item), None
 
-    if stop_gradient and steps > 1:
+    if steps == 1:
+        first = None if scan_xs is None else jax.tree.map(lambda a: a[0], scan_xs)
+        return run_step(jax.lax.stop_gradient(carry) if stop_gradient else carry, first)
+    if stop_gradient:
         head = None if scan_xs is None else jax.tree.map(lambda a: a[:-1], scan_xs)
         carry, _ = jax.lax.scan(body, carry, head, length=steps - 1)
         last = None if scan_xs is None else jax.tree.map(lambda a: a[-1], scan_xs)
         return run_step(jax.lax.stop_gradient(carry), last)
-    if stop_gradient:  # one pass: the carry it starts from is not differentiated
-        carry = jax.lax.stop_gradient(carry)
-    carry, _ = jax.lax.scan(body, carry, scan_xs, length=steps)
-    return carry
+    return jax.lax.scan(body, carry, scan_xs, length=steps)[0]
