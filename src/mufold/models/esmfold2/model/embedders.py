@@ -8,7 +8,7 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import compute_dtype
 
 __all__ = [
     "LanguageModelShim",
@@ -264,9 +264,7 @@ class LanguageModelShim(eqx.Module):
         s2p = self.base_z_mlp[0]
         assert isinstance(s2p, SingleToPair)
         lm_1d = self._combine_single(hidden_states)
-        dtype = compute_dtype()
-        with autocast(jnp.float32 if dtype == jnp.float16 else dtype):
-            return s2p.downproject(lm_1d)
+        return s2p.downproject(lm_1d)
 
     def slab_from_projected(
         self,
@@ -280,17 +278,15 @@ class LanguageModelShim(eqx.Module):
     ) -> Float[Array, "r n d_z"]:
         s2p = self.base_z_mlp[0]
         assert isinstance(s2p, SingleToPair)
-        dtype = compute_dtype()
         fused_key = dropout_key if (lm_dropout > 0 and dropout_keep is None) else None
-        with autocast(jnp.float32 if dtype == jnp.float16 else dtype):
-            slab = s2p.slab_from_downprojected(
-                x_down,
-                start,
-                size,
-                post_layers=self.base_z_mlp[1:],
-                dropout_key=fused_key,
-                dropout_rate=lm_dropout if fused_key is not None else 0.0,
-            )
+        slab = s2p.slab_from_downprojected(
+            x_down,
+            start,
+            size,
+            post_layers=self.base_z_mlp[1:],
+            dropout_key=fused_key,
+            dropout_rate=lm_dropout if fused_key is not None else 0.0,
+        )
         if lm_dropout > 0 and dropout_keep is not None:
             keep_sl = jax.lax.dynamic_slice_in_dim(dropout_keep, start, size, axis=0)
             slab = slab * (keep_sl.astype(slab.dtype) / (1.0 - lm_dropout))
@@ -309,21 +305,18 @@ class LanguageModelShim(eqx.Module):
                 "lm_dropout > 0 needs the caller's dropout_keep mask or dropout_key (randomness is an argument)"
             )
         lm_1d = self._combine_single(hidden_states)
-        # Products of two projected ESM-C features can exceed FP16 range before the final LayerNorm.
-        dtype = compute_dtype()
         fused_key = dropout_key if (lm_dropout > 0 and dropout_keep is None) else None
-        with autocast(jnp.float32 if dtype == jnp.float16 else dtype):
-            if self.base_z_mlp and isinstance(self.base_z_mlp[0], SingleToPair):
-                lm_z = self.base_z_mlp[0](
-                    lm_1d,
-                    post_layers=self.base_z_mlp[1:],
-                    dropout_key=fused_key,
-                    dropout_rate=lm_dropout if fused_key is not None else 0.0,
-                )
-            else:
-                lm_z = lm_1d
-                for layer in self.base_z_mlp:
-                    lm_z = layer(lm_z)  # [n, n, d_z]
+        if self.base_z_mlp and isinstance(self.base_z_mlp[0], SingleToPair):
+            lm_z = self.base_z_mlp[0](
+                lm_1d,
+                post_layers=self.base_z_mlp[1:],
+                dropout_key=fused_key,
+                dropout_rate=lm_dropout if fused_key is not None else 0.0,
+            )
+        else:
+            lm_z = lm_1d
+            for layer in self.base_z_mlp:
+                lm_z = layer(lm_z)  # [n, n, d_z]
         if lm_dropout > 0 and dropout_keep is not None:
             lm_z = lm_z * (dropout_keep.astype(lm_z.dtype) / (1.0 - lm_dropout))
         elif (

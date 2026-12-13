@@ -157,7 +157,6 @@ class Protenix(eqx.Module):
             n_pairmixer_blocks=c.n_pairmixer_blocks,
             c_z_pairmixer=c.c_z_pairmixer,
             c_z_pairformer=c.c_z_pairformer,
-            fp32_single=c.fp32_single,
         )
         stage = lambda s: {"n_blocks": s.n_blocks, "n_heads": s.n_heads}  # noqa: E731
         self.diffusion_module = DiffusionModule(
@@ -199,25 +198,25 @@ class Protenix(eqx.Module):
         self.config = config
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
-        subtrees: tuple[Any, ...] = (
+        return (
             self.input_embedder,
             self.linear_no_bias_sinit,
             self.linear_no_bias_zinit1,
             self.linear_no_bias_zinit2,
             self.relative_position_encoding,
             self.linear_no_bias_token_bond,
+            self.linear_no_bias_s,
             self.msa_module.linear_no_bias_m,
             self.msa_module.linear_no_bias_s,
         )
-        return (*subtrees, self.linear_no_bias_s) if self.config.fp32_single else subtrees
 
     # ----------------------------------------------------------------------------------------- trunk
 
     def embed_inputs(self, batch: dict[str, Any]) -> EmbeddedInputs:
-        with autocast(None if self.config.fp32_single else compute_dtype()):
+        with autocast(None):
             s_inputs = self.input_embedder(batch, batch["restype"].shape[-2])
             s_init = self.linear_no_bias_sinit(s_inputs)
-        z_init = self.initial_pair(s_init, batch)
+            z_init = self.initial_pair(s_init, batch)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def initial_pair(
@@ -266,7 +265,6 @@ class Protenix(eqx.Module):
         stop_recycling_gradient: bool = False,
         remat: bool = False,
         padded: bool = True,
-        fp32_residuals: bool = False,
         embedded: EmbeddedInputs | None = None,
     ) -> TrunkOutputs:
         n_cycle = self.config.n_cycle if n_cycle is None else n_cycle
@@ -274,13 +272,12 @@ class Protenix(eqx.Module):
         pairs = pair_mask(token_mask) if padded else None
         attn_bias = key_mask_bias(token_mask) if padded else None
 
-        use_bf16_z = not fp32_residuals and bf16_pair_carry(int(token_mask.shape[0]), remat=remat)
-        with autocast(None if fp32_residuals else compute_dtype()):
-            if embedded is None:
-                embedded = self.embed_inputs(batch)
-            s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
-            assert s_init is not None
-            assert z_init is not None
+        use_bf16_z = bf16_pair_carry(int(token_mask.shape[0]), remat=remat)
+        if embedded is None:
+            embedded = self.embed_inputs(batch)
+        s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
+        assert s_init is not None
+        assert z_init is not None
         if use_bf16_z:
             z_init = z_init.astype(jnp.bfloat16)
         # Match the residual stream dtype to avoid widening bfloat16 activations.
@@ -297,8 +294,8 @@ class Protenix(eqx.Module):
             initial_state,
             s_init,
             z_init,
-            dtype=jnp.float32 if fp32_residuals else None,
-            z_dtype=jnp.bfloat16 if use_bf16_z else None,
+            dtype=jnp.float32,
+            z_dtype=jnp.bfloat16 if use_bf16_z else jnp.float32,
         )
         msa = batch["msa"]
         msa_in = msa.astype(s_inputs.dtype) if msa.ndim == 3 else msa
@@ -346,7 +343,7 @@ class Protenix(eqx.Module):
                 active_seqs = None
 
             # Embed the alignment per recycle rather than holding [S, N, c_m] across all recycles and Pairformer.
-            with autocast(None if fp32_residuals else compute_dtype()):
+            with autocast(jnp.bfloat16 if use_bf16_z else None):
                 embedded_msa = self.msa_module.embed_msa(
                     msa_c,
                     has_del_c,
@@ -367,7 +364,7 @@ class Protenix(eqx.Module):
                 remat=remat,
                 prepared_pair=msa_prepared,
             )
-            with autocast(None if self.config.fp32_single else compute_dtype()):
+            with autocast(None):
                 s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
             s_next, z = self.pairformer_stack(
                 s,

@@ -31,7 +31,7 @@ def test_hidden_states_and_the_final_state_agree(models):
 
 
 @pytest.mark.skipif(not mlx_available(), reason="requires MLX")
-@pytest.mark.parametrize("precision", [None, "fp16", "bf16", "fp32"])
+@pytest.mark.parametrize("precision", [None, "bf16", "fp32"])
 def test_scanned_bfloat16_checkpoint_accepts_each_compute_precision(models, precision):
     plain = jax.tree.map(lambda w: w.astype(jnp.bfloat16), models[0])
     a = plain(IDS, precision=precision).last_hidden_state

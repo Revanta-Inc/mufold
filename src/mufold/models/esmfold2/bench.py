@@ -41,7 +41,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--esmc-scan", action="store_true", help="ESM-C's blocks stacked and run as a scan")
     parser.add_argument(
         "--precision",
-        choices=("fp32", "fp16", "bf16"),
+        choices=("fp32", "bf16"),
         default=None,
         help="the pair trunk's precision (default: the model's)",
     )

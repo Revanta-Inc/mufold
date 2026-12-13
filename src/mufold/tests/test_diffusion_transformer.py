@@ -242,7 +242,7 @@ def test_diffusion_transformer_vmap_over_scan_with_multi_sample_bias():
     assert rel < 0.05
 
 
-def test_prepare_dt_weights_allow_fp8_flag_and_legacy_fallback(monkeypatch):
+def test_prepare_dt_weights_requests_bf16_and_skips_legacy_fp8_only_backend(monkeypatch):
     from types import SimpleNamespace
 
     from mufold.nn import diffusion_transformer as dt_mod
@@ -256,7 +256,6 @@ def test_prepare_dt_weights_allow_fp8_flag_and_legacy_fallback(monkeypatch):
     with autocast(jnp.bfloat16):
         monkeypatch.setattr(dt_mod, "cuda_dt", lambda: modern)
         assert t.prepare_dt_weights() == "ok"
-        assert t.prepare_dt_weights(allow_fp8=True) == "ok"
-        assert seen == [False, True]
+        assert seen == [False]
         monkeypatch.setattr(dt_mod, "cuda_dt", lambda: legacy)
         assert t.prepare_dt_weights() is None

@@ -51,7 +51,7 @@ def swiglu_transition(
     stream_dtype = x.dtype if update is None else jnp.result_type(x.dtype, update.dtype)
     if (
         x.size > 0
-        and jnp.dtype(stream_dtype) in (jnp.bfloat16, jnp.float16, jnp.float32)
+        and jnp.dtype(stream_dtype) in (jnp.bfloat16, jnp.float32)
         and fused_swiglu_supported(comp, x.shape[-1], w12, w3)
     ):
         return hpf_jax.swiglu_transition(

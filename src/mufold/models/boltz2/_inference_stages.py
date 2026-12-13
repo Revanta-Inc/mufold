@@ -122,6 +122,8 @@ def _stages(bundle: tuple[Boltz2, Any], statics: Mapping[str, Any]) -> tuple:
             if not plan.keep_confidence_logits:
                 for name in ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits"):
                     out.pop(name, None)
+            elif bf16_pair_carry(int(feats["token_pad_mask"].shape[0]), precision=plan.precision):
+                return {k: (v if k in ("pae_logits", "pde_logits") else widen_float32(v)) for k, v in out.items()}
             return widen_float32(out)
 
     def affinity(params: Any, feats: dict, trunk: TrunkOutput, coords: jax.Array, iptm: jax.Array) -> dict:

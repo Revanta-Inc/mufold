@@ -44,7 +44,7 @@ a complex.
 | `--sampling-steps N` | model preset | Diffusion steps. |
 | `--num-samples N` | `1` | Samples to generate, ranked best first. |
 | `--seed INT` | `0` | Random seed. |
-| `--precision MODE` | `auto` | `auto`, `bf16`, `fp16` or `fp32`. |
+| `--precision MODE` | `auto` | `auto`, `bf16` or `fp32`. |
 | `--kernel BACKEND` | `auto` | Triangle kernels: `auto`, `highpairformer` or `xla`. |
 | `--no-progress` | off | One-line logs instead of progress bars (the default off a terminal). |
 | `-q, --quiet` | off | Print errors only. |

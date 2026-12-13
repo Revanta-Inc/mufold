@@ -28,7 +28,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--objectives", default=",".join(OBJECTIVES), help="--sweep: comma-separated objectives")
     parser.add_argument(
         "--precision",
-        choices=("fp32", "fp16", "bf16"),
+        choices=("fp32", "bf16"),
         default=default_precision(non_mlx="fp32"),
         help="the trunk's precision",
     )
@@ -226,7 +226,7 @@ def breakdown(args: argparse.Namespace) -> dict[str, Any]:
     msa_mask = (rows[:, None] & f["token_mask"][None, :]).astype(jnp.float32)
     coords = jax.random.normal(rng, (f["ref_pos"].shape[0], 3)) * 10
     # Match the design trunk's actual residual and mask dtypes in each component.
-    s = s.astype(jnp.float32 if c.fp32_single or dtype is None else dtype)
+    s = s.astype(jnp.float32)
     z = z.astype(jnp.float32 if dtype is None else dtype)
     msa = msa.astype(jnp.float32 if dtype is None else dtype)
     data = f | {

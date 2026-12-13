@@ -17,7 +17,6 @@ from mufold.models.esmfold2.model.msa import (
     subsample_msa,
 )
 from mufold.models.esmfold2.tests import _fixtures as fx_
-from mufold.nn.precision import autocast
 from mufold.nn.scan import Stacked
 from mufold.tests._fixtures import highest_precision as highest_precision
 
@@ -85,23 +84,6 @@ def run_msa_encoder_block_final(fx, inp):
         inp["m"], inp["pair"], inp["msa_attention_mask"], inp["pair_attention_mask"], kernel="xla"
     )
     return {"m": m, "pair": pair}
-
-
-def test_fp16_msa_block_preserves_large_updates_and_projects_before_averaging():
-    block = MSAEncoderBlock(C_MSA, C_PAIR, D_HIDDEN, HEADS, HEAD_WIDTH, key=KEY)
-    block = eqx.tree_at(lambda b: b.msa_transition.ffn.w3.weight, block, replace_fn=lambda w: w * 1e6)
-    m = jnp.broadcast_to(jax.random.normal(KEY, (3, 1, C_MSA)), (3, 32, C_MSA))
-    pair = jnp.zeros((3, 3, C_PAIR))
-    masks = jnp.ones(m.shape[:2]), jnp.ones((3, 3))
-    # The mean fits in FP16, but projecting the sum over 32 rows exceeds its range.
-    scale = 4096 / jnp.max(jnp.abs(block.outer_product_mean(m, masks[0])))
-    block = eqx.tree_at(lambda b: b.outer_product_mean.Wout.weight, block, replace_fn=lambda w: w * scale)
-    expected_m, expected_pair = block(m, pair, *masks)
-    with autocast(jnp.float16):
-        actual_m, actual_pair = block(m, pair, *masks)
-    assert np.abs(expected_m).max() > np.finfo(np.float16).max
-    for actual, expected in ((actual_m, expected_m), (actual_pair, expected_pair)):
-        assert np.linalg.norm(actual - expected) < 0.01 * np.linalg.norm(expected)
 
 
 def _run_experimental_block(fx, inp):

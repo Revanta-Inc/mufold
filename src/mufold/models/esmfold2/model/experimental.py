@@ -16,7 +16,7 @@ from mufold.nn.chunk import update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["ESMFold2Experimental"]
@@ -115,7 +115,6 @@ class ESMFold2Experimental(ESMFold2Common):
         remat: bool,
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
-        fp32_residuals: bool = False,
         return_state: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         cfg = self.config
@@ -127,12 +126,7 @@ class ESMFold2Experimental(ESMFold2Common):
         rate_lm = cfg.lm_dropout if lm_dropout is None else lm_dropout
         large_n = n_tokens > large_n_above()
         recompute_z_init = inputs.z_init is None or n_tokens > large_n_above(2.0)
-        keep_bf16_out = compute == jnp.bfloat16 and not fp32_residuals and large_n
-        work_dtype = (
-            jnp.dtype(compute)
-            if (compute is not None and not fp32_residuals)
-            else (jnp.float32 if inputs.z_init is None else inputs.z_init.dtype)
-        )
+        work_dtype = jnp.bfloat16 if bf16_pair_carry(n_tokens, remat=remat) else jnp.float32
         drop_key = None if draws.lm_dropout_keys is None else draws.lm_dropout_keys[0]
         loop, xs = msa_loop(self.msa_encoder, f, draws, inputs.token_mask, steps)
         # ExperimentalMSAEncoder gates single-row MSAs by track=False (0.0); skip vacuous 2x allocation at large N.
@@ -152,8 +146,7 @@ class ESMFold2Experimental(ESMFold2Common):
                     dropout_key=drop_key,
                     lm_dropout=rate_lm,
                 ).astype(z_init.dtype)
-            if compute is not None and not fp32_residuals:
-                z_init = z_init.astype(compute)
+            z_init = z_init.astype(work_dtype)
         else:
             with autocast(None):
                 z1_1d = self.z_init_1(inputs.s_inputs)
@@ -217,6 +210,5 @@ class ESMFold2Experimental(ESMFold2Common):
             return self.folding_trunk(z, pair_mask, kernel=kernel, remat=remat, prepared=q_folding), None
 
         z = scan_loops(step, start_z, xs, steps=steps, stop_gradient=stop_recycling_gradient)
-        out_dtype = jnp.bfloat16 if keep_bf16_out else jnp.float32
-        z_out = z.astype(out_dtype)
+        z_out = z.astype(work_dtype)
         return z_out, (RecyclingState(None, z_out) if return_state else None)

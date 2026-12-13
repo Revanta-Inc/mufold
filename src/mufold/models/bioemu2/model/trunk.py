@@ -368,16 +368,13 @@ class PairMixerMSAModule(eqx.Module):
         *,
         kernel: TriangleKernel,
         remat: bool,
-        fp32_residuals: bool = False,
         prepared: tuple[Any, Any, Any, Any] | None = None,
     ) -> Array:
         parts = [feats["msa"], feats["has_deletion"][..., None], feats["deletion_value"][..., None]]
         if self.use_paired_feature:
             parts.append(feats["msa_paired"][..., None])
-        with autocast(None if fp32_residuals else compute_dtype()):
+        with autocast(jnp.bfloat16 if bf16_pair_carry(int(z.shape[0]), remat=remat) else None):
             m = self.msa_proj(jnp.concatenate(parts, -1)) + self.s_proj(emb)[None, :]
-        if fp32_residuals:
-            m = m.astype(jnp.float32)
         mask = feats["token_pad_mask"]
         pair_mask = mask[:, None] & mask[None, :]
         if not self.layers:
@@ -498,10 +495,8 @@ class PairMixerSequenceEmbedder(eqx.Module):
         self,
         s_inputs: Array,
         feats: dict[str, Array],
-        *,
-        fp32_residuals: bool = False,
     ) -> EmbeddedInputs:
-        with autocast(None if fp32_residuals else compute_dtype()):
+        with autocast(None):
             s_init = self.s_init(s_inputs)
             z_init = self.z_init_1(s_inputs)[:, None] + self.z_init_2(s_inputs)[None, :]
             if self.method_conditioning is not None:
@@ -511,8 +506,6 @@ class PairMixerSequenceEmbedder(eqx.Module):
             z_init = z_init + self.rel_pos(feats) + self.token_bonds(feats["token_bonds"])
             if self.contact_conditioning is not None:
                 z_init = z_init + self.contact_conditioning(feats)
-            if fp32_residuals:
-                s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def __call__(
@@ -526,24 +519,21 @@ class PairMixerSequenceEmbedder(eqx.Module):
         kernel: TriangleKernel = "auto",
         remat: bool = False,
         unconditional: bool = False,
-        fp32_residuals: bool = False,
         embedded: EmbeddedInputs | None = None,
     ) -> RecyclingState:
         mask = feats["token_pad_mask"]
         n = int(mask.shape[0])
-        z_dtype = jnp.float32 if fp32_residuals else (jnp.bfloat16 if bf16_pair_carry(n, remat=remat) else None)
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(n, remat=remat) else jnp.float32
         slab_fn: Callable[[Array | int, int], Array] | None = None
         z_init: Array | None = None
         if embedded is not None:
             assert embedded.s_init is not None
             assert embedded.z_init is not None
-            s_init, z_init = embedded.s_init, embedded.z_init
-            if fp32_residuals:
-                s_init, z_init = s_init.astype(jnp.float32), z_init.astype(jnp.float32)
+            s_init, z_init = embedded.s_init, embedded.z_init.astype(z_dtype)
             s_inputs = embedded.s_inputs
             c_z = int(z_init.shape[-1])
         else:
-            with autocast(None if fp32_residuals else compute_dtype()):
+            with autocast(None):
                 s_init = self.s_init(s_inputs)
                 z1 = self.z_init_1(s_inputs)
                 z2 = self.z_init_2(s_inputs)
@@ -564,9 +554,9 @@ class PairMixerSequenceEmbedder(eqx.Module):
                     z_sl = z_sl + self.rel_pos.row_slice(feats, i0, size) + self.token_bonds(tb_sl)
                     if self.contact_conditioning is not None:
                         z_sl = z_sl + self.contact_conditioning.row_slice(feats, i0, size)
-                    return z_sl.astype(z_dtype) if z_dtype is not None else z_sl
+                    return z_sl.astype(z_dtype)
 
-                recompute_z_init = not unconditional and not fp32_residuals and n > large_n_above(2.0)
+                recompute_z_init = not unconditional and n > large_n_above(2.0)
                 if recompute_z_init:
                     slab_fn = init_pair_slab
                 else:
@@ -575,28 +565,19 @@ class PairMixerSequenceEmbedder(eqx.Module):
                         init_pair_slab,
                         chunk_size=row_chunk_size(n, n * (3 * c_z) * 4),
                     )
-                if fp32_residuals:
-                    s_init = s_init.astype(jnp.float32)
         if unconditional:
             if self.uncond_transition is None:
                 raise ValueError("this checkpoint has no unconditional trunk")
             assert z_init is not None
             return RecyclingState(s_init, z_init + self.uncond_transition(self.z_norm(z_init)))
         pair_mask = mask[:, None] & mask[None, :]
-        if z_dtype is not None:
-            carry_z_dtype = z_dtype
-        elif z_init is not None:
-            carry_z_dtype = z_init.dtype
-        else:
-            assert slab_fn is not None
-            carry_z_dtype = jax.eval_shape(lambda: slab_fn(0, min(n, 1))).dtype
-        z_like: Any = jax.ShapeDtypeStruct((n, n, c_z), carry_z_dtype) if z_init is None else z_init
+        z_like: Any = jax.ShapeDtypeStruct((n, n, c_z), z_dtype) if z_init is None else z_init
         carry = initial_carry(
             initial_state,
             s_init,
             z_like,
-            dtype=jnp.float32 if fp32_residuals else None,
-            z_dtype=carry_z_dtype,
+            dtype=jnp.float32,
+            z_dtype=z_dtype,
         )
         q_msa = self.msa_module.prepare_weights(carry[1], kernel)
         q_mixer = self.pairmixer_module.prepare_weights(carry[1], kernel)
@@ -605,9 +586,7 @@ class PairMixerSequenceEmbedder(eqx.Module):
             s, z = carry_
             s = s_init + self.s_recycle(self.s_norm(s))
             z = _recycle_pair(z_init, z, self.z_norm, self.z_recycle, z_dtype=z_dtype, init_pair_slab=slab_fn)
-            z = self.msa_module(
-                z, s_inputs, feats, kernel=kernel, remat=remat, fp32_residuals=fp32_residuals, prepared=q_msa
-            )
+            z = self.msa_module(z, s_inputs, feats, kernel=kernel, remat=remat, prepared=q_msa)
             return s, self.pairmixer_module(z, pair_mask, kernel=kernel, remat=remat, prepared=q_mixer)
 
         s, z = recycle(

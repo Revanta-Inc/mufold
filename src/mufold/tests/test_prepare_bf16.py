@@ -44,7 +44,7 @@ def test_protenix2_and_mol1_prepare_bf16(on_cpu) -> None:
     p2 = eqx.filter_eval_shape(prepare, p2_shape, dtype=jnp.bfloat16)
     assert isinstance(p2.pairformer_stack.blocks, Stacked)
     assert p2.pairformer_stack.blocks.params.tri_mul_out.linear_a_p.weight.dtype == jnp.bfloat16
-    assert p2.pairformer_stack.blocks.params.attention_pair_bias.attention.linear_q.weight.dtype == jnp.bfloat16
+    assert p2.pairformer_stack.blocks.params.attention_pair_bias.attention.linear_q.weight.dtype == jnp.float32
     diff_attn = p2.diffusion_module.diffusion_transformer.blocks.params.attention_pair_bias
     assert diff_attn.attention.linear_q.weight.dtype == jnp.bfloat16
     # Explicit fp32 boundaries: distogram, confidence PAE/PDE, embedders, DiffusionConditioning, atom enc/dec.
@@ -60,7 +60,7 @@ def test_protenix2_and_mol1_prepare_bf16(on_cpu) -> None:
     with pytest.raises(ValueError, match="loaded in bfloat16"):
         check_weight_precision(p2, "fp32")
 
-    # Mol-1 sets fp32_single=True and mixes PairMixerBlock + PairformerBlock (Grouped).
+    # Mol-1 mixes PairMixerBlock + PairformerBlock (Grouped) while keeping single-track weights fp32.
     mol_shape = eqx.filter_eval_shape(Protenix, mol1_base(), key=jax.random.key(0))
     mol = eqx.filter_eval_shape(prepare, mol_shape, dtype=jnp.bfloat16)
     assert isinstance(mol.pairformer_stack.blocks, Grouped)

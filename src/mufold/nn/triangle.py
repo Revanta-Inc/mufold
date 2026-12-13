@@ -145,7 +145,7 @@ def _xla_update(
         bias = jnp.zeros((width,), comp) if bias is None else bias
         return bias[:, None, None]
 
-    # Run layer_norm_in on the un-cast residual stream (keeping fp32 stats and VJP when fp32_residuals=True).
+    # Run layer_norm_in on the un-cast residual stream (keeping fp32 stats and VJP when z is fp32).
     z_norm = layer_norm(z, w.norm_in_weight, w.norm_in_bias, eps, fast_variance=fast_variance)
     (z_norm_c,) = cast(z_norm)
     projected = jnp.einsum("...ijc,oc->...oij", z_norm_c, jnp.concatenate([w.p_in_weight, w.g_in_weight]))

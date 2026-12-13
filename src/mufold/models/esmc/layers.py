@@ -191,7 +191,7 @@ class EsmcUnifiedTransformerBlock(eqx.Module):
 def _cuda_attn_supported(dtype: Any, head_dim: int | None) -> bool:
     return (
         cuda_rt_available()
-        and dtype in (jnp.bfloat16, jnp.float16)
+        and dtype == jnp.bfloat16
         and jax.config.jax_default_matmul_precision is None
         and (head_dim is None or hpf_jax.supports_triangle_attention(dtype, head_dim))
     )

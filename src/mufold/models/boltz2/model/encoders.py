@@ -371,6 +371,8 @@ class AtomAttentionDecoder(eqx.Module):
 
 
 class InputEmbedder(eqx.Module):
+    fp32_weights: ClassVar[bool] = True
+
     atom_encoder: AtomEncoder
     atom_enc_proj_z: list  # nn.Sequential(LayerNorm, Linear(bias=False))
     atom_attention_encoder: AtomAttentionEncoder

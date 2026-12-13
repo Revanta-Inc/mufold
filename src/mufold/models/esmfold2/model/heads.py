@@ -11,10 +11,10 @@ from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel
+from mufold.nn.kernels import TriangleKernel, is_differentiating
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 
 __all__ = [
     "MAX_ATOMS_PER_TOKEN",
@@ -117,7 +117,9 @@ def _project_pair_head(
     """Row-chunked pair head projection + streaming softmax expectation (and optional TM expectation)."""
     n, _, c = pair.shape
     n_bins = head.out_features
-    compact_logits = keep_logits and pair.dtype == jnp.bfloat16 and n > large_n_above()
+    compact_logits = (
+        keep_logits and pair.dtype == jnp.bfloat16 and bf16_pair_carry(n, precision="bf16") and not is_differentiating()
+    )
 
     def slab(p_sl: Array) -> tuple[Array | None, Array, Array | None]:
         x = p_sl.astype(jnp.float32)
@@ -361,7 +363,7 @@ class _ConfidenceHeadBase(eqx.Module):
         compute_tm_expected: bool = False,
     ) -> dict[str, Array]:
         n = int(z.shape[0])
-        use_bf16_pair = trunk_dtype == jnp.bfloat16 and n > large_n_above()
+        use_bf16_pair = bf16_pair_carry(n, precision="bf16" if trunk_dtype == jnp.bfloat16 else "fp32", remat=remat)
         if initial_pair is None:
             pair = self.initial_pair(
                 s_inputs,
