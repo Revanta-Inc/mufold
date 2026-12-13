@@ -9,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, large_n_above
+from mufold.nn.precision import autocast
 from mufold.nn.transition import Transition
 
 __all__ = ["FourierEmbedding", "PairwiseConditioning", "SingleConditioning"]
@@ -113,11 +113,7 @@ class PairwiseConditioning(eqx.Module):
 
         n, _, c_z = z_trunk.shape
         c_in = self.dim_pairwise_init_proj[1].in_features
-        rc = (
-            row_chunk
-            if row_chunk is not None
-            else row_chunk_size(n, n * max(c_in, 4 * c_z) * 4, budget=64 << 20, max_chunk=n)
-        )
+        rc = row_chunk_size(n, n * max(c_in, 4 * c_z) * 4, chunk_size=row_chunk)
         if relpos is not None:
 
             def get_rel(i0: Array | int, sz: int) -> Array:
@@ -129,5 +125,4 @@ class PairwiseConditioning(eqx.Module):
             n,
             lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=0), get_rel(i0, sz)),
             chunk_size=rc,
-            threshold=None if row_chunk is not None else large_n_above(),
         )

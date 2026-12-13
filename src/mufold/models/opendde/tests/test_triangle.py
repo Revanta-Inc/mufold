@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.nn.triangle import TriangleAttention, row_chunk_size
+from mufold.nn.triangle import TriangleAttention
 
 
 def randomize(module, key):
@@ -17,15 +17,6 @@ def randomize(module, key):
             for k, leaf in zip(keys, leaves, strict=True)
         ],
     )
-
-
-def test_row_chunk_size_only_kicks_in_above_the_budget():
-    budget = 1 << 20
-    assert row_chunk_size(16, 4, 16, 4, budget) is None
-    chunk = row_chunk_size(4096, 4, 256, 4, budget)
-    assert chunk is not None
-    assert chunk * 4 * 256 * 256 * 4 <= budget
-    assert row_chunk_size(8, 8, 4096, 4, budget) == 1
 
 
 @pytest.mark.parametrize("chunk", [1, 5, 8, 37])

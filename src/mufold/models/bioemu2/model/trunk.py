@@ -313,10 +313,7 @@ class PairMixerMSALayer(eqx.Module):
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
         m = self.msa_transition(m, kernel=kernel, residual=True, update=self.pair_weighted_averaging(m, z, mask))
-        if z.dtype == jnp.bfloat16 and z.shape[0] > large_n_above():
-            z = self.outer_product_mean(m, msa_mask, z_acc=z)
-        else:
-            z = z + self.outer_product_mean(m, msa_mask)
+        z = self.outer_product_mean(m, msa_mask, z_acc=z)
         if pair_plan is not None and prepared_pair is not None:
             return pair_plan.apply(
                 z, mask, prepared_pair, fallback_swiglu=lambda x: self.z_transition(x, kernel=kernel, residual=True)
@@ -421,16 +418,10 @@ def _recycle_pair(
     if z_init is None and init_pair_slab is None:
         raise ValueError("either z_init or init_pair_slab must be provided")
     n, _, c_z = z.shape
-    if row_chunk is None and init_pair_slab is None and not bf16_pair_carry(n) and n <= large_n_above():
-        assert z_init is not None
-        upd = z_recycle(z_norm(z))
-        return z_init + (upd.astype(z_dtype) if z_dtype is not None and upd.dtype != z_dtype else upd)
-    if row_chunk is not None:
-        rc = row_chunk
-    elif init_pair_slab is not None:
-        rc = row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20)
+    if init_pair_slab is not None:
+        rc = row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20, chunk_size=row_chunk)
     else:
-        rc = row_chunk_size(n, n * c_z * max(z.dtype.itemsize, 2), budget=512 << 20)
+        rc = row_chunk_size(n, n * c_z * max(z.dtype.itemsize, 2), budget=512 << 20, chunk_size=row_chunk)
 
     def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
         if init_pair_slab is not None:
@@ -582,8 +573,7 @@ class PairMixerSequenceEmbedder(eqx.Module):
                     z_init = map_rows(
                         n,
                         init_pair_slab,
-                        chunk_size=row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20),
-                        threshold=large_n_above(),
+                        chunk_size=row_chunk_size(n, n * (3 * c_z) * 4),
                     )
                 if fp32_residuals:
                     s_init = s_init.astype(jnp.float32)

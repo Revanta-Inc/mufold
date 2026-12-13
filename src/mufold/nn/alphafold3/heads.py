@@ -11,7 +11,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel, is_differentiating
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 
 __all__ = ["ConfidenceHead", "ConfidencePredictions", "DistogramHead", "bin_one_hot"]
 
@@ -150,13 +150,7 @@ class ConfidenceHead(eqx.Module):
         n = int(z_trunk.shape[-2])
         c_z = int(z_trunk.shape[-1])
         in_place = z_trunk.dtype == jnp.bfloat16 and z_trunk.ndim == 3 and s1.dtype == jnp.bfloat16
-        if row_chunk is None and not (in_place and n > large_n_above()):
-            return s, z_trunk + (s1[..., None, :, :] + s2[..., None, :])
-        rc = (
-            row_chunk
-            if row_chunk is not None
-            else row_chunk_size(n, n * c_z * max(z_trunk.dtype.itemsize, 2), budget=64 << 20)
-        )
+        rc = row_chunk_size(n, n * c_z * max(z_trunk.dtype.itemsize, 2), chunk_size=row_chunk)
 
         def add_slab(z_sl: Array, i0: Array | int, size: int) -> Array:
             s2_sl = jax.lax.dynamic_slice_in_dim(s2, i0, size, axis=-2)
@@ -191,13 +185,7 @@ class ConfidenceHead(eqx.Module):
             z_sl = z_sl + self.linear_no_bias_d(bin_one_hot(dist, self.lower_bins, self.upper_bins))
             return z_sl + self.linear_no_bias_d_wo_onehot(dist[..., None])
 
-        if row_chunk is None and not (in_place and n > large_n_above()):
-            return add_slab(z_pair, 0, n)
-        rc = (
-            row_chunk
-            if row_chunk is not None
-            else row_chunk_size(n, n * (c_z + int(self.lower_bins.shape[0])) * 4, budget=64 << 20)
-        )
+        rc = row_chunk_size(n, n * (c_z + int(self.lower_bins.shape[0])) * 4, chunk_size=row_chunk)
         if in_place:
             return update_rows_inplace(z_pair, add_slab, chunk_size=rc, axis=0)
         return map_rows(
@@ -269,12 +257,7 @@ class ConfidenceHead(eqx.Module):
         assert s_single is not None  # the confidence stack always carries `s`
         s_single = s_single.astype(jnp.float32)
         is_diff = is_differentiating()
-        bf16_logits = (
-            z_pair.dtype == jnp.bfloat16
-            and compute_dtype() == jnp.bfloat16
-            and int(z_pair.shape[-2]) > large_n_above()
-            and not is_diff
-        )
+        bf16_logits = z_pair.dtype == jnp.bfloat16 and bf16_pair_carry(int(z_pair.shape[-2])) and not is_diff
         pair_logit_dtype = jnp.bfloat16 if bf16_logits else jnp.float32
 
         # All four heads compute LN + Linear in float32; large-N bf16 stores PAE/PDE logits in bf16.
@@ -308,11 +291,7 @@ class ConfidenceHead(eqx.Module):
         lead_size = 1
         for d in z_pair.shape[:-3]:
             lead_size *= d
-        rc = (
-            row_chunk
-            if row_chunk is not None
-            else row_chunk_size(n, lead_size * n * ((2 if sym else 1) * c_z + out_bins) * 4, budget=64 << 20)
-        )
+        rc = row_chunk_size(n, lead_size * n * ((2 if sym else 1) * c_z + out_bins) * 4, chunk_size=row_chunk)
 
         def slab(i0: Array | int, size: int) -> Array:
             z_row = jax.lax.dynamic_slice_in_dim(z_pair, i0, size, axis=-3).astype(jnp.float32)
@@ -321,13 +300,7 @@ class ConfidenceHead(eqx.Module):
                 z_row = z_row + jnp.swapaxes(z_col, -2, -3)
             return head(ln(z_row)).astype(out_dtype)
 
-        return map_rows(
-            n,
-            slab,
-            chunk_size=rc,
-            threshold=None if row_chunk is not None else large_n_above(),
-            axis=-3,
-        )
+        return map_rows(n, slab, chunk_size=rc, axis=-3)
 
     def _project(
         self,

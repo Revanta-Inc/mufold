@@ -90,7 +90,9 @@ class ESMFold2(ESMFold2Common):
             init = jax.vmap(lambda k: jax.random.truncated_normal(k, -3.0, 3.0, (n_tokens, width), dtype=dtype))(rows)
             return (init * std).astype(dtype)
 
-        return map_rows(n_tokens, slab, chunk_size=256, threshold=large_n_above())
+        return map_rows(
+            n_tokens, slab, chunk_size=row_chunk_size(n_tokens, n_tokens * width * jnp.dtype(dtype).itemsize)
+        )
 
     def draw_trunk(
         self,

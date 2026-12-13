@@ -28,7 +28,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import cuda_dt_op, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import compute_dtype, large_n_above
+from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition
 
@@ -146,8 +146,7 @@ class PairwiseConditioning(eqx.Module):
         n = z_trunk.shape[0]
         c_in = self.dim_pairwise_init_proj[1].in_features
         c_out = self.dim_pairwise_init_proj[1].out_features
-        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * max(c_in, 4 * c_out) * 4, budget=64 << 20)
-        thr = None if row_chunk is not None else large_n_above()
+        rc = row_chunk_size(n, n * max(c_in, 4 * c_out) * 4, chunk_size=row_chunk)
         if token_rel_pos_feats is not None:
 
             def get_rel(i0: Array | int, sz: int) -> Array:
@@ -155,21 +154,13 @@ class PairwiseConditioning(eqx.Module):
         else:
             assert rel_pos_slice is not None
             get_rel = rel_pos_slice
-        in_place = (
-            z_trunk.dtype == jnp.bfloat16
-            and compute_dtype() == jnp.bfloat16
-            and c_out == z_trunk.shape[-1]
-            and (rc < n or n > large_n_above())
-        )
+        in_place = z_trunk.dtype == jnp.bfloat16 and compute_dtype() == jnp.bfloat16 and c_out == z_trunk.shape[-1]
         if in_place:
-            return update_rows_inplace(
-                z_trunk, lambda z_sl, i0, sz: slab(z_sl, get_rel(i0, sz)), chunk_size=rc, threshold=thr
-            )
+            return update_rows_inplace(z_trunk, lambda z_sl, i0, sz: slab(z_sl, get_rel(i0, sz)), chunk_size=rc)
         return map_rows(
             n,
             lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z_trunk, i0, sz, axis=0), get_rel(i0, sz)),
             chunk_size=rc,
-            threshold=thr,
         )
 
 

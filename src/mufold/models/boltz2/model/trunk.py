@@ -21,7 +21,7 @@ from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_ker
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import bf16_pair_carry, cast, large_n_above
+from mufold.nn.precision import bf16_pair_carry, cast
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
@@ -269,10 +269,7 @@ class MSALayer(eqx.Module):
             self.msa_transition,
             kernel=split_triangle_kernels(kernel)[0],
         )
-        if z.dtype == jnp.bfloat16 and z.shape[0] > large_n_above():
-            z = self.outer_product_mean(m, msa_mask, num_mask=num_mask, add_to=z)
-        else:
-            z = z + self.outer_product_mean(m, msa_mask, num_mask=num_mask).astype(z.dtype)
+        z = self.outer_product_mean(m, msa_mask, num_mask=num_mask, add_to=z)
         z = self.pairformer_layer(z, token_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         return z, m
 
@@ -563,15 +560,10 @@ def _recycle_pair(
     if z_init is None and z_init_slab is None:
         raise ValueError("either z_init or z_init_slab must be provided")
     n, _, c_z = z.shape
-    if row_chunk is None and z_init_slab is None and not bf16_pair_carry(n) and n <= large_n_above():
-        assert z_init is not None
-        return z_init + z_recycle(z_norm(z)).astype(z_dtype)
-    if row_chunk is not None:
-        rc = row_chunk
-    elif z_init_slab is not None:
-        rc = row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20)
+    if z_init_slab is not None:
+        rc = row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20, chunk_size=row_chunk)
     else:
-        rc = row_chunk_size(n, n * c_z * max(z.dtype.itemsize, 2), budget=512 << 20)
+        rc = row_chunk_size(n, n * c_z * max(z.dtype.itemsize, 2), budget=512 << 20, chunk_size=row_chunk)
 
     def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
         if z_init_slab is not None:

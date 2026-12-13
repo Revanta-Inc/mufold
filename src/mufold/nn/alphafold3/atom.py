@@ -17,7 +17,7 @@ from mufold.nn.attention import trunk_pad_mask
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, large_n_above
+from mufold.nn.precision import autocast
 
 __all__ = ["AtomAttentionDecoder", "AtomAttentionEncoder", "AtomConditioning"]
 
@@ -186,15 +186,10 @@ class AtomAttentionEncoder(eqx.Module):
                 lead_size = 1
                 for d in z.shape[:-3]:
                     lead_size *= d
-                w_chunk = (
-                    min(n_trunks, window_chunk)
-                    if window_chunk is not None
-                    else row_chunk_size(
-                        n_trunks,
-                        lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4,
-                        budget=64 << 20,
-                        max_chunk=n_trunks,
-                    )
+                w_chunk = row_chunk_size(
+                    n_trunks,
+                    lead_size * self.n_queries * self.n_keys * int(z.shape[-1]) * 4,
+                    chunk_size=window_chunk,
                 )
                 pair = map_rows(
                     n_trunks,
@@ -203,7 +198,6 @@ class AtomAttentionEncoder(eqx.Module):
                         jax.lax.dynamic_slice_in_dim(idx_k, w0, sz, axis=0),
                     ),
                     chunk_size=w_chunk,
-                    threshold=None if (window_chunk is not None or z.shape[-2] > large_n_above()) else n_trunks,
                     axis=-4,
                 )
                 p_lm = p_lm + pair

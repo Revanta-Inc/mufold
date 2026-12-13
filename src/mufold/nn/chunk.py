@@ -17,8 +17,8 @@ def row_chunk_size(
     n: int,
     bytes_per_row: int,
     *,
-    budget: int = 128 << 20,
-    max_chunk: int | None = 256,
+    budget: int = 256 << 20,
+    max_chunk: int | None = None,
     chunk_size: int | None = None,
 ) -> int:
     """Largest power-of-2 chunk fitting in ``budget`` bytes, capped at ``min(n, max_chunk)``."""
@@ -28,7 +28,7 @@ def row_chunk_size(
         return n if chunk_size == 0 else chunk_size
     raw = max(1, budget // max(1, bytes_per_row))
     cap = n if max_chunk is None else min(n, max_chunk)
-    return min(cap, 1 << (raw.bit_length() - 1))
+    return cap if raw >= cap else (1 << (raw.bit_length() - 1))
 
 
 def map_flat_rows(
@@ -41,7 +41,7 @@ def map_flat_rows(
 ) -> Array:
     """Apply ``fn`` over flattened leading rows of ``x`` in power-of-2 chunks with rematerialization."""
     rows = x.size // x.shape[-1]
-    rc = row_chunk_size(rows, bytes_per_row, budget=budget, max_chunk=None, chunk_size=chunk_size)
+    rc = row_chunk_size(rows, bytes_per_row, budget=budget, chunk_size=chunk_size)
     if rows <= rc:
         return fn(x)
     flat = x.reshape(rows, x.shape[-1])
@@ -59,16 +59,15 @@ def map_rows[T](
     slab_fn: Callable[[Any, int], T],
     *,
     chunk_size: int,
-    threshold: int | None = None,
     remat: bool = True,
     axis: int = 0,
 ) -> T:
     """Apply ``slab_fn(i0, size)`` across length-``n`` slabs along ``axis``, concatenating the result.
 
-    Runs unchunked when ``n <= chunk_size`` or ``threshold`` is given and ``n <= threshold``.
+    Runs unchunked when ``n <= chunk_size``.
     Supports both single-array and pytree outputs (leaving ``None`` leaves untouched).
     """
-    if (threshold is not None and n <= threshold) or n <= chunk_size:
+    if n <= chunk_size:
         return slab_fn(0, n)
     rc = min(n, chunk_size)
     full = (n // rc) * rc
@@ -96,13 +95,12 @@ def update_rows_inplace(
     slab_fn: Callable[[Array, Any, int], Array],
     *,
     chunk_size: int,
-    threshold: int | None = None,
     remat: bool = True,
     axis: int = 0,
 ) -> Array:
     """Update ``buf`` along ``axis`` in row slabs via ``lax.scan`` + ``dynamic_update_slice_in_dim``."""
     n = int(buf.shape[axis])
-    if (threshold is not None and n <= threshold) or n <= chunk_size:
+    if n <= chunk_size:
         return slab_fn(buf, 0, n).astype(buf.dtype)
     rc = min(n, chunk_size)
     full = (n // rc) * rc

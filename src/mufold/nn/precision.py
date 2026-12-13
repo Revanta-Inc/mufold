@@ -35,7 +35,7 @@ __all__ = [
     "with_precision",
 ]
 
-# Above this token count, pair representations stay in bf16 (under precision='bf16') and row-chunking activates.
+# Above this token count, pair representations stay in bf16 (under precision='bf16') and large-N policies activate.
 BF16_PAIR_ABOVE: int = 2048
 # Above this token count, multi-sample confidence scores one sample at a time and distograms offload to host.
 STREAM_CONFIDENCE_ABOVE: int = 1536

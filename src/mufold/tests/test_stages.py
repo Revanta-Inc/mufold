@@ -24,7 +24,6 @@ from mufold.nn.stages import (
     compile_stages,
     concat_host_tree,
     partition_params,
-    release_device_weights,
     slice_stage_array,
     staged_executables,
     to_host_numpy,
@@ -207,7 +206,7 @@ def test_stage_cache_keys_effective_fast_inference_and_matmul_precision(monkeypa
     assert len(cache) == 5
 
 
-def test_stage_host_conversion_consuming_and_eviction(monkeypatch):
+def test_stage_host_conversion_and_consuming():
     raw = np.arange(12, dtype=np.float32).reshape(3, 4)
     jax_arr = jnp.asarray(raw)
     tree = {"cuda": FakeCudaArray(raw), "jax": jax_arr, "none": None}
@@ -249,15 +248,6 @@ def test_stage_host_conversion_consuming_and_eviction(monkeypatch):
     assert call_consuming(lambda x: x + 1, a2) == 3
     assert a2 == []
     assert seen == ["consuming"]
-
-    # release_device_weights only evicts above large_n_above().
-    evicted: list[str] = []
-    monkeypatch.setattr(hpf_jax, "evict_cached_arrays", lambda _t: evicted.append("arrays"), raising=False)
-    monkeypatch.setattr(hpf_jax, "evict_stage_graphs", lambda: evicted.append("graphs"), raising=False)
-    assert not release_device_weights(tree, n_tokens=512)
-    assert evicted == []
-    assert release_device_weights(tree, n_tokens=4096)
-    assert evicted == ["arrays", "graphs"]
 
 
 def test_cuda_rt_gating_respects_ad_and_fast_inference(monkeypatch):
