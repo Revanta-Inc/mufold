@@ -47,8 +47,7 @@ def trunk_inputs(model, job, key):
 
 
 @pytest.mark.parametrize("kind", ["experimental", "release"])
-@pytest.mark.parametrize("fp32_residuals", [False, True])
-def test_the_bf16_trunk_runs_in_bfloat16_and_follows_float32(kind, fp32_residuals, job):
+def test_the_bf16_trunk_runs_in_bfloat16_and_follows_float32(kind, job):
     model = tiny_model(kind)
     f, inputs, hidden, draws = trunk_inputs(model, job, jax.random.key(2))
 
@@ -61,7 +60,6 @@ def test_the_bf16_trunk_runs_in_bfloat16_and_follows_float32(kind, fp32_residual
             num_loops=2,
             kernel="xla",
             precision=precision,
-            fp32_residuals=fp32_residuals and precision == "bf16",
         )
 
     jaxpr = {p: str(jax.make_jaxpr(lambda p=p: trunk(p))()) for p in ("fp32", "bf16")}
@@ -71,10 +69,7 @@ def test_the_bf16_trunk_runs_in_bfloat16_and_follows_float32(kind, fp32_residual
     assert z16.dtype == state16.z.dtype == jnp.float32
     assert np.isfinite(np.asarray(z16)).all()
     assert not np.array_equal(np.asarray(z16), np.asarray(z32))
-    is_bf16_rounded = np.array_equal(
-        np.asarray(state16.z), np.asarray(state16.z.astype(jnp.bfloat16).astype(jnp.float32))
-    )
-    assert is_bf16_rounded is (not fp32_residuals)
+    assert not np.array_equal(np.asarray(state16.z), np.asarray(state16.z.astype(jnp.bfloat16).astype(jnp.float32)))
     relative = float(jnp.abs(z16 - z32).max() / jnp.abs(z32).max())
     assert relative < 5e-2, relative
 

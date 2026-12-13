@@ -18,6 +18,8 @@ XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 def looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=None, **kwargs):
     del prepared_groups
+    if s is not None:
+        s = s.astype(jnp.float32)
     for block in stack.blocks:
         s, z = block(s, z, pair_mask, **kwargs)
     return s, z
@@ -250,21 +252,21 @@ def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
 
 
 @pytest.mark.parametrize("with_features", [False, True])
-@pytest.mark.parametrize("fp32_residuals", [False, True])
-def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, with_features, fp32_residuals):
+def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, with_features):
     from mufold.nn.precision import autocast
 
-    stream_dtype = jnp.float32 if fp32_residuals else jnp.bfloat16
-    batch, features = _stub_trunk_inputs(monkeypatch, with_features, stream_dtype)
+    batch, features = _stub_trunk_inputs(monkeypatch, with_features, jnp.float32)
 
-    def objective(b, model, remat):
+    def objective(b, model, remat, z_dtype):
         with autocast(jnp.bfloat16):
-            out = model.embed_trunk(b, 2, n_cycle=2, remat=remat, fp32_residuals=fp32_residuals, **features, **XLA)
-        assert out.s.dtype == out.z.dtype == stream_dtype
-        return jnp.mean(out.s.astype(jnp.float32) ** 2) + jnp.mean(out.z.astype(jnp.float32) ** 2)
+            out = model.embed_trunk(b, 2, n_cycle=2, remat=remat, **features, **XLA)
+        assert out.s.dtype == jnp.float32
+        assert out.z.dtype == z_dtype
+        return jnp.mean(out.s**2) + jnp.mean(out.z.astype(jnp.float32) ** 2)
 
-    assert "bf16[" in str(jax.make_jaxpr(lambda b: objective(b, trunk, False))(batch))
-    evaluate = eqx.filter_jit(eqx.filter_value_and_grad(objective))
+    assert "bf16[" in str(jax.make_jaxpr(lambda b: objective(b, trunk, False, jnp.float32))(batch))
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "0")
+    evaluate = eqx.filter_jit(eqx.filter_value_and_grad(lambda b, m, r: objective(b, m, r, jnp.bfloat16)))
     plain, remat = evaluate(batch, trunk, False), evaluate(batch, trunk, True)
     for a, b in zip(jax.tree.leaves(plain), jax.tree.leaves(remat), strict=True):
         assert jnp.isfinite(a).all()

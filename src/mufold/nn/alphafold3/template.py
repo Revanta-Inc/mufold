@@ -162,7 +162,7 @@ class TemplateEmbedder(eqx.Module):
     ) -> Float[Array, "n n c_z"]:
         n_tok = int(z.shape[0])
         c_z = int(z.shape[-1])
-        bf16_carry = bf16_pair_carry(n_tok)
+        bf16_carry = bf16_pair_carry(n_tok, remat=remat)
         r_chunk = row_chunk_size(n_tok, n_tok * max(c_z, 108) * 4)
 
         def _rows(fn: Any) -> Array:

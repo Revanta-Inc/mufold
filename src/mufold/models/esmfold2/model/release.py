@@ -17,7 +17,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
 __all__ = ["ESMFold2"]
@@ -146,7 +146,6 @@ class ESMFold2(ESMFold2Common):
         remat: bool,
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
-        fp32_residuals: bool = False,
         return_state: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         cfg = self.config
@@ -160,12 +159,8 @@ class ESMFold2(ESMFold2Common):
         large_n = n_tokens > large_n_above()
         recompute_lm_z = n_tokens > large_n_above(1.5)
         recompute_z_init = inputs.z_init is None or n_tokens > large_n_above(2.0)
-        keep_bf16_out = compute == jnp.bfloat16 and not fp32_residuals and large_n
-        work_dtype = (
-            jnp.dtype(compute)
-            if (compute is not None and not fp32_residuals)
-            else (jnp.float32 if inputs.z_init is None else inputs.z_init.dtype)
-        )
+        use_bf16_z = bf16_pair_carry(n_tokens, remat=remat)
+        work_dtype = jnp.bfloat16 if use_bf16_z else jnp.float32
         z_init: Array | None = None
         if not recompute_z_init:
             assert inputs.z_init is not None
@@ -173,9 +168,7 @@ class ESMFold2(ESMFold2Common):
 
         lm_z: Array | None = None
         if not recompute_lm_z and lm_hidden_states is not None:
-            lm_z = self.language_model(lm_hidden_states)
-            if fp32_residuals:
-                lm_z = lm_z.astype(work_dtype)
+            lm_z = self.language_model(lm_hidden_states).astype(work_dtype)
         has_lm = lm_hidden_states is not None
         rate = cfg.lm_encoder.lm_dropout if lm_dropout is None else lm_dropout
         per_loop = cfg.lm_encoder.per_loop_lm_dropout or lm_dropout is not None
@@ -285,7 +278,7 @@ class ESMFold2(ESMFold2Common):
                     assert drop is not None
                     keep = drop if draws.lm_dropout_keep is not None else lm_dropout_keep(drop, out.shape, rate)
                     out = out * (keep.astype(out.dtype) / (1.0 - rate))
-            return out.astype(work_dtype) if fp32_residuals else out
+            return out.astype(work_dtype)
 
         def step(z: Array, xs: Any) -> tuple[Array, None]:
             rows, drop = xs
@@ -352,9 +345,7 @@ class ESMFold2(ESMFold2Common):
             )
         else:
             z = self.parcae_readout(carry)
-        if fp32_residuals:
-            z = z.astype(work_dtype)
+        z = z.astype(work_dtype)
         z = self.parcae_coda(z, pair_mask, kernel=kernel, remat=remat)
-        out_dtype = jnp.bfloat16 if keep_bf16_out else jnp.float32
-        z_out = z.astype(out_dtype)
-        return z_out, (RecyclingState(None, carry.astype(out_dtype)) if return_state else None)
+        z_out = z.astype(work_dtype)
+        return z_out, (RecyclingState(None, carry.astype(work_dtype)) if return_state else None)

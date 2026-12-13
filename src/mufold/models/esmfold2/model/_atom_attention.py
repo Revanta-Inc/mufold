@@ -186,7 +186,7 @@ def _attend(
     if (
         compute_dtype() == jnp.bfloat16
         and jax.config.jax_default_matmul_precision is None
-        and q.dtype in (jnp.bfloat16, jnp.float16)
+        and q.dtype == jnp.bfloat16
         and q.ndim == 4
         and allowed.ndim == 3
         and allowed.shape[0] == q.shape[0]

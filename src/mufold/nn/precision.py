@@ -80,10 +80,10 @@ def bf16_pair_carry(n: int, *, precision: "Precision | None" = None, remat: bool
     return is_bf16 and (remat or n > large_n_above())
 
 
-type Precision = Literal["fp32", "fp16", "bf16"]
+type Precision = Literal["fp32", "bf16"]
 
 _COMPUTE_DTYPE: ContextVar[DTypeLike | None] = ContextVar("mufold_compute_dtype", default=None)
-_PRECISION_DTYPES: dict[str, DTypeLike | None] = {"fp32": None, "fp16": jnp.float16, "bf16": jnp.bfloat16}
+_PRECISION_DTYPES: dict[str, DTypeLike | None] = {"fp32": None, "bf16": jnp.bfloat16}
 
 
 @contextmanager
@@ -99,7 +99,7 @@ def autocast(dtype: DTypeLike | None) -> Generator[None]:
 def precision_dtype(precision: Precision) -> DTypeLike | None:
     """The :func:`autocast` dtype of a named precision: None (every op in its input dtype) for ``"fp32"``."""
     if precision not in _PRECISION_DTYPES:
-        raise ValueError(f"unknown precision {precision!r}: expected 'fp32', 'fp16' or 'bf16'")
+        raise ValueError(f"unknown precision {precision!r}: expected 'fp32' or 'bf16'")
     return _PRECISION_DTYPES[precision]
 
 
@@ -113,8 +113,6 @@ def default_precision(*, non_mlx: Precision | None = None) -> Precision:
 def check_precision(precision: Precision, *, allow_cpu_bf16: bool = False) -> None:
     """Validate `precision` for the active backend (refusing bf16 on XLA CPU unless `allow_cpu_bf16`)."""
     dtype = precision_dtype(precision)
-    if precision == "fp16" and not stage_backend_available():
-        raise ValueError("precision='fp16' requires the MLX or CUDA RT backend")
     if not allow_cpu_bf16 and dtype is not None and jax.default_backend() == "cpu" and not stage_backend_available():
         raise ValueError("precision='bf16' produces NaN on XLA's CPU backend; use 'fp32' on the CPU")
 

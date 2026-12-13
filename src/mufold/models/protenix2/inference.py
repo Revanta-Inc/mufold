@@ -657,7 +657,6 @@ def _bind_stages(static: Protenix, statics: Mapping[str, Any]) -> tuple[Callable
                 draws,
                 n_cycle=statics["n_cycle"],
                 padded=padded,
-                fp32_residuals=statics["precision"] != "fp32" and not keep_bf16_z,
                 **kernels,
             )
             disto = model.distogram(out)

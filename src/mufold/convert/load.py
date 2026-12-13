@@ -162,9 +162,7 @@ def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | No
         if hpf_jax.is_mlx_array(x):
             import mlx.core as mx
 
-            mx_target = {jnp.dtype(jnp.bfloat16): mx.bfloat16, jnp.dtype(jnp.float16): mx.float16}.get(
-                target, mx.float32
-            )
+            mx_target = mx.bfloat16 if target == jnp.dtype(jnp.bfloat16) else mx.float32
             if x.dtype != mx_target and mx.issubdtype(x.dtype, mx.floating):
                 return x.astype(mx_target)
             return x
@@ -237,8 +235,8 @@ def has_bf16_weights(tree: Any) -> bool:
 
 
 def check_weight_precision(tree: Any, precision: Any) -> None:
-    """Reject running `fp32` or `fp16` against a model whose projection weights were pre-cast to `bf16`."""
-    if precision in ("fp32", "fp16") and has_bf16_weights(tree):
+    """Reject running `fp32` against a model whose projection weights were pre-cast to `bf16`."""
+    if precision == "fp32" and has_bf16_weights(tree):
         raise ValueError(
             f"model weights were loaded in bfloat16; pass precision={precision!r} to load_model() to run in {precision}"
         )

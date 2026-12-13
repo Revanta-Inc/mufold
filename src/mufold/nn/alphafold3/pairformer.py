@@ -10,7 +10,7 @@ from mufold.nn.alphafold3.transition import Transition
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import autocast
 from mufold.nn.scan import Grouped, Stacked, cast_stacked_bf16, group_blocks, scan_steps, stack_blocks
 from mufold.nn.triangle import TriangleAttention
 from mufold.nn.trimul import TriangleMultiplicativeUpdate
@@ -88,7 +88,6 @@ class PairformerBlock(eqx.Module):
     single_transition: Transition | None
     n_heads: int = eqx.field(static=True)
     c_s: int = eqx.field(static=True)
-    fp32_single: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -103,7 +102,6 @@ class PairformerBlock(eqx.Module):
         num_intermediate_factor: int = 4,
         hidden_scale_up: bool = False,
         triangle_attention: bool = True,
-        fp32_single: bool = False,
     ) -> None:
         if hidden_scale_up:
             no_heads_pair = c_z // c_hidden_pair_att
@@ -137,7 +135,6 @@ class PairformerBlock(eqx.Module):
         self.single_transition = Transition(c_s, 4, key=keys[6]) if c_s > 0 else None
         self.n_heads = n_heads
         self.c_s = c_s
-        self.fp32_single = fp32_single
 
     def __call__(
         self,
@@ -179,13 +176,13 @@ class PairformerBlock(eqx.Module):
         if self.attention_pair_bias is not None and self.single_transition is not None:
             if s is None:
                 raise ValueError("this block was built with c_s > 0 but got s=None")
-            with autocast(None if self.fp32_single else compute_dtype()):
+            with autocast(None):
                 s = s + self.attention_pair_bias(s, None, z, extra_attn_bias=extra_attn_bias)
                 s = s + self.single_transition(s)
         return s, z
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
-        return (self.attention_pair_bias, self.single_transition) if self.fp32_single else ()
+        return (self.attention_pair_bias, self.single_transition) if self.attention_pair_bias is not None else ()
 
     def with_stacked_weights(self) -> "PairformerBlock":
         """This block with its layers' weights concatenated once, ahead of a scan over a stack of blocks."""
@@ -213,7 +210,6 @@ class PairMixerBlock(PairformerBlock):
         c_hidden_mul: int = 128,
         num_intermediate_factor: int = 4,
         hidden_scale_up: bool = False,
-        fp32_single: bool = False,
     ) -> None:
         super().__init__(
             key=key,
@@ -224,7 +220,6 @@ class PairMixerBlock(PairformerBlock):
             num_intermediate_factor=num_intermediate_factor,
             hidden_scale_up=hidden_scale_up,
             triangle_attention=False,
-            fp32_single=fp32_single,
         )
 
 
@@ -243,7 +238,6 @@ class PairformerStack(eqx.Module):
 
     blocks: list[PairformerBlock] | Stacked | Grouped
     adapters: dict[str, PairformerWidthAdapter]
-    fp32_single: bool = eqx.field(static=True)
 
     def __init__(
         self,
@@ -258,7 +252,6 @@ class PairformerStack(eqx.Module):
         n_pairmixer_blocks: int = 0,
         c_z_pairmixer: int | None = None,
         c_z_pairformer: int | None = None,
-        fp32_single: bool = False,
     ) -> None:
         if isinstance(n_pairmixer_blocks, bool) or not isinstance(n_pairmixer_blocks, int):
             raise TypeError("n_pairmixer_blocks must be an integer")
@@ -271,7 +264,6 @@ class PairformerStack(eqx.Module):
             raise ValueError("pair widths must be positive")
         self.blocks = []
         self.adapters = {}
-        self.fp32_single = fp32_single
         current_width = c_z
         # Preserve the existing initializer's key stream when no adapters are needed.
         if widths == (c_z, c_z):
@@ -296,7 +288,6 @@ class PairformerStack(eqx.Module):
                     c_s=c_s,
                     num_intermediate_factor=num_intermediate_factor,
                     hidden_scale_up=hidden_scale_up,
-                    fp32_single=fp32_single,
                 )
             )
         if current_width != c_z:
@@ -343,7 +334,7 @@ class PairformerStack(eqx.Module):
     ) -> tuple[Float[Array, "... n c_s"] | None, Float[Array, "... n n c_z"]]:
         if not self.blocks:
             return s, z
-        if self.fp32_single and s is not None:
+        if s is not None:
             s = s.astype(jnp.float32)
         grouped = group_blocks(self.blocks)
         groups = grouped.groups if isinstance(grouped, Grouped) else (grouped,)

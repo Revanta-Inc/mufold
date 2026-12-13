@@ -168,7 +168,7 @@ def test_bf16_prediction_is_finite(job) -> None:
     assert np.isfinite(np.asarray(out.distogram_logits)).all()
 
 
-def test_bf16_fp32_residuals_keeps_streams_float32_with_bf16_matmuls(job, monkeypatch) -> None:
+def test_bf16_trunk_keeps_streams_float32_with_bf16_matmuls(job, monkeypatch) -> None:
     import equinox as eqx
     import jax.numpy as jnp
 
@@ -182,16 +182,13 @@ def test_bf16_fp32_residuals_keeps_streams_float32_with_bf16_matmuls(job, monkey
         jax.random.key(0), model.config, batch["msa_row_mask"], n_cycle=2, mc_dropout=False, msa_sampling=False
     )
 
-    def run(fp32_residuals: bool):
+    def run():
         with autocast(jnp.bfloat16):
-            return model.embed_trunk(
-                batch, draws, n_cycle=2, trimul_kernel="xla", triattn_kernel="xla", fp32_residuals=fp32_residuals
-            )
+            return model.embed_trunk(batch, draws, n_cycle=2, trimul_kernel="xla", triattn_kernel="xla")
 
-    assert jax.eval_shape(lambda: run(False)).z.dtype == jnp.bfloat16
-    out = jax.eval_shape(lambda: run(True))
+    out = jax.eval_shape(run)
     assert out.s_inputs.dtype == out.s.dtype == out.z.dtype == jnp.float32
-    assert "bf16[" in str(jax.make_jaxpr(lambda: run(True))())
+    assert "bf16[" in str(jax.make_jaxpr(run)())
 
     params, static = eqx.partition(model, eqx.is_array)
     statics = {

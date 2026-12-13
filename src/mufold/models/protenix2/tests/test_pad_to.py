@@ -247,8 +247,7 @@ def test_fake_cuda_non_prefix_and_9k_scaling(monkeypatch) -> None:
         no_drop = recycle_pair(
             z0, z1, ln, lin, dropout_key=jax.random.key(5), mc_dropout=False, dropout_rate=0.4, row_chunk=2
         )
-        z_bf = jax.eval_shape(lambda: model.embed_trunk(batch, draws, n_cycle=1, fp32_residuals=False, **KERNELS)).z
-        z_fp = jax.eval_shape(lambda: model.embed_trunk(batch, draws, n_cycle=1, fp32_residuals=True, **KERNELS)).z
+        z_bf = jax.eval_shape(lambda: model.embed_trunk(batch, draws, n_cycle=1, **KERNELS)).z
         trunk = TrunkOutputs(jnp.zeros((n_tok, model.config.c_s_inputs)), jnp.zeros((n_tok, model.config.c_s)), z0)
         monkeypatch.setattr(jax.lax, "map", _forbid("lax.map"))
         jax.eval_shape(lambda: model.confidence(batch, trunk, jnp.zeros((1, n_atom, 3)), keep_logits=False, **KERNELS))
@@ -256,7 +255,6 @@ def test_fake_cuda_non_prefix_and_9k_scaling(monkeypatch) -> None:
     assert got.dtype == jnp.bfloat16
     assert key_drop.dtype == jnp.bfloat16
     assert z_bf.dtype == jnp.bfloat16
-    assert z_fp.dtype == jnp.float32
     assert jnp.isfinite(key_drop).all()
     assert not np.array_equal(np.asarray(key_drop), np.asarray(no_drop))
     np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(rec_ref, np.float32), atol=1e-3)

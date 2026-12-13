@@ -15,7 +15,6 @@ class ModelConfig(ProtenixConfig):
     c_z_pairformer: int | None = 320
     n_pairmixer_blocks: int = 8
     n_cycle: int = 20
-    fp32_single: bool = True
     mc_dropout_apply_rate: float = 0.0
     mc_dropout_rate: float = 0.0
 

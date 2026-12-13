@@ -330,7 +330,6 @@ class ESMFold2Common(eqx.Module):
         stop_recycling_gradient: bool = False,
         precision: Precision = "fp32",
         initial_state: RecyclingState | None = None,
-        fp32_residuals: bool = False,
     ) -> Float[Array, "n n c"]:
         """The model's recurrence over the pair stream; returns the final pair stream (float32, or bf16 at large N)."""
         compute = precision_dtype(precision)
@@ -347,7 +346,6 @@ class ESMFold2Common(eqx.Module):
                 remat=remat,
                 stop_recycling_gradient=stop_recycling_gradient,
                 initial_state=initial_state,
-                fp32_residuals=fp32_residuals,
                 return_state=False,
             )[0]
 
@@ -365,7 +363,6 @@ class ESMFold2Common(eqx.Module):
         stop_recycling_gradient: bool = False,
         precision: Precision = "fp32",
         initial_state: RecyclingState | None = None,
-        fp32_residuals: bool = False,
     ) -> tuple[Float[Array, "n n c"], RecyclingState]:
         """`trunk` and the carry it ends on, `RecyclingState(s=None, z=...)`."""
         compute = precision_dtype(precision)
@@ -382,7 +379,6 @@ class ESMFold2Common(eqx.Module):
                 remat=remat,
                 stop_recycling_gradient=stop_recycling_gradient,
                 initial_state=initial_state,
-                fp32_residuals=fp32_residuals,
                 return_state=True,
             )
             assert state is not None
@@ -403,7 +399,6 @@ class ESMFold2Common(eqx.Module):
         remat: bool,
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
-        fp32_residuals: bool = False,
         return_state: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         """The recurrence under `autocast` (`compute`: its dtype, or None)."""

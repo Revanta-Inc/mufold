@@ -168,7 +168,6 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             lm_dropout=statics["lm_dropout"],
             kernel=kernel,
             precision=statics["precision"],
-            fp32_residuals=statics["precision"] != "fp32" and not keep_bf16_z,
         )
         return inputs.s_inputs, inputs.token_mask, z, model.distogram(z)
 

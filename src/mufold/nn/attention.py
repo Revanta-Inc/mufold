@@ -99,17 +99,15 @@ def dot_product_attention(
 
     bias_flat = None
     if bias is not None:
-        # Keep large padding penalties finite when FP16 projections feed fused attention.
-        bias_dtype = jnp.float32 if work == jnp.float16 and stage_backend_available() else work
         bias_lead = bias.shape[:-3]
         if all(d == 1 for d in bias_lead):
             # Shared across every batch row (e.g. one pair bias for all
             # diffusion samples): pass a size-1 batch axis and let the kernel
             # broadcast, rather than materializing one copy per row.
-            bias_flat = bias.astype(bias_dtype).reshape(1, *bias.shape[-3:])
+            bias_flat = bias.astype(work).reshape(1, *bias.shape[-3:])
         else:
             bias = jnp.broadcast_to(bias, (*lead, n_heads, n_q, n_kv))
-            bias_flat = bias.astype(bias_dtype).reshape(-1, n_heads, n_q, n_kv)
+            bias_flat = bias.astype(work).reshape(-1, n_heads, n_q, n_kv)
 
     mask_flat = None
     if mask is not None:
@@ -287,7 +285,7 @@ class Attention(eqx.Module):
             and trunked_attn_bias is not None
             and self.c_hidden == 32
             and stage_backend_available()
-            and work in (jnp.bfloat16, jnp.float16)
+            and work == jnp.bfloat16
             and jax.config.jax_default_matmul_precision is None
             and n_queries % 2 == 0
             and n_keys % 2 == 0
@@ -504,7 +502,7 @@ class AttentionPairBias(eqx.Module):
                     o = dot_product_attention(q, k.astype(f32), v.astype(f32), attn_bias)
             o = o.astype(v.dtype)
         else:
-            attn_bias = bias.astype(jnp.float32) if bias.dtype == jnp.float16 else bias
+            attn_bias = bias
             if effective_mask is not None:
                 attn_bias = attn_bias + (1 - effective_mask[..., None, None, :].astype(attn_bias.dtype)) * -self.inf
             o = dot_product_attention(q / math.sqrt(head_dim), k, v, attn_bias)

@@ -227,7 +227,7 @@ class AttentionPairBias(eqx.Module):
             q, k, v = jnp.split(self.proj_qkv(s), 3, axis=-1)
             gate_lin = self.proj_g(s)
         heads, d = self.num_heads, c // self.num_heads
-        use_fused = compute_dtype() in (jnp.bfloat16, jnp.float16) and jax.config.jax_default_matmul_precision is None
+        use_fused = compute_dtype() == jnp.bfloat16 and jax.config.jax_default_matmul_precision is None
         bias = self.compute_pair_bias(z) if pair_bias is None else pair_bias
         if self.window is None:
             q = q + self.proj_q_bias
@@ -266,7 +266,7 @@ def _masked_pair_attention(q: Array, k: Array, v: Array, bias: Array, mask: Arra
     if use_fused:
         k = jnp.where(mask[..., None, None], k, 0.0)
         v = jnp.where(mask[..., None, None], v, 0.0)
-        attn_bias = bias.astype(jnp.float32) if (bias.dtype == jnp.float16 or cuda_rt_available()) else bias
+        attn_bias = bias.astype(jnp.float32) if cuda_rt_available() else bias
         masked_bias = jnp.where(mask[..., None, None, :], attn_bias, -1e6)
         return dot_product_attention(q * d**-0.5, k, v, bias=masked_bias)
     attn = jnp.einsum("...ihd,...jhd->...hij", q, k) / d**0.5

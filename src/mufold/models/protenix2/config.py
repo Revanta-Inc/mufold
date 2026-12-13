@@ -30,8 +30,6 @@ class ModelConfig:
     n_heads: int = 16
     hidden_scale_up: bool = True
     n_cycle: int = 10
-    # Large single streams can lose confidence information under bf16 rounding.
-    fp32_single: bool = False
     n_pairmixer_blocks: int = 0
     c_z_pairmixer: int | None = None
     c_z_pairformer: int | None = None

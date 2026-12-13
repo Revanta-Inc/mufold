@@ -14,7 +14,6 @@ TINY = PROTENIX_TINY.evolve(
     n_blocks=4,
     n_pairmixer_blocks=2,
     n_cycle=2,
-    fp32_single=True,
     mc_dropout_apply_rate=0.0,
     mc_dropout_rate=0.0,
 )

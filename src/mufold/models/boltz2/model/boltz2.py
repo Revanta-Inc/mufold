@@ -1,4 +1,4 @@
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -139,9 +139,6 @@ class Boltz2(eqx.Module):
         else:
             self.affinity_module1 = self.affinity_module2 = None
             self.affinity_mw_correction = False
-
-    def _fp32_subtrees(self) -> tuple[Any, ...]:
-        return (self.input_embedder,) if self.affinity_module1 is not None else ()
 
     def embed_inputs(self, feats: Feats, *, s_inputs: Float[Array, "n c_s"] | None = None) -> EmbeddedInputs:
         if s_inputs is None:

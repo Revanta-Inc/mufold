@@ -16,7 +16,7 @@ from mufold.models.bioemu2.model.trunk import PairMixerSequenceEmbedder
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
-from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
+from mufold.nn.precision import autocast, bf16_pair_carry
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.sampling import edm_c_noise, edm_denoised, edm_input
 from mufold.weights import checkpoint_path
@@ -102,12 +102,11 @@ class BioEmu2(eqx.Module):
         feats: dict[str, Array],
         *,
         remat: bool = False,
-        fp32_residuals: bool = False,
     ) -> EmbeddedInputs:
-        with autocast(None if fp32_residuals else compute_dtype()):
+        with autocast(None):
             inputs = self.input_embedder(feats, remat=remat)
             relpos = self.rel_pos(feats)
-        emb = self.sequence_embedder.embed_inputs(inputs, feats, fp32_residuals=fp32_residuals)
+            emb = self.sequence_embedder.embed_inputs(inputs, feats)
         return replace(emb, relpos=relpos)
 
     def trunk(
@@ -120,10 +119,9 @@ class BioEmu2(eqx.Module):
         stop_recycling_gradient: bool = True,
         initial_state: RecyclingState | None = None,
         unconditional: bool = False,
-        fp32_residuals: bool = False,
         embedded: EmbeddedInputs | None = None,
     ) -> TrunkEmbeddings:
-        with autocast(None if fp32_residuals else compute_dtype()):
+        with autocast(None):
             inputs = self.input_embedder(feats, remat=remat) if embedded is None else embedded.s_inputs
         state = self.sequence_embedder(
             inputs,
@@ -134,7 +132,6 @@ class BioEmu2(eqx.Module):
             stop_recycling_gradient=stop_recycling_gradient,
             initial_state=initial_state,
             unconditional=unconditional,
-            fp32_residuals=fp32_residuals,
             embedded=embedded,
         )
         assert state.s is not None
@@ -144,7 +141,7 @@ class BioEmu2(eqx.Module):
         elif bf16_pair_carry(n_tok):
             relpos = None
         else:
-            with autocast(None if fp32_residuals else compute_dtype()):
+            with autocast(None):
                 relpos = self.rel_pos(feats)
         return TrunkEmbeddings(inputs, state.s, state.z, relpos, self.distogram_module(state.z))
 

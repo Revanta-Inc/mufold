@@ -24,7 +24,7 @@ from mufold.nn.alphafold3.template import TemplateEmbedder
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 from mufold.sampling import SamplerDraws
 
@@ -238,15 +238,17 @@ class OpenDDE(eqx.Module):
             self.linear_no_bias_zinit2,
             self.relative_position_encoding,
             self.linear_no_bias_token_bond,
+            self.linear_no_bias_s,
             self.constraint_embedder,
             self.msa_module.linear_no_bias_m,
             self.msa_module.linear_no_bias_s,
         )
 
     def embed_inputs(self, batch: dict[str, Any], n_token: int) -> EmbeddedInputs:
-        s_inputs = self.input_embedder(batch, n_token)
-        s_init = self.linear_no_bias_sinit(s_inputs)
-        z_init = self.initial_pair(s_init, batch)
+        with autocast(None):
+            s_inputs = self.input_embedder(batch, n_token)
+            s_init = self.linear_no_bias_sinit(s_inputs)
+            z_init = self.initial_pair(s_init, batch)
         return EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init)
 
     def initial_pair(
@@ -288,7 +290,6 @@ class OpenDDE(eqx.Module):
         triattn_kernel: TriangleKernel = "auto",
         stop_recycling_gradient: bool = False,
         remat: bool = False,
-        fp32_residuals: bool = False,
         embedded: EmbeddedInputs | None = None,
     ) -> TrunkOutputs:
         """Template multiplicity records how many identical template slots each stored slot represents."""
@@ -301,22 +302,30 @@ class OpenDDE(eqx.Module):
             if token_mask is not None
             else None
         )
-        with autocast(None if fp32_residuals else compute_dtype()):
-            if embedded is None:
-                embedded = self.embed_inputs(batch, n_token)
-            s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
-            assert s_init is not None
-            assert z_init is not None
+        use_bf16_z = bf16_pair_carry(n_token, remat=remat)
+        if embedded is None:
+            embedded = self.embed_inputs(batch, n_token)
+        s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
+        assert s_init is not None
+        assert z_init is not None
+        if use_bf16_z:
+            z_init = z_init.astype(jnp.bfloat16)
 
-            msa_mask = None
-            if msa is not None:
-                if "msa_mask" in msa:
-                    msa_mask = msa["msa_mask"].astype(z_init.dtype)
-                elif token_mask is not None:
-                    msa_mask = jnp.broadcast_to(token_mask[None, :], msa["msa"].shape[:2]).astype(z_init.dtype)
+        msa_mask = None
+        if msa is not None:
+            if "msa_mask" in msa:
+                msa_mask = msa["msa_mask"].astype(z_init.dtype)
+            elif token_mask is not None:
+                msa_mask = jnp.broadcast_to(token_mask[None, :], msa["msa"].shape[:2]).astype(z_init.dtype)
 
         pairs = None if pairs is None else pairs.astype(z_init.dtype)
-        s, z = initial_carry(initial_state, s_init, z_init, dtype=jnp.float32 if fp32_residuals else None)
+        s, z = initial_carry(
+            initial_state,
+            s_init,
+            z_init,
+            dtype=jnp.float32,
+            z_dtype=jnp.bfloat16 if use_bf16_z else jnp.float32,
+        )
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
         subsample = msa is not None and msa_key is not None and depth > 0 and msa["msa"].shape[0] > depth
         cycle_keys = jax.random.split(msa_key, n_cycle) if subsample and msa_key is not None else None
@@ -348,7 +357,7 @@ class OpenDDE(eqx.Module):
                     if subsample and cycle_key is not None
                     else (msa, msa_mask)
                 )
-                with autocast(None if fp32_residuals else compute_dtype()):
+                with autocast(jnp.bfloat16 if use_bf16_z else None):
                     embedded_msa = self.msa_module.embed_msa(
                         step_msa["msa"], step_msa["has_deletion"], step_msa["deletion_value"], s_inputs
                     )
@@ -363,7 +372,8 @@ class OpenDDE(eqx.Module):
                     remat=remat,
                     prepared_pair=msa_prepared,
                 )
-            s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
+            with autocast(None):
+                s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
             s_next, z = self.pairformer_stack(
                 s,
                 z,

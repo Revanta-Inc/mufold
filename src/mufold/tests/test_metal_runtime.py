@@ -21,7 +21,6 @@ def test_precision_switch_reuses_one_model_without_changing_its_weights():
     expected = layer(x)
     for precision, dtype in (
         (None, jnp.bfloat16),
-        ("fp16", jnp.float16),
         ("bf16", jnp.bfloat16),
         ("fp32", jnp.float32),
     ):
@@ -71,7 +70,7 @@ def test_threefry_prng_bit_exact():
 
 
 @requires_mlx
-@pytest.mark.parametrize("dtype", [jnp.float16, jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
 def test_scan_pair_block_matches_jax(dtype):
     from mufold.nn.swiglu import swiglu_transition
     from mufold.nn.triangle import triangle_multiplicative_update

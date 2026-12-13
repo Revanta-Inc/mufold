@@ -98,9 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict.add_argument(
         "--seed", type=_int_range(0, 4_294_967_295), default=0, help="Integer random seed (0..4294967295). Default: 0."
     )
-    predict.add_argument(
-        "--precision", choices=("auto", "bf16", "fp16", "fp32"), default="auto", help="Projection precision."
-    )
+    predict.add_argument("--precision", choices=("auto", "bf16", "fp32"), default="auto", help="Projection precision.")
     predict.add_argument(
         "--kernel", choices=("auto", "highpairformer", "xla"), default="auto", help="Triangle kernel backend."
     )

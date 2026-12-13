@@ -19,7 +19,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, prestack, scan_blocks, stack_blocks
 
 __all__ = [
@@ -367,13 +367,10 @@ class MSAEncoderBlock(_MSABlock):
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Float[Array, "n s c"], Float[Array, "n n cp"]]:
-        # The unnormalized outer-product projection and the MSA transition can exceed FP16 range.
-        dtype = compute_dtype()
-        with autocast(jnp.float32 if dtype == jnp.float16 else dtype):
-            pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size)
-            if self.msa_pair_weighted_averaging is not None and self.msa_transition is not None:
-                m = m + self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)
-                m = m + self.msa_transition(m, kernel=kernel)
+        pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size)
+        if self.msa_pair_weighted_averaging is not None and self.msa_transition is not None:
+            m = m + self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)
+            m = m + self.msa_transition(m, kernel=kernel)
         return m, self.update_pair(
             pair, pair_attention_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair
         )
@@ -556,8 +553,6 @@ class MSAEncoder(_MSAEncoder):
         prepared: Any = None,
     ) -> Array:
         first = self.blocks[0]
-        if compute_dtype() == jnp.float16:
-            m, z = m.astype(jnp.float32), z.astype(jnp.float32)
         leading = first if isinstance(first, Stacked) else self.blocks[:-1]
         leading = cast(Stacked | list[MSAEncoderBlock], leading)
         last = self.blocks[-1]

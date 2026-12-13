@@ -18,11 +18,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--objective", choices=OBJECTIVES, default="contact")
     parser.add_argument(
         "--precision",
-        choices=("fp32", "fp16", "bf16"),
+        choices=("fp32", "bf16"),
         default=default_precision(non_mlx="fp32"),
         help="the trunk's precision",
     )
-    parser.add_argument("--sampler-precision", choices=("fp32", "fp16", "bf16"), default=None)
+    parser.add_argument("--sampler-precision", choices=("fp32", "bf16"), default=None)
     parser.add_argument("--tiny", action="store_true", help="the tests' tiny model (a smoke test of this script)")
     parser.add_argument("--target-length", type=int, default=150)
     parser.add_argument("--binder-length", type=int, default=100)

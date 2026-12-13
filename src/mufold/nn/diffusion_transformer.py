@@ -134,9 +134,8 @@ def prepare_dt_bundle(
     wup: Array,
     wdn: Array,
     allowed: bool = True,
-    allow_fp8: bool = False,
 ) -> DtWeights | None:
-    """Validate 16-head / 768-dim / 1536-FFN CUDA DT preconditions and prepare folded weights."""
+    """Validate 16-head / 768-dim / 1536-FFN CUDA DT preconditions and prepare folded BF16 weights."""
     dt = cuda_dt()
     if (
         not allowed
@@ -155,17 +154,11 @@ def prepare_dt_bundle(
         or q_bias is None
     ):
         return None
-    extra: dict[str, Any] = {}
     try:
-        params = inspect.signature(dt.prepare_diffusion_transformer).parameters
+        if "allow_fp8" not in inspect.signature(dt.prepare_diffusion_transformer).parameters:
+            return None
     except (TypeError, ValueError):
-        if not allow_fp8:
-            return None
-    else:
-        if "allow_fp8" in params:
-            extra["allow_fp8"] = allow_fp8
-        elif not allow_fp8:
-            return None
+        return None
     return dt.prepare_diffusion_transformer(
         w_sn1=w_sn1,
         w_sc1=w_sc1,
@@ -184,7 +177,7 @@ def prepare_dt_bundle(
         wo=wo,
         wup=wup,
         wdn=wdn,
-        **extra,
+        allow_fp8=False,
     )
 
 
@@ -447,7 +440,7 @@ class DiffusionTransformer(eqx.Module):
             return self.layers.map(lambda layer: layer.condition(s))
         return jax.tree.map(lambda *xs: jnp.stack(xs), *(l.condition(s) for l in self.layers))
 
-    def prepare_dt_weights(self, *, allow_fp8: bool = False) -> DtWeights | None:
+    def prepare_dt_weights(self) -> DtWeights | None:
         if not self.layers or cuda_dt() is None or compute_dtype() != jnp.bfloat16:
             return None
         stacked, static = stack_blocks(self.layers, "transformer")
@@ -494,7 +487,6 @@ class DiffusionTransformer(eqx.Module):
             wup=jnp.concatenate([st.transition.swish_gate[0].weight, st.transition.a_to_b.weight], axis=1),
             wdn=st.transition.b_to_a.weight,
             allowed=allowed,
-            allow_fp8=allow_fp8,
         )
 
     def prepare_atom_dt_weights(self) -> DtWeights | None:

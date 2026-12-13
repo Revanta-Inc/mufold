@@ -193,8 +193,8 @@ class ConfidenceHeads(eqx.Module):
         """One sample. `d` is the representative-atom distance matrix; expectations run in float32."""
         asym = feats["asym_id"]
         n = int(z.shape[0])
+        is_diff = is_differentiating()
         if keep_pair_logits is None:
-            is_diff = is_differentiating()
             keep_pair_logits = not (bf16_pair_carry(n) and not is_diff)
 
         resolved_logits = self.to_resolved_logits(s).astype(jnp.float32)
@@ -265,6 +265,11 @@ class ConfidenceHeads(eqx.Module):
             row_chunk=row_chunk,
         )
         pde = aggregated_metric(pde_logits, end=32.0)
+        pae = aggregated_metric(pae_logits, end=32.0)
+        ptms = compute_ptms(pae_logits, x_pred, feats)
+        if bf16_pair_carry(n) and not is_diff:
+            pae_logits = pae_logits.astype(jnp.bfloat16)
+            pde_logits = pde_logits.astype(jnp.bfloat16)
         return {
             "pde_logits": pde_logits,
             "plddt_logits": plddt_logits,
@@ -274,8 +279,8 @@ class ConfidenceHeads(eqx.Module):
             **plddt_aggregates(plddt, d, feats),
             **pde_aggregates(pde, pred_distogram_logits, feats),
             "pae_logits": pae_logits,
-            "pae": aggregated_metric(pae_logits, end=32.0),
-            **compute_ptms(pae_logits, x_pred, feats),
+            "pae": pae,
+            **ptms,
         }
 
 

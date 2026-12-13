@@ -86,13 +86,13 @@ def result(padding) -> Prediction:
 
 
 @pytest.mark.skipif(not mlx_available(), reason="requires MLX on Apple Silicon GPU")
-def test_mlx_fp16_padded_samples_match_fp32(result, padding):
+def test_mlx_bf16_padded_samples_match_fp32(result, padding):
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=3)
-    got = predict(toy_model(), JOB, key=2, cfg=cfg, precision="fp16", pad_to=padding)
+    got = predict(toy_model(), JOB, key=2, cfg=cfg, precision="bf16", pad_to=padding)
     # Compare each sample's relative coordinate error; toy weights produce coordinates on a 1e3 scale.
     for sample, ref in zip(got.coords, result.coords, strict=True):
-        assert np.linalg.norm(sample - ref) < 1e-3 * np.linalg.norm(ref)
-    np.testing.assert_allclose(got.confidence.plddt_token, result.confidence.plddt_token, atol=2e-3)
+        assert np.linalg.norm(sample - ref) < 1e-2 * np.linalg.norm(ref)
+    np.testing.assert_allclose(got.confidence.plddt_token, result.confidence.plddt_token, atol=5e-3)
 
 
 def test_samples_expose_native_coordinates_and_confidences(result, padding):
