@@ -38,7 +38,6 @@ from mufold.stages import (
 
 __all__ = ["Boltz2Embedded", "Boltz2Stages"]
 
-_CONF_PORTS = ("plddt_token", "pae", "pde", "ptm", "iptm", "ranking_score")
 _LOGIT_PORTS = ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits")
 _CARRY_DTYPES: dict[Precision, tuple[jnp.dtype, str]] = {
     "bf16": (jnp.dtype(jnp.bfloat16), "bf16"),
@@ -244,13 +243,40 @@ class _StaticCtx:
                 raise KeyError(f"unhandled Boltz-2 stage {name!r}")
 
 
-def _build_specs(n: int, c_s: int, c_z: int, k: int, dt: str, *, has_affinity: bool) -> dict[str, StageSpec]:
-    def f32(name: str, *, diff: bool = False, opt: bool = False, shape: tuple[int, ...] | None = None) -> PortSpec:
-        return PortSpec(name, shape=shape, dtype="f32", differentiable=diff, optional=opt)
+def _build_specs(
+    n: int,
+    n_atoms: int,
+    c_s: int,
+    c_z: int,
+    k: int,
+    conf_bins: tuple[int, int, int, int],
+    dt: str,
+    *,
+    has_affinity: bool,
+) -> dict[str, StageSpec]:
+    def f32(
+        name: str,
+        *,
+        diff: bool = False,
+        opt: bool = False,
+        shape: tuple[int | str, ...] | None = None,
+        shape_from: str | None = None,
+        enabled_if: str | None = None,
+    ) -> PortSpec:
+        return PortSpec(
+            name,
+            shape=shape,
+            dtype="f32",
+            differentiable=diff,
+            optional=opt,
+            shape_from=shape_from,
+            enabled_if=enabled_if,
+        )
 
     def carry(name: str, shape: tuple[int, ...], *, diff: bool = False, opt: bool = False) -> PortSpec:
         return PortSpec(name, shape=shape, dtype=dt, differentiable=diff, optional=opt)
 
+    plddt_bins, pae_bins, pde_bins, resolved_bins = conf_bins
     s_sh, z_sh = (n, c_s), (n, n, c_z)
     s_p, z_p, s_ro, z_ro = carry("s", s_sh, diff=True), carry("z", z_sh, diff=True), carry("s", s_sh), carry("z", z_sh)
     emb = PortSpec("embedded", opaque=True, opaque_kind="embedded", differentiable=True)
@@ -258,6 +284,7 @@ def _build_specs(n: int, c_s: int, c_z: int, k: int, dt: str, *, has_affinity: b
     diff_ctx = PortSpec("diff_ctx", opaque=True, opaque_kind="diff_ctx", differentiable=True)
     disto = f32("distogram_logits", diff=True, shape=(n, n, k))
     key_opt = PortSpec("key", (), "prng_key", optional=True)
+    s_dim = "dim:coords:0"
 
     def emb_out(diff: bool) -> tuple[PortSpec, ...]:
         return (
@@ -292,12 +319,12 @@ def _build_specs(n: int, c_s: int, c_z: int, k: int, dt: str, *, has_affinity: b
         "denoise": StageSpec(
             "denoise",
             args=(diff_ctx, f32("x_noisy", diff=True), f32("sigma", diff=True)),
-            out=(f32("x_denoised", diff=True),),
+            out=(f32("x_denoised", diff=True, shape_from="x_noisy"),),
         ),
         "sample": StageSpec(
             "sample",
             args=(s_ro, z_ro, emb_ro, PortSpec("key", (), "prng_key")),
-            out=(f32("coords"),),
+            out=(f32("coords", shape=("param:num_samples", n_atoms, 3)),),
             deterministic=False,
             supports_vjp=False,
             default_params={"num_samples": 1, "steps": 200, "masked_centering": False},
@@ -305,7 +332,18 @@ def _build_specs(n: int, c_s: int, c_z: int, k: int, dt: str, *, has_affinity: b
         "confidence": StageSpec(
             "confidence",
             args=(s_p, z_p, emb, f32("coords"), f32("distogram_logits", diff=True, opt=True, shape=(n, n, k)), key_opt),
-            out=(*(f32(p, diff=True) for p in _CONF_PORTS), *(f32(p, diff=True, opt=True) for p in _LOGIT_PORTS)),
+            out=(
+                f32("plddt_token", diff=True, shape=(s_dim, n)),
+                f32("pae", diff=True, shape=(s_dim, n, n)),
+                f32("pde", diff=True, shape=(s_dim, n, n)),
+                f32("ptm", diff=True, shape=(s_dim,)),
+                f32("iptm", diff=True, shape=(s_dim,)),
+                f32("ranking_score", diff=True, shape=(s_dim,)),
+                f32("plddt_logits", diff=True, opt=True, shape=(s_dim, n, plddt_bins), enabled_if="keep_logits"),
+                f32("pae_logits", diff=True, opt=True, shape=(s_dim, n, n, pae_bins), enabled_if="keep_logits"),
+                f32("pde_logits", diff=True, opt=True, shape=(s_dim, n, n, pde_bins), enabled_if="keep_logits"),
+                f32("resolved_logits", diff=True, opt=True, shape=(s_dim, n, resolved_bins), enabled_if="keep_logits"),
+            ),
             default_params={"keep_logits": False, "fast_inference": True, "remat": True},
         ),
     }
@@ -377,7 +415,20 @@ class Boltz2Stages:
             diff_cfg,
             (static_def, tuple(static_leaves)),
         )
-        self._specs = _build_specs(n_tokens, c_s, c_z, self._num_disto_bins, carry_dt_str, has_affinity=has_affinity)
+        heads = model.confidence_module.confidence_heads
+        pae_head = heads.to_pae_logits or heads.to_pae_intra_logits
+        pde_head = heads.to_pde_logits or heads.to_pde_intra_logits
+        assert pae_head is not None
+        assert pde_head is not None
+        conf_bins = (
+            int(heads.to_plddt_logits.out_features),
+            int(pae_head.out_features),
+            int(pde_head.out_features),
+            int(heads.to_resolved_logits.out_features),
+        )
+        self._specs = _build_specs(
+            n_tokens, n_atoms, c_s, c_z, self._num_disto_bins, conf_bins, carry_dt_str, has_affinity=has_affinity
+        )
         self._initial_cache: dict[str, Any] | None = None
 
     def stages(self) -> dict[str, StageSpec]:

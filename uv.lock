@@ -1154,6 +1154,8 @@ dependencies = [
     { name = "jaxtyping" },
     { name = "msgpack" },
     { name = "numpy" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
     { name = "rdkit" },
     { name = "scipy" },
     { name = "tensorferry" },
@@ -1162,8 +1164,6 @@ dependencies = [
 
 [package.optional-dependencies]
 cli = [
-    { name = "pydantic" },
-    { name = "pyyaml" },
     { name = "rich" },
 ]
 convert = [
@@ -1206,8 +1206,8 @@ requires-dist = [
     { name = "jaxtyping", specifier = ">=0.2.36" },
     { name = "msgpack", specifier = ">=1.0" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "pydantic", marker = "extra == 'cli'", specifier = ">=2.9" },
-    { name = "pyyaml", marker = "extra == 'cli'", specifier = ">=6.0" },
+    { name = "pydantic", specifier = ">=2.9" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "rdkit", specifier = ">=2024.3" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13.9" },
     { name = "safetensors", marker = "extra == 'convert'", specifier = ">=0.4.5" },

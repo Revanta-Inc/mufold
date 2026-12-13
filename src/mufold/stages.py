@@ -44,12 +44,14 @@ class PortSpec:
     """Declarative specification for one named input or output port of a model stage."""
 
     name: str
-    shape: tuple[int, ...] | None = None
+    shape: tuple[int | str, ...] | None = None
     dtype: str | None = None
     differentiable: bool = False
     opaque: bool = False
     opaque_kind: str | None = None
     optional: bool = False
+    shape_from: str | None = None
+    enabled_if: str | None = None
 
     def document(self) -> dict[str, Any]:
         items = (
@@ -59,6 +61,8 @@ class PortSpec:
             ("optional", self.optional),
             ("opaque_kind", self.opaque_kind),
             ("shape", None if self.shape is None else list(self.shape)),
+            ("shape_from", self.shape_from),
+            ("enabled_if", self.enabled_if),
             ("dtype", self.dtype),
         )
         return {k: v for k, v in items if v is not None}

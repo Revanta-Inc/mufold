@@ -227,3 +227,34 @@ def test_dag_schema_yaml_grad_op_and_pure_dag_body() -> None:
     assert dag_schema["$defs"]["DagOp"]["discriminator"]["mapping"]["grad"] == "#/$defs/GradOp"
     assert grad_def["properties"]["grad_out"]["minProperties"] == 1
     assert set(grad_def["required"]) == {"body", "grad_out"}
+
+    scp_def = dag_schema["$defs"]["StageCallParams"]
+    assert scp_def["propertyNames"] == {"$ref": "#/$defs/PortName"}
+    assert scp_def["maxProperties"] == 64
+    assert "anyOf" in scp_def["additionalProperties"]
+
+
+def test_stage_call_params_strict_validation_and_immutability() -> None:
+    ok = ir.StageCallParams.model_validate(
+        {"fast_inference": False, "num_samples": 2, "lr": 0.1, "rows": [0, 1, 2], "straight_through": ("residues",)}
+    )
+    assert ok.model_extra == {"num_samples": 2, "lr": 0.1, "rows": (0, 1, 2), "straight_through": ("residues",)}
+    assert hash(ok) is not None
+    rt = ir.StageCallParams.model_validate_json(ok.model_dump_json(exclude_none=True))
+    assert rt == ok
+
+    for bad_payload in (
+        {"fast_inference": None},
+        {"rows": None},
+        {"nested_dict": {"a": 1}},
+        {"nested_list": [[1, 2]]},
+        {"nan_val": float("nan")},
+        {"inf_val": float("inf")},
+        {"huge_str": "x" * 257},
+        {"huge_int": 2**32},
+        {"1bad_key": 1},
+        {"bad-key": 1},
+        {f"p{i}": i for i in range(65)},
+    ):
+        with pytest.raises(ValidationError):
+            ir.StageCallParams.model_validate(bad_payload)

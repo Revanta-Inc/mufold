@@ -295,10 +295,32 @@ $defs:
     minimum: -8
     type: integer
   StageCallParams:
-    additionalProperties: false
+    additionalProperties:
+      anyOf:
+      - type: boolean
+      - maximum: 2147483647
+        minimum: -2147483648
+        type: integer
+      - type: number
+      - maxLength: 256
+        type: string
+      - items:
+          anyOf:
+          - type: boolean
+          - maximum: 2147483647
+            minimum: -2147483648
+            type: integer
+          - type: number
+          - maxLength: 256
+            type: string
+        maxItems: 65536
+        type: array
+    maxProperties: 64
     properties:
       fast_inference:
         type: boolean
+    propertyNames:
+      $ref: '#/$defs/PortName'
     type: object
   StageName:
     maxLength: 64

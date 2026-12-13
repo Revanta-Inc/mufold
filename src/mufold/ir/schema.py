@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, Self
 
 import yaml
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from ._infer import _check_aval_bounds, _infer_op_outputs, _sub_skeleton_depth
@@ -102,6 +102,8 @@ from ._ops import (
 )
 from ._types import (
     _FN_ID_RE,
+    _STAGE_CALL_PARAMS_SCHEMA_EXTRA,
+    _STAGE_PARAM_KEY_RE,
     BITWISE_DTYPES,
     DTYPE_BYTE_SIZE,
     FLOAT_DTYPES,
@@ -169,6 +171,7 @@ from ._types import (
     VarSingle,
     VarTriple,
     _IRModel,
+    _normalize_stage_param,
     _strip_null_default,
     _TupleCoerce,
     _validate_tree_indices,
@@ -293,7 +296,32 @@ type FunctionMap = dict[FnName, FunctionIR]
 
 
 class StageCallParams(_IRModel):
+    model_config = ConfigDict(
+        extra="allow",
+        frozen=True,
+        strict=True,
+        json_schema_extra=_STAGE_CALL_PARAMS_SCHEMA_EXTRA,
+    )
     fast_inference: bool | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_strip_null_default)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_extras(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if len(data) > 64:
+            raise ValueError(f"stage params count {len(data)} exceeds 64")
+        out: dict[str, Any] = {}
+        for k, v in data.items():
+            if k == "fast_inference":
+                if v is None:
+                    raise ValueError("stage param 'fast_inference' cannot be None")
+                out[k] = v
+            else:
+                if not isinstance(k, str) or not _STAGE_PARAM_KEY_RE.fullmatch(k):
+                    raise ValueError(f"invalid stage param name {k!r}")
+                out[k] = _normalize_stage_param(v)
+        return out
 
 
 class CallFnOp(_IRModel):

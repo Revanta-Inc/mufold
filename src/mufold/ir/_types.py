@@ -175,6 +175,53 @@ def make_fn_id(name: str, token: str | None = None) -> str:
     return f"{clean_name}:{token}"
 
 
+_STAGE_PARAM_KEY_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+_STAGE_PARAM_SCALAR_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        {"type": "boolean"},
+        {"type": "integer", "minimum": INT_BOUNDS["i32"][0], "maximum": INT_BOUNDS["i32"][1]},
+        {"type": "number"},
+        {"type": "string", "maxLength": 256},
+    ]
+}
+_STAGE_CALL_PARAMS_SCHEMA_EXTRA: dict[str, Any] = {
+    "maxProperties": 64,
+    "additionalProperties": {
+        "anyOf": [
+            *_STAGE_PARAM_SCALAR_SCHEMA["anyOf"],
+            {"type": "array", "maxItems": MAX_CONST_ELEMENTS, "items": _STAGE_PARAM_SCALAR_SCHEMA},
+        ]
+    },
+}
+
+
+def _validate_stage_scalar(val: Any) -> bool | int | float | str:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        lo, hi = INT_BOUNDS["i32"]
+        if not (lo <= val <= hi):
+            raise ValueError(f"stage param int {val} overflows int32 range [{lo}, {hi}]")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"stage param float must be finite, got {val!r}")
+        return val
+    if isinstance(val, str):
+        if len(val) > 256:
+            raise ValueError(f"stage param str length {len(val)} exceeds 256")
+        return val
+    raise ValueError(f"unsupported stage param scalar type {type(val).__name__!r}")
+
+
+def _normalize_stage_param(val: Any) -> bool | int | float | str | tuple[bool | int | float | str, ...]:
+    if isinstance(val, (list, tuple)):
+        if len(val) > MAX_CONST_ELEMENTS:
+            raise ValueError(f"stage param sequence length {len(val)} exceeds {MAX_CONST_ELEMENTS}")
+        return tuple(_validate_stage_scalar(x) for x in val)
+    return _validate_stage_scalar(val)
+
+
 def _strip_null_default(schema: dict[str, Any]) -> None:
     if schema.get("default") is None:
         schema.pop("default", None)
@@ -193,6 +240,8 @@ class _CleanJsonSchema(GenerateJsonSchema):
             for def_name, def_schema in defs.items():
                 if isinstance(def_schema, dict) and def_schema.get("title") == def_name:
                     def_schema.pop("title", None)
+            if isinstance(scp := defs.get("StageCallParams"), dict) and "PortName" in defs:
+                scp["propertyNames"] = {"$ref": "#/$defs/PortName"}
         return json_schema
 
 
