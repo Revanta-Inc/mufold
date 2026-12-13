@@ -20,8 +20,8 @@ from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_ker
 from mufold.nn.linear import Linear
 from mufold.nn.msa import msa_row_update
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
-from mufold.nn.precision import autocast, compute_dtype, dropout_residual
-from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.progress import active_recycle, emit_trunk_block
 
 __all__ = [
@@ -112,6 +112,34 @@ class InputEmbedder(eqx.Module):
         )
 
 
+def _pair_stack(
+    layer: "MSALayer | PairformerLayer",
+    transition: Transition,
+    z: Array,
+    pair_mask: Array | None,
+    kernel: TriangleKernelSpec,
+    pair_plan: Any = None,
+    prepared_pair: Any = None,
+) -> Array:
+    if pair_plan is not None and prepared_pair is not None:
+        return pair_plan.apply(z, pair_mask, prepared_pair)
+    tm_k, ta_k = split_triangle_kernels(kernel)
+    if (plan := _plan_pair_layer(layer, transition, z, kernel)) is not None:
+        infer = cuda_infer(tm_k)
+        assert infer is not None
+        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, transition, plan, infer))
+    z_dt = z.dtype
+
+    def _res(u: Array) -> Array:
+        return u.astype(z_dt) if z_dt == jnp.bfloat16 else dropout_residual(u)
+
+    z = z + _res(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
+    z = z + _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
+    z = z + _res(layer.tri_att_start(z, pair_mask, kernel=ta_k))
+    out = transition(z, kernel=tm_k, residual=True, update=_res(layer.tri_att_end(z, pair_mask, kernel=ta_k)))
+    return out.astype(z_dt) if out.dtype != z_dt else out
+
+
 def _triangles(token_z: int, head_width: int, num_heads: int, key: PRNGKeyArray) -> tuple:
     k = jax.random.split(key, 4)
     return (
@@ -153,21 +181,12 @@ class MSALayer(eqx.Module):
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
-        tm_k, ta_k = split_triangle_kernels(kernel)
+        tm_k = split_triangle_kernels(kernel)[0]
         m = msa_row_update(m, z, token_mask, self.pair_weighted_averaging, self.msa_transition, kernel=tm_k)
-        z = z + self.outer_product_mean(m, msa_mask)
-        if pair_plan is not None and prepared_pair is not None:
-            z = pair_plan.apply(z, token_mask, prepared_pair)
-        elif (plan := _plan_pair_layer(self, self.z_transition, z, kernel)) is not None:
-            infer = cuda_infer(tm_k)
-            assert infer is not None
-            z = plan.apply(z, token_mask, _prepare_pair_layer(self, self.z_transition, plan, infer))
-        else:
-            z = z + dropout_residual(self.tri_mul_out(z, token_mask, kernel=tm_k))
-            z = z + dropout_residual(self.tri_mul_in(z, token_mask, kernel=tm_k))
-            z = z + dropout_residual(self.tri_att_start(z, token_mask, kernel=ta_k))
-            z = z + dropout_residual(self.tri_att_end(z, token_mask, kernel=ta_k))
-            z = self.z_transition(z, kernel=tm_k, residual=True)
+        z = z + self.outer_product_mean(m, msa_mask).astype(z.dtype)
+        z = _pair_stack(
+            self, self.z_transition, z, token_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair
+        )
         return z, m
 
 
@@ -205,9 +224,8 @@ class MSAModule(eqx.Module):
         m = m + feats["deletion_value"].astype(dtype).astype(jnp.float32)[..., None] * table[NUM_TOKENS + 1]
         m = m.astype(emb.dtype if self.msa_proj.precision is not None else dtype)
         m = m + self.s_proj(emb)[None]
-        # The scan carry must keep one dtype; the first layer already widens
-        # both streams to float32 (see dropout_residual), so start there.
-        z, m = z.astype(jnp.float32), m.astype(jnp.float32)
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
+        z, m = z.astype(z_dtype), m.astype(jnp.float32)
         token_mask = None
         if padded:
             token_mask = feats["token_pad_mask"].astype(jnp.float32)
@@ -219,25 +237,23 @@ class MSAModule(eqx.Module):
         stacked, static = stack_blocks(self.layers, "MSA")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
         plan = _plan_pair_layer(sample, sample.z_transition, z, kernel)
-        if plan is None:
-
-            def apply(layer: MSALayer, carry: tuple[Array, Array]) -> tuple[Array, Array]:
-                return layer(*carry, token_mask, msa_mask, kernel=kernel)
-
-            z, _ = scan_blocks(self.layers, (z, m), eqx.filter_checkpoint(apply) if remat else apply, what="MSA")
-            return z
-
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked, stacked.z_transition, plan, infer)
-
-        def step(carry: tuple[Array, Array], xs: tuple[MSALayer, Any]) -> tuple[tuple[Array, Array], None]:
-            params, q_params = xs
-            layer = eqx.combine(params, static)
-            return layer(*carry, token_mask, msa_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
-
-        (z, _), _ = jax.lax.scan(jax.checkpoint(step) if remat else step, (z, m), (stacked, prepared))
-        return z
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(split_triangle_kernels(kernel)[0])
+            assert infer is not None
+            prepared = _prepare_pair_layer(stacked, stacked.z_transition, plan, infer)
+        else:
+            stacked = cast_stacked_bf16(
+                stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "z_transition"
+            )
+        return scan_steps(
+            lambda carry, xs: eqx.combine(xs[0], static)(
+                *carry, token_mask, msa_mask, kernel=kernel, pair_plan=plan, prepared_pair=xs[1]
+            ),
+            (z, m),
+            (stacked, prepared),
+            remat=remat,
+        )[0]
 
 
 class PairformerLayer(eqx.Module):
@@ -272,19 +288,7 @@ class PairformerLayer(eqx.Module):
         pair_plan: Any = None,
         prepared_pair: Any = None,
     ) -> tuple[Array, Array]:
-        tm_k, ta_k = split_triangle_kernels(kernel)
-        if pair_plan is not None and prepared_pair is not None:
-            z = pair_plan.apply(z, pair_mask, prepared_pair)
-        elif (plan := _plan_pair_layer(self, self.transition_z, z, kernel)) is not None:
-            infer = cuda_infer(tm_k)
-            assert infer is not None
-            z = plan.apply(z, pair_mask, _prepare_pair_layer(self, self.transition_z, plan, infer))
-        else:
-            z = z + dropout_residual(self.tri_mul_out(z, pair_mask, kernel=tm_k))
-            z = z + dropout_residual(self.tri_mul_in(z, pair_mask, kernel=tm_k))
-            z = z + dropout_residual(self.tri_att_start(z, pair_mask, kernel=ta_k))
-            z = z + dropout_residual(self.tri_att_end(z, pair_mask, kernel=ta_k))
-            z = self.transition_z(z, kernel=tm_k, residual=True)
+        z = _pair_stack(self, self.transition_z, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         if self.attention is not None and self.transition_s is not None:
             with autocast(None):
                 s = s.astype(jnp.float32)
@@ -316,58 +320,32 @@ class PairformerModule(eqx.Module):
     ) -> tuple[Array, Array]:
         if not self.layers:
             return s, z
-        z32 = z.astype(jnp.float32)
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
+        z_carry = z.astype(z_dtype)
         stacked, static = stack_blocks(self.layers, "Pairformer")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
         s_carry = s.astype(jnp.float32) if sample.attention is not None else s
-        plan = _plan_pair_layer(sample, sample.transition_z, z32, kernel)
-        track_blocks = active_recycle() is not None
+        plan = _plan_pair_layer(sample, sample.transition_z, z_carry, kernel)
         n_blocks = len(self.layers)
-        if plan is None:
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(split_triangle_kernels(kernel)[0])
+            assert infer is not None
+            prepared = _prepare_pair_layer(stacked, stacked.transition_z, plan, infer)
+        else:
             stacked = cast_stacked_bf16(
                 stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
             )
-
-            def apply(layer: PairformerLayer, carry: tuple[Array, Array]) -> tuple[Array, Array]:
-                return layer(*carry, mask, pair_mask, kernel=kernel)
-
-            return scan_blocks(
-                Stacked(stacked, static),
-                (s_carry, z32),
-                eqx.filter_checkpoint(apply) if remat else apply,
-                what="Pairformer",
-                on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if track_blocks else None,
-            )
-
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked, stacked.transition_z, plan, infer)
-
-        if track_blocks:
-
-            def tracked_step(
-                carry: tuple[Array, Array], xs: tuple[PairformerLayer, Any, Any]
-            ) -> tuple[tuple[Array, Array], None]:
-                params, q_params, idx = xs
-                layer = eqx.combine(params, static)
-                out_ = layer(*carry, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params)
-                emit_trunk_block(idx, n_blocks, out_)
-                return out_, None
-
-            out, _ = jax.lax.scan(
-                jax.checkpoint(tracked_step) if remat else tracked_step,
-                (s_carry, z32),
-                (stacked, prepared, jnp.arange(n_blocks)),
-            )
-            return out
-
-        def step(carry: tuple[Array, Array], xs: tuple[PairformerLayer, Any]) -> tuple[tuple[Array, Array], None]:
-            params, q_params = xs
-            layer = eqx.combine(params, static)
-            return layer(*carry, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
-
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, (s_carry, z32), (stacked, prepared))
-        return out
+        return scan_steps(
+            lambda carry, xs: eqx.combine(xs[0], static)(
+                *carry, mask, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=xs[1]
+            ),
+            (s_carry, z_carry),
+            (stacked, prepared),
+            remat=remat,
+            n_steps=n_blocks,
+            on_step=(lambda idx, out_: emit_trunk_block(idx, n_blocks, out_)) if active_recycle() is not None else None,
+        )
 
 
 class DistogramModule(eqx.Module):

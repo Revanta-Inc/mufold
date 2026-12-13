@@ -160,7 +160,7 @@ class TemplateV2Module(eqx.Module):
         num_templates = jnp.maximum(template_mask.sum(), 1.0)
         # z_proj(z_norm(z)) is the same for every template: computed once (row-chunked at large N).
         n_tok, _, c_z = z.shape
-        bf16_carry = bf16_pair_carry(n_tok)
+        bf16_carry = bf16_pair_carry(n_tok, remat=remat)
         threshold = 0 if bf16_carry else large_n_above()
         r_chunk = row_chunk_size(n_tok, n_tok * c_z * 4, budget=256 << 20)
 

@@ -74,10 +74,10 @@ def threshold_cache_key() -> tuple[tuple[str, str], ...]:
     )
 
 
-def bf16_pair_carry(n: int, *, precision: "Precision | None" = None) -> bool:
-    """True when large-N pair tensors should stay in bf16 (never for fp32 or N <= 2048 by default)."""
+def bf16_pair_carry(n: int, *, precision: "Precision | None" = None, remat: bool = False) -> bool:
+    """True when pair tensors should stay in bf16 (remat/AD or N > 2048 under bf16)."""
     is_bf16 = (compute_dtype() == jnp.bfloat16) if precision is None else (precision == "bf16")
-    return is_bf16 and n > large_n_above()
+    return is_bf16 and (remat or n > large_n_above())
 
 
 type Precision = Literal["fp32", "fp16", "bf16"]

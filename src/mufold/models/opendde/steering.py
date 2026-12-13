@@ -63,7 +63,6 @@ class SteeringAdapter(eqx.Module):
                 triattn_kernel=self.triattn_kernel,
                 stop_recycling_gradient=False,
                 remat=True,
-                fp32_residuals=self.precision != "fp32",
                 embedded=self.embedded,
             )
         return self.state(out, self.model.distogram_head(out.z.astype(jnp.float32)))

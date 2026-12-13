@@ -274,7 +274,7 @@ class Protenix(eqx.Module):
         pairs = pair_mask(token_mask) if padded else None
         attn_bias = key_mask_bias(token_mask) if padded else None
 
-        use_bf16_z = not fp32_residuals and bf16_pair_carry(int(token_mask.shape[0]))
+        use_bf16_z = not fp32_residuals and bf16_pair_carry(int(token_mask.shape[0]), remat=remat)
         with autocast(None if fp32_residuals else compute_dtype()):
             if embedded is None:
                 embedded = self.embed_inputs(batch)

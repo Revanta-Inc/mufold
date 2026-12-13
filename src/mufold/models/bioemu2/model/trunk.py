@@ -540,7 +540,7 @@ class PairMixerSequenceEmbedder(eqx.Module):
     ) -> RecyclingState:
         mask = feats["token_pad_mask"]
         n = int(mask.shape[0])
-        z_dtype = jnp.float32 if fp32_residuals else (jnp.bfloat16 if bf16_pair_carry(n) else None)
+        z_dtype = jnp.float32 if fp32_residuals else (jnp.bfloat16 if bf16_pair_carry(n, remat=remat) else None)
         slab_fn: Callable[[Array | int, int], Array] | None = None
         z_init: Array | None = None
         if embedded is not None:

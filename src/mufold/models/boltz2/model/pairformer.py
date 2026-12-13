@@ -10,7 +10,7 @@ from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, cuda_rt_available,
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
-from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, scan_steps, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
 from mufold.progress import active_recycle, emit_trunk_block
@@ -179,8 +179,7 @@ class PairformerModule(eqx.Module):
         """Pre-stack and optionally FP8-quantize pair weights once outside a recycle or sample loop."""
         stacked, static = stack_blocks(self.layers, "Pairformer")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
-        plan = _plan_pair_layer(sample, z.astype(z_dtype), kernel)
+        plan = _plan_pair_layer(sample, z, kernel)
         prepared = None
         if plan is not None:
             infer = cuda_infer(split_triangle_kernels(kernel)[0])
@@ -209,7 +208,7 @@ class PairformerModule(eqx.Module):
         remat: bool = False,
         prepared_stack: tuple[Any, Any, Any, Any, Array | None] | None = None,
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
-        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
         carry = (s.astype(jnp.float32), z.astype(z_dtype))
         if not self.layers:
             return carry
@@ -297,32 +296,25 @@ class PairformerNoSeqModule(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
     ) -> Float[Array, "n n c_z"]:
-        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
         z_carry = z.astype(z_dtype)
         if not self.layers:
             return z_carry
         stacked, static = stack_blocks(self.layers, "PairformerNoSeq")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
         plan = _plan_pair_layer(sample, z_carry, kernel)
-        if plan is None:
-
-            def apply(layer: PairformerNoSeqLayer, carry: Array) -> Array:
-                return layer(carry, pair_mask, kernel=kernel)
-
-            return scan_blocks(
-                Stacked(cast_stacked_bf16(stacked), static),
-                z_carry,
-                eqx.filter_checkpoint(apply) if remat else apply,
-                what="PairformerNoSeq",
-            )
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked, plan, infer)
-
-        def step(carry_: Array, xs: tuple[PairformerNoSeqLayer, Any]) -> tuple[Array, None]:
-            params, q_params = xs
-            layer = eqx.combine(params, static)
-            return layer(carry_, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=q_params), None
-
-        out, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, z_carry, (stacked, prepared))
-        return out
+        prepared = None
+        if plan is not None:
+            infer = cuda_infer(split_triangle_kernels(kernel)[0])
+            assert infer is not None
+            prepared = _prepare_pair_layer(stacked, plan, infer)
+        else:
+            stacked = cast_stacked_bf16(stacked)
+        return scan_steps(
+            lambda carry_, xs: eqx.combine(xs[0], static)(
+                carry_, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=xs[1]
+            ),
+            z_carry,
+            (stacked, prepared),
+            remat=remat,
+        )

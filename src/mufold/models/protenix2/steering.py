@@ -59,7 +59,6 @@ class SteeringAdapter(eqx.Module):
                 triattn_kernel=self.triattn_kernel,
                 stop_recycling_gradient=False,
                 remat=True,
-                fp32_residuals=self.precision != "fp32",
                 padded=self.padded,
                 embedded=self.embedded,
             )
