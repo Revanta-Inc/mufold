@@ -236,7 +236,6 @@ class ESMFold2DesignLoss(StructureDesignLoss):
             remat=self.remat,
             stop_recycling_gradient=self.stop_recycling_gradient,
             precision=self.trunk_precision,
-            fp32_residuals=self.trunk_precision != "fp32",
         )
         return f, inputs, z
 

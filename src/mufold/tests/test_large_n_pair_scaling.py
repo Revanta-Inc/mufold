@@ -94,11 +94,30 @@ def test_bf16_pair_carry_threshold_and_large_n_trunk_parity(monkeypatch):
 
     with autocast(jnp.bfloat16):
         assert not bf16_pair_carry(2048)
+        assert bf16_pair_carry(2048, remat=True)
         assert bf16_pair_carry(2049)
         monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")
         assert bf16_pair_carry(8)
     with autocast(None):
         assert not bf16_pair_carry(4096)
+        assert not bf16_pair_carry(4096, remat=True)
+
+    import equinox as eqx
+
+    from mufold.nn.scan import cast_stacked_bf16
+
+    class _W(eqx.Module):
+        w: jax.Array
+
+    mod = _W(jnp.ones((2, 4, 4), jnp.float32))
+
+    def _f(x):
+        with autocast(jnp.bfloat16):
+            wb = cast_stacked_bf16(mod).w
+            assert wb.dtype == jnp.bfloat16
+            return (x @ wb[0]).sum()
+
+    assert jax.grad(_f)(jnp.ones((4,), jnp.float32)).shape == (4,)
 
     # Verify ESMFold2 large-N bf16 recompute/in-place trunk matches default bf16 trunk numerically.
     n = 7

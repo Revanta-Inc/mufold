@@ -157,7 +157,6 @@ class BioEmu2DesignLoss(StructureDesignLoss):
                 kernel=self.kernel,
                 remat=self.remat,
                 stop_recycling_gradient=self.stop_recycling_gradient,
-                fp32_residuals=self.trunk_precision != "fp32",
             )
         return feats, trunk.float32(), full, bb_index
 

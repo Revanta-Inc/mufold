@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mufold.nn.kernels import _is_differentiating, is_stage_array
+from mufold.nn.kernels import is_stage_array
 from mufold.nn.precision import compute_dtype
 
 __all__ = [
@@ -24,7 +24,7 @@ __all__ = [
 
 def cast_stacked_bf16[B: eqx.Module](stacked: B, *attrs: str) -> B:
     """Cast 2D+ stacked linear weights (``ndim >= 3`` with block axis) to bf16 once ahead of a scan."""
-    if compute_dtype() != jnp.bfloat16 or _is_differentiating():
+    if compute_dtype() != jnp.bfloat16:
         return stacked
 
     def _to_bf16(x: Any) -> Any:

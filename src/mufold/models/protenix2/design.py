@@ -166,7 +166,6 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 trimul_kernel=self.kernel,
                 triattn_kernel=self.kernel,
                 padded=False,
-                fp32_residuals=self.trunk_precision != "fp32",
             )
         if self.trunk_precision != "fp32":
             trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)

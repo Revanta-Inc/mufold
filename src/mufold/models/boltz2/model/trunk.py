@@ -23,7 +23,7 @@ from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_updat
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import bf16_pair_carry, cast, large_n_above
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
-from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
+from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
 
 __all__ = [
@@ -327,13 +327,14 @@ class MSAModule(eqx.Module):
         """Pre-stack and optionally FP8-quantize MSA pairformer weights once outside recycles."""
         stacked, static = stack_blocks(self.layers, "MSA")
         sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pairformer_layer
-        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
-        plan = _plan_pair_layer(sample, z.astype(z_dtype), kernel)
+        plan = _plan_pair_layer(sample, z, kernel)
         prepared = None
         if plan is not None:
             infer = cuda_infer(split_triangle_kernels(kernel)[0])
             assert infer is not None
             prepared = _prepare_pair_layer(stacked.pairformer_layer, plan, infer)
+        else:
+            stacked = cast_stacked_bf16(stacked, "pairformer_layer")
         return stacked, static, plan, prepared
 
     def __call__(
@@ -356,8 +357,8 @@ class MSAModule(eqx.Module):
             token_mask = token_mask[:, None] * token_mask[None, :]
         msa_mask = feats["msa_mask"].astype(jnp.float32)
 
-        # One carry dtype for the scan; keep `m` in fp32 and keep `z` in bf16 for large-N bf16.
-        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0]) else jnp.float32
+        # One carry dtype for the scan; keep `m` in fp32 and keep `z` in bf16 for remat/large-N bf16.
+        z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
         carry = (z.astype(z_dtype), m.astype(jnp.float32))
         if not self.layers:
             return carry[0]
@@ -367,37 +368,20 @@ class MSAModule(eqx.Module):
             stacked, static, plan, prepared = prepared_stack
         else:
             stacked, static, plan, prepared = self.prepare_pair(carry[0], kernel)
-        if plan is None:
-
-            def apply(layer: MSALayer, c: tuple[Array, Array]) -> tuple[Array, Array]:
-                return layer(*c, token_mask, msa_mask, kernel=kernel, num_mask=num_mask)
-
-            z, _ = scan_blocks(
-                self.layers,
-                carry,
-                eqx.filter_checkpoint(apply) if remat else apply,
-                what="MSA",
-            )
-            return z
-
-        def step(carry_: tuple[Array, Array], xs: tuple[MSALayer, Any]) -> tuple[tuple[Array, Array], None]:
-            params, q_params = xs
-            layer = eqx.combine(params, static)
-            return (
-                layer(
-                    *carry_,
-                    token_mask,
-                    msa_mask,
-                    kernel=kernel,
-                    pair_plan=plan,
-                    prepared_pair=q_params,
-                    num_mask=num_mask,
-                ),
-                None,
-            )
-
-        (z, _), _ = jax.lax.scan(jax.checkpoint(step) if remat else step, carry, (stacked, prepared))
-        return z
+        return scan_steps(
+            lambda carry_, xs: eqx.combine(xs[0], static)(
+                *carry_,
+                token_mask,
+                msa_mask,
+                kernel=kernel,
+                pair_plan=plan,
+                prepared_pair=xs[1],
+                num_mask=num_mask,
+            ),
+            carry,
+            (stacked, prepared),
+            remat=remat,
+        )[0]
 
 
 class DistogramModule(eqx.Module):
@@ -627,7 +611,7 @@ def trunk_forward(
         msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
     template_module = model.template_module if templates else None
     n_tok = int(s_inputs.shape[0])
-    z_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok) else jnp.float32
+    z_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok, remat=remat) else jnp.float32
     z_init_slab: Callable[[Array | int, int], Array] | None = None
     if z_init is None:
         c_z = int(model.z_init_1.out_features)
