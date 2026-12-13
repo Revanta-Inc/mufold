@@ -12,6 +12,9 @@ from mufold._dag_prims import (
     _DAG_PRIMITIVES,
     Handle,
     TracedDag,
+    _bind_closed_handles,
+    _capture_handles,
+    _check_handle_session,
     _handle_to_spec,
     _is_opaque_token,
     _leaf_to_aval,
@@ -375,11 +378,24 @@ class _DagBuilder:
         arg_atoms = eqn.invars[n_dyn:]
         arg_vids = [self.resolve(a, outer) for a in arg_atoms]
 
+        flat_eqns, flat_outs = _flatten_dag_jits(sub_jaxpr.eqns, sub_jaxpr.outvars, sub.static_consts)
+        loss_atom = flat_outs[eqn.params["loss_out_index"]]
+        roots = {a for a in (loss_atom, *(flat_outs[oi] for _, oi in live_keep)) if not isinstance(a, jax_core.Literal)}
+        keep_flags, _ = self._compute_live(flat_eqns, roots)
+        live_eqns = [e for e, keep in zip(flat_eqns, keep_flags, strict=True) if keep]
+        live_atoms = set(roots)
+        for e in live_eqns:
+            live_atoms.update(a for a in e.invars if not isinstance(a, jax_core.Literal))
+
         ref_hids: list[str] = []
-        _collect_handle_ref_ids(sub_jaxpr.eqns, ref_hids)
+        _collect_handle_ref_ids(live_eqns, ref_hids)
         vid_counts: dict[str, int] = {}
-        for v in (*sub.var_map.values(), *arg_vids):
-            vid_counts[v] = vid_counts.get(v, 0) + 1
+        for cvar, v in sub.var_map.items():
+            if cvar in live_atoms:
+                vid_counts[v] = vid_counts.get(v, 0) + 1
+        for ivar, v in zip(sub_jaxpr.invars, arg_vids, strict=True):
+            if ivar in live_atoms:
+                vid_counts[v] = vid_counts.get(v, 0) + 1
         for hid in ref_hids:
             if (existing := self._handle_to_var.get(hid)) is not None:
                 vid_counts[existing] = vid_counts.get(existing, 0) + 1
@@ -389,7 +405,7 @@ class _DagBuilder:
         for i, (ivar, outer_atom, outer_vid) in enumerate(zip(sub_jaxpr.invars, arg_atoms, arg_vids, strict=True)):
             is_op = not isinstance(outer_atom, jax_core.Literal) and outer_atom in outer.opaque
             if i in wrt_set:
-                if vid_counts[outer_vid] > 1:
+                if vid_counts.get(outer_vid, 0) > 1:
                     if is_op:
                         raise ValueError("cannot differentiate with respect to an aliased OpaqueToken")
                     outer_vid = self.emit_identity_op(outer_vid, ivar.aval, sub.ops)
@@ -398,9 +414,6 @@ class _DagBuilder:
             sub.var_map[ivar] = outer_vid
             _copy_tags(outer_atom, ivar, outer, sub)
 
-        flat_eqns, flat_outs = _flatten_dag_jits(sub_jaxpr.eqns, sub_jaxpr.outvars, sub.static_consts)
-        loss_atom = flat_outs[eqn.params["loss_out_index"]]
-        roots = {a for a in (loss_atom, *(flat_outs[oi] for _, oi in live_keep)) if not isinstance(a, jax_core.Literal)}
         self.build_block(flat_eqns, sub, roots)
 
         grad_of_var = self.resolve(loss_atom, sub)
@@ -590,6 +603,7 @@ def trace_dag(
 
     def prep_input(leaf: Any) -> Any:
         if isinstance(leaf, Handle):
+            _check_handle_session(leaf)
             in_handle_ids.append(leaf.id)
             in_opaque.append(
                 (leaf.binding, leaf.opaque_kind) if leaf.binding is not None and leaf.opaque_kind is not None else None
@@ -605,7 +619,11 @@ def trace_dag(
     abstract_args = tuple(
         jax.tree.map(prep_input, a, is_leaf=lambda x: isinstance(x, Handle) or _is_tensor_leaf(x)) for a in args
     )
-    closed, out_shape_tree = jax.make_jaxpr(fn, return_shape=True)(*abstract_args)
+
+    def _traced_entry(*traced_args: Any) -> Any:
+        return _capture_handles(_bind_closed_handles(fn)(*traced_args))
+
+    closed, out_shape_tree = jax.make_jaxpr(_traced_entry, return_shape=True)(*abstract_args)
     out_leaves, out_treedef = jax.tree.flatten(out_shape_tree, is_leaf=_is_opaque_token)
     if fetch and any(_opaque_info(x) is not None for x in out_leaves):
         raise ValueError("cannot host-fetch a DAG output that contains an opaque handle")

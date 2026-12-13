@@ -245,16 +245,20 @@ def test_bf16_precision_boundaries_and_confidence_streaming(
     stages = Boltz2Stages(model, job, precision="bf16", kernel="xla")
     cache = StageExecutorCache()
     emb = cache.run_fwd_fast(stages, "embed", {})
-    assert (emb["s_inputs"].dtype, emb["s_init"].dtype, emb["z_init"].dtype) == (jnp.bfloat16,) * 3
+    assert (emb["s_inputs"].dtype, emb["s_init"].dtype, emb["z_init"].dtype) == (
+        jnp.float32,
+        jnp.float32,
+        jnp.bfloat16,
+    )
 
     probs = jax.nn.softmax(jax.random.normal(jax.random.key(1), (4, 20)), axis=-1)
     emb_seq = cache.run_fwd_fast(stages, "embed_sequence", {"res_probs": probs}, params={"rows": (0, 1, 2, 3)})
-    assert (emb_seq["s_init"].dtype, emb_seq["z_init"].dtype) == (jnp.bfloat16, jnp.bfloat16)
+    assert (emb_seq["s_init"].dtype, emb_seq["z_init"].dtype) == (jnp.float32, jnp.bfloat16)
 
     t_fast = cache.run_fwd_fast(stages, "trunk_step", {"embedded": emb_seq["embedded"]})
     t_res, _ = cache.run_fwd_with_res(stages, "trunk_step", {"embedded": emb_seq["embedded"]})
     for t_out in (t_fast, t_res):
-        assert (t_out["s"].dtype, t_out["z"].dtype) == (jnp.bfloat16, jnp.bfloat16)
+        assert (t_out["s"].dtype, t_out["z"].dtype) == (jnp.float32, jnp.bfloat16)
         assert (t_out["distogram_logits"].shape, t_out["distogram_logits"].dtype) == ((8, 8, 64), jnp.float32)
 
     diff_ctx = cache.run_fwd_fast(

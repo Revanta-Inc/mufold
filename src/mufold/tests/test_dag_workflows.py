@@ -3,6 +3,7 @@
 import math
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,13 @@ import pytest
 
 import mufold.dag as dag
 from mufold.dag import Handle, LocalBackend, LoopEvent, Session
-from mufold.design.structure import BinderTargetContact, PairContacts, StructureOutput
+from mufold.design.structure import BinderTargetContact, PairContacts, StructureOutput, structure_output_from_metadata
 from mufold.distributions import DistanceDistribution
 from mufold.ir.schema import CallStageOp, DagIR
 from mufold.models.boltz2.design import BoltzDesignLoss
 from mufold.models.boltz2.stages import Boltz2Stages
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
+from mufold.stages import OpaqueHandle, PortSpec, StageSpec, unwrap_opaque
 from mufold.steering import (
     _init_params,
     _jsd_distogram,
@@ -263,57 +265,58 @@ def test_soft_sequence_binder_design_map_and_grad_parity(boltz2_stages: Boltz2St
     w_plddt = jax.random.normal(jax.random.key(29), (1, 8))
     w_disto = jax.random.normal(jax.random.key(31), (8, 8, 64))
 
-    with Session.local(boltz2_stages) as session:
-        fold = session.stage_proxy
+    with jax.default_matmul_precision("highest"):
+        with Session.local(boltz2_stages) as session:
+            fold = session.stage_proxy
 
-        def design_loss(res_probs: Any, x_coords: Any) -> jax.Array:
-            emb = fold.embed_sequence(
-                res_probs=res_probs,
-                rows=tuple(binder_rows.tolist()),
-                straight_through=("residues",),
-            )["embedded"]
-            t = fold.trunk_step(embedded=emb, recycles=1, remat=True, fast_inference=False)
-            conf = fold.confidence(
-                s=t["s"],
-                z=t["z"],
-                embedded=emb,
-                coords=x_coords,
-                distogram_logits=t["distogram_logits"],
-                keep_logits=False,
-                remat=True,
-                fast_inference=False,
-            )
-            return jnp.sum(t["distogram_logits"] * w_disto) + jnp.sum(conf["plddt_token"] * w_plddt)
+            def design_loss(res_probs: Any, x_coords: Any) -> jax.Array:
+                emb = fold.embed_sequence(
+                    res_probs=res_probs,
+                    rows=tuple(binder_rows.tolist()),
+                    straight_through=("residues",),
+                )["embedded"]
+                t = fold.trunk_step(embedded=emb, recycles=1, remat=True, fast_inference=False)
+                conf = fold.confidence(
+                    s=t["s"],
+                    z=t["z"],
+                    embedded=emb,
+                    coords=x_coords,
+                    distogram_logits=t["distogram_logits"],
+                    keep_logits=False,
+                    remat=True,
+                    fast_inference=False,
+                )
+                return jnp.sum(t["distogram_logits"] * w_disto) + jnp.sum(conf["plddt_token"] * w_plddt)
 
-        def batched_design(bp: Any, x_coords: Any) -> tuple[Any, Any]:
-            vg = dag.value_and_grad(lambda p: design_loss(p, x_coords))
-            return dag.map(vg, microbatch_size=1)(bp)
+            def batched_design(bp: Any, x_coords: Any) -> tuple[Any, Any]:
+                vg = dag.value_and_grad(lambda p: design_loss(p, x_coords))
+                return dag.map(vg, microbatch_size=1)(bp)
 
-        losses_dag, grads_dag = session.run(batched_design, fetch=True)(batch_probs, coords)
-        assert losses_dag.shape == (2,)
-        assert grads_dag.shape == (2, 4, 20)
+            losses_dag, grads_dag = session.run(batched_design, fetch=True)(batch_probs, coords)
+            assert losses_dag.shape == (2,)
+            assert grads_dag.shape == (2, 4, 20)
 
-    # Exact parity against BoltzDesignLoss + jax.vmap(jax.value_and_grad(...)).
-    design = BoltzDesignLoss(
-        boltz2_stages.model,
-        boltz2_stages.job.features,
-        binder_rows,
-        output_loss=BinderTargetContact(),
-        recycling_steps=0,
-        kernel="xla",
-        trunk_precision="fp32",
-        remat=True,
-        straight_through=("residues",),
-    )
-
-    def ref_loss(p: jax.Array) -> jax.Array:
-        feats, trunk = design.trunk(p, key=jax.random.key(0))
-        conf = boltz2_stages.model.confidence(
-            feats, trunk, coords, kernel="xla", remat=True, padded=False, keep_pair_logits=False
+        # Exact parity against BoltzDesignLoss + jax.vmap(jax.value_and_grad(...)).
+        design = BoltzDesignLoss(
+            boltz2_stages.model,
+            boltz2_stages.job.features,
+            binder_rows,
+            output_loss=BinderTargetContact(),
+            recycling_steps=0,
+            kernel="xla",
+            trunk_precision="fp32",
+            remat=True,
+            straight_through=("residues",),
         )
-        return jnp.sum(trunk.pdistogram * w_disto) + jnp.sum(conf["plddt"] * w_plddt)
 
-    ref_losses, ref_grads = jax.vmap(jax.value_and_grad(ref_loss))(batch_probs)
+        def ref_loss(p: jax.Array) -> jax.Array:
+            feats, trunk = design.trunk(p, key=jax.random.key(0))
+            conf = boltz2_stages.model.confidence(
+                feats, trunk, coords, kernel="xla", remat=True, padded=False, keep_pair_logits=False
+            )
+            return jnp.sum(trunk.pdistogram * w_disto) + jnp.sum(conf["plddt"] * w_plddt)
+
+        ref_losses, ref_grads = jax.vmap(jax.value_and_grad(ref_loss))(batch_probs)
     np.testing.assert_allclose(losses_dag, np.asarray(ref_losses), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(grads_dag, np.asarray(ref_grads), atol=1e-4, rtol=1e-4)
 
@@ -598,3 +601,254 @@ def test_review_regressions_jit_outvars_map_loop_grad_aliasing_and_kwargs(boltz2
 
         with pytest.raises(TypeError, match="ShapeDtypeStruct"):
             backend.put(jax.ShapeDtypeStruct((2, 2), jnp.float32))
+
+
+class _DummyGenericStages:
+    """Tiny non-protein ``ModelStages`` testing ``PortSpec.default_initial`` and generic DAG ergonomics."""
+
+    model_id, precision = "dummy_generic", "fp32"
+
+    def __init__(self, binding: str = "mdl") -> None:
+        self.binding, self.bucket_key = binding, ("dummy", 4)
+        self._init_bias = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
+
+    def stages(self) -> dict[str, StageSpec]:
+        return {
+            "apply": StageSpec(
+                "apply",
+                args=(
+                    PortSpec("x", shape=(4,), dtype="f32", differentiable=True),
+                    PortSpec("ctx", opaque=True, opaque_kind="ctx", differentiable=True, default_initial=True),
+                    PortSpec("gain", shape=(4,), dtype="f32", differentiable=True, default_initial=True),
+                ),
+                out=(PortSpec("y", shape=(4,), dtype="f32", differentiable=True),),
+                default_params={"alpha": 1.0, "mode": "add"},
+            ),
+            "scale_only": StageSpec(
+                "scale_only",
+                args=(PortSpec("x", shape=(4,), dtype="f32", differentiable=True),),
+                out=(PortSpec("y", shape=(4,), dtype="f32", differentiable=True),),
+                default_params={"alpha": 1.0},
+            ),
+        }
+
+    def stage_callable(
+        self, name: str, *, params: Mapping[str, Any] | None = None
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        cfg = {**self.stages()[name].default_params, **(params or {})}
+        alpha = float(cfg["alpha"])
+        mode = str(cfg.get("mode", "add"))
+        binding = self.binding
+
+        def run(args: dict[str, Any]) -> dict[str, Any]:
+            if name == "scale_only":
+                return {"y": args["x"] * jnp.float32(alpha)}
+            bias = unwrap_opaque(args["ctx"], kind="ctx", binding=binding)
+            base = (args["x"] + bias) if mode == "add" else (args["x"] * bias)
+            return {"y": base * args["gain"] * jnp.float32(alpha)}
+
+        return run
+
+    def initial_handles(self) -> dict[str, Any]:
+        return {
+            "ctx": OpaqueHandle("ctx", self.binding, self._init_bias),
+            "gain": jnp.array([0.5, 1.0, 1.5, 2.0], dtype=jnp.float32),
+        }
+
+    def metadata(self) -> dict[str, Any]:
+        return {"kind": "dummy"}
+
+
+def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
+    """Verify ``default_initial``, ``options``, closure handles, ``scope``, ``Handle.fetch/item``, ``@session.fn``."""
+    dummy = _DummyGenericStages()
+    assert dummy.stages()["apply"].arg_map["ctx"].document()["default_initial"] is True
+    assert LocalBackend(dummy)._max_saved_vjp_stages == 1
+    assert LocalBackend(dummy, max_saved_vjp_stages=None)._max_saved_vjp_stages is None
+
+    # 1. Detached handle errors + equality/hash excludes weakref.
+    detached = Handle(id="h_det", shape=(), dtype="f32")
+    with pytest.raises(RuntimeError, match="detached"):
+        detached.fetch()
+
+    with Session.local(dummy) as session:
+        backend = session.backend
+        assert isinstance(backend, LocalBackend)
+        assert backend._max_saved_vjp_stages == 1
+        mdl = session.stage_proxy
+
+        # 2. PortSpec(default_initial=True) fills omitted opaque + tensor initial handles; explicit overrides win.
+        x0 = jnp.array([2.0, 1.0, 0.0, -1.0], dtype=jnp.float32)
+        y_default = session.run(lambda x: mdl.apply(x=x)["y"], fetch=True)(x0)
+        np.testing.assert_allclose(y_default, (x0 + dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0]), atol=1e-6)
+        override_gain = jnp.ones((4,), dtype=jnp.float32)
+        y_override = session.run(lambda x, g: mdl.apply(x=x, gain=g)["y"], fetch=True)(x0, override_gain)
+        np.testing.assert_allclose(y_override, x0 + dummy._init_bias, atol=1e-6)
+
+        # 3. StageBinding.options(): nesting, stage-param filtering, explicit override, typo rejection, exception reset.
+        with mdl.options(alpha=2.0, mode="mul"):
+            # scale_only accepts alpha (ignores mode cleanly because mode is not in scale_only's params).
+            y_sc = session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0)
+            np.testing.assert_allclose(y_sc, x0 * 2.0, atol=1e-6)
+            y_mul = session.run(lambda x: mdl.apply(x=x)["y"], fetch=True)(x0)
+            exp_mul = (x0 * dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0]) * 2.0
+            np.testing.assert_allclose(y_mul, exp_mul, atol=1e-6)
+            with mdl.options(alpha=3.0):
+                y_nested = session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0)
+                np.testing.assert_allclose(y_nested, x0 * 3.0, atol=1e-6)
+                y_explicit = session.run(lambda x: mdl.scale_only(x=x, alpha=5.0)["y"], fetch=True)(x0)
+                np.testing.assert_allclose(y_explicit, x0 * 5.0, atol=1e-6)
+            # Outer options restored after inner exit.
+            np.testing.assert_allclose(session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0), x0 * 2.0)
+
+        with pytest.raises(ValueError, match="no stage parameter"), mdl.options(nonexistent_param=1):
+            pass
+
+        # 4. Closure-captured Handles (direct, container, nested helper) across value_and_grad, loop, and map.
+        shift_h = session.put(jnp.array([0.25, -0.5, 1.0, 0.5], dtype=jnp.float32))
+        box = {"scale": session.put(jnp.float32(2.0))}
+        assert hash(shift_h) == hash(Handle(id=shift_h.id, shape=(4,), dtype="f32"))
+        assert shift_h == Handle(id=shift_h.id, shape=(4,), dtype="f32")
+        assert shift_h.fetch().shape == (4,)
+        assert np.allclose(shift_h.numpy(), [0.25, -0.5, 1.0, 0.5])
+        assert box["scale"].item() == pytest.approx(2.0)
+
+        def helper_shift(v: jax.Array) -> jax.Array:
+            return (v + shift_h) * box["scale"]
+
+        @session.fn
+        def closure_grad_loop(x_init: Any) -> Any:
+            def loss_fn(v: Any) -> jax.Array:
+                return jnp.sum(jnp.square(mdl.apply(x=helper_shift(v))["y"]))
+
+            def step(v: Any) -> tuple[Any, dict[str, jax.Array]]:
+                loss, g = dag.value_and_grad(loss_fn)(v)
+                return v - jnp.float32(0.01) * g, {"loss": loss}
+
+            return dag.loop(step, x_init, max_iters=2)
+
+        assert closure_grad_loop.__name__ == "closure_grad_loop"
+        _, hist_h = closure_grad_loop(x0)
+        assert hist_h["loss"].fetch().shape == (2,)
+        assert float(hist_h["loss"].fetch()[1]) < float(hist_h["loss"].fetch()[0])
+
+        @session.fn(fetch=True)
+        def closure_map(batch_x: Any) -> Any:
+            return dag.map(lambda row: helper_shift(row) + mdl.scale_only(x=row)["y"])(batch_x)
+
+        batch = jnp.stack([x0, x0 + 1.0])
+        np.testing.assert_allclose(
+            closure_map(batch),
+            np.asarray((batch + jnp.array([0.25, -0.5, 1.0, 0.5])) * 2.0 + batch),
+            atol=1e-5,
+        )
+
+        # 5. session.scope(): auto-release un-kept, nested keep transfers to outer scope, exception cleanup.
+        outside_h = session.put(jnp.float32(9.0))
+        base_ids = set(backend.handle_ids)
+        with session.scope():
+            outer_tmp = session.put(jnp.float32(1.0))
+            with session.scope() as inner_sc:
+                inner_tmp = session.put(jnp.float32(2.0))
+                inner_kept = inner_sc.keep(session.put(jnp.float32(3.0)))
+                inner_sc.keep(outside_h)  # outside handle must NOT be adopted by outer scope
+            assert inner_tmp.id not in backend.handle_ids
+            assert inner_kept.id in backend.handle_ids
+            assert outer_tmp.id in backend.handle_ids
+            # Not kept in outer scope -> inner_kept & outer_tmp both released when outer scope exits!
+        assert set(backend.handle_ids) == base_ids
+        assert outside_h.item() == pytest.approx(9.0)
+
+        def _fail_inside_scope() -> None:
+            with session.scope():
+                leaked_h = session.put(jnp.float32(7.0))
+                assert leaked_h.id in backend.handle_ids
+                raise RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            _fail_inside_scope()
+        assert set(backend.handle_ids) == base_ids
+
+    # Closed session rejects handle fetch and all session operations.
+    with pytest.raises(RuntimeError, match="closed"):
+        outside_h.fetch()
+    with pytest.raises(RuntimeError, match="closed"):
+        session.put(jnp.float32(1.0))
+    with pytest.raises(RuntimeError, match="closed"):
+        session.fetch(outside_h)
+    with pytest.raises(RuntimeError, match="closed"):
+        session.run(lambda x: x)(x0)
+    with pytest.raises(RuntimeError, match="closed"):
+        closure_map(batch)
+    with pytest.raises(RuntimeError, match="closed"):
+        session.scope()
+
+    # 6. Cross-session guards, HandleScope non-reentry, dead-dict-entry OpaqueToken grad, supports_fast_inference.
+    with Session.local(dummy) as s1, Session.local(dummy) as s2:
+        h1 = s1.put(jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32))
+        _ = s2.put(jnp.array([9.0, 9.0, 9.0, 9.0], dtype=jnp.float32))  # collides on handle ID "h_0"
+        with pytest.raises(ValueError, match="different Session"):
+            s2.fetch(h1)
+        with pytest.raises(ValueError, match="different Session"):
+            s2.release(h1)
+        with pytest.raises(ValueError, match="different Session"):
+            s2.run(lambda x: x + 1.0, fetch=True)(h1)
+        with pytest.raises(ValueError, match="different Session"):
+            s2.run(lambda x: x + h1, fetch=True)(x0)
+
+        used_scope = s1.scope()
+        with used_scope:
+            _ = s1.put(jnp.float32(1.0))
+        with pytest.raises(RuntimeError, match="re-entered"), used_scope:
+            pass
+
+        # Closing over `init = s1.initial_handles()` inside grad w.r.t. OpaqueToken: unused dict key must not alias.
+        init_d = s1.initial_handles()
+        mdl1 = s1.stage_proxy
+
+        def grad_over_opaque(ctx_in: Any) -> Any:
+            def loss_fn(c: Any) -> jax.Array:
+                # Uses init_d["gain"] while differentiating w.r.t. ctx_in (same handle as unused init_d["ctx"]).
+                return jnp.sum(mdl1.apply(x=x0, ctx=c, gain=init_d["gain"])["y"])
+
+            return dag.value_and_grad(loss_fn)(ctx_in)
+
+        val_h, g_ctx_h = s1.run(grad_over_opaque)(init_d["ctx"])
+        assert np.isfinite(val_h.item())
+        assert g_ctx_h.is_opaque
+
+    # supports_fast_inference=False rejects fast_inference in StageBinding.options().
+    class _NoFastStages(_DummyGenericStages):
+        def stages(self) -> dict[str, StageSpec]:
+            return {
+                "plain": StageSpec(
+                    "plain",
+                    args=(PortSpec("x", shape=(4,), dtype="f32"),),
+                    out=(PortSpec("y", shape=(4,), dtype="f32"),),
+                    supports_fast_inference=False,
+                )
+            }
+
+    with (
+        Session.local(_NoFastStages()) as s_nf,
+        pytest.raises(ValueError, match="no stage parameter"),
+        s_nf.stage_proxy.options(fast_inference=False),
+    ):
+        pass
+
+    # 7. Domain helpers: DistanceDistribution.from_metadata & structure_output_from_metadata.
+    meta = boltz2_stages.metadata()
+    logits = np.zeros((8, 8, 64), dtype=np.float32)
+    dist = DistanceDistribution.from_metadata(meta, logits)
+    assert dist.bins is not None
+    assert dist.bins.shape == (64,)
+    assert dist.boundaries is not None
+    assert dist.boundaries.shape == (63,)
+    sout = structure_output_from_metadata(meta, jnp.asarray(logits))
+    assert sout.distogram_logits is not None
+    assert sout.distogram_logits.shape == (8, 8, 64)
+    assert sout.shared_contact_rows is True
+    sout_split = structure_output_from_metadata(
+        meta, jnp.asarray(logits), binder_rows=np.array([0, 1, 2, 3]), target_rows=np.array([4, 5, 6, 7])
+    )
+    assert sout_split.shared_contact_rows is False

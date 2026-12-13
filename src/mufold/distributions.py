@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -50,6 +53,33 @@ class DistanceDistribution(eqx.Module):
         ):
             if array is not None and array.shape != shape:
                 raise ValueError(f"distribution metadata has shape {array.shape}, expected {shape}")
+
+    @classmethod
+    def from_metadata(cls, meta: Mapping[str, Any], logits: Array) -> "DistanceDistribution":
+        """Construct a :class:`DistanceDistribution` from stage ``metadata()`` and ``[N, N, K]`` logits."""
+        as_arr = jnp.asarray if isinstance(logits, jax.Array) else np.asarray
+        n = int(logits.shape[0])
+        bins = None if meta.get("distogram_bins") is None else as_arr(meta["distogram_bins"], dtype=np.float32)
+        boundaries = (
+            None if meta.get("distogram_boundaries") is None else as_arr(meta["distogram_boundaries"], dtype=np.float32)
+        )
+        token_mask = None if meta.get("token_mask") is None else as_arr(meta["token_mask"], dtype=bool)
+        token_index = (
+            as_arr(meta["token_index"], dtype=np.int32)
+            if meta.get("token_index") is not None
+            else as_arr(np.arange(n, dtype=np.int32))
+        )
+        atom_token = None if meta.get("atom_to_token") is None else as_arr(meta["atom_to_token"], dtype=np.int32)
+        asym_id = None if meta.get("asym_id") is None else as_arr(meta["asym_id"], dtype=np.int32)
+        return cls(
+            logits,
+            bins=bins,
+            boundaries=boundaries,
+            token_mask=token_mask,
+            token_index=token_index,
+            atom_token=atom_token,
+            asym_id=asym_id,
+        )
 
     @property
     def probabilities(self) -> Array:

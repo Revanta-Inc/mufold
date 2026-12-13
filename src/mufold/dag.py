@@ -1,9 +1,13 @@
 """Direct JAX-tracing DAG client, combinators, and in-process ``LocalBackend`` session."""
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import functools
+import weakref
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, replace
 from itertools import count
-from typing import Any, Protocol, Self
+from typing import Any, Protocol, Self, overload
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +17,7 @@ from mufold._dag_prims import (
     Handle,
     OpaqueToken,
     TracedDag,
+    _tracing_session,
     bind_stage_call,
     grad,
     loop,
@@ -31,6 +36,7 @@ from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSp
 __all__ = [
     "BackendDagResult",
     "Handle",
+    "HandleScope",
     "LocalBackend",
     "LoopEvent",
     "MissingFunctionsError",
@@ -75,13 +81,26 @@ class SessionBackend(Protocol):
     ) -> BackendDagResult: ...
 
 
+def _allowed_stage_params(spec: StageSpec) -> set[str]:
+    return set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
+
+
 class StageBinding:
     """Client-side stage proxy: ``fold.trunk_step(...)`` binds ``stage_call_p`` during JAX tracing."""
 
-    def __init__(self, name: str, specs: Mapping[str, StageSpec], metadata: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        name: str,
+        specs: Mapping[str, StageSpec],
+        metadata: Mapping[str, Any],
+        *,
+        _initial_handles: Callable[[], Mapping[str, Handle]] | None = None,
+    ) -> None:
         self._name = name
         self._specs = dict(specs)
         self._metadata = dict(metadata)
+        self._initial_handles = _initial_handles
+        self._options_var: ContextVar[dict[str, Any] | None] = ContextVar(f"mufold_stage_options_{name}", default=None)
 
     @property
     def name(self) -> str:
@@ -95,15 +114,39 @@ class StageBinding:
     def metadata(self) -> dict[str, Any]:
         return dict(self._metadata)
 
+    @contextmanager
+    def options(self, **defaults: Any) -> Generator[None]:
+        """Context manager supplying default static stage params for calls inside the block."""
+        valid = {p for s in self._specs.values() for p in _allowed_stage_params(s)}
+        if unknown := sorted(set(defaults) - valid):
+            raise ValueError(f"binding {self._name!r} has no stage parameter(s) {unknown}; available: {sorted(valid)}")
+        token = self._options_var.set({**(self._options_var.get() or {}), **defaults})
+        try:
+            yield
+        finally:
+            self._options_var.reset(token)
+
     def __getattr__(self, stage_name: str) -> Callable[..., dict[str, Any]]:
         spec = self._specs.get(stage_name)
         if spec is None:
             raise AttributeError(
                 f"binding {self._name!r} has no stage {stage_name!r}; available: {sorted(self._specs)}"
             )
+        allowed_params = _allowed_stage_params(spec)
 
         def call_stage(**kwargs: Any) -> dict[str, Any]:
-            return bind_stage_call(binding=self._name, spec=spec, kwargs=kwargs)
+            active_opts = self._options_var.get()
+            merged: dict[str, Any] = (
+                {k: v for k, v in active_opts.items() if k in allowed_params} if active_opts else {}
+            )
+            merged.update(kwargs)
+            missing_defaults = [p.name for p in spec.args if p.default_initial and p.name not in merged]
+            if missing_defaults and self._initial_handles is not None:
+                init_map = self._initial_handles()
+                for pname in missing_defaults:
+                    if pname in init_map:
+                        merged[pname] = init_map[pname]
+            return bind_stage_call(binding=self._name, spec=spec, kwargs=merged)
 
         call_stage.__name__ = stage_name
         return call_stage
@@ -136,7 +179,7 @@ class LocalBackend:
         *,
         fn_cache: FunctionCache | None = None,
         stage_cache: StageExecutorCache | None = None,
-        max_saved_vjp_stages: int | None = None,
+        max_saved_vjp_stages: int | None = 1,
     ) -> None:
         self._bindings = _normalize_bindings(bindings)
         self._fn_cache = FunctionCache() if fn_cache is None else fn_cache
@@ -182,11 +225,12 @@ class LocalBackend:
             return dict(cached)
         stages = self._require_binding(binding)
         init_fn: Any = stages.initial_handles
-        try:
-            raw = init_fn(cache=self._stage_cache)
-        except TypeError:
-            raw = init_fn()
-        handles = {k: self._store(v, prefix="init") for k, v in raw.items()}
+        with jax.ensure_compile_time_eval():
+            try:
+                raw = init_fn(cache=self._stage_cache)
+            except TypeError:
+                raw = init_fn()
+            handles = {k: self._store(v, prefix="init") for k, v in raw.items()}
         self._initial_by_binding[binding] = handles
         return dict(handles)
 
@@ -276,6 +320,7 @@ def _bind_kwargs(
     kw_tmpl = jax.tree.map(extract, dict(kwargs), is_leaf=_is_dynamic_kw_leaf)
     n_pos = len(args)
 
+    @functools.wraps(fn)
     def bound(*all_args: Any) -> Any:
         pos_a, dyn_a = all_args[:n_pos], all_args[n_pos:]
         rebuilt_kw = jax.tree.map(
@@ -285,21 +330,70 @@ def _bind_kwargs(
         )
         return fn(*pos_a, **rebuilt_kw)
 
-    bound.__name__ = str(getattr(fn, "__name__", "fn"))
     return bound, (*args, *dyn_vals)
 
 
-def _upload_tree(pytree: Any, backend: SessionBackend, *, record: Callable[[str], None]) -> Any:
+def _upload_tree(
+    pytree: Any,
+    backend: SessionBackend,
+    *,
+    record: Callable[[str], None],
+    bind: Callable[[Handle], Handle] | None = None,
+) -> Any:
     def upload(leaf: Any) -> Any:
         if isinstance(leaf, Handle):
             return leaf
         if _is_tensor_leaf(leaf) or isinstance(leaf, OpaqueHandle):
             h = backend.put(leaf)
             record(h.id)
-            return h
+            return h if bind is None else bind(h)
         return leaf
 
     return jax.tree.map(upload, pytree, is_leaf=lambda x: isinstance(x, (Handle, OpaqueHandle)) or _is_tensor_leaf(x))
+
+
+class HandleScope:
+    """Scoped handle lifetime tracker returned by :meth:`Session.scope`."""
+
+    def __init__(self, session: "Session") -> None:
+        self._session = session
+        self._allocated: set[str] = set()
+        self._kept: set[str] = set()
+        self._token: Token[tuple[HandleScope, ...]] | None = None
+        self._exited = False
+
+    def keep[T](self, tree: T) -> T:
+        """Mark all :class:`Handle` leaves in ``tree`` as kept beyond this scope and return ``tree``."""
+        if self._exited:
+            raise RuntimeError("HandleScope has already exited")
+        self._session._check_handles_owned(tree)
+        for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, Handle)):
+            if isinstance(leaf, Handle):
+                self._kept.add(leaf.id)
+        return tree
+
+    def __enter__(self) -> Self:
+        self._session._require_open()
+        if self._exited:
+            raise RuntimeError("HandleScope cannot be re-entered after exit")
+        if self._token is not None:
+            raise RuntimeError("HandleScope is already active")
+        self._token = self._session._scopes_var.set((*self._session._scopes_var.get(), self))
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._token is not None:
+            self._session._scopes_var.reset(self._token)
+            self._token = None
+        self._exited = True
+        unkept = tuple(hid for hid in self._allocated if hid not in self._kept)
+        kept_owned = self._allocated & self._kept
+        self._allocated.clear()
+        self._kept.clear()
+        if unkept and not self._session._closed:
+            self._session.release(*unkept)
+        if parent_scopes := self._session._scopes_var.get():
+            parent_scopes[-1]._allocated.update(kept_owned)
 
 
 class Session:
@@ -310,6 +404,11 @@ class Session:
         self._owned_handles: set[str] = set()
         self._fn_ids_by_digest: dict[str, str] = {}
         self._proxies: dict[str, StageBinding] = {}
+        self._scopes_var: ContextVar[tuple[HandleScope, ...]] = ContextVar(
+            f"mufold_session_scopes_{id(self)}", default=()
+        )
+        self._self_ref: weakref.ref[Session] = weakref.ref(self)
+        self._closed = False
 
     @classmethod
     def local(
@@ -318,7 +417,7 @@ class Session:
         *,
         fn_cache: FunctionCache | None = None,
         stage_cache: StageExecutorCache | None = None,
-        max_saved_vjp_stages: int | None = None,
+        max_saved_vjp_stages: int | None = 1,
     ) -> "Session":
         """Create an in-process session backed by ``LocalBackend``."""
         return cls(
@@ -334,6 +433,29 @@ class Session:
     def backend(self) -> SessionBackend:
         return self._backend
 
+    def _require_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Session is closed")
+
+    def _check_handles_owned(self, *trees: Any) -> None:
+        for tree in trees:
+            for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, Handle)):
+                if isinstance(leaf, Handle) and leaf._session_ref is not None and leaf._session_ref() is not self:
+                    raise ValueError(f"handle {leaf.id!r} belongs to a different Session")
+
+    def _bind_handle(self, handle: Handle) -> Handle:
+        return replace(handle, _session_ref=self._self_ref)
+
+    def _record_owned_id(self, hid: str) -> None:
+        self._owned_handles.add(hid)
+        if scopes := self._scopes_var.get():
+            scopes[-1]._allocated.add(hid)
+
+    def scope(self) -> HandleScope:
+        """Create a handle scope that releases un-kept handles allocated inside it on exit."""
+        self._require_open()
+        return HandleScope(self)
+
     def __enter__(self) -> Self:
         return self
 
@@ -342,6 +464,7 @@ class Session:
 
     def close(self) -> tuple[str, ...]:
         """Release all handles owned by this session."""
+        self._closed = True
         if not self._owned_handles:
             return ()
         ids = tuple(self._owned_handles)
@@ -359,10 +482,24 @@ class Session:
         return name
 
     def binding(self, name: str | None = None) -> StageBinding:
+        self._require_open()
         bname = self._resolve_binding(name)
         proxy = self._proxies.get(bname)
         if proxy is None:
-            proxy = StageBinding(bname, self._backend.stage_specs(bname), self._backend.metadata(bname))
+            sess_ref = self._self_ref
+
+            def _get_init() -> dict[str, Handle]:
+                sess = sess_ref()
+                if sess is None or sess._closed:
+                    raise RuntimeError(f"Session for binding {bname!r} is closed or no longer alive")
+                return sess.initial_handles(bname)
+
+            proxy = StageBinding(
+                bname,
+                self._backend.stage_specs(bname),
+                self._backend.metadata(bname),
+                _initial_handles=_get_init,
+            )
             self._proxies[bname] = proxy
         return proxy
 
@@ -375,7 +512,10 @@ class Session:
         return self.binding()
 
     def initial_handles(self, binding: str | None = None) -> dict[str, Handle]:
-        handles = self._backend.initial_handles(self._resolve_binding(binding))
+        self._require_open()
+        with jax.ensure_compile_time_eval():
+            raw = self._backend.initial_handles(self._resolve_binding(binding))
+        handles = {k: self._bind_handle(h) for k, h in raw.items()}
         self._owned_handles.update(h.id for h in handles.values())
         return handles
 
@@ -383,9 +523,14 @@ class Session:
         return self._backend.metadata(self._resolve_binding(binding))
 
     def put(self, pytree: Any) -> Any:
-        return _upload_tree(pytree, self._backend, record=self._owned_handles.add)
+        self._require_open()
+        self._check_handles_owned(pytree)
+        return _upload_tree(pytree, self._backend, record=self._record_owned_id, bind=self._bind_handle)
 
     def fetch(self, pytree_of_handles: Any) -> Any:
+        self._require_open()
+        self._check_handles_owned(pytree_of_handles)
+
         def download(leaf: Any) -> Any:
             if isinstance(leaf, Handle):
                 return self._backend.fetch(leaf.id)
@@ -394,6 +539,8 @@ class Session:
         return jax.tree.map(download, pytree_of_handles, is_leaf=lambda x: isinstance(x, Handle))
 
     def release(self, *handles_or_pytrees: Any) -> tuple[str, ...]:
+        self._require_open()
+        self._check_handles_owned(*handles_or_pytrees)
         ids = _collect_handle_ids(handles_or_pytrees)
         released = self._backend.release(ids)
         self._owned_handles.difference_update(ids)
@@ -407,11 +554,16 @@ class Session:
         release: Sequence[Any] = (),
     ) -> Callable[..., TracedDag]:
         """Trace ``fn`` into a ``TracedDag`` without executing it on the backend."""
+        self._require_open()
+        self._check_handles_owned(*release)
         rel_ids = _collect_handle_ids(release)
 
         def tracer(*args: Any, **kwargs: Any) -> TracedDag:
+            self._require_open()
             target, all_args = _bind_kwargs(fn, args, kwargs)
-            return trace_dag(target, all_args, fetch=fetch, release=rel_ids, known_fn_ids=self._fn_ids_by_digest)
+            self._check_handles_owned(all_args)
+            with _tracing_session(self._self_ref):
+                return trace_dag(target, all_args, fetch=fetch, release=rel_ids, known_fn_ids=self._fn_ids_by_digest)
 
         return tracer
 
@@ -424,10 +576,15 @@ class Session:
         on_event: Callable[[LoopEvent], None] | None = None,
     ) -> Callable[..., Any]:
         """Trace and execute ``fn`` on the session backend with warm ``FnId`` reuse and 1-shot retry."""
+        self._require_open()
+        self._check_handles_owned(*release)
         user_release = _collect_handle_ids(release)
 
+        @functools.wraps(fn)
         def runner(*args: Any, **kwargs: Any) -> Any:
+            self._require_open()
             target, all_args = _bind_kwargs(fn, args, kwargs)
+            self._check_handles_owned(all_args)
             temp_ids: list[str] = []
             prepared_args = tuple(_upload_tree(a, self._backend, record=temp_ids.append) for a in all_args)
             all_release = (*user_release, *temp_ids)
@@ -436,13 +593,14 @@ class Session:
             res: BackendDagResult | None = None
             try:
                 for attempt in range(2):
-                    traced = trace_dag(
-                        target,
-                        prepared_args,
-                        fetch=fetch,
-                        release=all_release,
-                        known_fn_ids=self._fn_ids_by_digest,
-                    )
+                    with _tracing_session(self._self_ref):
+                        traced = trace_dag(
+                            target,
+                            prepared_args,
+                            fetch=fetch,
+                            release=all_release,
+                            known_fn_ids=self._fn_ids_by_digest,
+                        )
                     try:
                         res = self._backend.run_dag(traced.dag_ir, on_event=on_event)
                         break
@@ -466,7 +624,39 @@ class Session:
             self._owned_handles.difference_update(res.released)
             if fetch:
                 return traced.out_treedef.unflatten([res.fetched[v] for v in traced.out_vars])
-            self._owned_handles.update(h.id for h in res.outputs.values())
-            return traced.out_treedef.unflatten([res.outputs[v] for v in traced.out_vars])
+            bound_outputs = {v: self._bind_handle(h) for v, h in res.outputs.items()}
+            for h in bound_outputs.values():
+                self._record_owned_id(h.id)
+            return traced.out_treedef.unflatten([bound_outputs[v] for v in traced.out_vars])
 
         return runner
+
+    @overload
+    def fn(self, fn: Callable[..., Any]) -> Callable[..., Any]: ...
+
+    @overload
+    def fn(
+        self,
+        fn: None = None,
+        *,
+        fetch: bool = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]: ...
+
+    def fn(
+        self,
+        fn: Callable[..., Any] | None = None,
+        *,
+        fetch: bool = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., Any]:
+        """Decorator turning ``fn`` into a reusable session-executed callable."""
+        if fn is not None:
+            return self.run(fn, fetch=fetch, release=release, on_event=on_event)
+
+        def decorator(target: Callable[..., Any]) -> Callable[..., Any]:
+            return self.run(target, fetch=fetch, release=release, on_event=on_event)
+
+        return decorator

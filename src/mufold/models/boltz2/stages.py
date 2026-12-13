@@ -109,8 +109,8 @@ class _StaticCtx:
         assert emb.s_init is not None
         assert emb.z_init is not None
         s_in, s_init, z_init = (
-            s_inputs.astype(self.carry_dt),
-            emb.s_init.astype(self.carry_dt),
+            s_inputs.astype(jnp.float32),
+            emb.s_init.astype(jnp.float32),
             emb.z_init.astype(self.carry_dt),
         )
         payload = Boltz2Embedded(s_in, s_init, z_init, emb.relpos, emb.msa_num_mask, msa_probs, res_type, profile)
@@ -170,7 +170,7 @@ class _StaticCtx:
                         padded=self.padded,
                         msa_num_mask=emb.msa_num_mask,
                     )
-                s_carry, z_carry = s_out.astype(self.carry_dt), z_out.astype(self.carry_dt)
+                s_carry, z_carry = s_out.astype(jnp.float32), z_out.astype(self.carry_dt)
                 return {"s": s_carry, "z": z_carry, "distogram_logits": distogram_logits(model, z_carry)}
             case "distogram":
                 return {"distogram_logits": distogram_logits(model, args["z"])}
@@ -278,9 +278,16 @@ def _build_specs(
 
     plddt_bins, pae_bins, pde_bins, resolved_bins = conf_bins
     s_sh, z_sh = (n, c_s), (n, n, c_z)
-    s_p, z_p, s_ro, z_ro = carry("s", s_sh, diff=True), carry("z", z_sh, diff=True), carry("s", s_sh), carry("z", z_sh)
-    emb = PortSpec("embedded", opaque=True, opaque_kind="embedded", differentiable=True)
-    emb_ro = PortSpec("embedded", opaque=True, opaque_kind="embedded")
+    s_p, z_p, s_ro, z_ro = (
+        f32("s", diff=True, shape=s_sh),
+        carry("z", z_sh, diff=True),
+        f32("s", shape=s_sh),
+        carry("z", z_sh),
+    )
+    emb_out_diff = PortSpec("embedded", opaque=True, opaque_kind="embedded", differentiable=True)
+    emb_out_ro = PortSpec("embedded", opaque=True, opaque_kind="embedded")
+    emb_in = PortSpec("embedded", opaque=True, opaque_kind="embedded", differentiable=True, default_initial=True)
+    emb_in_ro = PortSpec("embedded", opaque=True, opaque_kind="embedded", default_initial=True)
     diff_ctx = PortSpec("diff_ctx", opaque=True, opaque_kind="diff_ctx", differentiable=True)
     disto = f32("distogram_logits", diff=True, shape=(n, n, k))
     key_opt = PortSpec("key", (), "prng_key", optional=True)
@@ -288,10 +295,10 @@ def _build_specs(
 
     def emb_out(diff: bool) -> tuple[PortSpec, ...]:
         return (
-            carry("s_inputs", s_sh, diff=diff),
-            carry("s_init", s_sh, diff=diff),
+            f32("s_inputs", diff=diff, shape=s_sh),
+            f32("s_init", diff=diff, shape=s_sh),
             carry("z_init", z_sh, diff=diff),
-            emb if diff else emb_ro,
+            emb_out_diff if diff else emb_out_ro,
         )
 
     specs: dict[str, StageSpec] = {
@@ -308,13 +315,13 @@ def _build_specs(
         ),
         "trunk_step": StageSpec(
             "trunk_step",
-            args=(carry("s", s_sh, diff=True, opt=True), carry("z", z_sh, diff=True, opt=True), emb, key_opt),
+            args=(f32("s", diff=True, opt=True, shape=s_sh), carry("z", z_sh, diff=True, opt=True), emb_in, key_opt),
             out=(s_p, z_p, disto),
             default_params={"fast_inference": True, "recycles": 1, "remat": True, "stop_recycling_gradient": False},
         ),
         "distogram": StageSpec("distogram", args=(z_p,), out=(disto,)),
         "prepare_diffusion": StageSpec(
-            "prepare_diffusion", args=(s_p, z_p, emb), out=(diff_ctx,), default_params={"ad_compatible": True}
+            "prepare_diffusion", args=(s_p, z_p, emb_in), out=(diff_ctx,), default_params={"ad_compatible": True}
         ),
         "denoise": StageSpec(
             "denoise",
@@ -323,7 +330,7 @@ def _build_specs(
         ),
         "sample": StageSpec(
             "sample",
-            args=(s_ro, z_ro, emb_ro, PortSpec("key", (), "prng_key")),
+            args=(s_ro, z_ro, emb_in_ro, PortSpec("key", (), "prng_key")),
             out=(f32("coords", shape=("param:num_samples", n_atoms, 3)),),
             deterministic=False,
             supports_vjp=False,
@@ -331,7 +338,14 @@ def _build_specs(
         ),
         "confidence": StageSpec(
             "confidence",
-            args=(s_p, z_p, emb, f32("coords"), f32("distogram_logits", diff=True, opt=True, shape=(n, n, k)), key_opt),
+            args=(
+                s_p,
+                z_p,
+                emb_in,
+                f32("coords"),
+                f32("distogram_logits", diff=True, opt=True, shape=(n, n, k)),
+                key_opt,
+            ),
             out=(
                 f32("plddt_token", diff=True, shape=(s_dim, n)),
                 f32("pae", diff=True, shape=(s_dim, n, n)),
@@ -350,7 +364,7 @@ def _build_specs(
     if has_affinity:
         specs["affinity"] = StageSpec(
             "affinity",
-            args=(s_ro, z_ro, emb_ro, f32("coords"), f32("iptm", opt=True)),
+            args=(s_ro, z_ro, emb_in_ro, f32("coords"), f32("iptm", opt=True)),
             out=(f32("affinity_pred_value", shape=()), f32("affinity_probability_binary", shape=())),
             supports_vjp=False,
         )

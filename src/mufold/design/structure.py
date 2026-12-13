@@ -31,6 +31,7 @@ from ._structure_core import (
     contact_log_probability,
     decode_protein_atom_names,
     largest,
+    structure_output_from_metadata,
     with_loss,
 )
 from ._structure_distogram import (
@@ -103,5 +104,6 @@ __all__ = [
     "decode_protein_atom_names",
     "largest",
     "pTMEnergy",
+    "structure_output_from_metadata",
     "with_loss",
 ]

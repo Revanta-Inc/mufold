@@ -50,6 +50,7 @@ class PortSpec:
     opaque: bool = False
     opaque_kind: str | None = None
     optional: bool = False
+    default_initial: bool = False
     shape_from: str | None = None
     enabled_if: str | None = None
 
@@ -59,6 +60,7 @@ class PortSpec:
             ("differentiable", self.differentiable),
             ("opaque", self.opaque),
             ("optional", self.optional),
+            ("default_initial", self.default_initial),
             ("opaque_kind", self.opaque_kind),
             ("shape", None if self.shape is None else list(self.shape)),
             ("shape_from", self.shape_from),

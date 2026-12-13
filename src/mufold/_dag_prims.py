@@ -1,11 +1,17 @@
 """Client-side JAX trace primitives, declarative stage shape inference, and DAG combinators."""
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import functools
+import types
+import weakref
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax._src import core as jax_core
 from jax.extend import core as jax_ext_core
 
@@ -23,6 +29,7 @@ class Handle:
     dtype: str | None
     opaque_kind: str | None = None
     binding: str | None = None
+    _session_ref: weakref.ref[Any] | None = field(default=None, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if self.opaque_kind is not None:
@@ -34,6 +41,24 @@ class Handle:
     @property
     def is_opaque(self) -> bool:
         return self.opaque_kind is not None
+
+    def _require_session(self) -> Any:
+        if self._session_ref is None:
+            raise RuntimeError(f"handle {self.id!r} is detached from any Session")
+        session = self._session_ref()
+        if session is None or getattr(session, "_closed", False):
+            raise RuntimeError(f"Session for handle {self.id!r} is closed or no longer alive")
+        return session
+
+    def fetch(self) -> np.ndarray:
+        """Fetch this handle's value to host memory as a NumPy ``ndarray``."""
+        return self._require_session().fetch(self)
+
+    numpy = fetch
+
+    def item(self) -> Any:
+        """Fetch this scalar handle and return its Python scalar value."""
+        return self.fetch().item()
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,17 +186,112 @@ map_op_p.def_abstract_eval(lambda *avals, out_avals, **_: tuple(out_avals))
 _DAG_PRIMITIVES = frozenset({handle_ref_p, stage_call_p, grad_op_p, loop_op_p, map_op_p})
 
 
+_ACTIVE_SESSION_REF: ContextVar[weakref.ref[Any] | None] = ContextVar("mufold_active_session", default=None)
+
+
+@contextmanager
+def _tracing_session(session_ref: weakref.ref[Any]) -> Generator[None]:
+    tok = _ACTIVE_SESSION_REF.set(session_ref)
+    try:
+        yield
+    finally:
+        _ACTIVE_SESSION_REF.reset(tok)
+
+
+def _check_handle_session(handle: Handle) -> None:
+    active_ref = _ACTIVE_SESSION_REF.get()
+    if active_ref is not None and handle._session_ref is not None:
+        active = active_ref()
+        if active is not None and handle._session_ref() is not active:
+            raise ValueError(f"handle {handle.id!r} belongs to a different Session")
+
+
+def _capture_handle_leaf(handle: Handle) -> Any:
+    _check_handle_session(handle)
+    op = (handle.binding, handle.opaque_kind) if handle.binding is not None and handle.opaque_kind is not None else None
+    tok = handle_ref_p.bind(handle_id=handle.id, aval=_handle_to_aval(handle), opaque_info=op)
+    return _rewrap_opaque(op, tok)
+
+
 def _capture_handles(tree: Any) -> Any:
-    """Replace any closed-over raw ``Handle`` leaves with ``handle_ref_p`` tracers."""
+    """Replace any raw ``Handle`` leaves with ``handle_ref_p`` tracers."""
+    return jax.tree.map(
+        lambda x: _capture_handle_leaf(x) if isinstance(x, Handle) else x, tree, is_leaf=_is_handle_or_opaque
+    )
 
-    def conv(leaf: Any) -> Any:
-        if not isinstance(leaf, Handle):
-            return leaf
-        op_info = (leaf.binding, leaf.opaque_kind) if leaf.is_opaque else None
-        tok = handle_ref_p.bind(handle_id=leaf.id, aval=_handle_to_aval(leaf), opaque_info=op_info)
-        return _rewrap_opaque(op_info, tok)
 
-    return jax.tree.map(conv, tree, is_leaf=_is_handle_or_opaque)
+def _rebind_cell(cell: types.CellType, walk: Callable[[Any], Any]) -> types.CellType:
+    try:
+        old = cell.cell_contents
+    except ValueError:
+        return cell
+    new = walk(old)
+    return cell if new is old else types.CellType(new)
+
+
+def _bind_closed_handles(obj: Any) -> Any:
+    """Rebind closed-over ``Handle`` leaves in a callable's closure/defaults/containers to ``handle_ref_p`` tracers."""
+    captured: dict[str, Any] = {}
+    memo: dict[int, Any] = {}
+    visiting: set[int] = set()
+    walkable = (tuple, list, dict, functools.partial, types.MethodType, types.FunctionType)
+
+    def walk(val: Any) -> Any:
+        if isinstance(val, Handle):
+            if val.id not in captured:
+                captured[val.id] = _capture_handle_leaf(val)
+            return captured[val.id]
+        oid = id(val)
+        if oid in memo:
+            return memo[oid]
+        if oid in visiting or not isinstance(val, walkable):
+            return val
+        visiting.add(oid)
+        try:
+            if isinstance(val, (tuple, list)):
+                items = [walk(x) for x in val]
+                if not any(a is not b for a, b in zip(items, val, strict=True)):
+                    res: Any = val
+                elif isinstance(val, list):
+                    res = items
+                else:
+                    res = type(val)._make(items) if hasattr(val, "_fields") else tuple(items)  # type: ignore[attr-defined]
+            elif isinstance(val, dict):
+                kvs = [(k, walk(v)) for k, v in val.items()]
+                res = dict(kvs) if any(nv is not ov for (_, nv), ov in zip(kvs, val.values(), strict=True)) else val
+            elif isinstance(val, functools.partial):
+                nf, na, nk = walk(val.func), walk(val.args), walk(val.keywords) if val.keywords else val.keywords
+                res = (
+                    functools.partial(nf, *na, **(nk or {}))
+                    if (nf is not val.func or na is not val.args or nk is not val.keywords)
+                    else val
+                )
+            elif isinstance(val, types.MethodType):
+                nf = walk(val.__func__)
+                res = types.MethodType(nf, val.__self__) if nf is not val.__func__ else val
+            else:
+                new_cells = tuple(_rebind_cell(c, walk) for c in val.__closure__) if val.__closure__ else None
+                cells_changed = bool(val.__closure__) and any(
+                    a is not b for a, b in zip(new_cells or (), val.__closure__ or (), strict=True)
+                )
+                nd = walk(val.__defaults__) if val.__defaults__ is not None else None
+                nkw = walk(val.__kwdefaults__) if val.__kwdefaults__ is not None else None
+                if cells_changed or nd is not val.__defaults__ or nkw is not val.__kwdefaults__:
+                    res = types.FunctionType(
+                        val.__code__, val.__globals__, val.__name__, nd, new_cells if cells_changed else val.__closure__
+                    )
+                    res.__kwdefaults__ = nkw
+                    for attr in ("__qualname__", "__annotations__", "__doc__", "__module__"):
+                        setattr(res, attr, getattr(val, attr))
+                    res.__dict__.update(val.__dict__)
+                else:
+                    res = val
+        finally:
+            visiting.discard(oid)
+        memo[oid] = res
+        return res
+
+    return walk(obj)
 
 
 def _trace_subbody(
@@ -262,7 +382,7 @@ def _infer_stage_outputs(
 def bind_stage_call(*, binding: str, spec: StageSpec, kwargs: Mapping[str, Any]) -> dict[str, Any]:
     """Validate kwargs and bind a ``stage_call_p`` equation during JAX tracing."""
     arg_map = spec.arg_map
-    allowed_params = set(spec.default_params) | {"fast_inference"}
+    allowed_params = set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
 
     port_args: dict[str, Any] = {}
     stage_params: dict[str, Any] = {}
@@ -388,7 +508,7 @@ def _make_grad_wrapper(
                 td.unflatten([_rewrap_opaque(in_opaque[i], flat_args[i]) for i in range(sl.start, sl.stop)])
                 for td, sl in zip(arg_treedefs, arg_slices, strict=True)
             ]
-            res = fn(*rebuilt)
+            res = _capture_handles(_bind_closed_handles(fn)(*rebuilt))
             if has_aux:
                 if not isinstance(res, tuple) or len(res) != 2:
                     raise ValueError("grad/value_and_grad with has_aux=True expects fn to return (loss, aux)")
@@ -493,8 +613,10 @@ def loop(
     meta_box: list[tuple[bool, Any, int | None, int | None, tuple[int, ...]]] = []
 
     def body_flat(*flat_carry: Any) -> tuple[Any, ...]:
-        res = body_fn(
-            carry_td.unflatten([_rewrap_opaque(op, v) for v, op in zip(flat_carry, carry_opaque, strict=True)])
+        res = _capture_handles(
+            _bind_closed_handles(body_fn)(
+                carry_td.unflatten([_rewrap_opaque(op, v) for v, op in zip(flat_carry, carry_opaque, strict=True)])
+            )
         )
         if (
             isinstance(res, tuple)
@@ -686,7 +808,9 @@ def map(
 
         def body_flat(*elem_leaves: Any) -> tuple[Any, ...]:
             merged = [elem_leaves[pos_to_m[i]] if i in pos_to_m else all_leaves[i] for i in range(len(all_leaves))]
-            out_leaves, out_td = jax.tree.flatten(fn(*xs_td.unflatten(merged)), is_leaf=_is_opaque_token)
+            out_leaves, out_td = jax.tree.flatten(
+                _capture_handles(_bind_closed_handles(fn)(*xs_td.unflatten(merged))), is_leaf=_is_opaque_token
+            )
             if any(isinstance(x, OpaqueToken) for x in out_leaves):
                 raise ValueError("map body cannot return an OpaqueToken")
             td_box.append(out_td)

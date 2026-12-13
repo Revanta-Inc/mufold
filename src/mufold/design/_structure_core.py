@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import equinox as eqx
@@ -231,6 +231,50 @@ class StructureOutput(eqx.Module):
             token_mask=self.token_mask,
             asym_id=self.asym_id,
         )
+
+
+def structure_output_from_metadata(
+    meta: Mapping[str, Any],
+    distogram_logits: jax.Array | None = None,
+    *,
+    full_sequence: jax.Array | None = None,
+    binder_rows: jax.Array | np.ndarray | None = None,
+    target_rows: jax.Array | np.ndarray | None = None,
+    shared_contact_rows: bool | None = None,
+    residue_idx: jax.Array | np.ndarray | None = None,
+    **extra: Any,
+) -> StructureOutput:
+    """Build a :class:`StructureOutput` from stage ``metadata()`` and distogram logits."""
+    logits = None if distogram_logits is None else jnp.asarray(distogram_logits, jnp.float32)
+    raw_mask = meta.get("token_mask")
+    if raw_mask is not None:
+        mask_np = np.asarray(raw_mask, dtype=bool)
+        n = int(mask_np.shape[0])
+    elif logits is not None:
+        n = int(logits.shape[0])
+        mask_np = np.ones(n, dtype=bool)
+    else:
+        raise ValueError("structure_output_from_metadata requires distogram_logits or meta['token_mask']")
+    rows = jnp.asarray(np.flatnonzero(mask_np), dtype=jnp.int32)
+    raw_res = meta.get("residue_index") if residue_idx is None else residue_idx
+    raw_asym = meta.get("asym_id")
+    return StructureOutput(
+        distogram_logits=logits,
+        distogram_bins=None if meta.get("distogram_bins") is None else jnp.asarray(meta["distogram_bins"], jnp.float32),
+        distogram_boundaries=(
+            None if meta.get("distogram_boundaries") is None else jnp.asarray(meta["distogram_boundaries"], jnp.float32)
+        ),
+        full_sequence=jnp.zeros((n, 20), dtype=jnp.float32) if full_sequence is None else full_sequence,
+        residue_idx=jnp.arange(n, dtype=jnp.int32) if raw_res is None else jnp.asarray(raw_res, dtype=jnp.int32),
+        asym_id=jnp.zeros(n, dtype=jnp.int32) if raw_asym is None else jnp.asarray(raw_asym, dtype=jnp.int32),
+        token_mask=jnp.asarray(mask_np),
+        binder_rows=rows if binder_rows is None else jnp.asarray(binder_rows, dtype=jnp.int32),
+        target_rows=rows if target_rows is None else jnp.asarray(target_rows, dtype=jnp.int32),
+        shared_contact_rows=(
+            (binder_rows is None and target_rows is None) if shared_contact_rows is None else shared_contact_rows
+        ),
+        **extra,
+    )
 
 
 class OutputLoss(eqx.Module):
