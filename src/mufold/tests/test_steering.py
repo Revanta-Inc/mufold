@@ -1051,3 +1051,23 @@ def test_sampled_pair_violation_diagnostics_and_restraint_ranking():
 
     # Sample 1 ranks first (100% satisfied), then sample 2 (smaller violation than sample 0), then sample 0.
     np.testing.assert_array_equal(restraint_ranking(pred, report), [1, 2, 0])
+
+
+def test_lookahead_checkpoints_earlier_passes_without_changing_gradients():
+    from mufold.steering import _RoundLoss
+
+    adapter, initial = fixture()
+    loss = _RoundLoss(
+        PairContacts([[0, 1]], cutoff=5.0), jnp.arange(3), jnp.ones((3, 3, 1), bool),
+        jnp.float32(1.0), jnp.float32(9.0), None, pass1_weight=0.5, jsd_weight=0.0, reg_weight=0.0,
+    )  # fmt: skip
+    offset = jnp.zeros_like(initial.carry.z)
+    keys = (jax.random.key(0), jax.random.key(1))
+    assert "remat2" in str(jax.make_jaxpr(jax.grad(lambda d: loss(adapter, initial.carry, d, keys).total))(offset))
+    assert "remat2" not in str(
+        jax.make_jaxpr(jax.grad(lambda d: loss(adapter, initial.carry, d, keys[:1]).total))(offset)
+    )
+    assert "remat2" not in str(jax.make_jaxpr(lambda d: loss(adapter, initial.carry, d, keys).total)(offset))
+    got_val, got_grad = jax.value_and_grad(lambda d: loss(adapter, initial.carry, d, keys).total)(offset)
+    assert jnp.isfinite(got_val)
+    assert jnp.isfinite(got_grad).all()

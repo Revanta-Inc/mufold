@@ -78,6 +78,9 @@ def test_the_earlier_passes_leave_no_backward_loop():
     assert reverse_scans(split) == 0
     assert reverse_scans(full) == 1
     assert reverse_scans(in_body) == 1
+    w1, u1, xs1 = problem(1, True)
+    single = jax.make_jaxpr(jax.grad(split_loss), static_argnums=(3, 4))(w1, u1, xs1, 1, False).jaxpr
+    assert not any(eqn.primitive.name == "scan" for eqn in single.eqns)
 
 
 def test_per_pass_inputs_reach_the_right_pass():

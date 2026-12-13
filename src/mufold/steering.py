@@ -14,7 +14,7 @@ from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import OutputCombination, OutputLoss, StructureOutput, _PairRestraint
 from mufold.distributions import DistanceDistribution
-from mufold.nn.kernels import fast_inference
+from mufold.nn.kernels import fast_inference, is_differentiating
 from mufold.nn.recycling import RecyclingState
 from mufold.nn.stages import to_jax_arrays
 from mufold.prediction import StructurePrediction
@@ -505,12 +505,14 @@ class _RoundLoss(eqx.Module):
         advance: Callable[[SteeringAdapter, RecyclingState, jax.Array], TrunkState] = _advance_body,
     ) -> _RoundEvaluation:
         masked = _materialize_offset(offset, self.pair_mask)
-        first = advance(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
+        step = eqx.filter_checkpoint(advance) if len(keys) > 1 and is_differentiating() else advance
+        first = step(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
         task_loss, satisfied = self.task(first, keys[0])
         last = first
-        for key in keys[1:]:
-            last = advance(adapter, last.carry, key)
+        for key in keys[1:-1]:
+            last = step(adapter, last.carry, key)
         if len(keys) > 1:
+            last = advance(adapter, last.carry, keys[-1])
             last_loss, last_satisfied = self.task(last, keys[-1])
             task_loss = self.pass1_weight * task_loss + (1 - self.pass1_weight) * last_loss
             satisfied = satisfied & last_satisfied
