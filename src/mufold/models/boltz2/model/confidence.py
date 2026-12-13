@@ -25,7 +25,7 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec, is_differentiating
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import bf16_pair_carry, large_n_above
+from mufold.nn.precision import bf16_pair_carry
 
 __all__ = [
     "ConfidenceHeads",
@@ -146,12 +146,11 @@ class ConfidenceHeads(eqx.Module):
     ) -> Float[Array, "n n b"]:
         n, _, c_z = z.shape
         out_bins = joint.out_features if joint is not None else (intra.out_features if intra is not None else 0)
-        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (c_z + 2 * out_bins) * 4, budget=64 << 20)
+        rc = row_chunk_size(n, n * (c_z + 2 * out_bins) * 4, chunk_size=row_chunk)
         return map_rows(
             n,
             lambda i0, sz: cls._pair_logits_slab(intra, inter, joint, z, asym, i0, sz, sym=sym),
             chunk_size=rc,
-            threshold=None if row_chunk is not None else large_n_above(),
         )
 
     @classmethod
@@ -170,14 +169,14 @@ class ConfidenceHeads(eqx.Module):
         """Row-chunked float32 softmax expectations without materializing ``[n, n, bins]`` logits."""
         n, _, c_z = z.shape
         out_bins = joint.out_features if joint is not None else (intra.out_features if intra is not None else 0)
-        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (c_z + 2 * out_bins) * 4, budget=64 << 20)
+        rc = row_chunk_size(n, n * (c_z + 2 * out_bins) * 4, chunk_size=row_chunk)
 
         def slab(i0: Array | int, size: int) -> tuple[Array, ...]:
             logits_sl = cls._pair_logits_slab(intra, inter, joint, z, asym, i0, size, sym=sym)
             probs_sl = jax.nn.softmax(logits_sl, axis=-1)
             return tuple(jnp.sum(probs_sl * w, axis=-1) for w in weights)
 
-        return map_rows(n, slab, chunk_size=rc, threshold=None if row_chunk is not None else large_n_above())
+        return map_rows(n, slab, chunk_size=rc)
 
     def __call__(
         self,
@@ -414,16 +413,14 @@ class ConfidenceModule(eqx.Module):
                 z_sl = z_sl + self.s_to_z_prod_out(p1_sl[:, None, :] * p2[None, :, :])
             return z_sl.astype(out_dtype) if out_dtype is not None else z_sl
 
-        rc = row_chunk if row_chunk is not None else row_chunk_size(n, n * (3 * c_z) * 4, budget=64 << 20)
-        thr = None if row_chunk is not None else large_n_above()
+        rc = row_chunk_size(n, n * (3 * c_z) * 4, chunk_size=row_chunk)
         if z.dtype == jnp.bfloat16 and out_dtype == jnp.bfloat16:
-            z_out = update_rows_inplace(z, slab, chunk_size=rc, threshold=thr)
+            z_out = update_rows_inplace(z, slab, chunk_size=rc)
         else:
             z_out = map_rows(
                 n,
                 lambda i0, sz: slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0), i0, sz),
                 chunk_size=rc,
-                threshold=thr,
             )
         return s, z_out
 
@@ -439,19 +436,13 @@ class ConfidenceModule(eqx.Module):
             emb = self.dist_bin_pairwise_embed(distogram_bins(d_sl, self.boundaries))
             return z_sl + (emb.astype(z_dtype) if narrow else emb)
 
-        rc = (
-            row_chunk
-            if row_chunk is not None
-            else row_chunk_size(n, n * (c_z + int(self.boundaries.shape[0])) * 4, budget=64 << 20)
-        )
-        thr = None if row_chunk is not None else large_n_above()
+        rc = row_chunk_size(n, n * (c_z + int(self.boundaries.shape[0])) * 4, chunk_size=row_chunk)
         if z_dtype == jnp.bfloat16:
-            return update_rows_inplace(z, add_slab, chunk_size=rc, threshold=thr)
+            return update_rows_inplace(z, add_slab, chunk_size=rc)
         return map_rows(
             n,
             lambda i0, sz: add_slab(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0), i0, sz),
             chunk_size=rc,
-            threshold=thr,
         )
 
     def __call__(

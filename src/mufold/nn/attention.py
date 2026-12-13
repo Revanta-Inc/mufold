@@ -8,7 +8,7 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
-from mufold.nn.chunk import map_rows
+from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import (
     TriangleKernel,
     cuda_dt,
@@ -19,7 +19,7 @@ from mufold.nn.kernels import (
 )
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, cast, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, cast, compute_dtype
 
 __all__ = [
     "Attention",
@@ -343,7 +343,7 @@ def project_pair_bias(
     *,
     out_dtype: Any | None = None,
     heads_first: bool = True,
-    row_chunk: int = 256,
+    row_chunk: int | None = None,
 ) -> Array:
     """Compute ``lin_z(norm_z(z))`` (optionally moving heads to axis -3), using fused CUDA or row-chunking."""
     eff_dtype = (
@@ -365,11 +365,12 @@ def project_pair_bias(
             out = op(z, norm_z.weight, norm_z.bias, lin_z.weight, eps=norm_z.eps, out_dtype=eff_dtype)
             return out if heads_first else jnp.moveaxis(out, -3, -1)
     if z.ndim >= 3:
+        n = int(z.shape[-3])
+        rc = row_chunk_size(n, int(z.shape[-2]) * int(z.shape[-1]) * 4, budget=512 << 20, chunk_size=row_chunk)
         out = map_rows(
-            int(z.shape[-3]),
+            n,
             lambda i0, size: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-3))),
-            chunk_size=row_chunk,
-            threshold=large_n_above(),
+            chunk_size=rc,
             axis=-3,
         )
     else:

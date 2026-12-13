@@ -12,7 +12,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import bf16_pair_carry, large_n_above
+from mufold.nn.precision import bf16_pair_carry
 
 __all__ = ["TemplateEmbedder", "fold_template_slots", "template_pair_features"]
 
@@ -163,11 +163,10 @@ class TemplateEmbedder(eqx.Module):
         n_tok = int(z.shape[0])
         c_z = int(z.shape[-1])
         bf16_carry = bf16_pair_carry(n_tok)
-        threshold = 0 if bf16_carry else large_n_above()
-        r_chunk = row_chunk_size(n_tok, n_tok * max(c_z, 108) * 4, budget=256 << 20)
+        r_chunk = row_chunk_size(n_tok, n_tok * max(c_z, 108) * 4)
 
         def _rows(fn: Any) -> Array:
-            return map_rows(n_tok, fn, chunk_size=r_chunk, threshold=threshold)
+            return map_rows(n_tok, fn, chunk_size=r_chunk)
 
         z_proj = _rows(
             lambda i0, sz: self.linear_no_bias_z(self.layernorm_z(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0)))

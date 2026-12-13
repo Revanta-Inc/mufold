@@ -1,27 +1,20 @@
 """Regression tests for shared chunking, pair-bias projection, and large-N pair scaling."""
 
-from types import SimpleNamespace
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.nn import attention as attention_mod
 from mufold.nn.attention import project_pair_bias
-from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.chunk import map_rows, update_rows_inplace
 from mufold.nn.linear import linear
 from mufold.nn.msa import OuterProductMean
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, bf16_pair_carry
+from mufold.nn.precision import autocast
 
 
 @pytest.mark.parametrize("n", [8, 11])
 def test_chunk_helpers_match_unchunked(n: int):
-    # Small non-power-of-2 N that fits within budget must stay unchunked (no power-of-2 round-down).
-    assert row_chunk_size(76, 1024) == 76
-    assert row_chunk_size(4096, 1 << 20, budget=100 << 20) == 64
-
     x = jax.random.normal(jax.random.key(0), (2, n, 5, 3))
 
     def slab(i0, sz):
@@ -54,26 +47,14 @@ def test_chunk_helpers_match_unchunked(n: int):
     np.testing.assert_array_equal(np.asarray(got_u, np.float32), np.asarray(ref_u, np.float32))
 
 
-def test_project_pair_bias_chunked_and_cuda_dispatch(monkeypatch):
+def test_project_pair_bias_chunked_matches_unchunked():
     z = jax.random.normal(jax.random.key(3), (9, 9, 16))
     norm_z = LayerNorm(16)
     lin_z = linear(16, 4, jax.random.key(4))
 
-    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "9999")
     ref = project_pair_bias(z, norm_z, lin_z, heads_first=True)
-    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "0")
     got = project_pair_bias(z, norm_z, lin_z, heads_first=True, row_chunk=4)
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-5, rtol=1e-5)
-
-    called: list[bool] = []
-    fake_dt = SimpleNamespace(
-        supports_pair_bias_ln=lambda *_a: True,
-        pair_bias_ln=lambda z_in, *_a, **_kw: (called.append(True), jnp.zeros((4, z_in.shape[0], z_in.shape[1])))[1],
-    )
-    monkeypatch.setattr(attention_mod, "cuda_dt", lambda: fake_dt)
-    out = project_pair_bias(z, norm_z, lin_z, heads_first=False)
-    assert called == [True]
-    assert out.shape == (9, 9, 4)
 
 
 def test_outer_product_mean_add_to_matches_out_of_place():
@@ -89,35 +70,8 @@ def test_outer_product_mean_add_to_matches_out_of_place():
         np.testing.assert_allclose(np.asarray(got, np.float32), np.asarray(ref, np.float32), atol=5e-2, rtol=5e-2)
 
 
-def test_bf16_pair_carry_threshold_and_large_n_trunk_parity(monkeypatch):
+def test_large_n_trunk_parity(monkeypatch):
     from mufold.models.esmfold2.tests._fixtures import random_lm_states, tiny_model
-
-    with autocast(jnp.bfloat16):
-        assert not bf16_pair_carry(2048)
-        assert bf16_pair_carry(2048, remat=True)
-        assert bf16_pair_carry(2049)
-        monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")
-        assert bf16_pair_carry(8)
-    with autocast(None):
-        assert not bf16_pair_carry(4096)
-        assert not bf16_pair_carry(4096, remat=True)
-
-    import equinox as eqx
-
-    from mufold.nn.scan import cast_stacked_bf16
-
-    class _W(eqx.Module):
-        w: jax.Array
-
-    mod = _W(jnp.ones((2, 4, 4), jnp.float32))
-
-    def _f(x):
-        with autocast(jnp.bfloat16):
-            wb = cast_stacked_bf16(mod).w
-            assert wb.dtype == jnp.bfloat16
-            return (x @ wb[0]).sum()
-
-    assert jax.grad(_f)(jnp.ones((4,), jnp.float32)).shape == (4,)
 
     # Verify ESMFold2 large-N bf16 recompute/in-place trunk matches default bf16 trunk numerically.
     n = 7

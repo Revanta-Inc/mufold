@@ -19,7 +19,7 @@ from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype, large_n_above
+from mufold.nn.precision import autocast, compute_dtype
 from mufold.nn.scan import Stacked, prestack, scan_blocks, stack_blocks
 
 __all__ = [
@@ -163,15 +163,12 @@ class OuterProductMean(eqx.Module):
         opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(s_rows > 1 and a.ndim == 3))
         a_sn = jnp.swapaxes(a, 0, 1) if opm_fn is not None else None
         b_sn = jnp.swapaxes(b, 0, 1) if opm_fn is not None else None
-        if chunk_size is None or chunk_size <= 0:
-            if s_rows == 1:
-                cs = min(n, 256)
-            else:
-                item = 2 if (opm_fn is not None or a.dtype == jnp.bfloat16) else max(a.dtype.itemsize, 4)
-                budget = (128 << 20) if item == 2 else (64 << 20)
-                cs = row_chunk_size(n, n * d_h * d_h * item, budget=budget)
+        if s_rows == 1:
+            cs = row_chunk_size(n, n * self.Wout.out_features * 4, chunk_size=chunk_size)
         else:
-            cs = min(n, chunk_size)
+            item = 2 if (opm_fn is not None or a.dtype == jnp.bfloat16) else max(a.dtype.itemsize, 4)
+            budget = (128 << 20) if item == 2 else (64 << 20)
+            cs = row_chunk_size(n, n * d_h * d_h * item, budget=budget, chunk_size=chunk_size)
 
         def opm_slab(i0: Array | int, size: int) -> Array:
             mask_i = jax.lax.dynamic_slice_in_dim(mask, i0, size, axis=0)
@@ -215,7 +212,7 @@ class MSAPairWeightedAveraging(eqx.Module):
         ln, proj = self.compute_bias
         assert isinstance(ln, LayerNorm)
         assert isinstance(proj, Linear)
-        bias = project_pair_bias(pair_repr, ln, proj, heads_first=False, row_chunk=128)
+        bias = project_pair_bias(pair_repr, ln, proj, heads_first=False)
         bias = jnp.where(pair_attention_mask.astype(bool)[..., None], bias, MASKED_BIAS)
         return jax.nn.softmax(bias, axis=-2)
 
@@ -373,10 +370,7 @@ class MSAEncoderBlock(_MSABlock):
         # The unnormalized outer-product projection and the MSA transition can exceed FP16 range.
         dtype = compute_dtype()
         with autocast(jnp.float32 if dtype == jnp.float16 else dtype):
-            if pair.dtype == jnp.bfloat16 and pair.shape[0] > large_n_above():
-                pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size)
-            else:
-                pair = pair + self.outer_product_mean(m, msa_attention_mask, chunk_size=chunk_size)
+            pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size)
             if self.msa_pair_weighted_averaging is not None and self.msa_transition is not None:
                 m = m + self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)
                 m = m + self.msa_transition(m, kernel=kernel)
@@ -416,12 +410,9 @@ class ExperimentalMSAEncoderBlock(_MSABlock):
         gate = _gate(msa_track_mask)
         msa_repr = msa_repr + gate(self.msa_pair_weighted_averaging(msa_repr, pair_repr, pair_attention_mask))
         msa_repr = msa_repr + gate(self.msa_transition(msa_repr))
-        if pair_repr.dtype == jnp.bfloat16 and pair_repr.shape[0] > large_n_above():
-            pair_repr = self.outer_product_mean.add_to(
-                pair_repr, msa_repr, msa_attention_mask, chunk_size=chunk_size, scale=msa_track_mask
-            )
-        else:
-            pair_repr = pair_repr + gate(self.outer_product_mean(msa_repr, msa_attention_mask, chunk_size=chunk_size))
+        pair_repr = self.outer_product_mean.add_to(
+            pair_repr, msa_repr, msa_attention_mask, chunk_size=chunk_size, scale=msa_track_mask
+        )
         return msa_repr, self.update_pair(pair_repr, pair_attention_mask, msa_track_mask, kernel=kernel)
 
 

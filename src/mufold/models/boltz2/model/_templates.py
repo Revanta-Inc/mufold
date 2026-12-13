@@ -12,7 +12,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
+from mufold.nn.precision import autocast, bf16_pair_carry
 
 type Feats = dict[str, Array]
 
@@ -161,11 +161,10 @@ class TemplateV2Module(eqx.Module):
         # z_proj(z_norm(z)) is the same for every template: computed once (row-chunked at large N).
         n_tok, _, c_z = z.shape
         bf16_carry = bf16_pair_carry(n_tok, remat=remat)
-        threshold = 0 if bf16_carry else large_n_above()
-        r_chunk = row_chunk_size(n_tok, n_tok * c_z * 4, budget=256 << 20)
+        r_chunk = row_chunk_size(n_tok, n_tok * c_z * 4)
 
         def _rows(fn: Any) -> Array:
-            return map_rows(n_tok, fn, chunk_size=r_chunk, threshold=threshold)
+            return map_rows(n_tok, fn, chunk_size=r_chunk)
 
         z_base = _rows(lambda i0, sz: self.z_proj(self.z_norm(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0))))
 

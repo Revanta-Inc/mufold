@@ -11,7 +11,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import wrap_cyclic_offset
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import compute_dtype, large_n_above
+from mufold.nn.precision import compute_dtype
 
 __all__ = [
     "FourierEmbedding",
@@ -226,10 +226,10 @@ def initial_pair(
     extra: tuple[Callable[[Array], Array], Array] | None = None,
     row_chunk: int | None = None,
 ) -> Float[Array, "... n n c_z"]:
-    """AF3 Algorithm 1 lines 3-5, row-chunked above ``large_n_above()``."""
+    """AF3 Algorithm 1 lines 3-5, row-chunked when the pair tensor exceeds the row budget."""
     z1, z2 = zinit1(s_init), zinit2(s_init)
     n, c_z = int(s_init.shape[-2]), int(z1.shape[-1])
-    if not (s_init.ndim == 2 and "relp" not in batch and (row_chunk is not None or n > large_n_above())):
+    if s_init.ndim != 2 or "relp" in batch:
         relp_emb = relp(batch["relp"]) if "relp" in batch else relp.from_batch(batch)
         z = z1[..., None, :] + z2[..., None, :, :] + relp_emb + token_bond(batch["token_bonds"][..., None])
         return z if extra is None else z + extra[0](extra[1])
@@ -258,7 +258,7 @@ def initial_pair(
         z_sl = sl(z1)[:, None, :] + z2[None, :, :] + rel_sl + token_bond(sl(bonds)[..., None])
         return z_sl if extra is None else z_sl + extra[0](sl(extra[1]))
 
-    return map_rows(n, slab, chunk_size=row_chunk_size(n, n * 2 * c_z * 4, budget=64 << 20, chunk_size=row_chunk))
+    return map_rows(n, slab, chunk_size=row_chunk_size(n, n * 2 * c_z * 4, chunk_size=row_chunk))
 
 
 def recycle_pair(
@@ -275,7 +275,7 @@ def recycle_pair(
 ) -> Array:
     """Compute ``z_init + z_cycle(z_norm(z))`` (with optional MC dropout), row-chunked at large N.
 
-    Chunked MC dropout draws per-slab keys via ``jax.random.fold_in(dropout_key, i0)`` above ``large_n_above()``.
+    Chunked MC dropout draws per-slab keys via ``jax.random.fold_in(dropout_key, i0)``.
     """
 
     def drop(u: Array, mask: Array | None, key: PRNGKeyArray | None) -> Array:
@@ -289,14 +289,16 @@ def recycle_pair(
 
     n, m_cols, c_z = int(z.shape[-3]), int(z.shape[-2]), int(z.shape[-1])
     in_place = z.dtype == jnp.bfloat16 and z.ndim == 3 and z_init.dtype == jnp.bfloat16
-    if row_chunk is None and not (in_place and n > large_n_above()):
-        return z_init + drop(z_cycle(z_norm(z)), dropout_mask, dropout_key)
-    rc = row_chunk_size(n, m_cols * c_z * 4, budget=64 << 20, chunk_size=row_chunk)
+    rc = row_chunk_size(n, m_cols * c_z * 4, chunk_size=row_chunk)
 
     def add_slab(zs: Array, i0: Array | int, size: int) -> Array:
         zi = jax.lax.dynamic_slice_in_dim(z_init, i0, size, axis=-3)
         m = None if dropout_mask is None else jax.lax.dynamic_slice_in_dim(dropout_mask, i0, size, axis=-3)
-        k = jax.random.fold_in(dropout_key, i0) if (dropout_mask is None and dropout_key is not None) else None
+        k = (
+            (dropout_key if size == n else jax.random.fold_in(dropout_key, i0))
+            if (dropout_mask is None and dropout_key is not None)
+            else None
+        )
         out = zi + drop(z_cycle(z_norm(zs)), m, k)
         return out.astype(z.dtype) if in_place else out
 
