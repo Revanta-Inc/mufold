@@ -9,7 +9,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax._src import core as jax_core
 
 from ._encode_ops import (
     _BANNED_DTYPE_NAMES,
@@ -17,8 +16,8 @@ from ._encode_ops import (
     _ir_to_np_dtype,
     _jax_dtype_to_ir,
 )
-from ._encode_subir import _translate_eqn_sequence
-from .schema import (
+from ._encode_subir import _add_input_spec, _encode_body_with_prebound_vars
+from ._types import (
     FLOAT_DTYPES,
     INT_BOUNDS,
     MAX_CONST_ELEMENTS,
@@ -27,11 +26,8 @@ from .schema import (
     BytesConst,
     ConstValue,
     DType,
-    FunctionIR,
-    FunctionSkeleton,
     NonFiniteConst,
     ScalarConst,
-    TensorOp,
     TensorSpec,
     TreeDict,
     TreeLeaf,
@@ -41,6 +37,7 @@ from .schema import (
     TreeTuple,
     sanitize_fn_name,
 )
+from .schema import FunctionIR, FunctionSkeleton
 
 MIN_JAX_VERSION: tuple[int, int] = (0, 12)
 
@@ -57,39 +54,40 @@ def _require_supported_jax() -> None:
         raise RuntimeError(f"mufold.ir requires jax>={min_ver}, found jax=={jax.__version__}")
 
 
+def _narrow_int64_array(arr: np.ndarray[Any, Any], label: str) -> np.ndarray[Any, Any]:
+    if arr.dtype == np.dtype("int64"):
+        lo, hi = INT_BOUNDS["i32"]
+        if arr.size > 0 and (int(arr.min()) < lo or int(arr.max()) > hi):
+            raise ValueError(f"int64 {label} overflows int32 range")
+        return arr.astype(np.int32)
+    if arr.dtype == np.dtype("uint64"):
+        _, u_hi = INT_BOUNDS["u32"]
+        if arr.size > 0 and int(arr.max()) > u_hi:
+            raise ValueError(f"uint64 {label} overflows uint32 range")
+        return arr.astype(np.uint32)
+    return arr
+
+
 def _check_and_normalize_input_leaf(leaf: Any) -> Any:
     if isinstance(leaf, jax.ShapeDtypeStruct):
         dt = _jax_dtype_to_ir(leaf.dtype)
         shape = tuple(int(d) for d in leaf.shape)
         if len(shape) > MAX_RANK:
             raise ValueError(f"input rank {len(shape)} exceeds {MAX_RANK}")
-        if dt == "prng_key":
-            key0 = jax.random.key(0)
-            return jax.ShapeDtypeStruct(shape, key0.dtype)
-        return jax.ShapeDtypeStruct(shape, _ir_to_np_dtype(dt))
+        target_dt = jax.random.key(0).dtype if dt == "prng_key" else _ir_to_np_dtype(dt)
+        return jax.ShapeDtypeStruct(shape, target_dt)
 
     if isinstance(leaf, (jax.Array, np.ndarray, np.generic)):
+        if leaf.ndim > MAX_RANK:
+            raise ValueError(f"input rank {leaf.ndim} exceeds {MAX_RANK}")
         if isinstance(leaf, jax.Array) and jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key):
-            if leaf.ndim > MAX_RANK:
-                raise ValueError(f"input rank {leaf.ndim} exceeds {MAX_RANK}")
             return leaf
         np_dt = np.dtype(leaf.dtype)
         if np_dt.name in _BANNED_DTYPE_NAMES:
             raise ValueError(f"banned 64-bit/complex input dtype {np_dt.name!r}")
-        if leaf.ndim > MAX_RANK:
-            raise ValueError(f"input rank {leaf.ndim} exceeds {MAX_RANK}")
-        if np_dt == np.dtype("int64"):
-            arr64 = np.asarray(leaf)
-            lo, hi = INT_BOUNDS["i32"]
-            if arr64.size > 0 and (int(arr64.min()) < lo or int(arr64.max()) > hi):
-                raise ValueError("int64 input value overflows int32 range")
-            return jnp.asarray(arr64, dtype=jnp.int32)
-        if np_dt == np.dtype("uint64"):
-            arr_u64 = np.asarray(leaf)
-            _, u_hi = INT_BOUNDS["u32"]
-            if arr_u64.size > 0 and int(arr_u64.max()) > u_hi:
-                raise ValueError("uint64 input value overflows uint32 range")
-            return jnp.asarray(arr_u64, dtype=jnp.uint32)
+        if np_dt in (np.dtype("int64"), np.dtype("uint64")):
+            narrowed = _narrow_int64_array(np.asarray(leaf), "input value")
+            return jnp.asarray(narrowed)
         _jax_dtype_to_ir(np_dt)
         return leaf
 
@@ -115,31 +113,21 @@ def _encode_tree_metadata(obj: Any, idx_iter: Iterator[int]) -> TreeNode | None:
         return TreeNone()
     if _is_tensor_leaf(obj):
         return TreeLeaf(index=next(idx_iter))
-    if type(obj) is tuple:
+    if type(obj) in (tuple, list):
         items: list[TreeNode] = []
         for elem in obj:
             sub = _encode_tree_metadata(elem, idx_iter)
             if sub is None:
                 return None
             items.append(sub)
-        return TreeTuple(items=tuple(items))
-    if type(obj) is list:
-        l_items: list[TreeNode] = []
-        for elem in obj:
-            sub = _encode_tree_metadata(elem, idx_iter)
-            if sub is None:
-                return None
-            l_items.append(sub)
-        return TreeList(items=tuple(l_items))
+        return TreeTuple(items=tuple(items)) if type(obj) is tuple else TreeList(items=tuple(items))
     if type(obj) is dict:
-        str_items: list[tuple[str, Any]] = []
-        for k, elem in obj.items():
-            if type(k) is not str:
-                return None
-            str_items.append((k, elem))
+        str_keys = [k for k in obj if type(k) is str]
+        if len(str_keys) != len(obj):
+            return None
         d_items: dict[str, TreeNode] = {}
-        for k, elem in sorted(str_items, key=lambda kv: kv[0]):
-            sub = _encode_tree_metadata(elem, idx_iter)
+        for k in sorted(str_keys):
+            sub = _encode_tree_metadata(obj[k], idx_iter)
             if sub is None:
                 return None
             d_items[k] = sub
@@ -173,23 +161,10 @@ def encode_const_array(val: Any, *, dtype: Any = None) -> tuple[tuple[int, ...],
     if arr.size > MAX_CONST_ELEMENTS:
         raise ValueError(f"constant array has {arr.size} elements > {MAX_CONST_ELEMENTS}")
 
+    if arr.dtype.name in _BANNED_DTYPE_NAMES:
+        raise ValueError(f"banned 64-bit/complex constant dtype {arr.dtype.name!r}")
+    arr = _narrow_int64_array(arr, "constant")
     np_dt = arr.dtype
-    if np_dt.name in _BANNED_DTYPE_NAMES:
-        raise ValueError(f"banned 64-bit/complex constant dtype {np_dt.name!r}")
-
-    if np_dt == np.dtype("int64"):
-        lo, hi = INT_BOUNDS["i32"]
-        if arr.size > 0 and (int(arr.min()) < lo or int(arr.max()) > hi):
-            raise ValueError("int64 constant overflows int32 range")
-        arr = arr.astype(np.int32)
-        np_dt = arr.dtype
-    elif np_dt == np.dtype("uint64"):
-        _, u_hi = INT_BOUNDS["u32"]
-        if arr.size > 0 and int(arr.max()) > u_hi:
-            raise ValueError("uint64 constant overflows uint32 range")
-        arr = arr.astype(np.uint32)
-        np_dt = arr.dtype
-
     ir_dt = _jax_dtype_to_ir(np_dt)
 
     if shape == ():
@@ -197,21 +172,14 @@ def encode_const_array(val: Any, *, dtype: Any = None) -> tuple[tuple[int, ...],
             return (), "bool", ScalarConst(value=bool(arr.item()))
         if ir_dt in INT_BOUNDS:
             return (), ir_dt, ScalarConst(value=int(arr.item()))
-        if ir_dt == "bf16":
-            f_val = float(arr.astype(np.float32).item())
-            if np.isnan(f_val):
-                return (), "bf16", NonFiniteConst(value="nan")
-            if np.isinf(f_val):
-                return (), "bf16", NonFiniteConst(value="-inf" if f_val < 0 else "inf")
-            le_bytes = arr.view(np.uint16).astype("<u2", copy=False).tobytes()
-            return (), "bf16", BytesConst(value=base64.b64encode(le_bytes).decode("ascii"))
         if ir_dt in FLOAT_DTYPES:
-            f_val = float(arr.item())
+            f_val = float(arr.astype(np.float32).item()) if ir_dt == "bf16" else float(arr.item())
             if np.isnan(f_val):
                 return (), ir_dt, NonFiniteConst(value="nan")
             if np.isinf(f_val):
                 return (), ir_dt, NonFiniteConst(value="-inf" if f_val < 0 else "inf")
-            return (), ir_dt, ScalarConst(value=f_val)
+            if ir_dt != "bf16":
+                return (), ir_dt, ScalarConst(value=f_val)
 
     if ir_dt == "bf16":
         le_bytes = np.ascontiguousarray(arr).view(np.uint16).astype("<u2", copy=False).tobytes()
@@ -255,62 +223,26 @@ class _EncodeContext:
             raise ValueError(f"sub-IR nesting depth exceeds {MAX_SUB_IR_DEPTH}")
 
         inner = getattr(jaxpr_like, "jaxpr", jaxpr_like)
-        attached_consts: Sequence[Any] = getattr(jaxpr_like, "consts", ())
-
         inputs: list[TensorSpec] = []
         local_consts: list[TensorSpec] = []
-        ops: list[TensorOp] = []
         var_map: dict[Any, str] = {}
-        platform_vars: dict[Any, int] = {}
-
-        for cvar, cval in zip(inner.constvars, attached_consts, strict=True):
-            var_map[cvar] = self.register_const(cval, local_consts)
 
         n_lead = len(leading_consts)
         for lvar, lval in zip(inner.invars[:n_lead], leading_consts, strict=True):
             var_map[lvar] = self.register_const(lval, local_consts)
-
         for ivar in inner.invars[n_lead:]:
-            vid = self.next_var_id()
-            ishape, idt = _aval_to_shape_dtype(ivar.aval)
-            inputs.append(TensorSpec(name=vid, shape=ishape, dtype=idt))
-            var_map[ivar] = vid
+            var_map[ivar] = _add_input_spec(self, ivar.aval, inputs)
 
-        def resolve_atom(atom: Any) -> str:
-            if isinstance(atom, jax_core.Literal):
-                return self.register_const(atom.val, local_consts, dtype=atom.aval.dtype)
-            if atom not in var_map:
-                raise ValueError(f"unbound jaxpr variable {atom!r}")
-            return var_map[atom]
-
-        def bind_outvars(outvars: Sequence[Any]) -> tuple[str, ...]:
-            out_ids: list[str] = []
-            for ov in outvars:
-                _aval_to_shape_dtype(ov.aval)
-                vid = self.next_var_id()
-                var_map[ov] = vid
-                out_ids.append(vid)
-            return tuple(out_ids)
-
-        _translate_eqn_sequence(
+        return _encode_body_with_prebound_vars(
             self,
-            inner.eqns,
-            var_map=var_map,
-            platform_vars=platform_vars,
+            inner,
+            inputs=inputs,
             local_consts=local_consts,
-            ops=ops,
-            resolve_atom=resolve_atom,
-            bind_outvars=bind_outvars,
+            var_map=var_map,
             depth=depth,
             active_jvps=active_jvps,
+            attached_consts=getattr(jaxpr_like, "consts", ()),
             known_const_atoms=known_const_atoms,
-        )
-        outputs = tuple(resolve_atom(ov) for ov in inner.outvars)
-        return FunctionSkeleton(
-            inputs=tuple(inputs),
-            consts=tuple(local_consts),
-            ops=tuple(ops),
-            outputs=outputs,
         )
 
 

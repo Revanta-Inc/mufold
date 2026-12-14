@@ -11,17 +11,14 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 
-from .schema import (
-    FLOAT_DTYPES,
+from ._ops import (
     ArgExtremaOp,
     BinaryOp,
     BitcastConvertTypeOp,
     BroadcastInDimOp,
-    BytesConst,
     ClampOp,
     ConcatenateOp,
     CondOp,
-    ConstValue,
     ConvertElementTypeOp,
     CumReduceOp,
     CustomJvpOp,
@@ -31,15 +28,12 @@ from .schema import (
     DynamicUpdateSliceOp,
     EighOp,
     ErrorIfOp,
-    FunctionSkeleton,
     GatherOp,
     GatherParams,
     IntegerPowOp,
     IotaOp,
     LuOp,
-    NonFiniteConst,
     PadOp,
-    PrecisionLevel,
     RandomBitsOp,
     RandomSplitOp,
     ReduceOp,
@@ -47,7 +41,6 @@ from .schema import (
     ReshapeOp,
     RevOp,
     RoundOp,
-    ScalarConst,
     ScanOp,
     ScatterOp,
     SelectNOp,
@@ -57,15 +50,24 @@ from .schema import (
     SqueezeOp,
     StackOp,
     SvdOp,
-    TensorSpec,
     TileOp,
     TopKOp,
     TransposeOp,
     TriangularSolveOp,
     UnaryOp,
     UnstackOp,
+)
+from ._types import (
+    FLOAT_DTYPES,
+    BytesConst,
+    ConstValue,
+    NonFiniteConst,
+    PrecisionLevel,
+    ScalarConst,
+    TensorSpec,
     validate_const_value,
 )
+from .schema import FunctionSkeleton
 
 _IR_TO_NP_DTYPE: dict[str, Any] = {
     "bool": np.bool_,
@@ -151,6 +153,21 @@ _BINARY_OPS: dict[str, Callable[[jax.Array, jax.Array], jax.Array]] = {
     "shift_left": lax.shift_left,
     "shift_right_logical": lax.shift_right_logical,
     "shift_right_arithmetic": lax.shift_right_arithmetic,
+}
+
+
+_BITWISE_REDUCE: dict[str, tuple[bool, Callable[[jax.Array, jax.Array], jax.Array]]] = {
+    "reduce_and": (True, lax.bitwise_and),
+    "reduce_or": (False, lax.bitwise_or),
+    "reduce_xor": (False, lax.bitwise_xor),
+}
+
+_SCATTER_FNS: dict[str, Callable[..., jax.Array]] = {
+    "scatter_set": lax.scatter,
+    "scatter_add": lax.scatter_add,
+    "scatter_max": lax.scatter_max,
+    "scatter_min": lax.scatter_min,
+    "scatter_mul": lax.scatter_mul,
 }
 
 
@@ -270,11 +287,10 @@ def _eval_skeleton(
     if len(flat_inputs) != len(skeleton.inputs):
         raise ValueError(f"expected {len(skeleton.inputs)} inputs, got {len(flat_inputs)}")
 
-    env: dict[str, jax.Array] = {}
-    for spec, val in zip(skeleton.inputs, flat_inputs, strict=True):
-        env[spec.name] = val
+    env: dict[str, jax.Array] = {spec.name: val for spec, val in zip(skeleton.inputs, flat_inputs, strict=True)}
     for cspec in skeleton.consts:
         env[cspec.name] = const_arrays[cspec.name]
+    const_dict = dict(const_arrays)
 
     for op in skeleton.ops:
         args = [env[v] for v in op.args]
@@ -345,15 +361,13 @@ def _eval_skeleton(
                 env[op.out[0]] = jnp.max(x, axis=axes)
             elif op.op == "reduce_min":
                 env[op.out[0]] = jnp.min(x, axis=axes)
-            elif op.op == "reduce_and":
-                init_and = jnp.bool_(True) if x.dtype == jnp.bool_ else ~jnp.zeros((), dtype=x.dtype)
-                env[op.out[0]] = lax.reduce(x, init_and, lax.bitwise_and, axes)
-            elif op.op == "reduce_or":
-                init_or = jnp.bool_(False) if x.dtype == jnp.bool_ else jnp.zeros((), dtype=x.dtype)
-                env[op.out[0]] = lax.reduce(x, init_or, lax.bitwise_or, axes)
-            elif op.op == "reduce_xor":
-                init_xor = jnp.bool_(False) if x.dtype == jnp.bool_ else jnp.zeros((), dtype=x.dtype)
-                env[op.out[0]] = lax.reduce(x, init_xor, lax.bitwise_xor, axes)
+            elif op.op in _BITWISE_REDUCE:
+                init_ones, reduce_fn = _BITWISE_REDUCE[op.op]
+                if x.dtype == jnp.bool_:
+                    init_val = jnp.bool_(init_ones)
+                else:
+                    init_val = ~jnp.zeros((), dtype=x.dtype) if init_ones else jnp.zeros((), dtype=x.dtype)
+                env[op.out[0]] = lax.reduce(x, init_val, reduce_fn, axes)
             else:
                 raise ValueError(f"unhandled reduce op {op.op!r}")
 
@@ -368,11 +382,7 @@ def _eval_skeleton(
 
         elif isinstance(op, SortOp):
             if len(args) == 1:
-                env[op.out[0]] = lax.sort(
-                    args[0],
-                    dimension=op.params.axis,
-                    is_stable=op.params.is_stable,
-                )
+                env[op.out[0]] = lax.sort(args[0], dimension=op.params.axis, is_stable=op.params.is_stable)
             else:
                 sorted_outs = lax.sort(
                     tuple(args),
@@ -380,8 +390,7 @@ def _eval_skeleton(
                     is_stable=op.params.is_stable,
                     num_keys=op.params.num_keys,
                 )
-                for ov, val in zip(op.out, sorted_outs, strict=True):
-                    env[ov] = val
+                env.update(zip(op.out, sorted_outs, strict=True))
 
         elif isinstance(op, TopKOp):
             vals, idxs = lax.top_k(
@@ -471,15 +480,13 @@ def _eval_skeleton(
             env[op.out[0]] = lax.concatenate(args, op.params.axis)
 
         elif isinstance(op, SplitOp):
-            for ov, part in zip(op.out, lax.split(args[0], op.params.sizes, axis=op.params.axis), strict=True):
-                env[ov] = part
+            env.update(zip(op.out, lax.split(args[0], op.params.sizes, axis=op.params.axis), strict=True))
 
         elif isinstance(op, StackOp):
             env[op.out[0]] = jnp.stack(args, axis=op.params.axis)
 
         elif isinstance(op, UnstackOp):
-            for ov, part in zip(op.out, jnp.unstack(args[0], axis=op.params.axis), strict=True):
-                env[ov] = part
+            env.update(zip(op.out, jnp.unstack(args[0], axis=op.params.axis), strict=True))
 
         elif isinstance(op, TileOp):
             env[op.out[0]] = lax.tile(args[0], op.params.reps)
@@ -509,18 +516,10 @@ def _eval_skeleton(
             )
             if gp.oob_mode == "fill_or_drop" and len(args) == 3:
                 env[op.out[0]] = _eval_gather_fill_with_value(args[0], args[1], args[2], gp, gdn)
-            elif gp.oob_mode == "fill_or_drop":
-                env[op.out[0]] = lax.gather(
-                    args[0],
-                    args[1],
-                    dimension_numbers=gdn,
-                    slice_sizes=gp.slice_sizes,
-                    unique_indices=False,
-                    indices_are_sorted=False,
-                    mode=lax.GatherScatterMode.FILL_OR_DROP,
-                    fill_value=None,
-                )
             else:
+                mode = (
+                    lax.GatherScatterMode.FILL_OR_DROP if gp.oob_mode == "fill_or_drop" else lax.GatherScatterMode.CLIP
+                )
                 env[op.out[0]] = lax.gather(
                     args[0],
                     args[1],
@@ -528,7 +527,7 @@ def _eval_skeleton(
                     slice_sizes=gp.slice_sizes,
                     unique_indices=False,
                     indices_are_sorted=False,
-                    mode=lax.GatherScatterMode.CLIP,
+                    mode=mode,
                 )
 
         elif isinstance(op, ScatterOp):
@@ -540,17 +539,10 @@ def _eval_skeleton(
                 operand_batching_dims=sp.operand_batching_dims,
                 scatter_indices_batching_dims=sp.scatter_indices_batching_dims,
             )
-            scatter_fn = {
-                "scatter_set": lax.scatter,
-                "scatter_add": lax.scatter_add,
-                "scatter_max": lax.scatter_max,
-                "scatter_min": lax.scatter_min,
-                "scatter_mul": lax.scatter_mul,
-            }[op.op]
             scatter_mode = (
                 lax.GatherScatterMode.FILL_OR_DROP if sp.oob_mode == "fill_or_drop" else lax.GatherScatterMode.CLIP
             )
-            env[op.out[0]] = scatter_fn(
+            env[op.out[0]] = _SCATTER_FNS[op.op](
                 args[0],
                 args[1],
                 args[2],
@@ -588,19 +580,14 @@ def _eval_skeleton(
             )(k_in)
 
         elif isinstance(op, ErrorIfOp):
-            checked = eqx.error_if(tuple(args[1:]), args[0], op.params.message)
-            for ov, val in zip(op.out, checked, strict=True):
-                env[ov] = val
+            env.update(zip(op.out, eqx.error_if(tuple(args[1:]), args[0], op.params.message), strict=True))
 
         elif isinstance(op, CondOp):
             index_val = jnp.asarray(args[0], dtype=jnp.int32)
-            operands = args[1:]
             branch_fns = [
                 (lambda c_dict, *ops, b_skel=b: _eval_skeleton(b_skel, c_dict, *ops)) for b in op.params.branches
             ]
-            cond_outs = lax.switch(index_val, branch_fns, dict(const_arrays), *operands)
-            for ov, val in zip(op.out, cond_outs, strict=True):
-                env[ov] = val
+            env.update(zip(op.out, lax.switch(index_val, branch_fns, const_dict, *args[1:]), strict=True))
 
         elif isinstance(op, ScanOp):
             scp = op.params
@@ -608,13 +595,12 @@ def _eval_skeleton(
             env_consts = tuple(args[:nc])
             carry_init = tuple(args[nc : nc + nk])
             xs_vals = tuple(args[nc + nk :])
-            c_dict = dict(const_arrays)
 
             def scan_body(
                 carry: tuple[jax.Array, ...],
                 x_slice: tuple[jax.Array, ...],
                 body_skel: FunctionSkeleton = scp.body,
-                cd: dict[str, jax.Array] = c_dict,
+                cd: dict[str, jax.Array] = const_dict,
                 ec: tuple[jax.Array, ...] = env_consts,
                 n_carry: int = nk,
             ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
@@ -629,8 +615,7 @@ def _eval_skeleton(
                 reverse=scp.reverse,
                 unroll=scp.unroll,
             )
-            for ov, val in zip(op.out, (*final_carry, *ys), strict=True):
-                env[ov] = val
+            env.update(zip(op.out, (*final_carry, *ys), strict=True))
 
         elif isinstance(op, RematOp):
             body_skel = op.params.body
@@ -638,24 +623,49 @@ def _eval_skeleton(
                 lambda c_dict, *xs, bs=body_skel: _eval_skeleton(bs, c_dict, *xs),
                 prevent_cse=op.params.prevent_cse,
             )
-            remat_outs = remat_fn(dict(const_arrays), *args)
-            for ov, val in zip(op.out, remat_outs, strict=True):
-                env[ov] = val
+            env.update(zip(op.out, remat_fn(const_dict, *args), strict=True))
 
         elif isinstance(op, CustomJvpOp):
-            jvp_outs = _eval_custom_jvp_op(op, dict(const_arrays), args)
-            for ov, val in zip(op.out, jvp_outs, strict=True):
-                env[ov] = val
+            env.update(zip(op.out, _eval_custom_jvp_op(op, const_dict, args), strict=True))
 
         elif isinstance(op, CustomVjpOp):
-            vjp_outs = _eval_custom_vjp_op(op, dict(const_arrays), args)
-            for ov, val in zip(op.out, vjp_outs, strict=True):
-                env[ov] = val
+            env.update(zip(op.out, _eval_custom_vjp_op(op, const_dict, args), strict=True))
 
         else:
             raise ValueError(f"unsupported tensor op {type(op).__name__}")
 
     return tuple(env[v] for v in skeleton.outputs)
+
+
+def _merge_diff_args(
+    primal_is_float: list[bool],
+    ec: tuple[jax.Array, ...],
+    nf: tuple[jax.Array, ...],
+    fp: tuple[jax.Array, ...],
+) -> list[jax.Array]:
+    nf_it, fp_it = iter(nf), iter(fp)
+    return [*ec, *(next(fp_it) if is_fl else next(nf_it) for is_fl in primal_is_float)]
+
+
+def _partition_custom_ad(
+    primal: FunctionSkeleton,
+    nc: int,
+    args: list[jax.Array],
+) -> tuple[
+    list[tuple[tuple[int, ...], Any]],
+    list[bool],
+    list[bool],
+    tuple[jax.Array, ...],
+    tuple[jax.Array, ...],
+    tuple[jax.Array, ...],
+]:
+    out_avals = primal.output_avals()
+    primal_is_float = [sp.dtype in FLOAT_DTYPES for sp in primal.inputs[nc:]]
+    out_is_float = [dt in FLOAT_DTYPES for _, dt in out_avals]
+    env_consts = tuple(args[:nc])
+    nonfloat = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if not is_fl)
+    floats = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if is_fl)
+    return out_avals, primal_is_float, out_is_float, env_consts, nonfloat, floats
 
 
 def _eval_custom_jvp_op(
@@ -664,27 +674,9 @@ def _eval_custom_jvp_op(
     args: list[jax.Array],
 ) -> tuple[jax.Array, ...]:
     p = op.params
-    nc = p.num_consts
-    in_specs = p.primal.inputs
-    out_avals = p.primal.output_avals()
-    primal_is_float = [sp.dtype in FLOAT_DTYPES for sp in in_specs[nc:]]
-    out_is_float = [dt in FLOAT_DTYPES for _, dt in out_avals]
-
-    env_consts = tuple(args[:nc])
-    nonfloat_primals = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if not is_fl)
-    float_primals = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if is_fl)
-
-    def merge_inputs(
-        ec: tuple[jax.Array, ...],
-        nf: tuple[jax.Array, ...],
-        fp: tuple[jax.Array, ...],
-    ) -> list[jax.Array]:
-        nf_it = iter(nf)
-        fp_it = iter(fp)
-        merged = list(ec)
-        for is_fl in primal_is_float:
-            merged.append(next(fp_it) if is_fl else next(nf_it))
-        return merged
+    out_avals, primal_is_float, out_is_float, env_consts, nonfloat_primals, float_primals = _partition_custom_ad(
+        p.primal, p.num_consts, args
+    )
 
     @jax.custom_jvp
     def cjvp_wrapper(
@@ -692,8 +684,7 @@ def _eval_custom_jvp_op(
         fp: tuple[jax.Array, ...],
     ) -> tuple[jax.Array, ...]:
         c_dict, ec, nf = nondiff_bundle
-        full_in = merge_inputs(ec, nf, fp)
-        return _eval_skeleton(p.primal, c_dict, *full_in)
+        return _eval_skeleton(p.primal, c_dict, *_merge_diff_args(primal_is_float, ec, nf, fp))
 
     @cjvp_wrapper.defjvp
     def cjvp_rule(
@@ -703,21 +694,16 @@ def _eval_custom_jvp_op(
         ],
         tangents: tuple[Any, tuple[jax.Array, ...]],
     ) -> tuple[tuple[jax.Array, ...], tuple[Any, ...]]:
-        nondiff_bundle, fp = primals
+        (c_dict, ec, nf), fp = primals
         _nd_t, ft = tangents
-        c_dict, ec, nf = nondiff_bundle
-        full_in = merge_inputs(ec, nf, fp)
-        all_jvp_outs = _eval_skeleton(p.jvp, c_dict, *full_in, *ft)
+        all_jvp_outs = _eval_skeleton(p.jvp, c_dict, *_merge_diff_args(primal_is_float, ec, nf, fp), *ft)
         n_out = len(out_avals)
-        p_outs = all_jvp_outs[:n_out]
         ft_it = iter(all_jvp_outs[n_out:])
-        t_outs: list[Any] = []
-        for (oshape, _), is_fl in zip(out_avals, out_is_float, strict=True):
-            if is_fl:
-                t_outs.append(next(ft_it))
-            else:
-                t_outs.append(np.zeros(oshape, dtype=jax.dtypes.float0))
-        return tuple(p_outs), tuple(t_outs)
+        t_outs = tuple(
+            next(ft_it) if is_fl else np.zeros(oshape, dtype=jax.dtypes.float0)
+            for (oshape, _), is_fl in zip(out_avals, out_is_float, strict=True)
+        )
+        return tuple(all_jvp_outs[:n_out]), t_outs
 
     return cjvp_wrapper((const_arrays, env_consts, nonfloat_primals), float_primals)
 
@@ -728,28 +714,10 @@ def _eval_custom_vjp_op(
     args: list[jax.Array],
 ) -> tuple[jax.Array, ...]:
     p = op.params
-    nc = p.num_consts
-    in_specs = p.primal.inputs
-    out_avals = p.primal.output_avals()
+    out_avals, primal_is_float, out_is_float, env_consts, nonfloat_primals, float_primals = _partition_custom_ad(
+        p.primal, p.num_consts, args
+    )
     n_out = len(out_avals)
-    primal_is_float = [sp.dtype in FLOAT_DTYPES for sp in in_specs[nc:]]
-    out_is_float = [dt in FLOAT_DTYPES for _, dt in out_avals]
-
-    env_consts = tuple(args[:nc])
-    nonfloat_primals = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if not is_fl)
-    float_primals = tuple(a for a, is_fl in zip(args[nc:], primal_is_float, strict=True) if is_fl)
-
-    def merge_inputs(
-        ec: tuple[jax.Array, ...],
-        nf: tuple[jax.Array, ...],
-        fp: tuple[jax.Array, ...],
-    ) -> list[jax.Array]:
-        nf_it = iter(nf)
-        fp_it = iter(fp)
-        merged = list(ec)
-        for is_fl in primal_is_float:
-            merged.append(next(fp_it) if is_fl else next(nf_it))
-        return merged
 
     @jax.custom_vjp
     def cvjp_wrapper(
@@ -757,19 +725,15 @@ def _eval_custom_vjp_op(
         fp: tuple[jax.Array, ...],
     ) -> tuple[jax.Array, ...]:
         c_dict, ec, nf = nondiff_bundle
-        full_in = merge_inputs(ec, nf, fp)
-        return _eval_skeleton(p.primal, c_dict, *full_in)
+        return _eval_skeleton(p.primal, c_dict, *_merge_diff_args(primal_is_float, ec, nf, fp))
 
     def cvjp_fwd(
         nondiff_bundle: tuple[dict[str, jax.Array], tuple[jax.Array, ...], tuple[jax.Array, ...]],
         fp: tuple[jax.Array, ...],
     ) -> tuple[tuple[jax.Array, ...], tuple[dict[str, jax.Array], tuple[jax.Array, ...]]]:
         c_dict, ec, nf = nondiff_bundle
-        full_in = merge_inputs(ec, nf, fp)
-        fwd_outs = _eval_skeleton(p.fwd, c_dict, *full_in)
-        p_outs = tuple(fwd_outs[:n_out])
-        residuals = tuple(fwd_outs[n_out:])
-        return p_outs, (c_dict, residuals)
+        fwd_outs = _eval_skeleton(p.fwd, c_dict, *_merge_diff_args(primal_is_float, ec, nf, fp))
+        return tuple(fwd_outs[:n_out]), (c_dict, tuple(fwd_outs[n_out:]))
 
     def cvjp_bwd(
         saved: tuple[dict[str, jax.Array], tuple[jax.Array, ...]],
@@ -777,8 +741,7 @@ def _eval_custom_vjp_op(
     ) -> tuple[None, tuple[jax.Array, ...]]:
         c_dict, residuals = saved
         float_cts_out = tuple(ct for ct, is_fl in zip(cts_out, out_is_float, strict=True) if is_fl)
-        float_cts_in = _eval_skeleton(p.bwd, c_dict, *residuals, *float_cts_out)
-        return (None, tuple(float_cts_in))
+        return (None, tuple(_eval_skeleton(p.bwd, c_dict, *residuals, *float_cts_out)))
 
     cvjp_wrapper.defvjp(cvjp_fwd, cvjp_bwd)
     return cvjp_wrapper((const_arrays, env_consts, nonfloat_primals), float_primals)

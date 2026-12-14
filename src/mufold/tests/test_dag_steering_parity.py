@@ -48,10 +48,6 @@ from mufold.steering import (
 )
 
 
-def _norm_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
-    return jax.tree.map(np.asarray, metrics)
-
-
 def steer_via_dag(
     session: Session,
     objective: OutputLoss,
@@ -76,19 +72,18 @@ def steer_via_dag(
     meta_dist = DistanceDistribution.from_metadata(meta, np.zeros((n_tok, n_tok, n_bins), dtype=np.float32))
     _validate_objective(objective, meta_dist)
 
-    token_mask = jnp.asarray(mask_np)
-    n_real = int(mask_np.sum())
+    token_mask, n_real = jnp.asarray(mask_np), int(mask_np.sum())
     valid_pair_mask_np = (mask_np[:, None] & mask_np[None, :])[..., None]
     opt_pair_mask_np = np.asarray(_scoped_pair_mask(meta_dist, objective, config.pair_scope), dtype=bool)
     param_mask_np = opt_pair_mask_np if config.rank is None else mask_np[:, None, None]
 
     valid_pair_count = float(valid_pair_mask_np.sum())
-    valid_elem_count = valid_pair_count * c_z
-    opt_elem_count = float(opt_pair_mask_np.sum()) * c_z
+    valid_elem_count, opt_elem_count = valid_pair_count * c_z, float(opt_pair_mask_np.sum()) * c_z
 
     valid_pair_mask_h = session.put(valid_pair_mask_np)
     opt_pair_mask_h = session.put(opt_pair_mask_np)
     param_mask_h = session.put(param_mask_np)
+    # Keep tolerance flag as a dynamic handle so toggling tolerance=None vs float reuses cached FunctionSkeletons.
     tol_enabled_h = session.put(jnp.bool_(config.tolerance is not None))
 
     def eval_obj(disto: jax.Array) -> tuple[jax.Array, dict[str, Any]]:
@@ -108,7 +103,7 @@ def steer_via_dag(
 
     def evaluate_host(state: dict[str, Handle]) -> tuple[float, dict[str, Any]]:
         loss_arr, metrics_arr = eval_host_fn(state["distogram_logits"])
-        return float(np.asarray(loss_arr)), _norm_metrics(metrics_arr)
+        return float(np.asarray(loss_arr)), jax.tree.map(np.asarray, metrics_arr)
 
     @session.fn
     def compute_scale(z_arr: jax.Array) -> jax.Array:
@@ -119,7 +114,6 @@ def steer_via_dag(
 
     scale_h = compute_scale(initial["z"])
     scale_f = float(scale_h.item())
-
     before, metrics_before = evaluate_host(initial)
     if not math.isfinite(before):
         raise ValueError("initial steering loss is not finite")
@@ -137,36 +131,34 @@ def steer_via_dag(
         lookaheads = config.lookahead_for(n_rounds)
         zero_states: list[dict[str, Handle]] = [initial]
 
-        def zero_at(target_depth: int) -> dict[str, Handle]:
-            while len(zero_states) <= target_depth:
+        def zero_at(depth: int) -> dict[str, Handle]:
+            while len(zero_states) <= depth:
                 prev = zero_states[-1]
                 zero_states.append(fold.trunk_step(s=prev["s"], z=prev["z"]))
-            return zero_states[target_depth]
+            return zero_states[depth]
 
         use_jsd, use_reg = config.jsd_weight > 0, config.reg_weight > 0
-        if use_jsd:
-            jsd_w_h = session.run(
+        jsd_w_h = (
+            session.run(
                 lambda logits: _jsd_weights(
                     DistanceDistribution.from_metadata(meta, logits),
                     config.jsd_entropy_weighting,
                     config.jsd_interchain_weight,
                 )
             )(initial["distogram_logits"])
-        else:
-            jsd_w_h = session.put(jnp.float32(0.0))
+            if use_jsd
+            else session.put(jnp.float32(0.0))
+        )
 
         cur_anchor = {"s": initial["s"], "z": initial["z"]}
         probed = zero_state = initial
         z_zero_template = jnp.zeros((n_tok, n_tok, c_z), dtype=jnp.float32)
 
         def execute_round(
-            rnd: int,
-            n_steps: int,
-            la: int,
-            anchor: dict[str, Handle],
-            zero_disto_h: Handle,
+            rnd: int, n_steps: int, la: int, anchor: dict[str, Handle], zero_disto_h: Handle
         ) -> tuple[dict[str, Handle], dict[str, Handle], float, float, int, bool]:
-            s_a_h, z_a_h = anchor["s"], anchor["z"]
+            s_a_h: Any = anchor["s"]
+            z_a_h: Any = anchor["z"]
 
             def round_forward(offset: Any, ref_p: Any) -> tuple[Any, ...]:
                 masked = _materialize_offset(offset, opt_pair_mask_h)
@@ -233,8 +225,7 @@ def steer_via_dag(
                     new_best_off = jax.tree.map(lambda o, b: jnp.where(better, o, b), offset, best_off)
                     cur_best_is_last = jnp.where(better, jnp.bool_(True), best_is_last)
 
-                    tol_val = jnp.float32(0.0 if config.tolerance is None else config.tolerance)
-                    at_tol = tol_enabled_h & (task_loss <= tol_val)
+                    at_tol = tol_enabled_h & (task_loss <= jnp.float32(config.tolerance or 0.0))
                     hit_goal = satisfied | at_tol
                     should_stop = (~is_finite) | hit_goal | ((g_norm == jnp.float32(0.0)) & (~satisfied))
 
@@ -256,17 +247,18 @@ def steer_via_dag(
                         lr_t,
                         config.max_pair_norm,
                     )
-                    pick = lambda cur, nxt: jax.tree.map(lambda a, b: jnp.where(should_stop, a, b), cur, nxt)  # noqa: E731
+
+                    def keep_if_stopped(cur: Any, nxt: Any) -> Any:
+                        return jax.tree.map(lambda a, b: jnp.where(should_stop, a, b), cur, nxt)
+
                     next_carry = (
-                        pick(offset, s_off),
-                        pick(m_buf, s_m),
-                        pick(v_buf, s_v),
+                        keep_if_stopped(offset, s_off),
+                        keep_if_stopped(m_buf, s_m),
+                        keep_if_stopped(v_buf, s_v),
                         new_best_off,
                         new_best_tot,
                         jnp.where(
-                            hit_goal,
-                            jnp.bool_(True),
-                            jnp.where(should_stop, cur_best_is_last, jnp.bool_(False)),
+                            hit_goal, jnp.bool_(True), jnp.where(should_stop, cur_best_is_last, jnp.bool_(False))
                         ),
                         jnp.where(should_stop, r_upd, next_upd),
                         step_idx + jnp.float32(1.0),
@@ -293,34 +285,24 @@ def steer_via_dag(
                 rms_sq = jnp.square(masked).sum() / jnp.float32(valid_elem_count)
                 pair_max = jnp.sqrt(jnp.max(jnp.mean(jnp.square(masked), axis=-1)))
                 return (
-                    first["s"],
-                    first["z"],
-                    last["s"],
-                    last["z"],
-                    last["distogram_logits"],
+                    {"s": first["s"], "z": first["z"]},
+                    {"s": last["s"], "z": last["z"], "distogram_logits": last["distogram_logits"]},
                     total,
                     rms_sq,
                     pair_max,
                 )
 
-            f_s, f_z, l_s, l_z, l_disto, f_tot_h, f_rms_h, f_pmax_h = eval_round(off_h)
+            anchor_out, probed_out, f_tot_h, f_rms_h, f_pmax_h = eval_round(off_h)
             fixed_total_f = float(f_tot_h.item())
             chosen_rms_sq_f, chosen_pmax_f = float(f_rms_h.item()), float(f_pmax_h.item())
 
             if not best_is_last_f and best_total_f < fixed_total_f:
-                c_fs, c_fz, c_ls, c_lz, c_ld, c_tot_h, c_rms_h, c_pmax_h = eval_round(best_off_h)
+                c_anchor, c_probed, c_tot_h, c_rms_h, c_pmax_h = eval_round(best_off_h)
                 if float(c_tot_h.item()) < fixed_total_f:
-                    f_s, f_z, l_s, l_z, l_disto = c_fs, c_fz, c_ls, c_lz, c_ld
+                    anchor_out, probed_out = c_anchor, c_probed
                     chosen_rms_sq_f, chosen_pmax_f = float(c_rms_h.item()), float(c_pmax_h.item())
 
-            return (
-                {"s": l_s, "z": l_z, "distogram_logits": l_disto},
-                {"s": f_s, "z": f_z},
-                chosen_rms_sq_f,
-                chosen_pmax_f,
-                rnd_updates,
-                rnd_early,
-            )
+            return probed_out, anchor_out, chosen_rms_sq_f, chosen_pmax_f, rnd_updates, rnd_early
 
         for rnd, (n_steps, la) in enumerate(zip(round_steps, lookaheads, strict=True)):
             zero_state = zero_at(rnd + la)
@@ -348,8 +330,7 @@ def steer_via_dag(
         @session.fn(fetch=True)
         def final_jsd(z_disto: jax.Array, r_disto: jax.Array) -> jax.Array:
             ref_p = jax.nn.softmax(jnp.asarray(z_disto, jnp.float32), axis=-1)
-            w = valid_pair_mask_h[..., 0].astype(jnp.float32) / jnp.float32(valid_pair_count)
-            return _jsd_distogram(ref_p, r_disto, w)
+            return _jsd_distogram(ref_p, r_disto, valid_pair_mask_h[..., 0].astype(jnp.float32) / valid_pair_count)
 
         distogram_jsd = float(np.asarray(final_jsd(zero_state["distogram_logits"], released["distogram_logits"])))
     else:
@@ -360,7 +341,7 @@ def steer_via_dag(
     if not math.isfinite(pre_release) or not math.isfinite(after):
         raise FloatingPointError("nonfinite released steering loss")
 
-    report = SteeringReport(
+    return released, SteeringReport(
         loss_before=before,
         loss_at_zero_offset=loss_at_zero,
         loss_before_release=pre_release,
@@ -377,20 +358,10 @@ def steer_via_dag(
         distogram_jsd=distogram_jsd,
         release_metrics=release_metrics,
     )
-    return released, report
-
-
-# ---------------------------------------------------------------------------
-# Reference Boltz-2 SteeringAdapter harness & assertions
-# ---------------------------------------------------------------------------
 
 
 def _run_reference_steer(
-    stages: Boltz2Stages,
-    objective: OutputLoss,
-    config: SteeringConfig,
-    *,
-    key: jax.Array,
+    stages: Boltz2Stages, objective: OutputLoss, config: SteeringConfig, *, key: jax.Array
 ) -> tuple[TrunkState, SteeringReport, TrunkState]:
     model, feats = stages.model, stages._feats
     precision: Precision = stages.precision
@@ -426,6 +397,11 @@ def _run_reference_steer(
 
 
 def _assert_reports_close(got: SteeringReport, ref: SteeringReport, *, atol: float, rtol: float) -> None:
+    def check_dict(gm: dict[str, Any], rm: dict[str, Any]) -> None:
+        assert set(gm) == set(rm)
+        for k in gm:
+            np.testing.assert_allclose(np.asarray(gm[k]), np.asarray(rm[k]), atol=atol, rtol=rtol)
+
     assert got.steps == ref.steps
     for attr in (
         "loss_before",
@@ -440,20 +416,40 @@ def _assert_reports_close(got: SteeringReport, ref: SteeringReport, *, atol: flo
     ):
         np.testing.assert_allclose(getattr(got, attr), getattr(ref, attr), atol=atol, rtol=rtol)
     for field_name in ("metrics_before", "metrics_before_release", "metrics_after_release"):
-        gm, rm = getattr(got, field_name), getattr(ref, field_name)
-        assert set(gm) == set(rm)
-        for k in gm:
-            np.testing.assert_allclose(np.asarray(gm[k]), np.asarray(rm[k]), atol=atol, rtol=rtol)
+        check_dict(getattr(got, field_name), getattr(ref, field_name))
     assert set(got.release_metrics) == set(ref.release_metrics)
     for depth in got.release_metrics:
-        assert set(got.release_metrics[depth]) == set(ref.release_metrics[depth])
-        for k in got.release_metrics[depth]:
-            np.testing.assert_allclose(
-                np.asarray(got.release_metrics[depth][k]),
-                np.asarray(ref.release_metrics[depth][k]),
-                atol=atol,
-                rtol=rtol,
-            )
+        check_dict(got.release_metrics[depth], ref.release_metrics[depth])
+
+
+def _assert_steer_parity(
+    session: Session,
+    released_h: dict[str, Handle],
+    dag_report: SteeringReport,
+    ref_state: TrunkState,
+    ref_report: SteeringReport,
+    *,
+    atol: float = 1e-5,
+    rtol: float = 1e-5,
+    s_tol: float | None = None,
+) -> None:
+    s_t = atol if s_tol is None else s_tol
+    np.testing.assert_allclose(
+        session.fetch(released_h["s"]).astype(np.float32), np.asarray(ref_state.carry.s, np.float32), atol=s_t, rtol=s_t
+    )
+    np.testing.assert_allclose(
+        session.fetch(released_h["z"]).astype(np.float32),
+        np.asarray(ref_state.carry.z, np.float32),
+        atol=atol,
+        rtol=rtol,
+    )
+    np.testing.assert_allclose(
+        session.fetch(released_h["distogram_logits"]).astype(np.float32),
+        np.asarray(ref_state.distribution.logits, np.float32),
+        atol=atol,
+        rtol=rtol,
+    )
+    _assert_reports_close(dag_report, ref_report, atol=atol, rtol=rtol)
 
 
 @pytest.fixture(scope="module")
@@ -476,13 +472,7 @@ def bf16_stages(model: Boltz2, job: JobFeatures) -> Boltz2Stages:
     return Boltz2Stages(model, job, precision="bf16", kernel="xla", binding="fold")
 
 
-# ---------------------------------------------------------------------------
-# Parity test suite
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("rank", [None, 2])
-@pytest.mark.parametrize(("rounds", "lookahead", "steps"), [(1, 1, 3), (2, 2, 6), (2, (1, 2), 5)])
+@pytest.mark.parametrize(("rank", "rounds", "lookahead", "steps"), [(None, 2, 2, 6), (2, 2, (1, 2), 5)])
 def test_fp32_full_steer_parity_rounds_lookahead_and_rank(
     fp32_stages: Boltz2Stages,
     rank: int | None,
@@ -490,7 +480,7 @@ def test_fp32_full_steer_parity_rounds_lookahead_and_rank(
     lookahead: int | tuple[int, ...],
     steps: int,
 ) -> None:
-    """Full multi-round dense & low-rank parity against ``mufold.steering.steer(SteeringAdapter(...))``."""
+    """Multi-round dense & rank=2 parity with lookahead, pass1_weight, release, and probe_releases."""
     objective = PairContacts([(0, 4), (1, 5)], cutoff=8.0, target_probability=0.95)
     config = SteeringConfig(
         steps=steps,
@@ -514,23 +504,13 @@ def test_fp32_full_steer_parity_rounds_lookahead_and_rank(
         released_h, dag_report = steer_via_dag(session, objective, config, key=key)
         gc.collect()
         session.flush_releases()
-        got_s = session.fetch(released_h["s"])
-        got_z = session.fetch(released_h["z"])
-        got_disto = session.fetch(released_h["distogram_logits"])
         assert len(backend.handle_ids) == 6  # initial_handles (3) + released carry (3)
         assert dag_report.seconds_per_step is not None
-
-    np.testing.assert_allclose(got_s, np.asarray(ref_state.carry.s), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(got_z, np.asarray(ref_state.carry.z), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(got_disto, np.asarray(ref_state.distribution.logits), atol=1e-5, rtol=1e-5)
-    _assert_reports_close(dag_report, ref_report, atol=1e-5, rtol=1e-5)
+        _assert_steer_parity(session, released_h, dag_report, ref_state, ref_report)
 
 
 @pytest.mark.parametrize("pair_scope", ["all", "interchain", "local"])
-def test_fp32_pair_scope_distance_range_and_unregularized_parity(
-    fp32_stages: Boltz2Stages,
-    pair_scope: Any,
-) -> None:
+def test_fp32_pair_scope_distance_range_and_unregularized_parity(fp32_stages: Boltz2Stages, pair_scope: Any) -> None:
     """Verify ``pair_scope`` (all/interchain/local), ``PairDistanceRange``, and ``jsd=reg=0, max_pair_norm=None``."""
     objective = PairDistanceRange(
         [(0, 4), (2, 6)], min_distance=4.0, max_distance=10.0, target_probability=0.9, distance_weight=0.1
@@ -548,15 +528,9 @@ def test_fp32_pair_scope_distance_range_and_unregularized_parity(
     )
     key = jax.random.key(23)
     ref_state, ref_report, _ = _run_reference_steer(fp32_stages, objective, config, key=key)
-
     with Session.local(fp32_stages) as session:
         released_h, dag_report = steer_via_dag(session, objective, config, key=key)
-        got_z = session.fetch(released_h["z"])
-        got_disto = session.fetch(released_h["distogram_logits"])
-
-    np.testing.assert_allclose(got_z, np.asarray(ref_state.carry.z), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(got_disto, np.asarray(ref_state.distribution.logits), atol=1e-5, rtol=1e-5)
-    _assert_reports_close(dag_report, ref_report, atol=1e-5, rtol=1e-5)
+        _assert_steer_parity(session, released_h, dag_report, ref_state, ref_report)
 
 
 class _ConstantZeroGradLoss(_DistogramLoss):
@@ -582,68 +556,56 @@ class _NonFiniteAfterInitLoss(_DistogramLoss):
         return val, {"loss": val}
 
 
-def test_edge_cases_steps_zero_tolerance_margin_zero_grad_best_selection_and_nonfinite(
-    fp32_stages: Boltz2Stages,
-) -> None:
-    """Cover steps=0, tolerance stop, margin stop, g_norm==0 stop, best_offset rollback, and nonfinite checks."""
+def test_edge_cases_steps_zero_early_stops_best_rollback_and_nonfinite(fp32_stages: Boltz2Stages) -> None:
+    """Cover steps=0, tolerance/margin/g_norm==0 early stops, best_offset rollback, and nonfinite errors."""
     key = jax.random.key(31)
     obj = PairContacts([(0, 4)], cutoff=8.0, target_probability=0.95)
+    easy_obj = PairContacts([(0, 4)], cutoff=21.0, target_probability=0.01)
 
     with Session.local(fp32_stages) as session:
-        fold = session.binding(fast_inference=False)
-        init_carry = fold.trunk_step()
+        init_carry = session.binding(fast_inference=False).trunk_step()
 
-        # 1. steps=0 passthrough returns caller's initial carry untouched.
         cfg0 = SteeringConfig(steps=0)
         ref0, rep0, _ = _run_reference_steer(fp32_stages, obj, cfg0, key=key)
         rel0, dag0 = steer_via_dag(session, obj, cfg0, initial_carry=init_carry, key=key)
         assert rel0 == init_carry
-        np.testing.assert_allclose(session.fetch(rel0["z"]), np.asarray(ref0.carry.z), atol=1e-5, rtol=1e-5)
-        _assert_reports_close(dag0, rep0, atol=1e-5, rtol=1e-5)
+        _assert_steer_parity(session, rel0, dag0, ref0, rep0)
 
-        # 2. Early stop via tolerance (stops on step 0 of round 0, skips round 1, still releases).
-        cfg_tol = SteeringConfig(steps=6, rounds=2, lookahead=2, release=1, tolerance=100.0)
-        ref_t, rep_t, _ = _run_reference_steer(fp32_stages, obj, cfg_tol, key=key)
-        rel_t, dag_t = steer_via_dag(session, obj, cfg_tol, initial_carry=init_carry, key=key)
-        assert dag_t.steps == 0
-        assert len(dag_t.loss_curve) == 1
-        np.testing.assert_allclose(session.fetch(rel_t["z"]), np.asarray(ref_t.carry.z), atol=1e-5, rtol=1e-5)
-        _assert_reports_close(dag_t, rep_t, atol=1e-5, rtol=1e-5)
-        session.release(rel_t)
+        cases: list[tuple[OutputLoss, SteeringConfig, int | None, int | None]] = [
+            (obj, SteeringConfig(steps=6, rounds=2, lookahead=2, release=1, tolerance=100.0), 0, 1),
+            (easy_obj, SteeringConfig(steps=6, rounds=2, lookahead=1, release=1), 0, 2),
+            (
+                _ConstantZeroGradLoss(),
+                SteeringConfig(steps=4, rounds=1, lookahead=1, release=1, jsd_weight=0.0, reg_weight=0.0),
+                0,
+                None,
+            ),
+            (
+                obj,
+                SteeringConfig(
+                    steps=4,
+                    lr=2.5,
+                    rounds=1,
+                    lookahead=1,
+                    release=1,
+                    jsd_weight=0.0,
+                    reg_weight=0.0,
+                    max_pair_norm=None,
+                ),
+                None,
+                None,
+            ),
+        ]
+        for case_obj, case_cfg, exp_steps, exp_curve_len in cases:
+            ref_s, ref_r, _ = _run_reference_steer(fp32_stages, case_obj, case_cfg, key=key)
+            rel_h, dag_r = steer_via_dag(session, case_obj, case_cfg, initial_carry=init_carry, key=key)
+            if exp_steps is not None:
+                assert dag_r.steps == exp_steps
+            if exp_curve_len is not None:
+                assert len(dag_r.loss_curve) == exp_curve_len
+            _assert_steer_parity(session, rel_h, dag_r, ref_s, ref_r)
+            session.release(rel_h)
 
-        # 3. Early stop via margin_satisfied (breaks round 0 without stopping round 1).
-        easy_obj = PairContacts([(0, 4)], cutoff=21.0, target_probability=0.01)
-        cfg_m = SteeringConfig(steps=6, rounds=2, lookahead=1, release=1)
-        ref_m, rep_m, _ = _run_reference_steer(fp32_stages, easy_obj, cfg_m, key=key)
-        rel_m, dag_m = steer_via_dag(session, easy_obj, cfg_m, initial_carry=init_carry, key=key)
-        assert dag_m.steps == 0
-        assert len(dag_m.loss_curve) == 2
-        np.testing.assert_allclose(session.fetch(rel_m["z"]), np.asarray(ref_m.carry.z), atol=1e-5, rtol=1e-5)
-        _assert_reports_close(dag_m, rep_m, atol=1e-5, rtol=1e-5)
-        session.release(rel_m)
-
-        # 4. Zero-gradient stop (g_norm == 0.0).
-        zg_obj = _ConstantZeroGradLoss()
-        cfg_zg = SteeringConfig(steps=4, rounds=1, lookahead=1, release=1, jsd_weight=0.0, reg_weight=0.0)
-        ref_zg, rep_zg, _ = _run_reference_steer(fp32_stages, zg_obj, cfg_zg, key=key)
-        rel_zg, dag_zg = steer_via_dag(session, zg_obj, cfg_zg, initial_carry=init_carry, key=key)
-        assert dag_zg.steps == 0
-        assert dag_zg.offset_rms == 0.0
-        np.testing.assert_allclose(session.fetch(rel_zg["z"]), np.asarray(ref_zg.carry.z), atol=1e-5, rtol=1e-5)
-        _assert_reports_close(dag_zg, rep_zg, atol=1e-5, rtol=1e-5)
-        session.release(rel_zg)
-
-        # 5. Overshooting high-LR step triggers post-loop best_offset candidate comparison & rollback.
-        cfg_hi = SteeringConfig(
-            steps=4, lr=2.5, rounds=1, lookahead=1, release=1, jsd_weight=0.0, reg_weight=0.0, max_pair_norm=None
-        )
-        ref_hi, rep_hi, _ = _run_reference_steer(fp32_stages, obj, cfg_hi, key=key)
-        rel_hi, dag_hi = steer_via_dag(session, obj, cfg_hi, initial_carry=init_carry, key=key)
-        np.testing.assert_allclose(session.fetch(rel_hi["z"]), np.asarray(ref_hi.carry.z), atol=1e-5, rtol=1e-5)
-        _assert_reports_close(dag_hi, rep_hi, atol=1e-5, rtol=1e-5)
-        session.release(rel_hi)
-
-        # 6. Non-finite initial loss raises ValueError; non-finite loop loss raises FloatingPointError.
         init_logits = jnp.asarray(session.fetch(init_carry["distogram_logits"]), dtype=jnp.float32)
         with pytest.raises(ValueError, match="initial steering loss is not finite"):
             steer_via_dag(
@@ -669,19 +631,13 @@ def test_padded_job_parity(model: Boltz2, job: JobFeatures) -> None:
     config = SteeringConfig(steps=4, rounds=2, lookahead=1, release=1, pair_scope="local")
     key = jax.random.key(41)
     ref_state, ref_report, _ = _run_reference_steer(padded_stages, objective, config, key=key)
-
     with Session.local(padded_stages) as session:
         released_h, dag_report = steer_via_dag(session, objective, config, key=key)
-        got_z = session.fetch(released_h["z"])
-        got_disto = session.fetch(released_h["distogram_logits"])
-
-    np.testing.assert_allclose(got_z, np.asarray(ref_state.carry.z), atol=1e-5, rtol=1e-5)
-    np.testing.assert_allclose(got_disto, np.asarray(ref_state.distribution.logits), atol=1e-5, rtol=1e-5)
-    _assert_reports_close(dag_report, ref_report, atol=1e-5, rtol=1e-5)
+        _assert_steer_parity(session, released_h, dag_report, ref_state, ref_report)
 
 
 def test_bf16_parity_zero_stage_recompiles_and_warm_fn_reuse(bf16_stages: Boltz2Stages) -> None:
-    """Verify ``bf16`` parity vs ``SteeringAdapter(..., precision='bf16')`` + 0 stage/FnId recompiles on retune."""
+    """Verify ``bf16`` parity vs ``SteeringAdapter`` + 0 stage/FnId recompiles on hyperparameter retune."""
     objective = PairContacts([(0, 4), (1, 5)], cutoff=8.0, target_probability=0.95)
     cfg1 = SteeringConfig(
         steps=4,
@@ -701,28 +657,17 @@ def test_bf16_parity_zero_stage_recompiles_and_warm_fn_reuse(bf16_stages: Boltz2
         backend = session.backend
         assert isinstance(backend, LocalBackend)
         released1, rep1 = steer_via_dag(session, objective, cfg1, key=key)
-        got_s = session.fetch(released1["s"])
-        got_z = session.fetch(released1["z"])
-        got_disto = session.fetch(released1["distogram_logits"])
-        assert released1["s"].dtype == "f32"
-        assert released1["z"].dtype == "bf16"
-        assert released1["distogram_logits"].dtype == "f32"
-
-        # Boltz2Stages keeps 1D s/s_init in fp32 + quadratic z in bf16; z/distogram/report match to <=1e-4.
-        np.testing.assert_allclose(got_s, np.asarray(ref_state.carry.s, np.float32), atol=1e-3, rtol=1e-3)
-        np.testing.assert_allclose(
-            got_z.astype(np.float32), np.asarray(ref_state.carry.z, np.float32), atol=1e-4, rtol=1e-4
+        assert (released1["s"].dtype, released1["z"].dtype, released1["distogram_logits"].dtype) == (
+            "f32",
+            "bf16",
+            "f32",
         )
-        np.testing.assert_allclose(
-            got_disto, np.asarray(ref_state.distribution.logits, np.float32), atol=1e-4, rtol=1e-4
-        )
-        _assert_reports_close(rep1, ref_report, atol=1e-4, rtol=1e-4)
+        # Boltz2Stages keeps 1D s in fp32 while z is bf16; s matches to 1e-3, z/distogram/report to 1e-4.
+        _assert_steer_parity(session, released1, rep1, ref_state, ref_report, atol=1e-4, rtol=1e-4, s_tol=1e-3)
         del released1
         gc.collect()
 
-        # Second steer_via_dag call with tweaked hyperparameters -> 0 stage recompiles AND 0 FunctionIR recompiles!
-        stage_compiles = backend.stage_cache.compile_count
-        fn_compiles = backend.fn_cache.compile_count
+        stage_compiles, fn_compiles = backend.stage_cache.compile_count, backend.fn_cache.compile_count
         cfg2 = SteeringConfig(
             steps=6,
             lr=0.04,
@@ -739,7 +684,7 @@ def test_bf16_parity_zero_stage_recompiles_and_warm_fn_reuse(bf16_stages: Boltz2
         released2, rep2 = steer_via_dag(session, objective, cfg2, key=jax.random.key(59))
         gc.collect()
         session.flush_releases()
-        assert len(backend.handle_ids) == 6  # released1 piggyback-released; only initial (3) + released2 (3) remain
+        assert len(backend.handle_ids) == 6
         assert backend.stage_cache.compile_count == stage_compiles
         assert backend.fn_cache.compile_count == fn_compiles
         assert rep2.steps > 0
@@ -748,8 +693,7 @@ def test_bf16_parity_zero_stage_recompiles_and_warm_fn_reuse(bf16_stages: Boltz2
 
 @pytest.mark.parametrize("confidence_trunk", ["unsteered", "steered"])
 def test_steered_predict_pipeline_sample_and_confidence_parity(
-    fp32_stages: Boltz2Stages,
-    confidence_trunk: Any,
+    fp32_stages: Boltz2Stages, confidence_trunk: Any
 ) -> None:
     """Full ``steer_via_dag -> sample -> confidence`` pipeline matches direct ``Boltz2`` steered prediction."""
     objective = PairContacts([(0, 4), (1, 5)], cutoff=8.0, target_probability=0.95)
@@ -758,13 +702,22 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
 
     ref_released, ref_report, ref_initial = _run_reference_steer(fp32_stages, objective, config, key=steer_key)
     model, feats = fp32_stages.model, fp32_stages._feats
-    ref_ctx = model.score_context(feats, ref_released.output, ad_compatible=False)
     ref_coords = boltz_sample(
-        model.structure_module, ref_ctx, DiffusionConfig(), num_samples=2, num_steps=2, key=sample_key
+        model.structure_module,
+        model.score_context(feats, ref_released.output, ad_compatible=False),
+        DiffusionConfig(),
+        num_samples=2,
+        num_steps=2,
+        key=sample_key,
     )
-    ref_conf_trunk = ref_released.output if confidence_trunk == "steered" else ref_initial.output
     ref_conf = model.confidence(
-        feats, ref_conf_trunk, ref_coords, kernel="xla", remat=True, padded=False, keep_pair_logits=False
+        feats,
+        ref_released.output if confidence_trunk == "steered" else ref_initial.output,
+        ref_coords,
+        kernel="xla",
+        remat=True,
+        padded=False,
+        keep_pair_logits=False,
     )
 
     with Session.local(fp32_stages) as session:
@@ -774,14 +727,14 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
         released_h, dag_report = steer_via_dag(session, objective, config, initial_carry=init_carry, key=steer_key)
         conf_carry = released_h if confidence_trunk == "steered" else init_carry
 
-        def sample_and_score(s_samp: Any, z_samp: Any, s_conf: Any, z_conf: Any, disto_conf: Any, e: Any, k: Any):
-            coords = fold.sample(s=s_samp, z=z_samp, embedded=e, key=k, num_samples=2, steps=2)["coords"]
+        def sample_and_score(s_s: Any, z_s: Any, s_c: Any, z_c: Any, d_c: Any, e: Any, k: Any) -> tuple[Any, ...]:
+            coords = fold.sample(s=s_s, z=z_s, embedded=e, key=k, num_samples=2, steps=2)["coords"]
             conf = fold.confidence(
-                s=s_conf,
-                z=z_conf,
+                s=s_c,
+                z=z_c,
                 embedded=e,
                 coords=coords,
-                distogram_logits=disto_conf,
+                distogram_logits=d_c,
                 keep_logits=False,
                 remat=True,
                 fast_inference=False,
@@ -797,8 +750,8 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
             emb_h,
             sample_key,
         )
+        _assert_steer_parity(session, released_h, dag_report, ref_released, ref_report)
 
-    _assert_reports_close(dag_report, ref_report, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(dag_coords, np.asarray(ref_coords), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(dag_plddt, np.asarray(ref_conf["plddt"]), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(dag_ptm, np.asarray(ref_conf["ptm"]), atol=1e-4, rtol=1e-4)

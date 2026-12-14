@@ -20,12 +20,9 @@ from ._eval import (
     _eval_skeleton,
     decode_const_value,
 )
-from .encode import _is_tensor_leaf, _require_supported_jax
-from .schema import (
+from ._types import (
     FLOAT_DTYPES,
     ConstValue,
-    FunctionIR,
-    FunctionSkeleton,
     TensorSpec,
     TreeDict,
     TreeLeaf,
@@ -36,6 +33,8 @@ from .schema import (
     make_fn_id,
     sanitize_fn_name,
 )
+from .encode import _is_tensor_leaf, _require_supported_jax
+from .schema import FunctionIR, FunctionSkeleton
 
 
 def _load_malloc_trim() -> Callable[[int], int] | None:
@@ -77,10 +76,10 @@ class CompiledFunction:
         self.digest = skeleton.digest()
         self._const_specs = skeleton.all_const_specs()
         self._out_avals = skeleton.output_avals()
-        self._in_is_float = tuple(sp.dtype in FLOAT_DTYPES for sp in skeleton.inputs)
-        self._out_is_float = tuple(dt in FLOAT_DTYPES for _, dt in self._out_avals)
-        self._out_dtypes = tuple(dt for _, dt in self._out_avals)
-        self._num_float_outs = sum(self._out_is_float)
+        self.in_is_float = tuple(sp.dtype in FLOAT_DTYPES for sp in skeleton.inputs)
+        self.out_is_float = tuple(dt in FLOAT_DTYPES for _, dt in self._out_avals)
+        self.out_dtypes = tuple(dt for _, dt in self._out_avals)
+        self._num_float_outs = sum(self.out_is_float)
 
         opts = ir_compiler_options()
 
@@ -89,8 +88,8 @@ class CompiledFunction:
 
         self._jit_fwd = jax.jit(raw_fwd, compiler_options=opts)
 
-        in_is_fl = self._in_is_float
-        out_is_fl = self._out_is_float
+        in_is_fl = self.in_is_float
+        out_is_fl = self.out_is_float
 
         def raw_fwd_with_vjp(
             c_dict: dict[str, jax.Array],
@@ -100,8 +99,7 @@ class CompiledFunction:
             nonfloat_ins = tuple(x for x, is_fl in zip(flat_ins, in_is_fl, strict=True) if not is_fl)
 
             def diff_fn(*f_ins: jax.Array) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
-                f_it = iter(f_ins)
-                nf_it = iter(nonfloat_ins)
+                f_it, nf_it = iter(f_ins), iter(nonfloat_ins)
                 merged = [next(f_it) if fl else next(nf_it) for fl in in_is_fl]
                 all_outs = _eval_skeleton(skeleton, c_dict, *merged)
                 f_outs = tuple(o for o, fl in zip(all_outs, out_is_fl, strict=True) if fl)
@@ -109,28 +107,11 @@ class CompiledFunction:
                 return f_outs, nf_outs
 
             f_outs, vjp_fn, nf_outs = jax.vjp(diff_fn, *float_ins, has_aux=True)
-            fo_it = iter(f_outs)
-            nfo_it = iter(nf_outs)
-            full_outs = tuple(next(fo_it) if fl else next(nfo_it) for fl in out_is_fl)
-            return full_outs, vjp_fn
-
-        def raw_bwd(vjp_fn: Any, float_cts: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
-            return vjp_fn(float_cts)
+            fo_it, nfo_it = iter(f_outs), iter(nf_outs)
+            return tuple(next(fo_it) if fl else next(nfo_it) for fl in out_is_fl), vjp_fn
 
         self._jit_fwd_with_vjp = jax.jit(raw_fwd_with_vjp, compiler_options=opts)
-        self._jit_bwd = jax.jit(raw_bwd, compiler_options=opts)
-
-    @property
-    def in_is_float(self) -> tuple[bool, ...]:
-        return self._in_is_float
-
-    @property
-    def out_is_float(self) -> tuple[bool, ...]:
-        return self._out_is_float
-
-    @property
-    def out_dtypes(self) -> tuple[str, ...]:
-        return self._out_dtypes
+        self._jit_bwd = jax.jit(lambda vjp_fn, float_cts: vjp_fn(float_cts), compiler_options=opts)
 
     def materialize_consts(
         self,
@@ -204,7 +185,7 @@ class CompiledFunction:
     ) -> tuple[jax.Array | None, ...]:
         """Evaluate the XLA-compiled VJP pullback returning one cotangent (or ``None`` for non-float) per input."""
         if len(flat_cotangents) == len(self._out_avals):
-            raw_float_cts = [ct for ct, is_fl in zip(flat_cotangents, self._out_is_float, strict=True) if is_fl]
+            raw_float_cts = [ct for ct, is_fl in zip(flat_cotangents, self.out_is_float, strict=True) if is_fl]
         elif len(flat_cotangents) == self._num_float_outs:
             raw_float_cts = list(flat_cotangents)
         else:
@@ -213,7 +194,7 @@ class CompiledFunction:
                 f"got {len(flat_cotangents)}"
             )
 
-        float_avals = [(s, dt) for (s, dt), fl in zip(self._out_avals, self._out_is_float, strict=True) if fl]
+        float_avals = [(s, dt) for (s, dt), fl in zip(self._out_avals, self.out_is_float, strict=True) if fl]
         checked_cts: list[jax.Array] = []
         for ct, (oshape, odt) in zip(raw_float_cts, float_avals, strict=True):
             target_dt = _IR_TO_JNP_DTYPE[odt]
@@ -227,7 +208,7 @@ class CompiledFunction:
 
         float_in_cts = self._jit_bwd(vjp_pytree, tuple(checked_cts))
         f_it = iter(float_in_cts)
-        return tuple(next(f_it) if is_fl else None for is_fl in self._in_is_float)
+        return tuple(next(f_it) if is_fl else None for is_fl in self.in_is_float)
 
 
 class FunctionCache:
@@ -257,6 +238,14 @@ class FunctionCache:
         for nd in stale_keys:
             del self._name_digest_to_fn_id[nd]
 
+    def _evict_if_needed_locked(self) -> bool:
+        evicted = False
+        while len(self._entries) > self.maxsize:
+            evicted_digest, _ = self._entries.popitem(last=False)
+            self._purge_digest_locked(evicted_digest)
+            evicted = True
+        return evicted
+
     def get_or_compile(self, skeleton: FunctionSkeleton) -> CompiledFunction:
         digest = skeleton.digest()
         with self._lock:
@@ -267,7 +256,6 @@ class FunctionCache:
                 return existing
 
         compiled = CompiledFunction(skeleton)
-        evicted = False
         with self._lock:
             existing = self._entries.get(digest)
             if existing is not None:
@@ -276,11 +264,7 @@ class FunctionCache:
                 return existing
             self._entries[digest] = compiled
             self.compile_count += 1
-            while len(self._entries) > self.maxsize:
-                evicted_digest = next(iter(self._entries))
-                del self._entries[evicted_digest]
-                self._purge_digest_locked(evicted_digest)
-                evicted = True
+            evicted = self._evict_if_needed_locked()
         if evicted:
             _trim_host_memory()
         return compiled
@@ -295,11 +279,7 @@ class FunctionCache:
         with self._lock:
             if digest not in self._entries:
                 self._entries[digest] = compiled
-                while len(self._entries) > self.maxsize:
-                    evicted_digest = next(iter(self._entries))
-                    del self._entries[evicted_digest]
-                    self._purge_digest_locked(evicted_digest)
-                    evicted = True
+                evicted = self._evict_if_needed_locked()
             else:
                 self._entries.move_to_end(digest)
 
@@ -412,18 +392,12 @@ def _extract_leaves_with_in_tree(in_tree: TreeNode, root_obj: Any, num_inputs: i
                 )
             slots[node.index] = cur
             return
-        if isinstance(node, TreeTuple):
-            if type(cur) is not tuple or len(cur) != len(node.items):
+        if isinstance(node, (TreeTuple, TreeList)):
+            expected_type = tuple if isinstance(node, TreeTuple) else list
+            if type(cur) is not expected_type or len(cur) != len(node.items):
                 raise ValueError(
-                    f"input PyTree mismatch: expected tuple of length {len(node.items)}, got {type(cur).__name__}"
-                )
-            for child_node, child_val in zip(node.items, cur, strict=True):
-                walk(child_node, child_val)
-            return
-        if isinstance(node, TreeList):
-            if type(cur) is not list or len(cur) != len(node.items):
-                raise ValueError(
-                    f"input PyTree mismatch: expected list of length {len(node.items)}, got {type(cur).__name__}"
+                    f"input PyTree mismatch: expected {expected_type.__name__} of length {len(node.items)}, "
+                    f"got {type(cur).__name__}"
                 )
             for child_node, child_val in zip(node.items, cur, strict=True):
                 walk(child_node, child_val)

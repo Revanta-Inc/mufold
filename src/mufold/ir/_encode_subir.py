@@ -18,22 +18,18 @@ from ._encode_ops import (
     _ir_to_np_dtype,
     _translate_flat_eqn,
 )
-from .schema import (
-    FLOAT_DTYPES,
-    MAX_SUB_IR_DEPTH,
+from ._ops import (
     BinaryOp,
     BroadcastInDimOp,
     BroadcastInDimParams,
     CondOp,
     CondParams,
-    ConstValue,
     CustomJvpOp,
     CustomJvpParams,
     CustomVjpOp,
     CustomVjpParams,
     ErrorIfOp,
     ErrorIfParams,
-    FunctionSkeleton,
     ReduceOp,
     ReduceOpName,
     ReduceParams,
@@ -42,8 +38,9 @@ from .schema import (
     ScanOp,
     ScanParams,
     TensorOp,
-    TensorSpec,
 )
+from ._types import FLOAT_DTYPES, MAX_SUB_IR_DEPTH, ConstValue, TensorSpec
+from .schema import FunctionSkeleton
 
 
 class _SubIREncodeContext(Protocol):
@@ -177,6 +174,19 @@ def _select_platform_index(platforms: Sequence[Any]) -> int:
     raise ValueError(f"unsupported platform_index platforms {platforms!r}")
 
 
+def _add_input_spec(ctx: _SubIREncodeContext, aval: Any, inputs: list[TensorSpec]) -> str:
+    vid = ctx.next_var_id()
+    shape, dt = _aval_to_shape_dtype(aval)
+    inputs.append(TensorSpec(name=vid, shape=shape, dtype=dt))
+    return vid
+
+
+def _aval_to_sds(aval: Any) -> jax.ShapeDtypeStruct:
+    raw_dt = getattr(aval, "dtype", None)
+    dt = jax.random.key(0).dtype if jax.dtypes.issubdtype(raw_dt, jax.dtypes.prng_key) else raw_dt
+    return jax.ShapeDtypeStruct(tuple(int(d) for d in getattr(aval, "shape", ())), dt)
+
+
 def _encode_body_with_prebound_vars(
     ctx: _SubIREncodeContext,
     jaxpr: jax_core.Jaxpr,
@@ -186,9 +196,11 @@ def _encode_body_with_prebound_vars(
     var_map: dict[Any, str],
     depth: int,
     active_jvps: frozenset[str],
+    attached_consts: Sequence[Any] | None = None,
+    known_const_atoms: frozenset[Any] | None = None,
 ) -> FunctionSkeleton:
-    """Encode ``jaxpr.eqns`` and ``jaxpr.outvars`` given pre-populated ``inputs`` and ``var_map``."""
-    for cvar, cval in zip(jaxpr.constvars, getattr(jaxpr, "consts", ()), strict=True):
+    consts = getattr(jaxpr, "consts", ()) if attached_consts is None else attached_consts
+    for cvar, cval in zip(jaxpr.constvars, consts, strict=True):
         var_map[cvar] = ctx.register_const(cval, local_consts)
 
     ops: list[TensorOp] = []
@@ -198,7 +210,7 @@ def _encode_body_with_prebound_vars(
         if isinstance(atom, jax_core.Literal):
             return ctx.register_const(atom.val, local_consts, dtype=atom.aval.dtype)
         if atom not in var_map:
-            raise ValueError(f"unbound sub-jaxpr variable {atom!r}")
+            raise ValueError(f"unbound jaxpr variable {atom!r}")
         return var_map[atom]
 
     def bind_outvars(outvars: Sequence[Any]) -> tuple[str, ...]:
@@ -210,6 +222,11 @@ def _encode_body_with_prebound_vars(
             out_ids.append(vid)
         return tuple(out_ids)
 
+    const_atoms = (
+        frozenset(k for k, vid in var_map.items() if vid in ctx.const_values)
+        if known_const_atoms is None
+        else known_const_atoms
+    )
     _translate_eqn_sequence(
         ctx,
         jaxpr.eqns,
@@ -221,7 +238,7 @@ def _encode_body_with_prebound_vars(
         bind_outvars=bind_outvars,
         depth=depth,
         active_jvps=active_jvps,
-        known_const_atoms=frozenset(k for k, vid in var_map.items() if vid in ctx.const_values),
+        known_const_atoms=const_atoms,
     )
     outputs = tuple(resolve_atom(ov) for ov in jaxpr.outvars)
     return FunctionSkeleton(
@@ -262,21 +279,13 @@ def _encode_custom_jvp_rule(
             var_map[jc_var] = ctx.register_const(jc_val, local_consts)
 
     for d_var, d_aval in zip(dyn_jvp_vars, extra_dyn_avals, strict=True):
-        vid = ctx.next_var_id()
-        dshape, ddt = _aval_to_shape_dtype(d_aval)
-        inputs.append(TensorSpec(name=vid, shape=dshape, dtype=ddt))
-        var_map[d_var] = vid
+        var_map[d_var] = _add_input_spec(ctx, d_aval, inputs)
 
     for c_aval in const_avals:
-        vid = ctx.next_var_id()
-        cshape, cdt = _aval_to_shape_dtype(c_aval)
-        inputs.append(TensorSpec(name=vid, shape=cshape, dtype=cdt))
+        _add_input_spec(ctx, c_aval, inputs)
 
     for ivar in jvp_jaxpr.invars[n_jc:]:
-        vid = ctx.next_var_id()
-        ishape, idt = _aval_to_shape_dtype(ivar.aval)
-        inputs.append(TensorSpec(name=vid, shape=ishape, dtype=idt))
-        var_map[ivar] = vid
+        var_map[ivar] = _add_input_spec(ctx, ivar.aval, inputs)
 
     sub_skel = _encode_body_with_prebound_vars(
         ctx,
@@ -349,15 +358,10 @@ def _encode_custom_vjp_fwd(
         var_map[fc_var] = ctx.register_const(fc_val, local_consts)
 
     for c_aval in const_avals:
-        vid = ctx.next_var_id()
-        cshape, cdt = _aval_to_shape_dtype(c_aval)
-        inputs.append(TensorSpec(name=vid, shape=cshape, dtype=cdt))
-        all_input_ids.append(vid)
+        all_input_ids.append(_add_input_spec(ctx, c_aval, inputs))
 
     for ivar in fwd_jaxpr.invars[n_fc:]:
-        vid = ctx.next_var_id()
-        ishape, idt = _aval_to_shape_dtype(ivar.aval)
-        inputs.append(TensorSpec(name=vid, shape=ishape, dtype=idt))
+        vid = _add_input_spec(ctx, ivar.aval, inputs)
         var_map[ivar] = vid
         all_input_ids.append(vid)
 
@@ -409,22 +413,9 @@ def _encode_custom_vjp_bwd(
 ) -> FunctionSkeleton:
     """Trace and encode ``custom_vjp`` ``bwd`` taking ``(*residuals, *float_out_cotangents)``."""
     n_res = len(res_avals)
-    res_specs = [
-        jax.ShapeDtypeStruct(
-            tuple(int(d) for d in av.shape),
-            jax.random.key(0).dtype if jax.dtypes.issubdtype(av.dtype, jax.dtypes.prng_key) else av.dtype,
-        )
-        for av in res_avals
-    ]
-    float_ct_specs: list[jax.ShapeDtypeStruct] = []
-    out_is_float: list[bool] = []
-    for o_av in primal_out_avals:
-        _, odt = _aval_to_shape_dtype(o_av)
-        if odt in FLOAT_DTYPES:
-            out_is_float.append(True)
-            float_ct_specs.append(jax.ShapeDtypeStruct(tuple(int(d) for d in o_av.shape), o_av.dtype))
-        else:
-            out_is_float.append(False)
+    res_specs = [_aval_to_sds(av) for av in res_avals]
+    out_is_float = [_aval_to_shape_dtype(o_av)[1] in FLOAT_DTYPES for o_av in primal_out_avals]
+    float_ct_specs = [_aval_to_sds(o_av) for o_av, is_fl in zip(primal_out_avals, out_is_float, strict=True) if is_fl]
 
     def clean_bwd(*res_and_float_cts: Any) -> tuple[Any, ...]:
         res_vals = res_and_float_cts[:n_res]
@@ -463,15 +454,7 @@ def _encode_custom_linear_solve(
     """Lower ``custom_linear_solve`` into ``CustomJvpOp`` preserving implicit linear-solve derivatives."""
     arg_ids = tuple(resolve_atom(a) for a in eqn.invars)
     in_avals = [a.aval for a in eqn.invars]
-    in_specs = [
-        jax.ShapeDtypeStruct(
-            tuple(int(d) for d in getattr(av, "shape", ())),
-            jax.random.key(0).dtype
-            if jax.dtypes.issubdtype(getattr(av, "dtype", None), jax.dtypes.prng_key)
-            else getattr(av, "dtype", None),
-        )
-        for av in in_avals
-    ]
+    in_specs = [_aval_to_sds(av) for av in in_avals]
     in_is_float = [_aval_to_shape_dtype(av)[1] in FLOAT_DTYPES for av in in_avals]
     out_is_float = [_aval_to_shape_dtype(ov.aval)[1] in FLOAT_DTYPES for ov in eqn.outvars]
     float_t_specs = [sp for sp, is_fl in zip(in_specs, in_is_float, strict=True) if is_fl]
@@ -548,7 +531,52 @@ def _translate_eqn_sequence(
     active_jvps: frozenset[str],
     known_const_atoms: frozenset[Any],
 ) -> None:
-    """Translate a sequence of JAX equations (flattening ``jit`` and lowering structured/flat primitives)."""
+    def inline_sub(
+        jaxpr_like: Any,
+        caller_invars: Sequence[Any],
+        outer_outvars: Sequence[Any],
+        *,
+        propagate_platform: bool = False,
+    ) -> None:
+        sub_inner = getattr(jaxpr_like, "jaxpr", jaxpr_like)
+        for cvar, cval in zip(sub_inner.constvars, getattr(jaxpr_like, "consts", ()), strict=True):
+            var_map[cvar] = ctx.register_const(cval, local_consts)
+        for sub_in, caller_atom in zip(sub_inner.invars, caller_invars, strict=True):
+            if propagate_platform and not isinstance(caller_atom, jax_core.Literal) and caller_atom in platform_vars:
+                platform_vars[sub_in] = platform_vars[caller_atom]
+            else:
+                var_map[sub_in] = resolve_atom(caller_atom)
+        _translate_eqn_sequence(
+            ctx,
+            sub_inner.eqns,
+            var_map=var_map,
+            platform_vars=platform_vars,
+            local_consts=local_consts,
+            ops=ops,
+            resolve_atom=resolve_atom,
+            bind_outvars=bind_outvars,
+            depth=depth,
+            active_jvps=active_jvps,
+            known_const_atoms=known_const_atoms,
+        )
+        for outer_out, sub_out in zip(outer_outvars, sub_inner.outvars, strict=True):
+            if propagate_platform and not isinstance(sub_out, jax_core.Literal) and sub_out in platform_vars:
+                platform_vars[outer_out] = platform_vars[sub_out]
+            else:
+                var_map[outer_out] = resolve_atom(sub_out)
+
+    def emit_error_if(pred_atom: Any, x_atoms: Sequence[Any], outvars: Sequence[Any], msg: str) -> None:
+        pred_id = _coerce_scalar_bool_pred(
+            ctx, pred_atom, resolve_atom=resolve_atom, local_consts=local_consts, ops=ops
+        )
+        ops.append(
+            ErrorIfOp(
+                args=(pred_id, *(resolve_atom(a) for a in x_atoms)),
+                params=ErrorIfParams(message=msg),
+                out=bind_outvars(outvars),
+            )
+        )
+
     for eqn in eqn_list:
         prim = eqn.primitive.name
 
@@ -556,33 +584,7 @@ def _translate_eqn_sequence(
             raise ValueError(f"forbidden unsafe primitive {prim!r} cannot be serialized to FunctionIR")
 
         if prim == "jit":
-            sub_j = eqn.params["jaxpr"]
-            sub_inner = getattr(sub_j, "jaxpr", sub_j)
-            for cvar, cval in zip(sub_inner.constvars, getattr(sub_j, "consts", ()), strict=True):
-                var_map[cvar] = ctx.register_const(cval, local_consts)
-            for sub_in, caller_atom in zip(sub_inner.invars, eqn.invars, strict=True):
-                if not isinstance(caller_atom, jax_core.Literal) and caller_atom in platform_vars:
-                    platform_vars[sub_in] = platform_vars[caller_atom]
-                else:
-                    var_map[sub_in] = resolve_atom(caller_atom)
-            _translate_eqn_sequence(
-                ctx,
-                sub_inner.eqns,
-                var_map=var_map,
-                platform_vars=platform_vars,
-                local_consts=local_consts,
-                ops=ops,
-                resolve_atom=resolve_atom,
-                bind_outvars=bind_outvars,
-                depth=depth,
-                active_jvps=active_jvps,
-                known_const_atoms=known_const_atoms,
-            )
-            for outer_out, sub_out in zip(eqn.outvars, sub_inner.outvars, strict=True):
-                if not isinstance(sub_out, jax_core.Literal) and sub_out in platform_vars:
-                    platform_vars[outer_out] = platform_vars[sub_out]
-                else:
-                    var_map[outer_out] = resolve_atom(sub_out)
+            inline_sub(eqn.params["jaxpr"], eqn.invars, eqn.outvars, propagate_platform=True)
             continue
 
         if prim == "platform_index":
@@ -619,22 +621,7 @@ def _translate_eqn_sequence(
             matched_err = _match_equinox_error_if_custom_jvp(eqn)
             if matched_err is not None:
                 x_atoms, pred_atom, err_msg = matched_err
-                pred_id = _coerce_scalar_bool_pred(
-                    ctx,
-                    pred_atom,
-                    resolve_atom=resolve_atom,
-                    local_consts=local_consts,
-                    ops=ops,
-                )
-                x_ids = tuple(resolve_atom(a) for a in x_atoms)
-                out_ids = bind_outvars(eqn.outvars)
-                ops.append(
-                    ErrorIfOp(
-                        args=(pred_id, *x_ids),
-                        params=ErrorIfParams(message=err_msg),
-                        out=out_ids,
-                    )
-                )
+                emit_error_if(pred_atom, x_atoms, eqn.outvars, err_msg)
                 continue
 
             call_j = eqn.params["call_jaxpr"]
@@ -644,26 +631,7 @@ def _translate_eqn_sequence(
             if jvp_key in active_jvps:
                 # Self-recursive custom_jvp rule (e.g. jax.nn.softmax / logsumexp calling primal on primals):
                 # inline call_jaxpr once to break infinite higher-order JVP thunk recursion cleanly.
-                call_inner = getattr(call_j, "jaxpr", call_j)
-                for cvar, cval in zip(call_inner.constvars, getattr(call_j, "consts", ()), strict=True):
-                    var_map[cvar] = ctx.register_const(cval, local_consts)
-                for sub_in, caller_atom in zip(call_inner.invars, eqn.invars, strict=True):
-                    var_map[sub_in] = resolve_atom(caller_atom)
-                _translate_eqn_sequence(
-                    ctx,
-                    call_inner.eqns,
-                    var_map=var_map,
-                    platform_vars=platform_vars,
-                    local_consts=local_consts,
-                    ops=ops,
-                    resolve_atom=resolve_atom,
-                    bind_outvars=bind_outvars,
-                    depth=depth,
-                    active_jvps=active_jvps,
-                    known_const_atoms=known_const_atoms,
-                )
-                for outer_out, sub_out in zip(eqn.outvars, call_inner.outvars, strict=True):
-                    var_map[outer_out] = resolve_atom(sub_out)
+                inline_sub(call_j, eqn.invars, eqn.outvars)
                 continue
 
             nc = int(eqn.params.get("num_consts", 0))
@@ -801,48 +769,12 @@ def _translate_eqn_sequence(
 
         if prim == "cond":
             if not isinstance(eqn.invars[0], jax_core.Literal) and eqn.invars[0] in platform_vars:
-                branch_idx = platform_vars[eqn.invars[0]]
-                chosen_b = eqn.params["branches"][branch_idx]
-                b_inner = getattr(chosen_b, "jaxpr", chosen_b)
-                for cvar, cval in zip(b_inner.constvars, getattr(chosen_b, "consts", ()), strict=True):
-                    var_map[cvar] = ctx.register_const(cval, local_consts)
-                for sub_in, caller_atom in zip(b_inner.invars, eqn.invars[1:], strict=True):
-                    var_map[sub_in] = resolve_atom(caller_atom)
-                _translate_eqn_sequence(
-                    ctx,
-                    b_inner.eqns,
-                    var_map=var_map,
-                    platform_vars=platform_vars,
-                    local_consts=local_consts,
-                    ops=ops,
-                    resolve_atom=resolve_atom,
-                    bind_outvars=bind_outvars,
-                    depth=depth,
-                    active_jvps=active_jvps,
-                    known_const_atoms=known_const_atoms,
-                )
-                for outer_out, sub_out in zip(eqn.outvars, b_inner.outvars, strict=True):
-                    var_map[outer_out] = resolve_atom(sub_out)
+                inline_sub(eqn.params["branches"][platform_vars[eqn.invars[0]]], eqn.invars[1:], eqn.outvars)
                 continue
 
             direct_err_msg = _extract_equinox_raises_msg(eqn)
             if direct_err_msg is not None and len(eqn.invars) >= 2:
-                pred_id = _coerce_scalar_bool_pred(
-                    ctx,
-                    eqn.invars[0],
-                    resolve_atom=resolve_atom,
-                    local_consts=local_consts,
-                    ops=ops,
-                )
-                x_ids = tuple(resolve_atom(a) for a in eqn.invars[1:])
-                out_ids = bind_outvars(eqn.outvars)
-                ops.append(
-                    ErrorIfOp(
-                        args=(pred_id, *x_ids),
-                        params=ErrorIfParams(message=direct_err_msg),
-                        out=out_ids,
-                    )
-                )
+                emit_error_if(eqn.invars[0], eqn.invars[1:], eqn.outvars, direct_err_msg)
                 continue
 
             arg_ids = tuple(resolve_atom(a) for a in eqn.invars)

@@ -1,15 +1,14 @@
 """Primitive tensor-op translators and dtype/parameter helpers for JAX -> ``FunctionIR`` encoding."""
 
 from collections.abc import Callable, Sequence
-from typing import Any, Protocol, cast
+from typing import Any, Protocol, cast, get_args
 
 import jax
 import ml_dtypes
 import numpy as np
 from jax._src import core as jax_core
 
-from .schema import (
-    MAX_RANK,
+from ._ops import (
     ArgExtremaOp,
     ArgExtremaParams,
     BinaryOp,
@@ -27,7 +26,6 @@ from .schema import (
     CumReduceParams,
     DotGeneralOp,
     DotGeneralParams,
-    DType,
     DynamicSliceOp,
     DynamicSliceParams,
     DynamicUpdateSliceOp,
@@ -35,17 +33,13 @@ from .schema import (
     EighParams,
     GatherOp,
     GatherParams,
-    IndexDType,
     IntegerPowOp,
     IntegerPowParams,
     IotaOp,
     IotaParams,
     LuOp,
-    NumericDType,
-    OobMode,
     PadOp,
     PadParams,
-    PrecisionLevel,
     RandomBitsOp,
     RandomBitsParams,
     RandomSplitOp,
@@ -57,7 +51,6 @@ from .schema import (
     ReshapeParams,
     RevOp,
     RevParams,
-    RoundingMode,
     RoundOp,
     RoundParams,
     ScatterOp,
@@ -77,7 +70,6 @@ from .schema import (
     SvdOp,
     SvdParams,
     TensorOp,
-    TensorSpec,
     TileOp,
     TileParams,
     TopKOp,
@@ -90,6 +82,16 @@ from .schema import (
     UnaryOpName,
     UnstackOp,
     UnstackParams,
+)
+from ._types import (
+    MAX_RANK,
+    DType,
+    IndexDType,
+    NumericDType,
+    OobMode,
+    PrecisionLevel,
+    RoundingMode,
+    TensorSpec,
 )
 
 _BANNED_DTYPE_NAMES: frozenset[str] = frozenset({"float64", "complex64", "complex128"})
@@ -121,86 +123,9 @@ _FORBIDDEN_PRIMITIVES: frozenset[str] = frozenset(
     }
 )
 
-_UNARY_PRIMS: frozenset[str] = frozenset(
-    {
-        "neg",
-        "abs",
-        "square",
-        "exp",
-        "log",
-        "log1p",
-        "expm1",
-        "sqrt",
-        "rsqrt",
-        "cbrt",
-        "sin",
-        "cos",
-        "tan",
-        "asin",
-        "acos",
-        "atan",
-        "sinh",
-        "cosh",
-        "tanh",
-        "asinh",
-        "acosh",
-        "atanh",
-        "logistic",
-        "erf",
-        "erfc",
-        "erf_inv",
-        "floor",
-        "ceil",
-        "sign",
-        "is_finite",
-        "not",
-        "copy",
-        "stop_gradient",
-        "random_seed",
-        "random_wrap",
-        "random_unwrap",
-    }
-)
-
-_BINARY_PRIMS: frozenset[str] = frozenset(
-    {
-        "add",
-        "sub",
-        "mul",
-        "div",
-        "rem",
-        "pow",
-        "atan2",
-        "max",
-        "min",
-        "nextafter",
-        "eq",
-        "ne",
-        "lt",
-        "le",
-        "gt",
-        "ge",
-        "and",
-        "or",
-        "xor",
-        "shift_left",
-        "shift_right_logical",
-        "shift_right_arithmetic",
-        "random_fold_in",
-    }
-)
-
-_REDUCE_PRIMS: frozenset[str] = frozenset(
-    {
-        "reduce_sum",
-        "reduce_max",
-        "reduce_min",
-        "reduce_prod",
-        "reduce_and",
-        "reduce_or",
-        "reduce_xor",
-    }
-)
+_UNARY_PRIMS: frozenset[str] = frozenset(get_args(UnaryOpName.__value__))
+_BINARY_PRIMS: frozenset[str] = frozenset(get_args(BinaryOpName.__value__))
+_REDUCE_PRIMS: frozenset[str] = frozenset(get_args(ReduceOpName.__value__))
 
 _REDUCE_MONOID_MAP: dict[str, tuple[ReduceOpName, BinaryOpName]] = {
     "add": ("reduce_sum", "add"),
@@ -367,9 +292,7 @@ def _translate_flat_eqn(
             out_dt = _jax_dtype_to_ir(p["out_dtype"])
             _, in_dt = _aval_to_shape_dtype(eqn.invars[0].aval)
             if out_dt != in_dt:
-                a0 = next_var_id()
-                a1 = next_var_id()
-                raise ValueError(f"mul with out_dtype={out_dt} != {in_dt} requires explicit cast ({a0}, {a1})")
+                raise ValueError(f"mul with out_dtype={out_dt} != {in_dt} requires explicit cast")
         return BinaryOp(op=cast(BinaryOpName, prim), args=(arg_ids[0], arg_ids[1]), out=(out_ids[0],))
 
     if prim == "clamp":

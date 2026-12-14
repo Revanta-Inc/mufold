@@ -32,7 +32,6 @@ MAX_OPS_PER_SKELETON = 16_384
 _BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 _BASE32_TOKEN_RE = re.compile(r"^[a-z2-7]{8}$")
 _FN_ID_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,31}:[a-z2-7]{8}$")
-_FN_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,31}$")
 _JSON_STRUCT_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[\[\]{}]')
 
 
@@ -166,8 +165,6 @@ def sanitize_fn_name(name: str | None) -> str:
 def make_fn_id(name: str, token: str | None = None) -> str:
     """Create a session-scoped ``<name>:<base32>`` function ID."""
     clean_name = sanitize_fn_name(name)
-    if not _FN_NAME_RE.fullmatch(clean_name):
-        raise ValueError(f"invalid function name {name!r}")
     if token is None:
         token = "".join(secrets.choice(_BASE32_ALPHABET) for _ in range(8))
     elif not _BASE32_TOKEN_RE.fullmatch(token):
@@ -390,17 +387,8 @@ def validate_const_value(spec: TensorSpec, val: ConstValue) -> None:
             if not (lo <= val.value <= hi):
                 raise ValueError(f"integer constant {spec.name!r} value {val.value} out of range for {spec.dtype}")
             return
-        if spec.dtype in FLOAT_DTYPES:
-            try:
-                f64 = float(val.value)
-            except OverflowError as exc:
-                raise ValueError(f"float constant {spec.name!r} overflows float64") from exc
-            max_fin = FLOAT_MAX_FINITE[spec.dtype]
-            if not math.isfinite(f64) or abs(f64) > max_fin:
-                raise ValueError(
-                    f"float constant {spec.name!r} value {val.value!r} overflows finite {spec.dtype} range"
-                )
-            return
+        if spec.dtype in FLOAT_DTYPES and abs(float(val.value)) > FLOAT_MAX_FINITE[spec.dtype]:
+            raise ValueError(f"float constant {spec.name!r} value {val.value!r} overflows finite {spec.dtype} range")
         return
     if isinstance(val, NonFiniteConst):
         if spec.shape != ():
@@ -460,35 +448,36 @@ type TreeNode = Annotated[TreeLeaf | TreeNone | TreeTuple | TreeList | TreeDict,
 type TreeNodeList = Annotated[tuple[TreeNode, ...], _TupleCoerce]
 
 
+def _tree_children(node: TreeNode) -> tuple[TreeNode, ...]:
+    if isinstance(node, (TreeTuple, TreeList)):
+        return node.items
+    if isinstance(node, TreeDict):
+        return tuple(node.items.values())
+    return ()
+
+
 def _check_tree_depth(root: TreeNode) -> None:
     stack: list[tuple[TreeNode, int]] = [(root, 0)]
     while stack:
         node, depth = stack.pop()
         if depth > MAX_TREE_DEPTH:
             raise ValueError(f"TreeNode nesting depth exceeds {MAX_TREE_DEPTH}")
-        if isinstance(node, (TreeTuple, TreeList)):
-            for child in node.items:
-                stack.append((child, depth + 1))
-        elif isinstance(node, TreeDict):
-            for child in node.items.values():
-                stack.append((child, depth + 1))
+        stack.extend((child, depth + 1) for child in _tree_children(node))
 
 
 def _validate_tree_indices(node: TreeNode, num_leaves: int, seen: set[int]) -> None:
-    _check_tree_depth(node)
-    stack: list[TreeNode] = [node]
+    stack: list[tuple[TreeNode, int]] = [(node, 0)]
     while stack:
-        cur = stack.pop()
+        cur, depth = stack.pop()
+        if depth > MAX_TREE_DEPTH:
+            raise ValueError(f"TreeNode nesting depth exceeds {MAX_TREE_DEPTH}")
         if isinstance(cur, TreeLeaf):
             if cur.index >= num_leaves:
                 raise ValueError(f"PyTree leaf index {cur.index} out of range for {num_leaves} leaves")
             seen.add(cur.index)
-        elif isinstance(cur, (TreeTuple, TreeList)):
-            stack.extend(cur.items)
-        elif isinstance(cur, TreeDict):
-            stack.extend(cur.items.values())
+        else:
+            stack.extend((child, depth + 1) for child in _tree_children(cur))
 
 
-TreeTuple.model_rebuild()
-TreeList.model_rebuild()
-TreeDict.model_rebuild()
+for _tree_cls in (TreeTuple, TreeList, TreeDict):
+    _tree_cls.model_rebuild()

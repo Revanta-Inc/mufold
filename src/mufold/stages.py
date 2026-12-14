@@ -55,19 +55,19 @@ class PortSpec:
     enabled_if: str | None = None
 
     def document(self) -> dict[str, Any]:
-        items = (
-            ("name", self.name),
-            ("differentiable", self.differentiable),
-            ("opaque", self.opaque),
-            ("optional", self.optional),
-            ("default_initial", self.default_initial),
-            ("opaque_kind", self.opaque_kind),
-            ("shape", None if self.shape is None else list(self.shape)),
-            ("shape_from", self.shape_from),
-            ("enabled_if", self.enabled_if),
-            ("dtype", self.dtype),
-        )
-        return {k: v for k, v in items if v is not None}
+        fields = {
+            "name": self.name,
+            "differentiable": self.differentiable,
+            "opaque": self.opaque,
+            "optional": self.optional,
+            "default_initial": self.default_initial,
+            "opaque_kind": self.opaque_kind,
+            "shape": None if self.shape is None else list(self.shape),
+            "shape_from": self.shape_from,
+            "enabled_if": self.enabled_if,
+            "dtype": self.dtype,
+        }
+        return {k: v for k, v in fields.items() if v is not None}
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,7 +445,8 @@ class StageExecutorCache:
         wrt_ports = tuple(p for p in present if p in wrt_set and arg_map[p].differentiable)
         if not wrt_ports:
             raise ValueError(f"stage {name!r} has no differentiable input ports in wrt={wrt!r}")
-        non_wrt = tuple(p for p in present if p not in set(wrt_ports))
+        wrt_port_set = set(wrt_ports)
+        non_wrt = tuple(p for p in present if p not in wrt_port_set)
         effective_ad = {**effective, "fast_inference": False}
 
         with fast_inference(False):
@@ -601,14 +602,14 @@ class StageExecutorCache:
             ct_map = dict(zip(present, present_cts, strict=True))
             full_cts: list[Any] = []
             for o, d_o in zip(plan.out_map, diff_outs, strict=True):
-                if o in ct_map:
-                    if d_o is None:
-                        raise ValueError(
-                            f"cotangent supplied for absent or non-differentiable output port {o!r} on stage {name!r}"
-                        )
-                    full_cts.append(_align_cotangent(o, ct_map[o], _extract_inexact_specs(d_o)))
-                else:
+                if o not in ct_map:
                     full_cts.append(None if d_o is None else jax.tree.map(jnp.zeros_like, d_o))
+                elif d_o is None:
+                    raise ValueError(
+                        f"cotangent supplied for absent or non-differentiable output port {o!r} on stage {name!r}"
+                    )
+                else:
+                    full_cts.append(_align_cotangent(o, ct_map[o], _extract_inexact_specs(d_o)))
             return vjp_fn(tuple(full_cts))
 
         return self._jit(key, raw_remat), (plan.diff_ins, plan.static_arrs, ct_inexact), plan

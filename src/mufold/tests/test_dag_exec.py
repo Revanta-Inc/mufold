@@ -1,7 +1,7 @@
 """Tests for ``mufold.dag_exec``: multi-pass ``2F + 1B`` AD, cross-binding, ``loop``, ``map``, and caching."""
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import Any
 
 import jax
@@ -10,11 +10,12 @@ import numpy as np
 import pytest
 
 import mufold.ir as ir
-from mufold.dag_exec import LoopEvent, MissingFunctionsError, execute_dag
+from mufold.dag_exec import DagResult, LoopEvent, MissingFunctionsError, execute_dag
 from mufold.models.boltz2.stages import Boltz2Stages
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
+from mufold.nn.precision import Precision
 from mufold.progress import AbortController, Aborted, track_progress
-from mufold.stages import OpaqueHandle, PortSpec, StageExecutorCache, StageSpec, unwrap_opaque
+from mufold.stages import ModelStages, OpaqueHandle, PortSpec, StageExecutorCache, StageSpec, unwrap_opaque
 
 
 def _fn(fn: Any, args: Sequence[str], out: Sequence[str], const_values: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -40,13 +41,52 @@ def _dag(inputs: dict[str, str], ops: list[dict[str, Any]], **kw: Any) -> dict[s
     return {"ir_version": 1, "inputs": inputs, "ops": ops, **kw}
 
 
-class _ToyStages:
-    """Fast deterministic ``ModelStages`` with differentiable + non-differentiable ports and opaque handles."""
+def _loop(
+    max_iters: int,
+    carry: dict[str, str],
+    carry_next: dict[str, str],
+    ops: list[dict[str, Any]],
+    out: dict[str, str],
+    **kw: Any,
+) -> dict[str, Any]:
+    return {
+        "op": "loop",
+        "max_iters": max_iters,
+        "carry": carry,
+        "carry_next": carry_next,
+        "body": {"ops": ops},
+        "out": out,
+        **kw,
+    }
 
-    model_id, precision = "toy_dag", "fp32"
+
+def _map(
+    xs: dict[str, str], ops: list[dict[str, Any]], body_out: Sequence[str], out: Sequence[str], **kw: Any
+) -> dict[str, Any]:
+    return {"op": "map", "xs": xs, "body": {"ops": ops, "outputs": list(body_out)}, "out": list(out), **kw}
+
+
+def _grad(
+    ops: list[dict[str, Any]],
+    grad_out: dict[str, str],
+    *,
+    body_out: Sequence[str] = (),
+    out: Sequence[str] = (),
+    **kw: Any,
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"ops": ops}
+    if body_out:
+        body["outputs"] = list(body_out)
+    return {"op": "grad", "body": body, "grad_out": grad_out, "out": list(out), **kw}
+
+
+class _ToyStages:
+    model_id: str = "toy_dag"
+    precision: Precision = "fp32"
 
     def __init__(self, *, dim: int = 4, binding: str = "toy", seed: int = 0) -> None:
-        self.binding, self.bucket_key = binding, (dim, seed)
+        self.binding = binding
+        self.bucket_key: Hashable = (dim, seed)
         self.w1 = 0.3 * jax.random.normal(jax.random.key(seed), (dim, dim))
         self.w2 = 0.3 * jax.random.normal(jax.random.key(seed + 1), (dim, dim))
         self.bias = 0.1 * jax.random.normal(jax.random.key(seed + 2), (dim,))
@@ -134,21 +174,31 @@ class _SpyStageCache(StageExecutorCache):
         return super().run_remat_vjp(stages, name, args, out_cotangents, params=params, wrt=wrt)
 
 
+def _make_runner(
+    bindings: Mapping[str, ModelStages],
+) -> tuple[Callable[..., DagResult], ir.FunctionCache, _SpyStageCache]:
+    fc, spy = ir.FunctionCache(), _SpyStageCache()
+
+    def run(dag: Any, inputs: Mapping[str, Any], **kw: Any) -> DagResult:
+        return execute_dag(
+            dag,
+            inputs=inputs,
+            bindings=kw.pop("bindings", bindings),
+            fn_cache=kw.pop("fn_cache", fc),
+            stage_cache=kw.pop("stage_cache", spy),
+            **kw,
+        )
+
+    return run, fc, spy
+
+
 @pytest.fixture(scope="module")
-def boltz2_pair() -> tuple[Boltz2Stages, Boltz2Stages]:
-    model, job = _synthetic_model(), _synthetic_job()
-    return (
-        Boltz2Stages(model, job, precision="fp32", kernel="xla", binding="fold"),
-        Boltz2Stages(model, job, precision="fp32", kernel="xla", binding="conf"),
-    )
+def boltz2_fold() -> Boltz2Stages:
+    return Boltz2Stages(_synthetic_model(), _synthetic_job(), precision="fp32", kernel="xla", binding="fold")
 
 
-def test_boltz2_multipass_dag_2f1b_ad_parity_zero_stage_recompiles_and_remat(
-    boltz2_pair: tuple[Boltz2Stages, Boltz2Stages],
-) -> None:
-    fold, conf = boltz2_pair
-    fn_cache, stage_cache = ir.FunctionCache(), _SpyStageCache()
-
+def test_boltz2_multipass_dag_2f1b_ad_parity_zero_stage_recompiles_and_remat(boltz2_fold: Boltz2Stages) -> None:
+    run, _, spy = _make_runner({"fold": boltz2_fold})
     probs = jax.nn.softmax(jax.random.normal(jax.random.key(1), (8, 20)), axis=-1)
     delta_z = 0.05 * jax.random.normal(jax.random.key(2), (8, 8, 8))
     coords = 3.0 * jax.random.normal(jax.random.key(3), (1, 32, 3))
@@ -163,35 +213,35 @@ def test_boltz2_multipass_dag_2f1b_ad_parity_zero_stage_recompiles_and_remat(
     )
 
     def make_dag(edit_ir: ir.FunctionIR) -> dict[str, Any]:
-        conf_args = {"s": "s2", "z": "z2", "embedded": "emb", "coords": "coords", "distogram_logits": "d2"}
-        return {
-            "ir_version": 1,
-            "inputs": {"raw_p": "h_p", "dz": "h_dz", "coords": "h_coords", "wd": "h_wd", "wp": "h_wp"},
-            "ops": [
+        return _dag(
+            {"raw_p": "h_p", "dz": "h_dz", "coords": "h_coords", "wd": "h_wd", "wp": "h_wp"},
+            [
                 _fn(pre_fn, ["raw_p"], ["probs"]),
                 _st("embed_sequence", {"res_probs": "probs"}, {"embedded": "emb"}),
                 _st("trunk_step", {"embedded": "emb"}, {"s": "s1", "z": "z1"}),
                 _fn(edit_ir, ["z1", "dz"], ["z1_ed"]),
                 _st("trunk_step", {"s": "s1", "z": "z1_ed", "embedded": "emb"}, {"s": "s2", "z": "z2"}),
                 _st("distogram", {"z": "z2"}, {"distogram_logits": "d2"}),
-                _st("confidence", conf_args, {"plddt_token": "plddt"}),
+                _st(
+                    "confidence",
+                    {"s": "s2", "z": "z2", "embedded": "emb", "coords": "coords", "distogram_logits": "d2"},
+                    {"plddt_token": "plddt"},
+                ),
                 _fn(loss_fn, ["d2", "plddt", "wd", "wp"], ["loss"]),
                 _st("distogram", {"z": "z1"}, {"distogram_logits": "d1_aux"}),  # inactive -> fwd_fast
             ],
-            "outputs": ["loss", "d1_aux"],
-            "fetch": ["loss"],
-            "grad_of": "loss",
-            "grad_wrt": ["raw_p", "dz", "coords"],
-            "release": ["h_old"],
-        }
+            outputs=["loss", "d1_aux"],
+            fetch=["loss"],
+            grad_of="loss",
+            grad_wrt=["raw_p", "dz", "coords"],
+            release=["h_old"],
+        )
 
     inputs = {"h_p": probs, "h_dz": delta_z, "h_coords": coords, "h_wd": w_disto, "h_wp": w_plddt}
-    res_a = execute_dag(
-        make_dag(edit_a), inputs=inputs, bindings={"fold": fold}, fn_cache=fn_cache, stage_cache=stage_cache
-    )
+    res_a = run(make_dag(edit_a), inputs)
 
     f_emb, f_trunk, f_disto, f_conf = (
-        fold.stage_callable(s) for s in ("embed_sequence", "trunk_step", "distogram", "confidence")
+        boltz2_fold.stage_callable(s) for s in ("embed_sequence", "trunk_step", "distogram", "confidence")
     )
 
     def ref_loss(raw_p: jax.Array, dz: jax.Array) -> jax.Array:
@@ -211,169 +261,126 @@ def test_boltz2_multipass_dag_2f1b_ad_parity_zero_stage_recompiles_and_remat(
     np.testing.assert_array_equal(res_a.grads["coords"], jnp.zeros_like(coords))
     assert isinstance(res_a.fetched["loss"], np.ndarray)
     assert res_a.released == ("h_old",)
-    assert stage_cache.calls.count(("fwd_with_res", "trunk_step")) == 2
-    assert stage_cache.calls.count(("bwd_from_res", "trunk_step")) == 2
-    assert ("fwd_fast", "distogram") in stage_cache.calls
-    assert ("remat_vjp", "trunk_step") not in stage_cache.calls
+    assert spy.calls.count(("fwd_with_res", "trunk_step")) == 2
+    assert spy.calls.count(("bwd_from_res", "trunk_step")) == 2
+    assert ("fwd_fast", "distogram") in spy.calls
+    assert ("remat_vjp", "trunk_step") not in spy.calls
 
-    compiles_before = stage_cache.compile_count
-    res_b = execute_dag(
-        make_dag(edit_b), inputs=inputs, bindings={"fold": fold}, fn_cache=fn_cache, stage_cache=stage_cache
-    )
-    assert stage_cache.compile_count == compiles_before
+    compiles_before = spy.compile_count
+    res_b = run(make_dag(edit_b), inputs)
+    assert spy.compile_count == compiles_before
     assert not np.allclose(res_b.grads["dz"], res_a.grads["dz"])
 
-    stage_cache.calls.clear()
-    res_remat = execute_dag(
-        make_dag(edit_a),
-        inputs=inputs,
-        bindings={"fold": fold},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
-        max_saved_vjp_stages=1,
-    )
-    assert [n for k, n in stage_cache.calls if k == "fwd_with_res"] == ["confidence"]
-    assert [n for k, n in stage_cache.calls if k == "bwd_from_res"] == ["confidence"]
-    assert [n for k, n in stage_cache.calls if k == "remat_vjp"] == [
-        "distogram",
-        "trunk_step",
-        "trunk_step",
-        "embed_sequence",
-    ]
+    spy.calls.clear()
+    res_remat = run(make_dag(edit_a), inputs, max_saved_vjp_stages=1)
+    assert [n for k, n in spy.calls if k == "fwd_with_res"] == ["confidence"]
+    assert [n for k, n in spy.calls if k == "bwd_from_res"] == ["confidence"]
+    assert [n for k, n in spy.calls if k == "remat_vjp"] == ["distogram", "trunk_step", "trunk_step", "embed_sequence"]
     np.testing.assert_allclose(res_remat.grads["raw_p"], ref_gp, atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(res_remat.grads["dz"], ref_gdz, atol=1e-4, rtol=1e-4)
 
-    bad_b2 = {
-        "ir_version": 1,
-        "inputs": {"p": "h_p"},
-        "ops": [
-            _st("embed_sequence", {"res_probs": "p"}, {"embedded": "e"}, binding="fold"),
-            _st("trunk_step", {"embedded": "e"}, {"z": "z1"}, binding="conf"),
-        ],
-        "outputs": ["z1"],
-    }
-    with pytest.raises(ValueError, match="cross-binding"):
-        execute_dag(
-            bad_b2,
-            inputs={"h_p": probs},
-            bindings={"fold": fold, "conf": conf},
-            fn_cache=fn_cache,
-            stage_cache=stage_cache,
-        )
 
-
-def test_cross_binding_ad_opaque_isolation_and_fetch_guard() -> None:
+def test_cross_binding_ad_cotangents_opaque_isolation_and_release_order() -> None:
     fold, conf = _ToyStages(binding="fold", seed=10), _ToyStages(binding="conf", seed=20)
-    fn_cache, stage_cache = ir.FunctionCache(), StageExecutorCache()
-    x, coords = jax.random.normal(jax.random.key(11), (4,)), jax.random.normal(jax.random.key(12), (4,))
+    run, _, _ = _make_runner({"fold": fold, "conf": conf})
+    x, coords, ct_val, ct_aux = (jax.random.normal(jax.random.key(k), (4,)) for k in (11, 12, 13, 14))
     scale_fn = ir.trace(lambda h: 1.5 * h + 0.1, name="bridge")(x)
     loss_fn = ir.trace(lambda v: jnp.sum(v * v), name="sq_loss")(x)
 
-    dag = {
-        "ir_version": 1,
-        "inputs": {"x": "hx", "coords": "hc"},
-        "ops": [
+    dag = _dag(
+        {"x": "hx", "coords": "hc"},
+        [
             _st("encode", {"x": "x"}, {"h": "h1", "embedded": "emb"}, binding="fold"),
             _st("step", {"h": "h1", "embedded": "emb"}, {"h": "h2"}, binding="fold"),
             _fn(scale_fn, ["h2"], ["h_bridge"]),
             _st("score", {"h": "h_bridge", "coords": "coords"}, {"val": "sc"}, binding="conf"),
             _fn(loss_fn, ["sc"], ["loss"]),
         ],
-        "outputs": ["loss", "emb"],
-        "grad_of": "loss",
-        "grad_wrt": ["x", "coords"],
-    }
-    res = execute_dag(
-        dag,
-        inputs={"hx": x, "hc": coords},
-        bindings={"fold": fold, "conf": conf},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
+        outputs=["loss", "emb"],
+        grad_of="loss",
+        grad_wrt=["x", "coords"],
     )
+    res = run(dag, {"hx": x, "hc": coords})
     f_enc, f_step, f_sc = fold.stage_callable("encode"), fold.stage_callable("step"), conf.stage_callable("score")
 
     def ref(xin: jax.Array) -> jax.Array:
-        e = f_enc({"x": xin})
-        v = f_sc({"h": 1.5 * f_step({"h": e["h"], "embedded": e["embedded"]})["h"] + 0.1, "coords": coords})["val"]
+        v = f_sc({"h": 1.5 * f_step(f_enc({"x": xin}))["h"] + 0.1, "coords": coords})["val"]
         return jnp.sum(v * v)
 
     np.testing.assert_allclose(res.grads["x"], jax.grad(ref)(x), atol=1e-5, rtol=1e-5)
     np.testing.assert_array_equal(res.grads["coords"], jnp.zeros_like(coords))
 
-    bad_opaque = {
-        "ir_version": 1,
-        "inputs": {"x": "hx"},
-        "ops": [
-            _st("encode", {"x": "x"}, {"h": "h1", "embedded": "emb"}, binding="fold"),
-            _st("step", {"h": "h1", "embedded": "emb"}, {"h": "h2"}, binding="conf"),
-        ],
-        "outputs": ["h2"],
-    }
-    with pytest.raises(ValueError, match="cross-binding"):
-        execute_dag(
-            bad_opaque,
-            inputs={"hx": x},
-            bindings={"fold": fold, "conf": conf},
-            fn_cache=fn_cache,
-            stage_cache=stage_cache,
-        )
+    # General cotangents + intermediate/disconnected grad_wrt + pre-op vs post-op release ordering.
+    events: list[tuple[str, Any]] = []
 
-    ambig = {"ir_version": 1, "inputs": {"x": "hx"}, "ops": [_st("encode", {"x": "x"}, {"h": "h1"})], "outputs": ["h1"]}
-    with pytest.raises(ValueError, match="single binding"):
-        execute_dag(
-            ambig, inputs={"hx": x}, bindings={"fold": fold, "conf": conf}, fn_cache=fn_cache, stage_cache=stage_cache
-        )
+    class _OrderSpy(_SpyStageCache):
+        def run_fwd_with_res(self, stages, name, args, *, params=None, wrt=None, out_ports=None):
+            events.append(("stage", name))
+            return super().run_fwd_with_res(stages, name, args, params=params, wrt=wrt, out_ports=out_ports)
 
-    fetch_op = {
-        "ir_version": 1,
-        "inputs": {"x": "hx"},
-        "ops": [_st("encode", {"x": "x"}, {"embedded": "emb"})],
-        "fetch": ["emb"],
-    }
-    with pytest.raises(ValueError, match="OpaqueHandle"):
-        execute_dag(fetch_op, inputs={"hx": x}, bindings={"fold": fold}, fn_cache=fn_cache, stage_cache=stage_cache)
-
-
-def test_general_cotangents_and_disconnected_grad_wrt() -> None:
-    toy = _ToyStages(binding="toy", seed=30)
-    fn_cache, stage_cache = ir.FunctionCache(), _SpyStageCache()
-    x, coords, ct_val, ct_aux = (jax.random.normal(jax.random.key(k), (4,)) for k in (31, 32, 33, 34))
-
-    dag = {
-        "ir_version": 1,
-        "inputs": {"x": "hx", "coords": "hc", "ct_val": "hcv", "ct_aux": "hca"},
-        "ops": [
+    ct_dag = _dag(
+        {"x": "hx", "coords": "hc", "ct_val": "hcv", "ct_aux": "hca"},
+        [
             _st("encode", {"x": "x"}, {"h": "h1", "embedded": "emb"}),
             _st("step", {"h": "h1", "embedded": "emb"}, {"h": "h2", "aux": "aux"}),
             _st("score", {"h": "h2", "coords": "coords"}, {"val": "val"}),
         ],
-        "outputs": ["val", "aux"],
-        "cotangents": {"val": "ct_val", "aux": "ct_aux"},
-        "grad_wrt": ["x", "h2", "coords"],
-    }
-    res = execute_dag(
-        dag,
-        inputs={"hx": x, "hc": coords, "hcv": ct_val, "hca": ct_aux},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
+        outputs=["val", "aux"],
+        cotangents={"val": "ct_val", "aux": "ct_aux"},
+        grad_wrt=["x", "h2", "coords"],
+        release=["h_dead", "hx"],
     )
-    f_enc, f_step, f_sc = (toy.stage_callable(s) for s in ("encode", "step", "score"))
+    res_ct = run(
+        ct_dag,
+        {"hx": x, "hc": coords, "hcv": ct_val, "hca": ct_aux, "h_dead": x},
+        bindings={"fold": fold},
+        stage_cache=_OrderSpy(),
+        on_release=lambda ids: events.append(("release", tuple(ids))),
+    )
+    f_sc_fold = fold.stage_callable("score")
 
-    def ref(xin: jax.Array) -> jax.Array:
-        e = f_enc({"x": xin})
-        st = f_step({"h": e["h"], "embedded": e["embedded"]})
-        return jnp.sum(f_sc({"h": st["h"], "coords": coords})["val"] * ct_val) + jnp.sum(st["aux"] * ct_aux)
+    def ref_ct(xin: jax.Array) -> jax.Array:
+        st = f_step(f_enc({"x": xin}))
+        return jnp.sum(f_sc_fold({"h": st["h"], "coords": coords})["val"] * ct_val) + jnp.sum(st["aux"] * ct_aux)
 
-    np.testing.assert_allclose(res.grads["x"], jax.grad(ref)(x), atol=1e-5, rtol=1e-5)
-    h2_ref = f_step({"h": f_enc({"x": x})["h"], "embedded": f_enc({"x": x})["embedded"]})["h"]
-    np.testing.assert_allclose(res.grads["h2"], jnp.cos(h2_ref) * ct_val, atol=1e-5, rtol=1e-5)
-    np.testing.assert_array_equal(res.grads["coords"], jnp.zeros_like(coords))
+    np.testing.assert_allclose(res_ct.grads["x"], jax.grad(ref_ct)(x), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(res_ct.grads["h2"], jnp.cos(f_step(f_enc({"x": x}))["h"]) * ct_val, atol=1e-5, rtol=1e-5)
+    np.testing.assert_array_equal(res_ct.grads["coords"], jnp.zeros_like(coords))
+    assert events[0] == ("release", ("h_dead",))
+    assert events[-1] == ("release", ("hx",))
+    assert any(k == "stage" for k, _ in events[1:-1])
+
+    for bad_dag, binds, pat in (
+        (
+            _dag(
+                {"x": "hx"},
+                [
+                    _st("encode", {"x": "x"}, {"h": "h1", "embedded": "emb"}, binding="fold"),
+                    _st("step", {"h": "h1", "embedded": "emb"}, {"h": "h2"}, binding="conf"),
+                ],
+                outputs=["h2"],
+            ),
+            {"fold": fold, "conf": conf},
+            "cross-binding",
+        ),
+        (
+            _dag({"x": "hx"}, [_st("encode", {"x": "x"}, {"h": "h1"})], outputs=["h1"]),
+            {"fold": fold, "conf": conf},
+            "single binding",
+        ),
+        (
+            _dag({"x": "hx"}, [_st("encode", {"x": "x"}, {"embedded": "emb"})], fetch=["emb"]),
+            {"fold": fold},
+            "OpaqueHandle",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            run(bad_dag, {"hx": x}, bindings=binds)
 
 
-def test_loop_carry_stop_if_track_best_history_events_abort_and_outer_ad() -> None:
+def test_loop_control_flow_events_abort_outer_ad_and_edge_cases() -> None:
     toy = _ToyStages(binding="toy", seed=40)
-    fn_cache, stage_cache = ir.FunctionCache(), StageExecutorCache()
+    run, _, spy = _make_runner({"toy": toy})
     x0 = jnp.array([1.0, -2.0, 0.5, -0.5], dtype=jnp.float32)
     step_fn = ir.trace(
         lambda x, i: (x - 0.5, jnp.sum((x - 0.5) ** 2), i + jnp.int32(1), (i + jnp.int32(1)) >= jnp.int32(4)),
@@ -381,35 +388,28 @@ def test_loop_carry_stop_if_track_best_history_events_abort_and_outer_ad() -> No
     )(x0, jnp.int32(0))
 
     def loop_dag(mode: str, *, stop: bool) -> dict[str, Any]:
-        op: dict[str, Any] = {
-            "op": "loop",
-            "max_iters": 6,
-            "carry": {"c_x": "x0", "c_i": "i0"},
-            "carry_next": {"c_x": "x_next", "c_i": "i_next"},
-            "body": {"ops": [_fn(step_fn, ["c_x", "c_i"], ["x_next", "score", "i_next", "done"])]},
-            "track_best": {"var": "score", "mode": mode},
-            "history": ["score"],
-            "out": {"c_x": "best_x", "score": "score_hist"},
-        }
+        kw: dict[str, Any] = {"track_best": {"var": "score", "mode": mode}, "history": ["score"]}
         if stop:
-            op["stop_if"] = "done"
-        return {
-            "ir_version": 1,
-            "inputs": {"x0": "hx", "i0": "hi"},
-            "ops": [op],
-            "outputs": ["best_x", "score_hist"],
-            "fetch": ["best_x", "score_hist"],
-        }
+            kw["stop_if"] = "done"
+        return _dag(
+            {"x0": "hx", "i0": "hi"},
+            [
+                _loop(
+                    6,
+                    {"c_x": "x0", "c_i": "i0"},
+                    {"c_x": "x_next", "c_i": "i_next"},
+                    [_fn(step_fn, ["c_x", "c_i"], ["x_next", "score", "i_next", "done"])],
+                    {"c_x": "best_x", "score": "score_hist"},
+                    **kw,
+                )
+            ],
+            outputs=["best_x", "score_hist"],
+            fetch=["best_x", "score_hist"],
+        )
 
+    base_in = {"hx": x0, "hi": jnp.int32(0)}
     events: list[LoopEvent] = []
-    res_min = execute_dag(
-        loop_dag("min", stop=True),
-        inputs={"hx": x0, "hi": jnp.int32(0)},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
-        on_event=events.append,
-    )
+    res_min = run(loop_dag("min", stop=True), base_in, on_event=events.append)
     assert [(e.op_index, e.iteration, e.max_iters, e.stopped) for e in events] == [
         (0, 0, 6, False),
         (0, 1, 6, False),
@@ -420,15 +420,10 @@ def test_loop_carry_stop_if_track_best_history_events_abort_and_outer_ad() -> No
     np.testing.assert_allclose(res_min.fetched["best_x"], x0 - 0.5 * (best_min + 1), atol=1e-5)
     assert events[-1].best_score == pytest.approx(float(res_min.fetched["score_hist"][best_min]))
 
-    res_max = execute_dag(
-        loop_dag("max", stop=False),
-        inputs={"hx": x0, "hi": jnp.int32(0)},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
+    res_max = run(loop_dag("max", stop=False), base_in)
+    np.testing.assert_allclose(
+        res_max.fetched["best_x"], x0 - 0.5 * (int(np.argmax(res_max.fetched["score_hist"])) + 1), atol=1e-5
     )
-    best_max = int(np.argmax(res_max.fetched["score_hist"]))
-    np.testing.assert_allclose(res_max.fetched["best_x"], x0 - 0.5 * (best_max + 1), atol=1e-5)
 
     ctrl, seen = AbortController(), 0
 
@@ -439,44 +434,32 @@ def test_loop_carry_stop_if_track_best_history_events_abort_and_outer_ad() -> No
             ctrl.abort("stop now")
 
     with track_progress(signal=ctrl.signal), pytest.raises(Aborted, match="stop now"):
-        execute_dag(
-            loop_dag("min", stop=False),
-            inputs={"hx": x0, "hi": jnp.int32(0)},
-            bindings={"toy": toy},
-            fn_cache=fn_cache,
-            stage_cache=stage_cache,
-            on_event=abort_after_two,
-        )
+        run(loop_dag("min", stop=False), base_in, on_event=abort_after_two)
     assert seen == 2
 
+    # Outer AD through LoopOp with track_best, history, and closure alpha.
     h0, alpha = jax.random.normal(jax.random.key(41), (4,)), jnp.array(0.3, dtype=jnp.float32)
     mix_fn = ir.trace(lambda h, a: (h * (1.0 + a), jnp.sum((h * (1.0 + a) - 0.2) ** 2)), name="mix_loop")(h0, alpha)
     agg_fn = ir.trace(lambda hf, hist: jnp.sum(hf * hf) + 0.25 * jnp.sum(hist), name="agg_loop")(h0, jnp.zeros((3, 4)))
-    diff_dag = {
-        "ir_version": 1,
-        "inputs": {"h0": "hh", "alpha": "ha"},
-        "ops": [
-            {
-                "op": "loop",
-                "max_iters": 3,
-                "carry": {"c": "h0"},
-                "carry_next": {"c": "c_next"},
-                "body": {
-                    "ops": [_st("step", {"h": "c"}, {"h": "c_s"}), _fn(mix_fn, ["c_s", "alpha"], ["c_next", "sc"])]
-                },
-                "track_best": {"var": "sc", "mode": "min"},
-                "history": ["c_next"],
-                "out": {"c": "h_best", "c_next": "h_hist"},
-            },
+    diff_dag = _dag(
+        {"h0": "hh", "alpha": "ha"},
+        [
+            _loop(
+                3,
+                {"c": "h0"},
+                {"c": "c_next"},
+                [_st("step", {"h": "c"}, {"h": "c_s"}), _fn(mix_fn, ["c_s", "alpha"], ["c_next", "sc"])],
+                {"c": "h_best", "c_next": "h_hist"},
+                track_best={"var": "sc", "mode": "min"},
+                history=["c_next"],
+            ),
             _fn(agg_fn, ["h_best", "h_hist"], ["loss"]),
         ],
-        "outputs": ["loss"],
-        "grad_of": "loss",
-        "grad_wrt": ["h0", "alpha"],
-    }
-    res_ad = execute_dag(
-        diff_dag, inputs={"hh": h0, "ha": alpha}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=stage_cache
+        outputs=["loss"],
+        grad_of="loss",
+        grad_wrt=["h0", "alpha"],
     )
+    res_ad = run(diff_dag, {"hh": h0, "ha": alpha})
     f_step = toy.stage_callable("step")
 
     def ref_loop(h_in: jax.Array, a_in: jax.Array) -> jax.Array:
@@ -486,127 +469,180 @@ def test_loop_carry_stop_if_track_best_history_events_abort_and_outer_ad() -> No
             hist.append(c)
             scores.append(jnp.sum((c - 0.2) ** 2))
         stacked = jnp.stack(hist, axis=0)
-        best_i = jnp.argmin(jnp.stack(scores))
-        return jnp.sum(stacked[best_i] ** 2) + 0.25 * jnp.sum(stacked)
+        return jnp.sum(stacked[jnp.argmin(jnp.stack(scores))] ** 2) + 0.25 * jnp.sum(stacked)
 
     ref_gh, ref_ga = jax.grad(ref_loop, argnums=(0, 1))(h0, alpha)
     np.testing.assert_allclose(res_ad.grads["h0"], ref_gh, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(res_ad.grads["alpha"], ref_ga, atol=1e-5, rtol=1e-5)
 
+    # Iter-0 stop_if + track_best + history under outer AD, and non-diff carry overwrite avoiding fwd_with_res.
+    iter0_fn = ir.trace(lambda c: (c * 2.0, jnp.sum(c * c), jnp.bool_(True)), name="stop_iter0")(h0)
+    agg1_fn = ir.trace(lambda hf, hist: jnp.sum(hf * hf) + 0.5 * jnp.sum(hist), name="agg_1")(h0, jnp.zeros((1, 4)))
+    res_i0 = run(
+        _dag(
+            {"x": "hx"},
+            [
+                _loop(
+                    5,
+                    {"c": "x"},
+                    {"c": "cn"},
+                    [_fn(iter0_fn, ["c"], ["cn", "sc", "done"])],
+                    {"c": "best_c", "cn": "hist_c"},
+                    stop_if="done",
+                    track_best={"var": "sc", "mode": "min"},
+                    history=["cn"],
+                ),
+                _fn(agg1_fn, ["best_c", "hist_c"], ["loss"]),
+            ],
+            outputs=["hist_c"],
+            grad_of="loss",
+            grad_wrt=["x"],
+        ),
+        {"hx": h0},
+    )
+    assert res_i0.outputs["hist_c"].shape == (1, 4)
+    np.testing.assert_allclose(res_i0.grads["x"], 8.0 * h0 + jnp.ones_like(h0), atol=1e-5)
+
+    sum_fn = ir.trace(lambda v: jnp.sum(v * v), name="sum_loop")(h0)
+    spy.calls.clear()
+    res_ow = run(
+        _dag(
+            {"x": "hx"},
+            [
+                _loop(2, {"c": "x"}, {"c": "cn"}, [_st("non_diff", {"h": "c"}, {"y": "cn"})], {"c": "xf"}),
+                _fn(sum_fn, ["xf"], ["loss"]),
+            ],
+            outputs=["loss"],
+            grad_of="loss",
+            grad_wrt=["x"],
+        ),
+        {"hx": h0},
+    )
+    assert spy.calls == [("fwd_fast", "non_diff"), ("fwd_fast", "non_diff")]
+    np.testing.assert_array_equal(res_ow.grads["x"], jnp.zeros_like(h0))
+
     bad_nested = loop_dag("min", stop=False)
     bad_nested["ops"][0]["body"].update({"grad_of": "score", "grad_wrt": ["c_x"]})
     with pytest.raises(ValueError, match="Extra inputs are not permitted"):
-        execute_dag(
-            bad_nested,
-            inputs={"hx": x0, "hi": jnp.int32(0)},
-            bindings={"toy": toy},
-            fn_cache=fn_cache,
-            stage_cache=stage_cache,
-        )
+        run(bad_nested, base_in)
 
 
-def test_map_microbatched_axes_and_outer_ad_vjp() -> None:
+def test_map_microbatched_axes_nondivisible_and_outer_ad_vjp() -> None:
     toy = _ToyStages(binding="toy", seed=50)
-    fn_cache, stage_cache = ir.FunctionCache(), StageExecutorCache()
+    run, _, _ = _make_runner({"toy": toy})
     xs_a, xs_b = jax.random.normal(jax.random.key(51), (5, 4)), jax.random.normal(jax.random.key(52), (4, 5))
     scale = jnp.array(0.7, dtype=jnp.float32)
 
     elem_fn = ir.trace(lambda a, b, s: (a + b) * s, name="elem_add")(xs_a[0], xs_b[:, 0], scale)
-    sum_fn = ir.trace(lambda y: jnp.sum(y * y), name="map_loss")(xs_a)
-    dag_mb1 = {
-        "ir_version": 1,
-        "inputs": {"A": "hA", "B": "hB", "scale": "hs"},
-        "ops": [
-            {
-                "op": "map",
-                "xs": {"a": "A", "b": "B"},
-                "axes": {"a": 0, "b": -1},
-                "microbatch_size": 1,
-                "body": {
-                    "ops": [_fn(elem_fn, ["a", "b", "scale"], ["ab"]), _st("step", {"h": "ab"}, {"h": "yi"})],
-                    "outputs": ["yi"],
-                },
-                "out": ["Y"],
-            },
-            _fn(sum_fn, ["Y"], ["loss"]),
-        ],
-        "outputs": ["Y", "loss"],
-        "grad_of": "loss",
-        "grad_wrt": ["A", "B", "scale"],
-    }
-    res1 = execute_dag(
-        dag_mb1,
-        inputs={"hA": xs_a, "hB": xs_b, "hs": scale},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
+    sum5_fn = ir.trace(lambda y: jnp.sum(y * y), name="map_loss")(xs_a)
+    res1 = run(
+        _dag(
+            {"A": "hA", "B": "hB", "scale": "hs"},
+            [
+                _map(
+                    {"a": "A", "b": "B"},
+                    [_fn(elem_fn, ["a", "b", "scale"], ["ab"]), _st("step", {"h": "ab"}, {"h": "yi"})],
+                    ["yi"],
+                    ["Y"],
+                    axes={"a": 0, "b": -1},
+                    microbatch_size=1,
+                ),
+                _fn(sum5_fn, ["Y"], ["loss"]),
+            ],
+            outputs=["Y", "loss"],
+            grad_of="loss",
+            grad_wrt=["A", "B", "scale"],
+        ),
+        {"hA": xs_a, "hB": xs_b, "hs": scale},
     )
     f_step = toy.stage_callable("step")
-
-    def ref1(a_in: jax.Array, b_in: jax.Array, s_in: jax.Array) -> jax.Array:
-        return jnp.sum(jax.vmap(lambda ai, bi: f_step({"h": (ai + bi) * s_in})["h"], in_axes=(0, -1))(a_in, b_in) ** 2)
-
-    v1, (ga1, gb1, gs1) = jax.value_and_grad(ref1, argnums=(0, 1, 2))(xs_a, xs_b, scale)
+    v1, g1 = jax.value_and_grad(
+        lambda a, b, s: jnp.sum(jax.vmap(lambda ai, bi: f_step({"h": (ai + bi) * s})["h"], in_axes=(0, -1))(a, b) ** 2),
+        argnums=(0, 1, 2),
+    )(xs_a, xs_b, scale)
     np.testing.assert_allclose(res1.outputs["loss"], v1, atol=1e-5, rtol=1e-5)
-    for k, ref_g in (("A", ga1), ("B", gb1), ("scale", gs1)):
+    for k, ref_g in zip(("A", "B", "scale"), g1, strict=True):
         np.testing.assert_allclose(res1.grads[k], ref_g, atol=1e-5, rtol=1e-5)
+
+    # microbatch_size=2 with custom axes, non-divisible N=5, stage AD, and scalar chunk output guard.
+    res2 = run(
+        _dag(
+            {"X": "hX"},
+            [
+                _map({"xc": "X"}, [_st("batch_step", {"h": "xc"}, {"h": "yc"})], ["yc"], ["Y"], microbatch_size=2),
+                _fn(sum5_fn, ["Y"], ["loss"]),
+            ],
+            outputs=["Y", "loss"],
+            grad_of="loss",
+            grad_wrt=["X"],
+        ),
+        {"hX": xs_a},
+    )
+    f_bstep = toy.stage_callable("batch_step")
+    np.testing.assert_allclose(
+        res2.grads["X"], jax.grad(lambda z: jnp.sum(f_bstep({"h": z})["h"] ** 2))(xs_a), atol=1e-5, rtol=1e-5
+    )
 
     xs_a4, xs_b4 = xs_a[:4], xs_b[:, :4]
     chunk_fn = ir.trace(lambda a, b, s: jnp.tanh(a + jnp.swapaxes(b, 0, 1)) * s, name="chunk_op")(
         xs_a4[:2], xs_b4[:, :2], scale
     )
     sum4_fn = ir.trace(lambda y: jnp.sum(y * y), name="map_loss4")(xs_a4)
-    dag_mb2 = {
-        "ir_version": 1,
-        "inputs": {"A": "hA", "B": "hB", "scale": "hs"},
-        "ops": [
-            {
-                "op": "map",
-                "xs": {"a": "A", "b": "B"},
-                "axes": {"a": 0, "b": -1},
-                "microbatch_size": 2,
-                "body": {"ops": [_fn(chunk_fn, ["a", "b", "scale"], ["yc"])], "outputs": ["yc"]},
-                "out": ["Y"],
-            },
-            _fn(sum4_fn, ["Y"], ["loss"]),
-        ],
-        "outputs": ["Y", "loss"],
-        "grad_of": "loss",
-        "grad_wrt": ["A", "B", "scale"],
-    }
-    res2 = execute_dag(
-        dag_mb2,
-        inputs={"hA": xs_a4, "hB": xs_b4, "hs": scale},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=stage_cache,
+    res_ax = run(
+        _dag(
+            {"A": "hA", "B": "hB", "scale": "hs"},
+            [
+                _map(
+                    {"a": "A", "b": "B"},
+                    [_fn(chunk_fn, ["a", "b", "scale"], ["yc"])],
+                    ["yc"],
+                    ["Y"],
+                    axes={"a": 0, "b": -1},
+                    microbatch_size=2,
+                ),
+                _fn(sum4_fn, ["Y"], ["loss"]),
+            ],
+            outputs=["Y", "loss"],
+            grad_of="loss",
+            grad_wrt=["A", "B", "scale"],
+        ),
+        {"hA": xs_a4, "hB": xs_b4, "hs": scale},
     )
-    v2, (ga2, gb2, gs2) = jax.value_and_grad(
+    _, g_ax = jax.value_and_grad(
         lambda a, b, s: jnp.sum((jnp.tanh(a + jnp.swapaxes(b, 0, 1)) * s) ** 2), argnums=(0, 1, 2)
     )(xs_a4, xs_b4, scale)
-    np.testing.assert_allclose(res2.outputs["loss"], v2, atol=1e-5, rtol=1e-5)
-    for k, ref_g in (("A", ga2), ("B", gb2), ("scale", gs2)):
-        np.testing.assert_allclose(res2.grads[k], ref_g, atol=1e-5, rtol=1e-5)
+    for k, ref_g in zip(("A", "B", "scale"), g_ax, strict=True):
+        np.testing.assert_allclose(res_ax.grads[k], ref_g, atol=1e-5, rtol=1e-5)
+
+    bad_chunk_fn = ir.trace(lambda xc: jnp.sum(xc), name="bad_chunk_scalar")(xs_a[:2])
+    with pytest.raises(ValueError, match="ndim >= 1"):
+        run(
+            _dag(
+                {"X": "hX"},
+                [_map({"xc": "X"}, [_fn(bad_chunk_fn, ["xc"], ["sc"])], ["sc"], ["Y"], microbatch_size=2)],
+                outputs=["Y"],
+            ),
+            {"hX": xs_a4},
+        )
 
 
 def test_wire_json_bytes_function_caching_and_missing_functions_error() -> None:
     toy = _ToyStages(binding="toy", seed=60)
-    fn_cache, stage_cache = ir.FunctionCache(), StageExecutorCache()
+    run, fn_cache, spy = _make_runner({"toy": toy})
     x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)
     scale_ir = ir.trace(lambda v: v * 2.0, name="scale")(x)
     shift_ir = ir.trace(lambda v: v + 1.0, name="shift")(x)
 
     cold_bytes = json.dumps(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "functions": {"loc_scale": scale_ir.document()},
-            "ops": [_fn("loc_scale", ["x"], ["y1"]), _fn(shift_ir, ["y1"], ["y2"])],
-            "outputs": ["y2"],
-            "fetch": ["y2"],
-        }
+        _dag(
+            {"x": "hx"},
+            [_fn("loc_scale", ["x"], ["y1"]), _fn(shift_ir, ["y1"], ["y2"])],
+            functions={"loc_scale": scale_ir.document()},
+            outputs=["y2"],
+            fetch=["y2"],
+        )
     ).encode("utf-8")
-    res1 = execute_dag(cold_bytes, inputs={"hx": x}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=stage_cache)
+    res1 = run(cold_bytes, {"hx": x})
     np.testing.assert_allclose(res1.fetched["y2"], x * 2.0 + 1.0, atol=1e-6)
     scale_id, shift_id = res1.cached_functions
     assert scale_id.startswith("scale:")
@@ -615,139 +651,99 @@ def test_wire_json_bytes_function_caching_and_missing_functions_error() -> None:
     compiles_before = fn_cache.compile_count
     ck_s, ck_sh = next(iter(scale_ir.const_values)), next(iter(shift_ir.const_values))
     warm_bytes = json.dumps(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "ops": [
+        _dag(
+            {"x": "hx"},
+            [
                 _fn(scale_id, ["x"], ["y1"], {ck_s: {"encoding": "scalar", "value": 3.0}}),
                 _fn(shift_id, ["y1"], ["y2"], {ck_sh: {"encoding": "scalar", "value": 5.0}}),
             ],
-            "outputs": ["y2"],
-            "fetch": ["y2"],
-        }
+            outputs=["y2"],
+            fetch=["y2"],
+        )
     ).encode("utf-8")
-    res2 = execute_dag(warm_bytes, inputs={"hx": x}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=stage_cache)
+    res2 = run(warm_bytes, {"hx": x})
     assert fn_cache.compile_count == compiles_before
     assert res2.cached_functions == ()
     np.testing.assert_allclose(res2.fetched["y2"], x * 3.0 + 5.0, atol=1e-6)
 
-    spy = _SpyStageCache()
-    miss_dag = {
-        "ir_version": 1,
-        "inputs": {"x": "hx"},
-        "ops": [
+    spy.calls.clear()
+    miss_dag = _dag(
+        {"x": "hx"},
+        [
             _st("encode", {"x": "x"}, {"h": "h1"}),
             _fn("ghost_a:aaaaaaaa", ["h1"], ["y1"]),
             _fn("ghost_b:bbbbbbbb", ["y1"], ["y2"]),
         ],
-        "outputs": ["y2"],
-    }
+        outputs=["y2"],
+    )
     with pytest.raises(MissingFunctionsError) as exc_info:
-        execute_dag(miss_dag, inputs={"hx": x}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=spy)
+        run(miss_dag, {"hx": x})
     assert exc_info.value.missing_functions == ("ghost_a:aaaaaaaa", "ghost_b:bbbbbbbb")
     assert spy.calls == []
 
-    # Missing FnIds inside nested LoopOp and MapOp raise before registering inline/local FunctionIRs.
+    # Missing FnIds inside nested LoopOp/MapOp raise before registering inline/local FunctionIRs.
     fresh_cache = ir.FunctionCache()
-    nested_miss = {
-        "ir_version": 1,
-        "inputs": {"x": "hx", "xs": "hxs"},
-        "functions": {"loc": scale_ir.document()},
-        "ops": [
+    nested_miss = _dag(
+        {"x": "hx", "xs": "hxs"},
+        [
             _fn(shift_ir, ["x"], ["x1"]),
-            {
-                "op": "loop",
-                "max_iters": 2,
-                "carry": {"c": "x1"},
-                "carry_next": {"c": "cn"},
-                "body": {"ops": [_fn("ghost_loop:aaaaaaaa", ["c"], ["cn"])]},
-                "out": {"c": "lx"},
-            },
-            {
-                "op": "map",
-                "xs": {"a": "xs"},
-                "body": {"ops": [_fn("ghost_map:bbbbbbbb", ["a"], ["m"])], "outputs": ["m"]},
-                "out": ["mx"],
-            },
+            _loop(2, {"c": "x1"}, {"c": "cn"}, [_fn("ghost_loop:aaaaaaaa", ["c"], ["cn"])], {"c": "lx"}),
+            _map({"a": "xs"}, [_fn("ghost_map:bbbbbbbb", ["a"], ["m"])], ["m"], ["mx"]),
         ],
-        "outputs": ["lx", "mx"],
-    }
+        functions={"loc": scale_ir.document()},
+        outputs=["lx", "mx"],
+    )
     with pytest.raises(MissingFunctionsError) as nested_exc:
-        execute_dag(
-            nested_miss,
-            inputs={"hx": x, "hxs": jnp.stack([x, x])},
-            bindings={"toy": toy},
-            fn_cache=fresh_cache,
-            stage_cache=spy,
-        )
+        run(nested_miss, {"hx": x, "hxs": jnp.stack([x, x])}, fn_cache=fresh_cache)
     assert nested_exc.value.missing_functions == ("ghost_loop:aaaaaaaa", "ghost_map:bbbbbbbb")
     assert len(fresh_cache) == 0
     assert fresh_cache.compile_count == 0
 
 
-def test_ad_validation_guards_unused_wrt_identity_and_vjp_budget() -> None:
+def test_ad_guards_unused_wrt_identity_multi_out_and_vjp_budget() -> None:
     toy = _ToyStages(binding="toy", seed=70)
-    fn_cache, spy = ir.FunctionCache(), _SpyStageCache()
+    run, _, spy = _make_runner({"toy": toy})
     x = jax.random.normal(jax.random.key(71), (4,))
-    s0 = jnp.array(1.5, dtype=jnp.float32)
-    key0 = jax.random.key(72)
+    s0, key0 = jnp.array(1.5, dtype=jnp.float32), jax.random.key(72)
     sum_fn = ir.trace(lambda v: jnp.sum(v * v), name="sum_sq")(x)
     id_fn = ir.trace(lambda v: v + 1.0, name="add1")(x)
     multi_fn = ir.trace(lambda v: (v * 2.0, v * 3.0, jnp.arange(4, dtype=jnp.int32)), name="multi_out")(x)
 
-    # 1. Disconnected unused CallStageOp output in grad_wrt returns exact zeros_like (no KeyError).
-    res_unused = execute_dag(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "ops": [
+    res_unused = run(
+        _dag(
+            {"x": "hx"},
+            [
                 _st("encode", {"x": "x"}, {"h": "h1"}),
                 _st("step", {"h": "h1"}, {"h": "h2", "aux": "dead_aux"}),
                 _fn(sum_fn, ["h2"], ["loss"]),
             ],
-            "outputs": ["loss"],
-            "grad_of": "loss",
-            "grad_wrt": ["dead_aux", "x"],
-        },
-        inputs={"hx": x},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
+            outputs=["loss"],
+            grad_of="loss",
+            grad_wrt=["dead_aux", "x"],
+        ),
+        {"hx": x},
     )
     np.testing.assert_array_equal(res_unused.grads["dead_aux"], jnp.zeros_like(x))
 
-    # 2. Identity grad_of == grad_wrt (0 ops) and supports_vjp=False blocking AD.
-    res_id = execute_dag(
-        {"ir_version": 1, "inputs": {"s": "hs"}, "ops": [], "outputs": ["s"], "grad_of": "s", "grad_wrt": ["s"]},
-        inputs={"hs": s0},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
-    )
+    res_id = run(_dag({"s": "hs"}, [], outputs=["s"], grad_of="s", grad_wrt=["s"]), {"hs": s0})
     np.testing.assert_allclose(res_id.grads["s"], jnp.ones_like(s0))
 
     spy.calls.clear()
-    res_nd = execute_dag(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "ops": [_st("non_diff", {"h": "x"}, {"y": "y"}), _fn(sum_fn, ["y"], ["loss"])],
-            "outputs": ["loss"],
-            "grad_of": "loss",
-            "grad_wrt": ["x"],
-        },
-        inputs={"hx": x},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
+    res_nd = run(
+        _dag(
+            {"x": "hx"},
+            [_st("non_diff", {"h": "x"}, {"y": "y"}), _fn(sum_fn, ["y"], ["loss"])],
+            outputs=["loss"],
+            grad_of="loss",
+            grad_wrt=["x"],
+        ),
+        {"hx": x},
     )
     assert spy.calls == [("fwd_fast", "non_diff")]
     np.testing.assert_array_equal(res_nd.grads["x"], jnp.zeros_like(x))
 
-    # 3. Validation errors: invalid grad_of, invalid cotangents, prng_key grad_wrt, OpaqueHandle in CallFn/Map.
     emb_op = _st("encode", {"x": "x"}, {"embedded": "emb"})
-    map_emb = {"op": "map", "xs": {"e": "emb"}, "body": {"ops": [], "outputs": ["e"]}, "out": ["me"]}
-    for bad_dag, bad_in, pat in [
+    for bad_dag, bad_in, pat in (
         (_dag({"x": "hx"}, [], grad_of="x", grad_wrt=["x"]), {"hx": x}, "0-D floating"),
         (_dag({"i": "hi"}, [], grad_of="i", grad_wrt=["i"]), {"hi": jnp.int32(1)}, "grad_wrt"),
         (
@@ -771,13 +767,12 @@ def test_ad_validation_guards_unused_wrt_identity_and_vjp_budget() -> None:
             "OpaqueHandle",
         ),
         (_dag({"x": "hx"}, [emb_op, _fn(id_fn, ["emb"], ["y"])], outputs=["y"]), {"hx": x}, "OpaqueHandle"),
-        (_dag({"x": "hx"}, [emb_op, map_emb], outputs=["me"]), {"hx": x}, "OpaqueHandle"),
-    ]:
+        (_dag({"x": "hx"}, [emb_op, _map({"e": "emb"}, [], ["e"], ["me"])], outputs=["me"]), {"hx": x}, "OpaqueHandle"),
+    ):
         with pytest.raises(ValueError, match=pat):
-            execute_dag(bad_dag, inputs=bad_in, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=spy)
+            run(bad_dag, bad_in)
 
-    # 4. Multi-output CallFnOp AD with partial cotangents & mixed float/non-float outputs.
-    res_multi = execute_dag(
+    res_multi = run(
         _dag(
             {"x": "hx"},
             [_fn(multi_fn, ["x"], ["a", "b_unused", "idx_out"]), _fn(sum_fn, ["a"], ["loss"])],
@@ -785,32 +780,20 @@ def test_ad_validation_guards_unused_wrt_identity_and_vjp_budget() -> None:
             grad_of="loss",
             grad_wrt=["x"],
         ),
-        inputs={"hx": x},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
+        {"hx": x},
     )
     np.testing.assert_allclose(res_multi.grads["x"], 8.0 * x, atol=1e-5)
 
-    # 5. max_saved_vjp_stages=0 (all remat) and global budget max_saved_vjp_stages=1 inside a 4-iter active LoopOp.
-    loop_4 = {
-        "ir_version": 1,
-        "inputs": {"x": "hx"},
-        "ops": [
-            {
-                "op": "loop",
-                "max_iters": 4,
-                "carry": {"c": "x"},
-                "carry_next": {"c": "cn"},
-                "body": {"ops": [_st("step", {"h": "c"}, {"h": "cn"})]},
-                "out": {"c": "xf"},
-            },
+    loop_4 = _dag(
+        {"x": "hx"},
+        [
+            _loop(4, {"c": "x"}, {"c": "cn"}, [_st("step", {"h": "c"}, {"h": "cn"})], {"c": "xf"}),
             _fn(sum_fn, ["xf"], ["loss"]),
         ],
-        "outputs": ["loss"],
-        "grad_of": "loss",
-        "grad_wrt": ["x"],
-    }
+        outputs=["loss"],
+        grad_of="loss",
+        grad_wrt=["x"],
+    )
     f_step = toy.stage_callable("step")
 
     def ref_4(xin: jax.Array) -> jax.Array:
@@ -820,141 +803,10 @@ def test_ad_validation_guards_unused_wrt_identity_and_vjp_budget() -> None:
         return jnp.sum(c * c)
 
     ref_g4 = jax.grad(ref_4)(x)
-    spy.calls.clear()
-    res_b0 = execute_dag(
-        loop_4, inputs={"hx": x}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=spy, max_saved_vjp_stages=0
-    )
-    assert [k for k, _ in spy.calls if k == "fwd_with_res"] == []
-    assert [k for k, _ in spy.calls if k == "remat_vjp"] == ["remat_vjp"] * 4
-    np.testing.assert_allclose(res_b0.grads["x"], ref_g4, atol=1e-5)
-
-    spy.calls.clear()
-    res_b1 = execute_dag(
-        loop_4, inputs={"hx": x}, bindings={"toy": toy}, fn_cache=fn_cache, stage_cache=spy, max_saved_vjp_stages=1
-    )
-    assert [k for k, _ in spy.calls if k == "fwd_with_res"] == ["fwd_with_res"]
-    assert [k for k, _ in spy.calls if k == "bwd_from_res"] == ["bwd_from_res"]
-    assert [k for k, _ in spy.calls if k == "remat_vjp"] == ["remat_vjp"] * 3
-    np.testing.assert_allclose(res_b1.grads["x"], ref_g4, atol=1e-5)
-
-
-def test_loop_iter0_stop_best0_overwritten_carry_and_nondivisible_map_edge_cases() -> None:
-    toy = _ToyStages(binding="toy", seed=80)
-    fn_cache, spy = ir.FunctionCache(), _SpyStageCache()
-    x = jax.random.normal(jax.random.key(81), (4,))
-    sum_fn = ir.trace(lambda v: jnp.sum(v * v), name="sum_e")(x)
-
-    # 1. LoopOp breaking at iter 0 (stop_if=True) + track_best picking iter 0 with history under outer AD.
-    iter0_fn = ir.trace(lambda c: (c * 2.0, jnp.sum(c * c), jnp.bool_(True)), name="stop_iter0")(x)
-    agg1_fn = ir.trace(lambda hf, hist: jnp.sum(hf * hf) + 0.5 * jnp.sum(hist), name="agg_1")(x, jnp.zeros((1, 4)))
-    res_i0 = execute_dag(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "ops": [
-                {
-                    "op": "loop",
-                    "max_iters": 5,
-                    "carry": {"c": "x"},
-                    "carry_next": {"c": "cn"},
-                    "body": {"ops": [_fn(iter0_fn, ["c"], ["cn", "sc", "done"])]},
-                    "stop_if": "done",
-                    "track_best": {"var": "sc", "mode": "min"},
-                    "history": ["cn"],
-                    "out": {"c": "best_c", "cn": "hist_c"},
-                },
-                _fn(agg1_fn, ["best_c", "hist_c"], ["loss"]),
-            ],
-            "outputs": ["hist_c"],
-            "grad_of": "loss",
-            "grad_wrt": ["x"],
-        },
-        inputs={"hx": x},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
-    )
-    assert res_i0.outputs["hist_c"].shape == (1, 4)
-    np.testing.assert_allclose(res_i0.grads["x"], 8.0 * x + jnp.ones_like(x), atol=1e-5)
-
-    # 2. LoopOp overwriting carry with non-diff stage avoids spurious fwd_with_res.
-    spy.calls.clear()
-    res_ow = execute_dag(
-        {
-            "ir_version": 1,
-            "inputs": {"x": "hx"},
-            "ops": [
-                {
-                    "op": "loop",
-                    "max_iters": 2,
-                    "carry": {"c": "x"},
-                    "carry_next": {"c": "cn"},
-                    "body": {"ops": [_st("non_diff", {"h": "c"}, {"y": "cn"})]},
-                    "out": {"c": "xf"},
-                },
-                _fn(sum_fn, ["xf"], ["loss"]),
-            ],
-            "outputs": ["loss"],
-            "grad_of": "loss",
-            "grad_wrt": ["x"],
-        },
-        inputs={"hx": x},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
-    )
-    assert spy.calls == [("fwd_fast", "non_diff"), ("fwd_fast", "non_diff")]
-    np.testing.assert_array_equal(res_ow.grads["x"], jnp.zeros_like(x))
-
-    # 3. MapOp AD with non-divisible N=5, microbatch_size=2 using variable-batch stage + invalid chunk output check.
-    xs5 = jax.random.normal(jax.random.key(82), (5, 4))
-    sum5_fn = ir.trace(lambda y: jnp.sum(y * y), name="sum5")(xs5)
-    res_mb5 = execute_dag(
-        {
-            "ir_version": 1,
-            "inputs": {"X": "hX"},
-            "ops": [
-                {
-                    "op": "map",
-                    "xs": {"xc": "X"},
-                    "microbatch_size": 2,
-                    "body": {"ops": [_st("batch_step", {"h": "xc"}, {"h": "yc"})], "outputs": ["yc"]},
-                    "out": ["Y"],
-                },
-                _fn(sum5_fn, ["Y"], ["loss"]),
-            ],
-            "outputs": ["Y", "loss"],
-            "grad_of": "loss",
-            "grad_wrt": ["X"],
-        },
-        inputs={"hX": xs5},
-        bindings={"toy": toy},
-        fn_cache=fn_cache,
-        stage_cache=spy,
-    )
-    f_bstep = toy.stage_callable("batch_step")
-    ref_g5 = jax.grad(lambda z: jnp.sum(f_bstep({"h": z})["h"] ** 2))(xs5)
-    np.testing.assert_allclose(res_mb5.grads["X"], ref_g5, atol=1e-5, rtol=1e-5)
-
-    bad_chunk_fn = ir.trace(lambda xc: jnp.sum(xc), name="bad_chunk_scalar")(xs5[:2])
-    with pytest.raises(ValueError, match="ndim >= 1"):
-        execute_dag(
-            {
-                "ir_version": 1,
-                "inputs": {"X": "hX"},
-                "ops": [
-                    {
-                        "op": "map",
-                        "xs": {"xc": "X"},
-                        "microbatch_size": 2,
-                        "body": {"ops": [_fn(bad_chunk_fn, ["xc"], ["sc"])], "outputs": ["sc"]},
-                        "out": ["Y"],
-                    }
-                ],
-                "outputs": ["Y"],
-            },
-            inputs={"hX": xs5[:4]},
-            bindings={"toy": toy},
-            fn_cache=fn_cache,
-            stage_cache=spy,
-        )
+    for budget, exp_res, exp_remat in ((0, 0, 4), (1, 1, 3)):
+        spy.calls.clear()
+        res_b = run(loop_4, {"hx": x}, max_saved_vjp_stages=budget)
+        assert spy.calls.count(("fwd_with_res", "step")) == exp_res
+        assert spy.calls.count(("bwd_from_res", "step")) == exp_res
+        assert spy.calls.count(("remat_vjp", "step")) == exp_remat
+        np.testing.assert_allclose(res_b.grads["x"], ref_g4, atol=1e-5)

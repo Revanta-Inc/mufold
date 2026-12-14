@@ -8,7 +8,6 @@ import jax.numpy as jnp
 import ml_dtypes
 import numpy as np
 import pytest
-from pydantic import ValidationError
 
 import mufold.ir as ir
 from mufold.design.losses import rounded, straight_through
@@ -16,7 +15,6 @@ from mufold.design.optimizers import projection_simplex
 from mufold.design.structure import BinderTargetContact, OutputLoss, PairContacts, PairDistanceRange, StructureOutput
 from mufold.distributions import DistanceDistribution
 from mufold.geometry import weighted_rigid_align
-from mufold.ir import schema as ir_schema
 from mufold.steering import _jsd_distogram, _jsd_weights, _materialize_offset, _opt_step
 
 
@@ -109,7 +107,7 @@ def test_custom_ad_straight_through_rigid_align_and_simplex() -> None:
     _assert_allclose(gg, rg)
 
 
-def test_p1_custom_jvp_rejects_closed_over_dynamic_float_tracer() -> None:
+def test_custom_jvp_rejects_closed_over_dynamic_float_tracer() -> None:
     def outer_bad_primal(x: jax.Array, w_dyn: jax.Array) -> jax.Array:
         @jax.custom_jvp
         def inner(z: jax.Array) -> jax.Array:
@@ -163,7 +161,7 @@ def test_p1_custom_jvp_rejects_closed_over_dynamic_float_tracer() -> None:
     _assert_allclose(gg, rg)
 
 
-def test_pytree_containers_and_structural_invariant_rejections() -> None:
+def test_pytree_containers_dict_ordering_and_in_tree_validation() -> None:
     def pytree_fn(
         bundle: dict[str, tuple[jax.Array, None] | list[jax.Array]],
         *,
@@ -181,32 +179,6 @@ def test_pytree_containers_and_structural_invariant_rejections() -> None:
     _assert_allclose(got["scaled"][0], jnp.array([2.5, 5.0]))
     _assert_allclose(got["list_sum"][0], jnp.array([8.0, 10.0]))
 
-    with pytest.raises(ValidationError, match="undefined or post-defined SSA variable"):
-        ir.FunctionSkeleton.model_validate(
-            {
-                "inputs": [{"name": "v0", "shape": [4], "dtype": "f32"}],
-                "consts": [],
-                "ops": [{"op": "neg", "args": ["v_missing"], "out": ["v1"]}],
-                "outputs": ["v1"],
-            }
-        )
-
-    with pytest.raises(ValidationError, match="reshape element count mismatch"):
-        ir.FunctionSkeleton.model_validate(
-            {
-                "inputs": [{"name": "v0", "shape": [4], "dtype": "f32"}],
-                "consts": [],
-                "ops": [{"op": "reshape", "args": ["v0"], "params": {"new_sizes": [2, 3]}, "out": ["v1"]}],
-                "outputs": ["v1"],
-            }
-        )
-
-    oversized = b'{"ir_version": 1, "padding": "' + (b"x" * (ir_schema.MAX_WIRE_BYTES + 16)) + b'"}'
-    with pytest.raises(ValueError, match="exceeds"):
-        ir.FunctionIR.model_validate_json(oversized)
-
-
-def test_p2_dict_key_ordering_and_in_tree_structure_validation() -> None:
     def dict_fn(payload: dict[str, jax.Array], *, scale: jax.Array) -> jax.Array:
         return (payload["z_first"] - 2.0 * payload["a_second"]) * scale
 
@@ -310,6 +282,31 @@ def test_steering_helpers_roundtrip_and_vjp_parity() -> None:
         _assert_allclose(got, ref)
 
 
+def _make_structure_output(
+    dist_logits: jax.Array,
+    bins: jax.Array,
+    boundaries: jax.Array,
+    token_mask: jax.Array,
+    asym_id: jax.Array,
+    binder_rows: jax.Array,
+    target_rows: jax.Array,
+    *,
+    shared: bool,
+) -> StructureOutput:
+    return StructureOutput(
+        distogram_logits=dist_logits,
+        distogram_bins=bins,
+        distogram_boundaries=boundaries,
+        full_sequence=jnp.zeros((8, 20), dtype=jnp.float32),
+        residue_idx=jnp.arange(8, dtype=jnp.int32),
+        asym_id=asym_id,
+        token_mask=token_mask,
+        binder_rows=binder_rows,
+        target_rows=target_rows,
+        shared_contact_rows=shared,
+    )
+
+
 def test_design_structure_objectives_roundtrip_and_vjp_parity() -> None:
     logits, bins, boundaries, token_mask, asym_id = _make_distogram_fixture()
     rows = jnp.arange(6, dtype=jnp.int32)
@@ -331,13 +328,7 @@ def test_design_structure_objectives_roundtrip_and_vjp_parity() -> None:
             rows,
             True,
         ),
-        (
-            "binder_target_shared",
-            BinderTargetContact(contact_distance=12.0, paratope_size=2),
-            rows,
-            rows,
-            True,
-        ),
+        ("binder_target_shared", BinderTargetContact(contact_distance=12.0, paratope_size=2), rows, rows, True),
         (
             "binder_target_split",
             BinderTargetContact(contact_distance=10.0, paratope_size=2),
@@ -356,18 +347,7 @@ def test_design_structure_objectives_roundtrip_and_vjp_parity() -> None:
             tr: jax.Array = t_rows,
             sh: bool = shared,
         ) -> tuple[jax.Array, dict[str, jax.Array]]:
-            out = StructureOutput(
-                distogram_logits=dist_logits,
-                distogram_bins=bins,
-                distogram_boundaries=boundaries,
-                full_sequence=jnp.zeros((8, 20), dtype=jnp.float32),
-                residue_idx=jnp.arange(8, dtype=jnp.int32),
-                asym_id=asym_id,
-                token_mask=token_mask,
-                binder_rows=br,
-                target_rows=tr,
-                shared_contact_rows=sh,
-            )
+            out = _make_structure_output(dist_logits, bins, boundaries, token_mask, asym_id, br, tr, shared=sh)
             return obj(jnp.zeros((br.size, 20), dtype=jnp.float32), out, key=jax.random.key(0))
 
         obj_ir = _roundtrip_ir(ir.trace(eval_obj, name=obj_name)(logits))
@@ -402,18 +382,7 @@ def test_zero_recompilation_across_hyperparameters_and_names() -> None:
         )
 
         def loss_fn(dist_logits: jax.Array) -> jax.Array:
-            out = StructureOutput(
-                distogram_logits=dist_logits,
-                distogram_bins=bins,
-                distogram_boundaries=boundaries,
-                full_sequence=jnp.zeros((8, 20), dtype=jnp.float32),
-                residue_idx=jnp.arange(8, dtype=jnp.int32),
-                asym_id=asym_id,
-                token_mask=token_mask,
-                binder_rows=rows,
-                target_rows=rows,
-                shared_contact_rows=True,
-            )
+            out = _make_structure_output(dist_logits, bins, boundaries, token_mask, asym_id, rows, rows, shared=True)
             loss, _ = term(jnp.zeros((6, 20), dtype=jnp.float32), out, key=jax.random.key(0))
             return loss
 

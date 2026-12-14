@@ -19,6 +19,7 @@ from mufold._dag_prims import (
     Handle,
     OpaqueToken,
     TracedDag,
+    _allowed_stage_params,
     _tracing_session,
     bind_stage_call,
     grad,
@@ -80,10 +81,6 @@ class SessionBackend(Protocol):
         *,
         on_event: Callable[[LoopEvent], None] | None = None,
     ) -> BackendDagResult: ...
-
-
-def _allowed_stage_params(spec: StageSpec) -> set[str]:
-    return set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
 
 
 class StageBinding:
@@ -163,13 +160,14 @@ class StageBinding:
         def call_stage(**kwargs: Any) -> dict[str, Any]:
             active_ref = _ACTIVE_SESSION_REF.get()
             if active_ref is not None:
-                if self._session_ref is not None:
-                    active = active_ref()
-                    if active is not None and self._session_ref() is not active:
-                        raise ValueError(f"binding {self._name!r} belongs to a different Session")
-                merged: dict[str, Any] = {k: v for k, v in self._default_options.items() if k in allowed_params}
-                if active_opts := self._options_var.get():
-                    merged.update({k: v for k, v in active_opts.items() if k in allowed_params})
+                if (
+                    self._session_ref is not None
+                    and (active := active_ref()) is not None
+                    and self._session_ref() is not active
+                ):
+                    raise ValueError(f"binding {self._name!r} belongs to a different Session")
+                defaults = {**self._default_options, **(self._options_var.get() or {})}
+                merged = {k: v for k, v in defaults.items() if k in allowed_params}
                 merged.update(kwargs)
                 missing_defaults = [p.name for p in spec.args if p.default_initial and p.name not in merged]
                 if missing_defaults and self._session_ref is not None:
@@ -347,7 +345,6 @@ def _is_dynamic_kw_leaf(obj: Any) -> bool:
 def _bind_kwargs(
     fn: Callable[..., Any], args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> tuple[Any, tuple[Any, ...]]:
-    """Lift dynamic Handle/array kwargs into positional traced args while keeping static config kwargs in closure."""
     if not kwargs:
         return fn, args
     dyn_vals: list[Any] = []
@@ -384,11 +381,6 @@ def _upload_tree(pytree: Any, backend: SessionBackend, *, on_put: Callable[[Hand
         return leaf
 
     return jax.tree.map(upload, pytree, is_leaf=lambda x: isinstance(x, (Handle, OpaqueHandle)) or _is_tensor_leaf(x))
-
-
-def _collect_dag_handle_refs(dag_ir: DagIR) -> set[str]:
-    """Return all session handle IDs referenced by ``dag_ir``."""
-    return set(dag_ir.inputs.values())
 
 
 def _enqueue_handle_release(sess_ref: weakref.ref["Session"], hid: str) -> None:
@@ -478,14 +470,12 @@ class Session:
     def close(self) -> tuple[str, ...]:
         """Release all handles owned by this session."""
         self._closed = True
-        ids = tuple(dict.fromkeys((*self._owned_handles, *sorted(self._pending_releases))))
+        ids = tuple(sorted(self._owned_handles | self._pending_releases))
         self._owned_handles.clear()
         self._pending_releases.clear()
         self._initial_handle_ids.clear()
         self._live_handles.clear()
-        if not ids:
-            return ()
-        return self._backend.release(ids)
+        return self._backend.release(ids) if ids else ()
 
     def _resolve_binding(self, name: str | None) -> str:
         names = self._backend.binding_names()
@@ -615,8 +605,7 @@ class Session:
                             release=base_release,
                             known_fn_ids=self._fn_ids_by_digest,
                         )
-                    referenced_hids = _collect_dag_handle_refs(traced.dag_ir)
-                    auto_rel = sorted(self._pending_releases - referenced_hids)
+                    auto_rel = sorted(self._pending_releases - set(traced.dag_ir.inputs.values()))
                     dag_ir = (
                         traced.dag_ir.model_copy(
                             update={"release": tuple(dict.fromkeys((*traced.dag_ir.release, *auto_rel)))}
@@ -644,15 +633,12 @@ class Session:
                 for fn_ir, fid in zip(traced.dag_ir.functions.values(), res.cached_functions, strict=True):
                     self._fn_ids_by_digest[fn_ir.skeleton.digest()] = fid
 
-            self._owned_handles.difference_update(res.released)
-            self._owned_handles.difference_update(auto_rel)
-            self._pending_releases.difference_update(res.released)
-            self._pending_releases.difference_update(auto_rel)
+            dropped = (*res.released, *auto_rel)
+            self._owned_handles.difference_update(dropped)
+            self._pending_releases.difference_update(dropped)
             self._initial_handle_ids.difference_update(res.released)
-            if fetch:
-                return traced.out_treedef.unflatten([res.fetched[v] for v in traced.out_vars])
-            bound_outputs = {v: self._attach(h) for v, h in res.outputs.items()}
-            return traced.out_treedef.unflatten([bound_outputs[v] for v in traced.out_vars])
+            out_map: Mapping[str, Any] = res.fetched if fetch else {v: self._attach(h) for v, h in res.outputs.items()}
+            return traced.out_treedef.unflatten([out_map[v] for v in traced.out_vars])
 
         return runner
 
@@ -680,8 +666,4 @@ class Session:
         """Decorator turning ``fn`` into a reusable session-executed callable."""
         if fn is not None:
             return self.run(fn, fetch=fetch, release=release, on_event=on_event)
-
-        def decorator(target: Callable[..., Any]) -> Callable[..., Any]:
-            return self.run(target, fetch=fetch, release=release, on_event=on_event)
-
-        return decorator
+        return lambda target: self.run(target, fetch=fetch, release=release, on_event=on_event)

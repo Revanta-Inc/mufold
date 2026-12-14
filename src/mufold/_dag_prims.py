@@ -51,13 +51,11 @@ class Handle:
         return session
 
     def fetch(self) -> np.ndarray:
-        """Fetch this handle's value to host memory as a NumPy ``ndarray``."""
         return self._require_session().fetch(self)
 
     numpy = fetch
 
     def item(self) -> Any:
-        """Fetch this scalar handle and return its Python scalar value."""
         return self.fetch().item()
 
 
@@ -102,12 +100,15 @@ class _HashableBox:
         return self is other
 
 
+_OPAQUE_AVAL = jax_core.ShapedArray((), jnp.dtype(jnp.float32))
+
+
+def _allowed_stage_params(spec: StageSpec) -> set[str]:
+    return set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
+
+
 def _is_opaque_token(obj: Any) -> bool:
     return isinstance(obj, OpaqueToken)
-
-
-def _is_handle_or_opaque(obj: Any) -> bool:
-    return isinstance(obj, (Handle, OpaqueToken))
 
 
 def _opaque_info(obj: Any) -> tuple[str, str] | None:
@@ -128,7 +129,7 @@ def _ir_dtype_to_jax(dtype: str) -> Any:
 
 def _handle_to_aval(handle: Handle) -> jax_core.ShapedArray:
     if handle.is_opaque:
-        return jax_core.ShapedArray((), jnp.dtype(jnp.float32))
+        return _OPAQUE_AVAL
     assert handle.shape is not None
     assert handle.dtype is not None
     return jax_core.ShapedArray(handle.shape, _ir_dtype_to_jax(handle.dtype))
@@ -145,12 +146,10 @@ def _handle_to_spec(handle: Handle) -> Any:
 
 def _leaf_to_aval(val: Any) -> jax_core.ShapedArray:
     if isinstance(val, OpaqueToken):
-        return jax_core.ShapedArray((), jnp.dtype(jnp.float32))
+        return _OPAQUE_AVAL
     if isinstance(val, Handle):
         return _handle_to_aval(val)
-    if isinstance(val, (jax.ShapeDtypeStruct, jax_core.ShapedArray)):
-        return jax_core.ShapedArray(tuple(int(d) for d in val.shape), val.dtype)
-    av = jax_core.typeof(val)
+    av = val if isinstance(val, (jax.ShapeDtypeStruct, jax_core.ShapedArray)) else jax_core.typeof(val)
     return jax_core.ShapedArray(tuple(int(d) for d in av.shape), av.dtype)
 
 
@@ -159,9 +158,23 @@ def _leaf_to_spec(val: Any) -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct(av.shape, av.dtype)
 
 
-# ---------------------------------------------------------------------------
-# Client-side JAX trace primitives
-# ---------------------------------------------------------------------------
+def _check_scalar_leaf(val: Any, label: str, kind: Literal["float", "bool", "numeric"]) -> Any:
+    leaves = jax.tree.leaves(val, is_leaf=_is_opaque_token)
+    if isinstance(val, OpaqueToken) or len(leaves) != 1 or isinstance(leaves[0], OpaqueToken):
+        raise ValueError(f"{label} must be a single 0-D {kind} scalar")
+    leaf = leaves[0]
+    av = _leaf_to_aval(leaf)
+    ok = (
+        jnp.issubdtype(av.dtype, jnp.floating)
+        if kind == "float"
+        else (av.dtype == jnp.dtype(jnp.bool_))
+        if kind == "bool"
+        else (jnp.issubdtype(av.dtype, jnp.floating) or jnp.issubdtype(av.dtype, jnp.integer))
+    )
+    if av.shape != () or not ok:
+        raise ValueError(f"{label} must be a 0-D {kind} scalar, got {av.dtype}{list(av.shape)}")
+    return leaf
+
 
 handle_ref_p = jax_ext_core.Primitive("mufold_handle_ref")
 handle_ref_p.multiple_results = False
@@ -214,9 +227,10 @@ def _capture_handle_leaf(handle: Handle) -> Any:
 
 
 def _capture_handles(tree: Any) -> Any:
-    """Replace any raw ``Handle`` leaves with ``handle_ref_p`` tracers."""
     return jax.tree.map(
-        lambda x: _capture_handle_leaf(x) if isinstance(x, Handle) else x, tree, is_leaf=_is_handle_or_opaque
+        lambda x: _capture_handle_leaf(x) if isinstance(x, Handle) else x,
+        tree,
+        is_leaf=lambda x: isinstance(x, (Handle, OpaqueToken)),
     )
 
 
@@ -230,7 +244,7 @@ def _rebind_cell(cell: types.CellType, walk: Callable[[Any], Any]) -> types.Cell
 
 
 def _bind_closed_handles(obj: Any) -> Any:
-    """Rebind closed-over ``Handle`` leaves in a callable's closure/defaults/containers to ``handle_ref_p`` tracers."""
+    # Rebind closed-over Handle objects into handle_ref_p tracers so inner JAX traces see SSA inputs.
     captured: dict[str, Any] = {}
     memo: dict[int, Any] = {}
     visiting: set[int] = set()
@@ -297,7 +311,6 @@ def _bind_closed_handles(obj: Any) -> Any:
 def _trace_subbody(
     body_fn: Callable[..., tuple[Any, ...]], specs: Sequence[jax.ShapeDtypeStruct]
 ) -> tuple[Any, tuple[Any, ...], tuple[int, ...], tuple[int, ...], _HashableBox]:
-    """Trace a sub-body callable and separate closed-over outer tracers from static concrete constants."""
     closed = jax.make_jaxpr(body_fn)(*specs)
     dyn_vals, dyn_idx, static_idx, static_vals = [], [], [], []
     for idx, c in enumerate(closed.consts):
@@ -308,11 +321,6 @@ def _trace_subbody(
             static_idx.append(idx)
             static_vals.append(c)
     return closed, tuple(dyn_vals), tuple(dyn_idx), tuple(static_idx), _HashableBox(tuple(static_vals))
-
-
-# ---------------------------------------------------------------------------
-# Declarative stage output shape inference & binding helper
-# ---------------------------------------------------------------------------
 
 
 def _resolve_symbolic_dim(
@@ -351,7 +359,7 @@ def _infer_stage_outputs(
             continue
         out_ports.append(port.name)
         if port.opaque:
-            out_avals.append(jax_core.ShapedArray((), jnp.dtype(jnp.float32)))
+            out_avals.append(_OPAQUE_AVAL)
             out_opaque.append((binding, port.opaque_kind or port.name))
             continue
 
@@ -380,9 +388,7 @@ def _infer_stage_outputs(
 
 
 def bind_stage_call(*, binding: str, spec: StageSpec, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate kwargs and bind a ``stage_call_p`` equation during JAX tracing."""
-    arg_map = spec.arg_map
-    allowed_params = set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
+    arg_map, allowed_params = spec.arg_map, _allowed_stage_params(spec)
 
     port_args: dict[str, Any] = {}
     stage_params: dict[str, Any] = {}
@@ -418,16 +424,15 @@ def bind_stage_call(*, binding: str, spec: StageSpec, kwargs: Mapping[str, Any])
                 raise ValueError(
                     f"wrong opaque handle kind on port {p.name!r}: expected {p.opaque_kind!r}, got {val.kind!r}"
                 )
-            in_ports.append(p.name)
             in_tokens.append(val.token)
-            arg_avals[p.name] = jax_core.ShapedArray((), jnp.dtype(jnp.float32))
+            arg_avals[p.name] = _OPAQUE_AVAL
         else:
             if any(isinstance(x, OpaqueToken) for x in jax.tree.leaves(val, is_leaf=_is_opaque_token)):
                 raise ValueError(f"port {p.name!r} on stage {spec.name!r} does not accept an opaque handle")
             arr_val = val if isinstance(val, jax_core.Tracer) else jnp.asarray(val)
-            in_ports.append(p.name)
             in_tokens.append(arr_val)
             arg_avals[p.name] = _leaf_to_aval(arr_val)
+        in_ports.append(p.name)
 
     validated_params = StageCallParams.model_validate({k: v for k, v in stage_params.items() if v is not None})
     effective = {**spec.default_params, **validated_params.document()}
@@ -444,11 +449,6 @@ def bind_stage_call(*, binding: str, spec: StageSpec, kwargs: Mapping[str, Any])
         stage_params=validated_params,
     )
     return {pname: _rewrap_opaque(op, oval) for pname, oval, op in zip(out_ports, raw_outs, out_opaque, strict=True)}
-
-
-# ---------------------------------------------------------------------------
-# User-facing DAG combinators: value_and_grad, grad, loop, map
-# ---------------------------------------------------------------------------
 
 
 def _normalize_argnums(argnums: int | Sequence[int], n_args: int) -> tuple[tuple[int, ...], bool]:
@@ -516,18 +516,12 @@ def _make_grad_wrapper(
             else:
                 loss, aux = res, None
 
-            loss_leaves = jax.tree.leaves(loss, is_leaf=_is_opaque_token)
-            if isinstance(loss, OpaqueToken) or len(loss_leaves) != 1 or isinstance(loss_leaves[0], OpaqueToken):
-                raise ValueError("grad loss must be a single 0-D floating-point scalar")
-            loss_av = _leaf_to_aval(loss_leaves[0])
-            if loss_av.shape != () or not jnp.issubdtype(loss_av.dtype, jnp.floating):
-                raise ValueError(f"grad loss must be a 0-D float scalar, got {loss_av.dtype}{list(loss_av.shape)}")
-
+            loss_leaf = _check_scalar_leaf(loss, "grad loss", "float")
             if has_aux:
-                aux_leaves, aux_td = jax.tree.flatten(aux, is_leaf=_is_opaque_token)
-                all_out, out_td = [loss_leaves[0], *aux_leaves], aux_td
+                aux_leaves, out_td = jax.tree.flatten(aux, is_leaf=_is_opaque_token)
+                all_out = [loss_leaf, *aux_leaves]
             else:
-                all_out, out_td = [loss_leaves[0]], None
+                all_out, out_td = [loss_leaf], None
             meta_box.append((out_td, tuple(_opaque_info(x) for x in all_out), len(all_out)))
             return tuple(_token_leaf(x) for x in all_out)
 
@@ -610,7 +604,7 @@ def loop(
     carry_avals = tuple(_leaf_to_aval(x) for x in carry_leaves)
     carry_specs = tuple(_leaf_to_spec(x) for x in carry_leaves)
 
-    meta_box: list[tuple[bool, Any, int | None, int | None, tuple[int, ...]]] = []
+    meta_box: list[tuple[Any, int | None, int | None, tuple[int, ...]]] = []
 
     def body_flat(*flat_carry: Any) -> tuple[Any, ...]:
         res = _capture_handles(
@@ -624,9 +618,9 @@ def loop(
             and isinstance(res[1], dict)
             and jax.tree.structure(res[0], is_leaf=_is_opaque_token) == carry_td
         ):
-            next_carry, aux_dict, has_aux = res[0], res[1], True
+            next_carry, aux_dict = res
         elif jax.tree.structure(res, is_leaf=_is_opaque_token) == carry_td:
-            next_carry, aux_dict, has_aux = res, None, False
+            next_carry, aux_dict = res, None
         else:
             raise ValueError("loop body_fn must return next_carry matching init_carry, or (next_carry, aux_dict)")
 
@@ -646,18 +640,12 @@ def loop(
         hist_indices: list[int] = []
         hist_td: Any = None
 
-        if not has_aux:
+        if aux_dict is None:
             if track_best is not None:
                 raise ValueError("track_best requires loop body_fn to return (next_carry, aux_dict)")
         else:
-            assert aux_dict is not None
             if stop_key in aux_dict:
-                sv = aux_dict[stop_key]
-                if isinstance(sv, OpaqueToken):
-                    raise ValueError(f"loop stop_key {stop_key!r} cannot be an OpaqueToken")
-                s_av = _leaf_to_aval(sv)
-                if s_av.shape != () or s_av.dtype != jnp.dtype(jnp.bool_):
-                    raise ValueError(f"loop stop_key {stop_key!r} must be a 0-D bool scalar, got {s_av}")
+                sv = _check_scalar_leaf(aux_dict[stop_key], f"loop stop_key {stop_key!r}", "bool")
                 stop_idx = len(out_tokens)
                 out_tokens.append(sv)
 
@@ -667,16 +655,7 @@ def loop(
                 mkey = track_best[0]
                 if mkey not in hist_dict:
                     raise ValueError(f"track_best key {mkey!r} not found in loop aux_dict keys {sorted(hist_dict)}")
-                mv = hist_dict[mkey]
-                m_leaves = jax.tree.leaves(mv, is_leaf=_is_opaque_token)
-                if isinstance(mv, OpaqueToken) or len(m_leaves) != 1 or isinstance(m_leaves[0], OpaqueToken):
-                    raise ValueError(f"track_best metric {mkey!r} must be a single 0-D numeric scalar")
-                m_av = _leaf_to_aval(m_leaves[0])
-                if m_av.shape != () or not (
-                    jnp.issubdtype(m_av.dtype, jnp.floating) or jnp.issubdtype(m_av.dtype, jnp.integer)
-                ):
-                    raise ValueError(f"track_best metric {mkey!r} must be a 0-D numeric scalar, got {m_av}")
-                tb_target = m_leaves[0]
+                tb_target = _check_scalar_leaf(hist_dict[mkey], f"track_best metric {mkey!r}", "numeric")
 
             hist_leaves, hist_td = jax.tree.flatten(hist_dict, is_leaf=_is_opaque_token)
             for hl in hist_leaves:
@@ -688,11 +667,11 @@ def loop(
                 hist_indices.append(out_idx)
                 out_tokens.append(hl)
 
-        meta_box.append((has_aux, hist_td, stop_idx, tb_idx, tuple(hist_indices)))
+        meta_box.append((hist_td, stop_idx, tb_idx, tuple(hist_indices)))
         return tuple(out_tokens)
 
     closed, dyn_consts, dyn_idx, static_idx, static_box = _trace_subbody(body_flat, carry_specs)
-    has_aux, hist_td, stop_idx, tb_idx, hist_indices = meta_box[0]
+    hist_td, stop_idx, tb_idx, hist_indices = meta_box[0]
     hist_avals = tuple(
         jax_core.ShapedArray((max_iters, *closed.out_avals[i].shape), closed.out_avals[i].dtype) for i in hist_indices
     )
@@ -715,7 +694,7 @@ def loop(
     final_carry = carry_td.unflatten(
         [_rewrap_opaque(op, v) for v, op in zip(raw[: len(carry_leaves)], carry_opaque, strict=True)]
     )
-    return (final_carry, hist_td.unflatten(raw[len(carry_leaves) :])) if has_aux else final_carry
+    return (final_carry, hist_td.unflatten(raw[len(carry_leaves) :])) if hist_td is not None else final_carry
 
 
 def _expand_in_axes(xs: tuple[Any, ...], in_axes: Any) -> list[int | None]:

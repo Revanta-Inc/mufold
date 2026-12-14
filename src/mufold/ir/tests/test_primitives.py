@@ -14,9 +14,9 @@ import pytest
 from pydantic import ValidationError
 
 import mufold.ir as ir
+from mufold.ir import _ops as ir_ops
 from mufold.ir import decode as ir_decode
 from mufold.ir import encode as ir_encode
-from mufold.ir import schema as ir_schema
 
 
 def _roundtrip_ir(fn_ir: ir.FunctionIR) -> ir.FunctionIR:
@@ -315,7 +315,7 @@ def test_structured_control_flow_and_prng() -> None:
     _assert_allclose(ir.evaluate(rng_ir, seed0, kin0, clog0), rng_fn(seed0, kin0, clog0), atol=0.0, rtol=0.0)
 
 
-def test_p1_fill_or_drop_segment_sum_bincount_and_gather_fill() -> None:
+def test_fill_or_drop_segment_sum_bincount_and_gather_fill() -> None:
     def seg_loss(data: jax.Array, seg_ids: jax.Array) -> jax.Array:
         summed = jax.ops.segment_sum(data, seg_ids, num_segments=4)
         return jnp.sum(summed * jnp.arange(1, 5, dtype=jnp.float32)[:, None])
@@ -324,7 +324,7 @@ def test_p1_fill_or_drop_segment_sum_bincount_and_gather_fill() -> None:
     seg_ids0 = jnp.array([0, -1, 2, 99, 2], dtype=jnp.int32)
 
     seg_ir = _roundtrip_ir(ir.trace(seg_loss, name="seg_sum")(data0, seg_ids0))
-    assert any(isinstance(e, ir_schema.ScatterOp) and e.params.oob_mode == "fill_or_drop" for e in seg_ir.skeleton.ops)
+    assert any(isinstance(e, ir_ops.ScatterOp) and e.params.oob_mode == "fill_or_drop" for e in seg_ir.skeleton.ops)
     rv, rg = jax.value_and_grad(seg_loss)(data0, seg_ids0)
     gv, gg = jax.value_and_grad(lambda d: ir.evaluate(seg_ir, d, seg_ids0))(data0)
     _assert_allclose(gv, rv)
@@ -372,7 +372,7 @@ def test_p1_fill_or_drop_segment_sum_bincount_and_gather_fill() -> None:
         ir.FunctionIR.model_validate_json(json.dumps(seg_doc))
 
 
-def test_p1_copy_primitive_and_slogdet() -> None:
+def test_copy_primitive_and_slogdet() -> None:
     def copy_and_slogdet(m: jax.Array, rhs: jax.Array, k: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         m_cp = jnp.copy(m)
         k_cp = jnp.copy(k)
@@ -392,7 +392,7 @@ def test_p1_copy_primitive_and_slogdet() -> None:
     rhs0 = jnp.array([1.0, -0.5, 2.0, 0.25], dtype=jnp.float32)
     k0 = jax.random.key(99)
     cp_ir = _roundtrip_ir(ir.trace(copy_and_slogdet)(m0, rhs0, k0))
-    assert any(isinstance(e, ir_schema.UnaryOp) and e.op == "copy" for e in cp_ir.skeleton.ops)
+    assert any(isinstance(e, ir_ops.UnaryOp) and e.op == "copy" for e in cp_ir.skeleton.ops)
     _assert_allclose(ir.evaluate(cp_ir, m0, rhs0, k0), copy_and_slogdet(m0, rhs0, k0), atol=1e-5, rtol=1e-5)
 
     ref_gm, ref_gr = jax.grad(lambda mat, b: copy_and_slogdet(mat, b, k0)[0], argnums=(0, 1))(m0, rhs0)
@@ -473,7 +473,7 @@ def test_banned_dtypes_int64_overflow_callbacks_and_linalg_cap() -> None:
         return checked * 3.0
 
     err_ir = _roundtrip_ir(ir.trace(safe_checked)(jnp.array([1.0, 2.0]), jnp.float32(0.0)))
-    err_ops = [e for e in err_ir.skeleton.ops if isinstance(e, ir_schema.ErrorIfOp)]
+    err_ops = [e for e in err_ir.skeleton.ops if isinstance(e, ir_ops.ErrorIfOp)]
     assert len(err_ops) == 1
     assert len(err_ops[0].args) == len(err_ops[0].out) + 1
     assert err_ops[0].params.message == "input below threshold"

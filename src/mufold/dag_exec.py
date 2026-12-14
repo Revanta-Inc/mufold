@@ -11,20 +11,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.ir.decode import CompiledFunction, FunctionCache
-from mufold.ir.schema import (
-    CallFnOp,
-    CallStageOp,
-    DagBody,
-    DagIR,
-    DagOp,
-    FunctionIR,
-    GradOp,
-    LoopOp,
-    MapOp,
-)
+from mufold.ir.schema import CallFnOp, CallStageOp, DagBody, DagIR, DagOp, FunctionIR, GradOp, LoopOp, MapOp
 from mufold.nn.stages import to_host_numpy, to_jax_arrays
 from mufold.progress import check_aborted
-from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSpec, StageVjpHandle
+from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSpec, StageVjpHandle, _is_opaque
 
 __all__ = ["DagResult", "LoopEvent", "MissingFunctionsError", "execute_dag"]
 
@@ -138,29 +128,25 @@ def _resolve_dag(
             elif isinstance(op, (LoopOp, MapOp, GradOp)):
                 scan_ids(op.body)
 
+    # Check all session FnIds before registering inline/local functions so cache stays clean on error.
     scan_ids(dag)
     if missing:
         raise MissingFunctionsError(missing)
 
     fns: dict[_OpKey, _ResolvedFn] = {}
     stages_map: dict[_OpKey, _ResolvedStage] = {}
-    cached: list[str] = []
-    cached_seen: set[str] = set()
+    cached: dict[str, None] = {}
     specs_by_binding: dict[str, dict[str, StageSpec]] = {}
 
     def register(fn_ir: FunctionIR) -> CompiledFunction:
         fid, compiled = fn_cache.register(fn_ir)
-        if fid not in cached_seen:
-            cached_seen.add(fid)
-            cached.append(fid)
+        cached.setdefault(fid, None)
         return compiled
 
     def walk(body: DagBody, inherited: Mapping[str, tuple[CompiledFunction, dict[str, Any]]]) -> None:
         local = dict(inherited)
-        if body.functions:
-            for name, fn_ir in body.functions.items():
-                local[name] = (register(fn_ir), dict(fn_ir.const_values))
-
+        for name, fn_ir in (body.functions or {}).items():
+            local[name] = (register(fn_ir), dict(fn_ir.const_values))
         body_id = id(body)
         for idx, op in enumerate(body.ops):
             key = (body_id, idx)
@@ -176,14 +162,12 @@ def _resolve_dag(
                     raw_c = {**base_c, **(op.const_values or {})}
                 fns[key] = _ResolvedFn(compiled, compiled.materialize_consts(raw_c))
             elif isinstance(op, CallStageOp):
-                if op.binding is None:
-                    if len(bindings) != 1:
-                        raise ValueError(f"call_stage omits 'binding', requiring a single binding ({sorted(bindings)})")
-                    bname, st = next(iter(bindings.items()))
-                elif op.binding in bindings:
-                    bname, st = op.binding, bindings[op.binding]
-                else:
-                    raise ValueError(f"unknown binding {op.binding!r}; available: {sorted(bindings)}")
+                if op.binding is None and len(bindings) != 1:
+                    raise ValueError(f"call_stage omits 'binding', requiring a single binding ({sorted(bindings)})")
+                bname = next(iter(bindings)) if op.binding is None else op.binding
+                if bname not in bindings:
+                    raise ValueError(f"unknown binding {bname!r}; available: {sorted(bindings)}")
+                st = bindings[bname]
                 specs = specs_by_binding.setdefault(bname, st.stages())
                 if op.stage not in specs:
                     raise KeyError(f"binding {bname!r} ({st.model_id!r}) has no stage {op.stage!r}")
@@ -201,6 +185,15 @@ def _resolve_dag(
     walk(dag, {})
     budget = [max_saved_vjp_stages] if max_saved_vjp_stages is not None else None
     return _ExecCtx(fns, stages_map, tuple(cached), stage_cache, on_event, budget)
+
+
+def _loop_keep(op: LoopOp) -> set[str]:
+    keep = set(op.carry_next.values()) | set(op.history)
+    if op.stop_if is not None:
+        keep.add(op.stop_if)
+    if op.track_best is not None:
+        keep.add(op.track_best.var)
+    return keep
 
 
 def _op_defined(op: DagOp) -> set[str]:
@@ -226,17 +219,10 @@ def _op_reads(op: DagOp) -> set[str]:
     if isinstance(op, CallStageOp):
         return set(op.args.values())
     if isinstance(op, LoopOp):
-        extra = set(op.carry_next.values()) | set(op.history)
-        if op.stop_if is not None:
-            extra.add(op.stop_if)
-        if op.track_best is not None:
-            extra.add(op.track_best.var)
-        return set(op.carry.values()) | _free_vars(op.body, set(op.carry), extra)
+        return set(op.carry.values()) | _free_vars(op.body, set(op.carry), _loop_keep(op))
     if isinstance(op, GradOp):
-        extra = set(op.grad_out.keys())
-        if op.grad_of is not None:
-            extra.add(op.grad_of)
-        elif op.cotangents is not None:
+        extra = set(op.grad_out) | ({op.grad_of} if op.grad_of is not None else set())
+        if op.cotangents is not None:
             extra.update(op.cotangents.keys(), op.cotangents.values())
         return _free_vars(op.body, set(), extra)
     return set(op.xs.values()) | _free_vars(op.body, set(op.xs))
@@ -305,8 +291,7 @@ def _analyze_ad(body: DagBody, ctx: _ExecCtx, wrt: set[str], targets: set[str], 
                 wrt_ports[idx] = ports
                 bwd.update(op.args[p] for p in ports)
         elif isinstance(op, LoopOp):
-            b_targets = {op.carry_next[p] if p in op.carry else p for p, o in op.out.items() if o in bwd}
-            if not b_targets:
+            if not (b_targets := {op.carry_next[p] if p in op.carry else p for p, o in op.out.items() if o in bwd}):
                 continue
             while True:
                 sub = _analyze_ad(op.body, ctx, sub_fwd[idx], b_targets, max_saved)
@@ -320,8 +305,7 @@ def _analyze_ad(body: DagBody, ctx: _ExecCtx, wrt: set[str], targets: set[str], 
                 bwd.update(iv for ck, iv in op.carry.items() if ck in sub.bwd_reach and iv in fwd)
                 bwd.update(_free_vars(op.body, set(op.carry)) & sub.bwd_reach & fwd)
         elif isinstance(op, MapOp):
-            b_targets = {b for b, o in zip(op.body.outputs, op.out, strict=True) if o in bwd}
-            if not b_targets:
+            if not (b_targets := {b for b, o in zip(op.body.outputs, op.out, strict=True) if o in bwd}):
                 continue
             sub = _analyze_ad(op.body, ctx, sub_fwd[idx], b_targets, max_saved)
             if sub.bwd_reach:
@@ -342,7 +326,7 @@ def _analyze_ad(body: DagBody, ctx: _ExecCtx, wrt: set[str], targets: set[str], 
 
 
 def _has_opaque(val: Any) -> bool:
-    return any(isinstance(x, OpaqueHandle) for x in jax.tree.leaves(val, is_leaf=lambda v: isinstance(v, OpaqueHandle)))
+    return any(isinstance(x, OpaqueHandle) for x in jax.tree.leaves(val, is_leaf=_is_opaque))
 
 
 def _add_ct(a: Any, b: Any) -> Any:
@@ -356,16 +340,12 @@ def _add_ct(a: Any, b: Any) -> Any:
 
 
 def _zero_template(val: Any) -> Any:
-    if isinstance(val, (jax.Array, np.ndarray)):
-        return jax.ShapeDtypeStruct(val.shape, val.dtype) if eqx.is_inexact_array(val) else None
     return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype) if eqx.is_inexact_array(x) else None, val)
 
 
 def _wrt_zero_template(var: str, val: Any) -> Any:
-    if isinstance(val, OpaqueHandle):
+    if isinstance(val, OpaqueHandle) or (isinstance(val, (jax.Array, np.ndarray)) and eqx.is_inexact_array(val)):
         return _zero_template(val)
-    if isinstance(val, (jax.Array, np.ndarray)) and eqx.is_inexact_array(val):
-        return jax.ShapeDtypeStruct(val.shape, val.dtype)
     raise ValueError(
         f"grad_wrt variable {var!r} must be a floating-point array or OpaqueHandle, "
         f"got {getattr(val, 'dtype', type(val).__name__)}"
@@ -388,22 +368,19 @@ def _combine_trees(items: Sequence[Any], *, stack: bool, axis: int = 0) -> Any:
 
 
 def _is_better(score: float, best: float | None, mode: str) -> bool:
-    if best is None or math.isnan(best):
-        return best is None or not math.isnan(score)
-    return False if math.isnan(score) else (score < best if mode == "min" else score > best)
+    if best is None:
+        return True
+    if math.isnan(score):
+        return False
+    return math.isnan(best) or (score < best if mode == "min" else score > best)
 
 
 def _exec_loop(
     op: LoopOp, op_index: int, outer_env: Mapping[str, Any], ctx: _ExecCtx, ad_plan: _AdPlan | None
 ) -> tuple[dict[str, Any], _LoopTape | None]:
     carry = {ck: outer_env[iv] for ck, iv in op.carry.items()}
-    closure = {v: outer_env[v] for v in _free_vars(op.body, set(op.carry))}
-    keep = set(op.carry_next.values()) | set(op.history)
-    if op.stop_if is not None:
-        keep.add(op.stop_if)
-    if op.track_best is not None:
-        keep.add(op.track_best.var)
-
+    keep = _loop_keep(op)
+    closure = {v: outer_env[v] for v in _free_vars(op.body, set(op.carry), keep)}
     history: dict[str, list[Any]] = {hv: [] for hv in op.history}
     best_score: float | None = None
     best_carry: dict[str, Any] | None = None
@@ -455,35 +432,27 @@ def _exec_map(
         val = outer_env[outer]
         if _has_opaque(val):
             raise ValueError(f"map input {outer!r} cannot be or contain an OpaqueHandle")
-        raw_ax = 0 if op.axes is None else op.axes.get(elem, 0)
         leaves = jax.tree.leaves(val)
-        if not leaves or any(not isinstance(getattr(leaf, "ndim", None), int) for leaf in leaves):
+        raw_ndims = [x.ndim for x in leaves if isinstance(getattr(x, "ndim", None), int)]
+        if not leaves or len(raw_ndims) != len(leaves) or len(set(raw_ndims)) != 1:
             raise ValueError(f"map input {outer!r} leaves must be arrays with uniform rank")
-        ndims = {int(leaf.ndim) for leaf in leaves}
-        if len(ndims) != 1:
-            raise ValueError(f"map input {outer!r} leaves must have uniform rank")
-        ndim = next(iter(ndims))
+        ndim = raw_ndims[0]
+        raw_ax = 0 if op.axes is None else op.axes.get(elem, 0)
         ax = raw_ax + ndim if raw_ax < 0 else raw_ax
-        if ax < 0 or ax >= ndim:
+        if not 0 <= ax < ndim:
             raise ValueError(f"map axis {raw_ax} out of bounds for {outer!r} (ndim={ndim})")
-        sizes = {int(leaf.shape[ax]) for leaf in leaves}
+        sizes = {int(x.shape[ax]) for x in leaves}
         if len(sizes) != 1:
             raise ValueError(f"map input {outer!r} leaves disagree along axis {ax}")
         n = next(iter(sizes))
-        if batch_size is None:
-            batch_size = n
-        elif n != batch_size:
+        if batch_size is not None and n != batch_size:
             raise ValueError(f"map batch size mismatch on {outer!r}: got {n}, expected {batch_size}")
-        axes[elem], mapped[elem] = ax, val
+        batch_size, axes[elem], mapped[elem] = n, ax, val
 
     if batch_size is None or batch_size < 1:
         raise ValueError("map batch size must be >= 1")
     mb = op.microbatch_size
-    ranges = (
-        [(i, i + 1) for i in range(batch_size)]
-        if mb == 1
-        else [(s, min(s + mb, batch_size)) for s in range(0, batch_size, mb)]
-    )
+    ranges = [(s, min(s + mb, batch_size)) for s in range(0, batch_size, mb)]
     closure = {v: outer_env[v] for v in _free_vars(op.body, set(op.xs))}
     keep = set(op.body.outputs)
     per_out: list[list[Any]] = [[] for _ in op.body.outputs]
@@ -506,12 +475,10 @@ def _exec_map(
         for i, b_out in enumerate(op.body.outputs):
             out_val = body_env[b_out]
             if mb > 1:
-                out_leaves = jax.tree.leaves(out_val)
-                if not out_leaves or any(
-                    not isinstance(getattr(leaf, "ndim", None), int)
-                    or int(leaf.ndim) < 1
-                    or int(leaf.shape[0]) != chunk_len
-                    for leaf in out_leaves
+                leaves = jax.tree.leaves(out_val)
+                if not leaves or any(
+                    not isinstance(getattr(x, "ndim", None), int) or int(x.ndim) < 1 or int(x.shape[0]) != chunk_len
+                    for x in leaves
                 ):
                     raise ValueError(
                         f"map microbatch output {b_out!r} leaves must have ndim >= 1 and shape[0] == {chunk_len}"
@@ -534,18 +501,19 @@ def _exec_body(
     wrt_vars: set[str] | None = None,
 ) -> tuple[dict[str, Any], tuple[list[Any], set[str]] | None]:
     op_reads = [_op_reads(op) for op in body.ops]
-    last_use = {v: i for i, reads in enumerate(op_reads) for v in reads}
-    for v in keep:
-        last_use[v] = len(body.ops)
+    last_use = {v: i for i, reads in enumerate(op_reads) for v in reads} | {v: len(body.ops) for v in keep}
     tape: list[Any] = []
     defined: set[str] = set()
     evictable = set(owned)
     body_id = id(body)
 
-    if wrt_tmpls is not None and wrt_vars:
-        for w in wrt_vars:
-            if w in env and w not in wrt_tmpls:
-                wrt_tmpls[w] = _wrt_zero_template(w, env[w])
+    def record_wrt(vals: Mapping[str, Any]) -> None:
+        if wrt_tmpls is not None and wrt_vars:
+            for v in wrt_vars:
+                if v in vals and v not in wrt_tmpls:
+                    wrt_tmpls[v] = _wrt_zero_template(v, vals[v])
+
+    record_wrt(env)
 
     for idx, op in enumerate(body.ops):
         check_aborted()
@@ -569,51 +537,44 @@ def _exec_body(
         elif isinstance(op, CallStageOp):
             rstage = ctx.stages[key]
             s_args = {p: env[v] for p, v in op.args.items()}
-            used = tuple(
-                p
-                for p, v in op.out.items()
-                if v in last_use
-                or (ad_plan is not None and v in ad_plan.bwd_reach)
-                or (wrt_vars is not None and v in wrt_vars)
-            )
-            out_ports = used or tuple(op.out)
-            if active:
-                assert ad_plan is not None
-                wrt = ad_plan.wrt_ports[idx]
-                use_remat = idx in ad_plan.remat or (ctx.saved_vjp_budget is not None and ctx.saved_vjp_budget[0] <= 0)
-                if use_remat:
-                    r_params = {**rstage.params, "fast_inference": False}
-                    s_outs = ctx.stage_cache.run_fwd_fast(
-                        rstage.stages, op.stage, s_args, params=r_params, out_ports=out_ports
-                    )
-                    tape.append(_StageTape(op, rstage, remat_args=s_args, remat_params=r_params, wrt_ports=wrt))
-                else:
-                    if ctx.saved_vjp_budget is not None:
-                        ctx.saved_vjp_budget[0] -= 1
-                    s_outs, handle = ctx.stage_cache.run_fwd_with_res(
-                        rstage.stages, op.stage, s_args, params=rstage.params or None, wrt=wrt, out_ports=out_ports
-                    )
-                    tape.append(_StageTape(op, rstage, handle=handle))
-            else:
-                s_outs = ctx.stage_cache.run_fwd_fast(
-                    rstage.stages, op.stage, s_args, params=rstage.params or None, out_ports=out_ports
+            keep_set = (ad_plan.bwd_reach if ad_plan is not None else frozenset()) | (wrt_vars or frozenset())
+            out_ports = tuple(p for p, v in op.out.items() if v in last_use or v in keep_set) or tuple(op.out)
+            budget = ctx.saved_vjp_budget
+            if active and ad_plan is not None and idx not in ad_plan.remat and (budget is None or budget[0] > 0):
+                if budget is not None:
+                    budget[0] -= 1
+                s_outs, handle = ctx.stage_cache.run_fwd_with_res(
+                    rstage.stages,
+                    op.stage,
+                    s_args,
+                    params=rstage.params or None,
+                    wrt=ad_plan.wrt_ports[idx],
+                    out_ports=out_ports,
                 )
+                tape.append(_StageTape(op, rstage, handle=handle))
+            else:
+                r_params = {**rstage.params, "fast_inference": False} if active else (rstage.params or None)
+                s_outs = ctx.stage_cache.run_fwd_fast(
+                    rstage.stages, op.stage, s_args, params=r_params, out_ports=out_ports
+                )
+                if active and ad_plan is not None:
+                    tape.append(
+                        _StageTape(
+                            op, rstage, remat_args=s_args, remat_params=r_params, wrt_ports=ad_plan.wrt_ports[idx]
+                        )
+                    )
             for port in out_ports:
                 if port not in s_outs:
                     raise KeyError(f"stage {op.stage!r} did not produce bound output port {port!r}")
                 new_vals[op.out[port]] = s_outs[port]
 
-        elif isinstance(op, LoopOp):
+        elif isinstance(op, (LoopOp, MapOp)):
             sub_ad = ad_plan.subs[idx] if (active and ad_plan is not None) else None
-            new_vals, ltape = _exec_loop(op, idx, env, ctx, sub_ad)
-            if ltape is not None:
-                tape.append(ltape)
-
-        elif isinstance(op, MapOp):
-            sub_ad = ad_plan.subs[idx] if (active and ad_plan is not None) else None
-            new_vals, mtape = _exec_map(op, env, ctx, sub_ad)
-            if mtape is not None:
-                tape.append(mtape)
+            new_vals, sub_tape = (
+                _exec_loop(op, idx, env, ctx, sub_ad) if isinstance(op, LoopOp) else _exec_map(op, env, ctx, sub_ad)
+            )
+            if sub_tape is not None:
+                tape.append(sub_tape)
 
         elif isinstance(op, GradOp):
             kept, grads = _run_ad_block(
@@ -623,20 +584,17 @@ def _exec_body(
                 keep_out=set(op.body.outputs),
                 grad_of=op.grad_of,
                 cotangents=op.cotangents,
-                grad_wrt=tuple(op.grad_out.keys()),
+                grad_wrt=tuple(op.grad_out),
                 ctx=ctx,
             )
-            new_vals = {o: kept[b] for b, o in zip(op.body.outputs, op.out, strict=True)}
-            for wrt_var, out_var in op.grad_out.items():
-                new_vals[out_var] = grads[wrt_var]
+            new_vals = {o: kept[b] for b, o in zip(op.body.outputs, op.out, strict=True)} | {
+                o: grads[w] for w, o in op.grad_out.items()
+            }
 
         env.update(new_vals)
         defined.update(new_vals)
         evictable.update(new_vals)
-        if wrt_tmpls is not None and wrt_vars:
-            for v, val in new_vals.items():
-                if v in wrt_vars and v not in wrt_tmpls:
-                    wrt_tmpls[v] = _wrt_zero_template(v, val)
+        record_wrt(new_vals)
 
         for v in op_reads[idx] | _op_defined(op):
             if v in evictable and last_use.get(v, -1) <= idx:
@@ -644,6 +602,14 @@ def _exec_body(
                 evictable.discard(v)
 
     return env, ((tape, defined) if ad_plan is not None else None)
+
+
+def _align_fn_ct(ct: Any, fl: bool, dt: str) -> Any:
+    if not fl or ct is None:
+        return None
+    target = _FLOAT_DTYPES[dt]
+    arr = ct if isinstance(ct, jax.Array) else jnp.asarray(ct, dtype=target)
+    return arr.astype(target) if (arr.dtype != target and jnp.issubdtype(arr.dtype, jnp.floating)) else arr
 
 
 def _run_backward(
@@ -709,14 +675,13 @@ def _run_backward(
                         step_seeds[nxt] = _add_ct(step_seeds.get(nxt), final_c[ck])
                 for hv, hct in hist_c.items():
                     step_seeds[hv] = _add_ct(step_seeds.get(hv), _slice_axis(hct, 0, t))
+                carry_cts = {}
                 if step_seeds:
-                    in_cts = _run_backward(itape, step_seeds, stage_cache)
-                    carry_cts = {ck: in_cts[ck] for ck in op.carry if ck in in_cts}
-                    for var, vct in in_cts.items():
-                        if var not in op.carry:
+                    for var, vct in _run_backward(itape, step_seeds, stage_cache).items():
+                        if var in op.carry:
+                            carry_cts[var] = vct
+                        else:
                             accum(var, vct)
-                else:
-                    carry_cts = {}
             for ck, ct in carry_cts.items():
                 accum(op.carry[ck], ct)
 
@@ -734,12 +699,10 @@ def _run_backward(
                     if o_out in outer_cts:
                         b_seeds[b_out] = _add_ct(b_seeds.get(b_out), _slice_axis(outer_cts[o_out], 0, key))
                 if b_seeds:
-                    in_cts = _run_backward(ctape, b_seeds, stage_cache)
-                    for k in op.xs:
-                        if k in in_cts:
-                            x_chunks[k][ci] = in_cts[k]
-                    for var, vct in in_cts.items():
-                        if var not in op.xs:
+                    for var, vct in _run_backward(ctape, b_seeds, stage_cache).items():
+                        if var in op.xs:
+                            x_chunks[var][ci] = vct
+                        else:
                             accum(var, vct)
             for elem, outer in op.xs.items():
                 chunks = x_chunks[elem]
@@ -752,18 +715,10 @@ def _run_backward(
             comp = rfn.compiled
             out_cts = [pop_out(v) for v in op.out]
             if any(ct is not None and fl for ct, fl in zip(out_cts, comp.out_is_float, strict=True)):
-                aligned: list[Any] = []
-                for ct, fl, dt in zip(out_cts, comp.out_is_float, comp.out_dtypes, strict=True):
-                    if not fl or ct is None:
-                        aligned.append(None)
-                    else:
-                        target_dt = _FLOAT_DTYPES[dt]
-                        arr = ct if isinstance(ct, jax.Array) else jnp.asarray(ct, dtype=target_dt)
-                        aligned.append(
-                            arr.astype(target_dt)
-                            if (arr.dtype != target_dt and jnp.issubdtype(arr.dtype, jnp.floating))
-                            else arr
-                        )
+                aligned = [
+                    _align_fn_ct(ct, fl, dt)
+                    for ct, fl, dt in zip(out_cts, comp.out_is_float, comp.out_dtypes, strict=True)
+                ]
                 for arg_var, in_ct in zip(op.args, comp.bwd(vjp_tree, *aligned), strict=True):
                     accum(arg_var, in_ct)
 
@@ -773,7 +728,8 @@ def _run_backward(
 
 
 def _validate_seed_cotangent(target: str, t_val: Any, s_val: Any) -> Any:
-    if isinstance(t_val, OpaqueHandle) or isinstance(s_val, OpaqueHandle):
+    is_opaque = isinstance(t_val, OpaqueHandle) or isinstance(s_val, OpaqueHandle)
+    if is_opaque:
         if not (isinstance(t_val, OpaqueHandle) and isinstance(s_val, OpaqueHandle)):
             raise ValueError(f"cotangent for {target!r} mismatches OpaqueHandle vs tensor")
         if (t_val.kind, t_val.binding) != (s_val.kind, s_val.binding):
@@ -781,28 +737,21 @@ def _validate_seed_cotangent(target: str, t_val: Any, s_val: Any) -> Any:
                 f"cotangent for {target!r} OpaqueHandle mismatch: "
                 f"expected ({t_val.kind!r}, {t_val.binding!r}), got ({s_val.kind!r}, {s_val.binding!r})"
             )
-        t_leaves, t_def = jax.tree.flatten(eqx.partition(t_val, eqx.is_inexact_array)[0])
-        s_leaves, s_def = jax.tree.flatten(eqx.partition(s_val, eqx.is_inexact_array)[0])
-        if t_def != s_def or not t_leaves:
-            raise ValueError(f"cotangent for {target!r} does not match target differentiable OpaqueHandle structure")
-        conv: list[jax.Array] = []
-        for tl, sl in zip(t_leaves, s_leaves, strict=True):
-            if tuple(int(d) for d in sl.shape) != tuple(int(d) for d in tl.shape):
-                raise ValueError(f"cotangent shape mismatch for {target!r}: got {sl.shape}, expected {tl.shape}")
-            conv.append(sl if isinstance(sl, jax.Array) else jnp.asarray(sl))
-        return jax.tree.unflatten(s_def, conv)
+        t_tree, s_tree = eqx.partition(t_val, eqx.is_inexact_array)[0], eqx.partition(s_val, eqx.is_inexact_array)[0]
+    else:
+        if _has_opaque(t_val) or _has_opaque(s_val):
+            raise ValueError(f"cotangent for {target!r} cannot mix nested OpaqueHandle and tensor values")
+        t_tree, s_tree = t_val, s_val
 
-    if _has_opaque(t_val) or _has_opaque(s_val):
-        raise ValueError(f"cotangent for {target!r} cannot mix nested OpaqueHandle and tensor values")
-    t_leaves, t_def = jax.tree.flatten(t_val)
-    s_leaves, s_def = jax.tree.flatten(s_val)
+    t_leaves, t_def = jax.tree.flatten(t_tree)
+    s_leaves, s_def = jax.tree.flatten(s_tree)
     if t_def != s_def or not t_leaves:
         raise ValueError(f"cotangent for {target!r} does not match target structure")
-    conv = []
+    conv: list[jax.Array] = []
     for tl, sl in zip(t_leaves, s_leaves, strict=True):
         ta = tl if isinstance(tl, jax.Array) else jnp.asarray(tl)
         sa = sl if isinstance(sl, jax.Array) else jnp.asarray(sl)
-        if not eqx.is_inexact_array(ta) or not eqx.is_inexact_array(sa):
+        if not is_opaque and (not eqx.is_inexact_array(ta) or not eqx.is_inexact_array(sa)):
             raise ValueError(
                 f"cotangent for {target!r} requires floating-point tensors, got target={ta.dtype}, seed={sa.dtype}"
             )
@@ -824,9 +773,7 @@ def _seed_cotangents(
             raise ValueError(f"grad_of {grad_of!r} must be a 0-D floating tensor, got {arr.dtype}{list(arr.shape)}")
         return {grad_of: jnp.ones_like(arr)}
     assert cotangents is not None
-    return {
-        target: _validate_seed_cotangent(target, env[target], env[seed_var]) for target, seed_var in cotangents.items()
-    }
+    return {t: _validate_seed_cotangent(t, env[t], env[s]) for t, s in cotangents.items()}
 
 
 def _run_ad_block(
@@ -841,28 +788,14 @@ def _run_ad_block(
     ctx: _ExecCtx,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     wrt_set = set(grad_wrt)
-    keep = set(keep_out)
-    if grad_of is not None:
-        targets = {grad_of}
-        keep.add(grad_of)
-    else:
-        assert cotangents is not None
-        targets = set(cotangents)
-        keep.update(cotangents.keys(), cotangents.values())
-
+    targets = {grad_of} if grad_of is not None else set(cotangents or ())
+    keep = set(keep_out) | targets | (set(cotangents.values()) if cotangents is not None else set())
     budget_before = ctx.saved_vjp_budget[0] if ctx.saved_vjp_budget is not None else None
     ad_plan = _analyze_ad(body, ctx, wrt_set, targets, budget_before)
     wrt_tmpls: dict[str, Any] = {}
     try:
         body_env, tape = _exec_body(
-            body,
-            env,
-            owned=owned,
-            keep=keep,
-            ctx=ctx,
-            ad_plan=ad_plan,
-            wrt_tmpls=wrt_tmpls,
-            wrt_vars=wrt_set,
+            body, env, owned=owned, keep=keep, ctx=ctx, ad_plan=ad_plan, wrt_tmpls=wrt_tmpls, wrt_vars=wrt_set
         )
         assert tape is not None
         kept = {v: body_env[v] for v in keep_out}
@@ -910,19 +843,15 @@ def execute_dag(
     keep_out = set(parsed.outputs) | set(parsed.fetch)
 
     referenced = set(parsed.inputs.values())
-    pre_release = tuple(hid for hid in parsed.release if hid not in referenced)
-    post_release = tuple(hid for hid in parsed.release if hid in referenced)
 
     def _do_release(ids: tuple[str, ...]) -> None:
-        if not ids:
-            return
-        if on_release is not None:
+        if ids and on_release is not None:
             on_release(ids)
-        elif isinstance(inputs, MutableMapping):
+        elif ids and isinstance(inputs, MutableMapping):
             for hid in ids:
                 inputs.pop(hid, None)
 
-    _do_release(pre_release)
+    _do_release(tuple(hid for hid in parsed.release if hid not in referenced))
 
     if parsed.grad_wrt:
         kept, grads = _run_ad_block(
@@ -937,16 +866,13 @@ def execute_dag(
         )
     else:
         body_env, _ = _exec_body(parsed, env, owned=set(env), keep=keep_out, ctx=ctx, ad_plan=None)
-        kept = {v: body_env[v] for v in keep_out}
+        kept, grads = {v: body_env[v] for v in keep_out}, {}
         body_env.clear()
-        grads = {}
 
     outputs = {v: kept[v] for v in parsed.outputs}
-    fetched: dict[str, Any] = {}
     for v in parsed.fetch:
         if _has_opaque(kept[v]):
             raise ValueError(f"cannot host-fetch OpaqueHandle variable {v!r}")
-        fetched[v] = to_host_numpy(kept[v])
-
-    _do_release(post_release)
+    fetched = {v: to_host_numpy(kept[v]) for v in parsed.fetch}
+    _do_release(tuple(hid for hid in parsed.release if hid in referenced))
     return DagResult(outputs, fetched, grads, ctx.cached_fns, tuple(parsed.release))

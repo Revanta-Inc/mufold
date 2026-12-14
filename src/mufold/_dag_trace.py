@@ -1,5 +1,6 @@
 """Jaxpr-to-``DagIR`` partitioner with DCE, contiguous pure-JAX grouping, and skeleton dedup."""
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import count
@@ -74,6 +75,10 @@ class _Scope:
     const_cache: dict[Any, str] = field(default_factory=dict)
 
 
+def _is_var(atom: Any) -> bool:
+    return not isinstance(atom, jax_core.Literal)
+
+
 def _contains_dag_prim(jaxpr_like: Any) -> bool:
     inner = getattr(jaxpr_like, "jaxpr", jaxpr_like)
     return any(
@@ -89,7 +94,7 @@ def _flatten_dag_jits(
     static_consts: dict[Any, Any],
     subst: dict[Any, Any] | None = None,
 ) -> tuple[list[Any], tuple[Any, ...]]:
-    """Inline ``jit``/``pjit`` wrappers containing DAG primitives and remap ``outvars`` accordingly."""
+    # Inline jit/pjit wrappers containing DAG primitives so stage/combinator ops are visible to partitioning.
     env = {} if subst is None else dict(subst)
 
     def remap(atom: Any) -> Any:
@@ -146,8 +151,6 @@ def _body_has_call_fn(body: DagBody) -> bool:
 
 
 class _DagBuilder:
-    """Partitions a traced ``ClosedJaxpr`` into a validated ``DagIR`` with DCE and skeleton dedup."""
-
     def __init__(self, *, fn_prefix: str, known_fn_ids: Mapping[str, str]) -> None:
         self._fn_prefix = sanitize_fn_name(fn_prefix)[:20]
         self._known_fn_ids = dict(known_fn_ids)
@@ -161,6 +164,12 @@ class _DagBuilder:
 
     def fresh_var(self) -> str:
         return f"v{next(self._var_counter)}"
+
+    def _bind_local(self, scope: _Scope, var: Any, vid: str | None = None) -> str:
+        vid = self.fresh_var() if vid is None else vid
+        scope.var_map[var] = vid
+        scope.local_vars.add(vid)
+        return vid
 
     def bind_handle_input(self, handle_id: str) -> str:
         if (vid := self._handle_to_var.get(handle_id)) is not None:
@@ -211,7 +220,6 @@ class _DagBuilder:
         return vid
 
     def resolve(self, atom: Any, scope: _Scope, *, require_local: bool = False) -> str:
-        """Resolve any jaxpr atom (literal, bound var, lazy input, or static const) to an SSA ``VarId``."""
         if isinstance(atom, jax_core.Literal):
             vid = self.emit_const_op(atom.val, getattr(atom.aval, "dtype", None), scope.ops)
             scope.local_vars.add(vid)
@@ -246,7 +254,7 @@ class _DagBuilder:
             live_after[idx] = set(live)
             if any(ov in live for ov in eqn.outvars):
                 keep_flags[idx] = True
-                live.update(a for a in eqn.invars if not isinstance(a, jax_core.Literal))
+                live.update(a for a in eqn.invars if _is_var(a))
         return keep_flags, live_after
 
     def build_block(self, eqns: Sequence[Any], scope: _Scope, root_vars: set[Any]) -> None:
@@ -296,11 +304,8 @@ class _DagBuilder:
                 )
             )
             arg_ids = [self.resolve(iv, scope) for iv in seg_invars]
-            out_ids = [self.fresh_var() for _ in seg_outvars]
+            out_ids = [self._bind_local(scope, ov) for ov in seg_outvars]
             scope.ops.append(self.emit_call_fn(skel, enc_ctx.const_values, arg_ids, out_ids))
-            for ov, vid in zip(seg_outvars, out_ids, strict=True):
-                scope.var_map[ov] = vid
-                scope.local_vars.add(vid)
 
         for idx, eqn in enumerate(eqns):
             if not keep_flags[idx]:
@@ -316,7 +321,7 @@ class _DagBuilder:
                     scope.opaque[ov] = op_info
                 continue
 
-            flush_lax(set(live_after[idx]) | {a for a in eqn.invars if not isinstance(a, jax_core.Literal)})
+            flush_lax(set(live_after[idx]) | {a for a in eqn.invars if _is_var(a)})
             if prim is stage_call_p:
                 self._lower_stage(eqn, live_after[idx], scope)
             elif prim is grad_op_p:
@@ -330,16 +335,13 @@ class _DagBuilder:
 
     def _lower_stage(self, eqn: Any, outer_live: set[Any], scope: _Scope) -> None:
         for p, a in zip(eqn.params["in_ports"], eqn.invars, strict=True):
-            if not isinstance(a, jax_core.Literal) and a in scope.dyn_len:
+            if _is_var(a) and a in scope.dyn_len:
                 raise ValueError(f"stage {eqn.params['stage']!r} port {p!r} cannot consume dynamic-length loop history")
         stage_args = {p: self.resolve(a, scope) for p, a in zip(eqn.params["in_ports"], eqn.invars, strict=True)}
         stage_out: dict[str, str] = {}
         for pname, ov, op_info in zip(eqn.params["out_ports"], eqn.outvars, eqn.params["out_opaque"], strict=True):
             if ov in outer_live:
-                vid = self.fresh_var()
-                stage_out[pname] = vid
-                scope.var_map[ov] = vid
-                scope.local_vars.add(vid)
+                stage_out[pname] = self._bind_local(scope, ov)
                 if op_info is not None:
                     scope.opaque[ov] = op_info
         if stage_out:
@@ -380,33 +382,28 @@ class _DagBuilder:
 
         flat_eqns, flat_outs = _flatten_dag_jits(sub_jaxpr.eqns, sub_jaxpr.outvars, sub.static_consts)
         loss_atom = flat_outs[eqn.params["loss_out_index"]]
-        roots = {a for a in (loss_atom, *(flat_outs[oi] for _, oi in live_keep)) if not isinstance(a, jax_core.Literal)}
+        roots = {a for a in (loss_atom, *(flat_outs[oi] for _, oi in live_keep)) if _is_var(a)}
         keep_flags, _ = self._compute_live(flat_eqns, roots)
         live_eqns = [e for e, keep in zip(flat_eqns, keep_flags, strict=True) if keep]
-        live_atoms = set(roots)
-        for e in live_eqns:
-            live_atoms.update(a for a in e.invars if not isinstance(a, jax_core.Literal))
+        live_atoms = set(roots) | {a for e in live_eqns for a in e.invars if _is_var(a)}
 
+        # GradOp differentiates by SSA VarId; isolate any wrt arg aliased with another live input/closure handle.
         ref_hids: list[str] = []
         _collect_handle_ref_ids(live_eqns, ref_hids)
-        vid_counts: dict[str, int] = {}
-        for cvar, v in sub.var_map.items():
-            if cvar in live_atoms:
-                vid_counts[v] = vid_counts.get(v, 0) + 1
-        for ivar, v in zip(sub_jaxpr.invars, arg_vids, strict=True):
-            if ivar in live_atoms:
-                vid_counts[v] = vid_counts.get(v, 0) + 1
-        for hid in ref_hids:
-            if (existing := self._handle_to_var.get(hid)) is not None:
-                vid_counts[existing] = vid_counts.get(existing, 0) + 1
+        vid_counts = Counter(
+            [
+                *(v for cvar, v in sub.var_map.items() if cvar in live_atoms),
+                *(v for ivar, v in zip(sub_jaxpr.invars, arg_vids, strict=True) if ivar in live_atoms),
+                *(self._handle_to_var[hid] for hid in ref_hids if hid in self._handle_to_var),
+            ]
+        )
 
         wrt_set = set(wrt_indices)
         wrt_dag_vars: list[str] = []
         for i, (ivar, outer_atom, outer_vid) in enumerate(zip(sub_jaxpr.invars, arg_atoms, arg_vids, strict=True)):
-            is_op = not isinstance(outer_atom, jax_core.Literal) and outer_atom in outer.opaque
             if i in wrt_set:
-                if vid_counts.get(outer_vid, 0) > 1:
-                    if is_op:
+                if vid_counts[outer_vid] > 1:
+                    if _is_var(outer_atom) and outer_atom in outer.opaque:
                         raise ValueError("cannot differentiate with respect to an aliased OpaqueToken")
                     outer_vid = self.emit_identity_op(outer_vid, ivar.aval, sub.ops)
                     sub.local_vars.add(outer_vid)
@@ -418,8 +415,8 @@ class _DagBuilder:
 
         grad_of_var = self.resolve(loss_atom, sub)
         body_outputs = tuple(self.resolve(flat_outs[oi], sub) for _, oi in live_keep)
-        out_vars = tuple(self.fresh_var() for _ in live_keep)
-        grad_out_vars = tuple(self.fresh_var() for _ in wrt_dag_vars)
+        out_vars = tuple(self._bind_local(outer, eqn.outvars[pos]) for pos, _ in live_keep)
+        grad_out_vars = tuple(self._bind_local(outer, ov) for ov in eqn.outvars[len(all_keep) :])
         outer.ops.append(
             GradOp(
                 body=DagBody(ops=tuple(sub.ops), outputs=body_outputs),
@@ -428,15 +425,10 @@ class _DagBuilder:
                 out=out_vars,
             )
         )
-        for (pos, oi), vid in zip(live_keep, out_vars, strict=True):
-            ov = eqn.outvars[pos]
-            outer.var_map[ov] = vid
-            outer.local_vars.add(vid)
-            _copy_tags(flat_outs[oi], ov, sub, outer)
-        for ov, vid, wi in zip(eqn.outvars[len(all_keep) :], grad_out_vars, wrt_indices, strict=True):
-            outer.var_map[ov] = vid
-            outer.local_vars.add(vid)
-            if not isinstance(arg_atoms[wi], jax_core.Literal) and arg_atoms[wi] in outer.opaque:
+        for pos, oi in live_keep:
+            _copy_tags(flat_outs[oi], eqn.outvars[pos], sub, outer)
+        for ov, wi in zip(eqn.outvars[len(all_keep) :], wrt_indices, strict=True):
+            if _is_var(arg_atoms[wi]) and arg_atoms[wi] in outer.opaque:
                 outer.opaque[ov] = outer.opaque[arg_atoms[wi]]
 
     def _lower_loop(self, eqn: Any, outer_live: set[Any], outer: _Scope) -> None:
@@ -456,8 +448,8 @@ class _DagBuilder:
         for i in range(n_carry):
             ivar, nxt_atom, outer_atom = sub_jaxpr.invars[i], flat_outs[i], init_atoms[i]
             outer_vid = self.resolve(outer_atom, outer)
-            is_op = not isinstance(outer_atom, jax_core.Literal) and outer_atom in outer.opaque
-            if is_op and nxt_atom is ivar:
+            # Invariant opaque carries bypass carry_map since opaque handles cannot emit identity CallFnOps.
+            if _is_var(outer_atom) and outer_atom in outer.opaque and nxt_atom is ivar:
                 sub.var_map[ivar] = outer_vid
                 _copy_tags(outer_atom, ivar, outer, sub)
                 carry_keys.append(None)
@@ -478,7 +470,7 @@ class _DagBuilder:
             *((flat_outs[stop_idx],) if stop_idx is not None else ()),
             *((flat_outs[tb_idx],) if tb_idx is not None else ()),
         ]
-        self.build_block(flat_eqns, sub, {a for a in root_atoms if not isinstance(a, jax_core.Literal)})
+        self.build_block(flat_eqns, sub, {a for a in root_atoms if _is_var(a)})
 
         carry_next = {
             ck: self.resolve(flat_outs[i], sub, require_local=True) for i, ck in enumerate(carry_keys) if ck is not None
@@ -490,13 +482,10 @@ class _DagBuilder:
             else TrackBest(var=self.resolve(flat_outs[tb_idx], sub, require_local=True), mode=tb_mode)
         )
 
-        hist_vars: list[str] = []
-        hist_pos_to_var: dict[int, str] = {}
-        for hi in live_hist_pos:
-            hv = self.resolve(flat_outs[hist_indices[hi]], sub, require_local=True)
-            hist_pos_to_var[hi] = hv
-            if hv not in hist_vars:
-                hist_vars.append(hv)
+        hist_pos_to_var = {
+            hi: self.resolve(flat_outs[hist_indices[hi]], sub, require_local=True) for hi in live_hist_pos
+        }
+        hist_vars = tuple(dict.fromkeys(hist_pos_to_var.values()))
 
         loop_out: dict[str, str] = {}
         for i, ck in enumerate(carry_keys):
@@ -505,10 +494,7 @@ class _DagBuilder:
                 outer.var_map[ov] = self.resolve(init_atoms[i], outer)
                 _copy_tags(init_atoms[i], ov, outer, outer)
             elif ov in outer_live:
-                vid = self.fresh_var()
-                loop_out[ck] = vid
-                outer.var_map[ov] = vid
-                outer.local_vars.add(vid)
+                loop_out[ck] = self._bind_local(outer, ov)
                 _copy_tags(flat_outs[i], ov, sub, outer)
 
         hist_outer: dict[str, str] = {}
@@ -537,7 +523,7 @@ class _DagBuilder:
                 body=DagBody(ops=tuple(sub.ops)),
                 stop_if=stop_var,
                 track_best=track_best_obj,
-                history=tuple(hist_vars),
+                history=hist_vars,
                 out=loop_out,
             )
         )
@@ -552,7 +538,7 @@ class _DagBuilder:
         xs_map: dict[str, str] = {}
         axes_map: dict[str, int] = {}
         for ivar, outer_atom, ax in zip(sub_jaxpr.invars, eqn.invars[n_dyn:], eqn.params["mapped_axes"], strict=True):
-            if not isinstance(outer_atom, jax_core.Literal) and outer_atom in outer.dyn_len:
+            if _is_var(outer_atom) and outer_atom in outer.dyn_len:
                 raise ValueError("map cannot slice a dynamic-length history variable from an early-stopping loop")
             elem_var = self.fresh_var()
             xs_map[elem_var] = self.resolve(outer_atom, outer)
@@ -560,9 +546,7 @@ class _DagBuilder:
             sub.var_map[ivar] = elem_var
 
         live_out_pos = [i for i, ov in enumerate(eqn.outvars) if ov in outer_live]
-        self.build_block(
-            flat_eqns, sub, {flat_outs[i] for i in live_out_pos if not isinstance(flat_outs[i], jax_core.Literal)}
-        )
+        self.build_block(flat_eqns, sub, {flat_outs[i] for i in live_out_pos if _is_var(flat_outs[i])})
         map_body = DagBody(ops=tuple(sub.ops), outputs=tuple(self.resolve(flat_outs[i], sub) for i in live_out_pos))
         if mb_size > 1 and batch_size > mb_size and batch_size % mb_size != 0 and _body_has_call_fn(map_body):
             raise ValueError(
@@ -570,20 +554,13 @@ class _DagBuilder:
                 "for a body containing static-shape JAX ops (CallFnOp)"
             )
 
-        outer_out_vars: list[str] = []
-        for i in live_out_pos:
-            o_vid = self.fresh_var()
-            outer_out_vars.append(o_vid)
-            outer.var_map[eqn.outvars[i]] = o_vid
-            outer.local_vars.add(o_vid)
-
         outer.ops.append(
             MapOp(
                 xs=xs_map,
                 axes=axes_map if any(ax != 0 for ax in axes_map.values()) else None,
                 microbatch_size=mb_size,
                 body=map_body,
-                out=tuple(outer_out_vars),
+                out=tuple(self._bind_local(outer, eqn.outvars[i]) for i in live_out_pos),
             )
         )
 
@@ -636,7 +613,7 @@ def trace_dag(
             scope.opaque[ivar] = op_info
 
     flat_eqns, flat_outs = _flatten_dag_jits(closed.jaxpr.eqns, closed.jaxpr.outvars, scope.static_consts)
-    builder.build_block(flat_eqns, scope, {ov for ov in flat_outs if not isinstance(ov, jax_core.Literal)})
+    builder.build_block(flat_eqns, scope, {ov for ov in flat_outs if _is_var(ov)})
     out_vars = tuple(builder.resolve(ov, scope) for ov in flat_outs)
     unique_outs = tuple(dict.fromkeys(out_vars))
     dag_ir = DagIR(
