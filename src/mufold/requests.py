@@ -160,11 +160,14 @@ def polymer_modifications(sequence: str, modifications: Sequence[Modification]) 
     return modifications
 
 
-type AtomRef = tuple[str, int, str]
+type AtomName = tuple[str, int, str]
+type AtomRef = tuple[str, int, str | int]
+type NamedBond = tuple[AtomName, AtomName]
 
 
 def atom_ref(ref: AtomRef) -> AtomRef:
-    """Validate a chain ID, 1-based residue number, and CCD atom name."""
+    """Validate a chain ID, 1-based residue number, and atom: a CCD atom name, or the atom map number that marks
+    an atom in a SMILES ligand, such as 1 for ``[CH2:1]``."""
     chain, residue, atom = ref
     if not (
         isinstance(chain, str)
@@ -172,16 +175,19 @@ def atom_ref(ref: AtomRef) -> AtomRef:
         and isinstance(residue, int)
         and not isinstance(residue, bool)
         and residue >= 1
-        and isinstance(atom, str)
-        and bool(atom)
+        and (
+            (isinstance(atom, str) and bool(atom))
+            or (isinstance(atom, int) and not isinstance(atom, bool) and atom >= 1)
+        )
     ):
-        raise ValueError(f"bond atoms are (chain id, 1-based residue, atom name), got {ref!r}")
+        raise ValueError(f"bond atoms are (chain id, 1-based residue, atom name or atom map), got {ref!r}")
     return chain, residue, atom
 
 
 @dataclass(frozen=True, slots=True)
 class Bond:
-    """A covalent bond between named atoms, with 1-based residue numbers within each chain."""
+    """A covalent bond between two atoms, each named or, in a SMILES ligand, marked by an atom map, with 1-based
+    residue numbers within each chain."""
 
     atom1: AtomRef
     atom2: AtomRef

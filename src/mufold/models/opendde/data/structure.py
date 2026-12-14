@@ -7,7 +7,7 @@ import numpy as np
 from biotite.structure import AtomArray, BondList, BondType
 
 from mufold.ccd import Component as CustomComponent
-from mufold.job import Bond, Job, Ligand, MolType, resolved_chain_ids
+from mufold.job import Job, Ligand, MolType, resolved_chain_ids
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups
 from mufold.models.opendde.data.constants import (
     DNA_ONE_TO_CCD,
@@ -16,7 +16,7 @@ from mufold.models.opendde.data.constants import (
     RNA_ONE_TO_CCD,
     STD_RESIDUES,
 )
-from mufold.requests import InputCapabilities, auto_ligand_code, collect_components, used_component_codes
+from mufold.requests import InputCapabilities, NamedBond, auto_ligand_code, collect_components, used_component_codes
 
 __all__ = [
     "CAPABILITIES",
@@ -273,7 +273,7 @@ def chains_for_job(job: Job) -> list[Chain]:
 
 def apply_covalent_bonds(
     atom_array: AtomArray,
-    bonds: Sequence[Bond],
+    bonds: Sequence[NamedBond],
     *,
     components: Mapping[str, CustomComponent] | None = None,
 ) -> AtomArray:
@@ -283,9 +283,9 @@ def apply_covalent_bonds(
     assert atom_array.bonds is not None
     existing = {(min(int(i), int(j)), max(int(i), int(j))) for i, j, _ in atom_array.bonds.as_array()}
     added: dict[int, int] = {}
-    for bond in bonds:
-        left = _endpoint_atom(atom_array, *bond.atom1)
-        right = _endpoint_atom(atom_array, *bond.atom2)
+    for atom1, atom2 in bonds:
+        left = _endpoint_atom(atom_array, *atom1)
+        right = _endpoint_atom(atom_array, *atom2)
         pair = (min(left, right), max(left, right))
         if pair in existing:
             continue

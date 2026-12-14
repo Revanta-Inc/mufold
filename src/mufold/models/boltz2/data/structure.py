@@ -319,7 +319,9 @@ def smiles_to_mol(smiles: str, *, seed: int) -> Any:
     return mol
 
 
-def standardize(smiles: str) -> str:
+def standardize(smiles: str) -> tuple[str, list[int | None]]:
+    """`smiles` standardized as the reference does, and the index each atom of ``Chem.MolFromSmiles(smiles)`` has
+    in the result, None where standardizing drops it."""
     from rdkit import Chem
     from rdkit.Chem.MolStandardize import rdMolStandardize
 
@@ -337,6 +339,9 @@ def standardize(smiles: str) -> str:
         ) from err
 
     mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    for atom in mol.GetAtoms():
+        atom.SetIntProp("origin", atom.GetIdx())
+    source = Chem.RemoveHs(Chem.Mol(mol))
     if exclude_flag(mol, includeRDKitSanitization=False):
         raise ValueError("Molecule is excluded")
     mol.UpdatePropertyCache(strict=False)  # The fragment chooser reads implicit valences, which sanitize=False skips.
@@ -345,7 +350,9 @@ def standardize(smiles: str) -> str:
     smiles = Chem.MolToSmiles(mol)
     if Chem.MolFromSmiles(smiles) is None:
         raise ValueError("Molecule is broken")
-    return smiles
+    written = [mol.GetAtomWithIdx(i) for i in mol.GetPropsAsDict(True, True)["_smilesAtomOutputOrder"]]
+    index = {atom.GetIntProp("origin"): i for i, atom in enumerate(written) if atom.HasProp("origin")}
+    return smiles, [index.get(atom.GetIntProp("origin")) for atom in source.GetAtoms()]
 
 
 def _mol_weight(mol: Any) -> float:
@@ -489,6 +496,7 @@ def build_target(
     extra_mols: dict[str, CCDMol] = {}
     components: dict[str, Component] = dict(custom)
     chains: dict[str, _Chain] = {}
+    smiles_atom_names: dict[str, Sequence[str | None]] = {}
     chain_to_msa: dict[str, ChainMSA | None] = {}
     entity_to_seq: dict[int, str] = {}
     species_ids: dict[str, int] = {}
@@ -569,7 +577,7 @@ def build_target(
                 affinity_mw,
             )
         else:
-            smiles = standardize(first.smiles) if is_affinity else first.smiles
+            smiles, moved = standardize(first.smiles) if is_affinity else (first.smiles, None)
             mol = smiles_to_mol(smiles, seed=first.seed if seed is None else seed)
             mol_no_h = _remove_hs(mol)
             if is_affinity:
@@ -583,6 +591,10 @@ def build_target(
             extra_mols[name] = CCDMol.from_rdkit(name, mol_no_h, keep_binary=False)
             components[name] = Component.from_mol(mol, code=name, name=smiles)
             residue = parse_ccd_residue(name, mol, 0)
+            names: Sequence[str | None] = residue.atom_names
+            if moved is not None:
+                names = [None if index is None else residue.atom_names[index] for index in moved]
+            smiles_atom_names.update(dict.fromkeys(ids, names))
             ligand_id += 1
             parsed = _Chain(
                 entity_id,
@@ -602,8 +614,7 @@ def build_target(
     chain_to_idx = {name: i for i, name in enumerate(chains)}
 
     connections, pockets, contacts = [], [], []
-    for bond in job.bonds:
-        (c1, r1, a1), (c2, r2, a2) = bond.atom1, bond.atom2
+    for (c1, r1, a1), (c2, r2, a2) in job.named_bonds(smiles_atom_names):
         i_c1, i_r1, i_a1 = _lookup(atom_idx_map, (c1, r1 - 1, a1))  # 1-indexed
         i_c2, i_r2, i_a2 = _lookup(atom_idx_map, (c2, r2 - 1, a2))
         connections.append((i_c1, i_c2, i_r1, i_r2, i_a1, i_a2, const.bond_type_ids["COVALENT"]))

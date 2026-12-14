@@ -17,7 +17,7 @@ import numpy as np
 
 from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
-from mufold.job import DNA, RNA, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, AtomRef, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
 from mufold.output import sample_mean_plddt, write_confidence, write_distogram
 from mufold.prediction import Sample, StructurePrediction
 from mufold.soft import SoftInputs, SoftSequence
@@ -165,13 +165,10 @@ def prepare_prediction(
         else:
             raise ValueError(f"unsupported component kind: {kind}")
 
-    bonds = [
-        Bond(
-            (b["atom1"]["chain_id"], int(b["atom1"]["residue"]), b["atom1"]["atom_name"]),
-            (b["atom2"]["chain_id"], int(b["atom2"]["residue"]), b["atom2"]["atom_name"]),
-        )
-        for b in assembly.get("bonds", [])
-    ]
+    def atom(ref: Mapping[str, Any]) -> AtomRef:
+        return ref["chain_id"], int(ref["residue"]), ref["atom_name"] if "atom_name" in ref else int(ref["atom_map"])
+
+    bonds = [Bond(atom(b["atom1"]), atom(b["atom2"])) for b in assembly.get("bonds", [])]
     job = Job(name=name, sequences=entries, bonds=bonds)
     # Soft sequences apply to every chain of their component, including chain IDs mufold assigns.
     chain_ids = resolved_chain_ids(job) if soft_specs else []
