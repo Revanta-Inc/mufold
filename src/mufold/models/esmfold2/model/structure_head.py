@@ -33,6 +33,8 @@ class AtomFeatures(NamedTuple):
     ref_atom_name_chars: Int[Array, "atoms 4"]
     ref_space_uid: Int[Array, " atoms"]
     atom_to_token: Int[Array, " atoms"]
+    token_atom_index: Int[Array, "tokens slots"] | None = None
+    token_atom_mask: Float[Array, "tokens slots"] | None = None
 
 
 class Prepared(NamedTuple):
@@ -173,6 +175,8 @@ class DiffusionModule(eqx.Module):
             windowed=windowed,
             modulations=prepared.enc_modulations,
             w_qkvgs=prepared.enc_w_qkvg,
+            token_atom_index=atoms.token_atom_index,
+            token_atom_mask=atoms.token_atom_mask,
         )
         a = enc.a + self.s_to_token(self.s_step_norm(s))
         a = self.token_transformer(

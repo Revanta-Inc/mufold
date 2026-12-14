@@ -167,3 +167,22 @@ def test_kabsch_vjp(case: str, smooth: bool) -> None:
         eps = 1e-3
         fd = float(jnp.sum((_kabsch_rotation(cov + eps * d) - _kabsch_rotation(cov - eps * d)) * probe) / (2 * eps))
         np.testing.assert_allclose(float(jnp.sum(g * d)), fd, rtol=2e-3, atol=2e-3)
+
+
+def test_weighted_rigid_align_dispatches_highest_precision(monkeypatch):
+    import mufold.geometry as geom
+
+    true, pred, ones = _inputs()
+    calls = []
+
+    def fake_align(tc, pc, wt, mk, *, min_weight=0.0, fallback=None):
+        calls.append(tc.shape)
+        assert fallback is not None
+        return fallback(tc, pc, wt, mk)
+
+    monkeypatch.setattr(geom, "cuda_dt_op", lambda flag, op: fake_align)
+    weighted_rigid_align(true, pred, ones, ones, precision=None)
+    weighted_rigid_align(true, pred, ones, ones, precision=jax.lax.Precision.HIGHEST)
+    assert len(calls) == 2
+    weighted_rigid_align(true, pred, ones, ones, precision=jax.lax.Precision.DEFAULT)
+    assert len(calls) == 2

@@ -58,16 +58,22 @@ class SingleConditioning(eqx.Module):
         self.fourier_to_single = linear(dim_fourier, 2 * token_s, keys[2])
         self.transitions = [Transition(2 * token_s, transition_expansion_factor * 2 * token_s, key=k) for k in keys[3:]]
 
+    def static(self, s_trunk: Array, s_inputs: Array) -> Float[Array, "n c"]:
+        """The noise-independent half of ``SingleConditioning``."""
+        return self.single_embed(self.norm_single(jnp.concatenate([s_trunk, s_inputs], axis=-1)))
+
+    def step(self, times: Float[Array, " S"], s_static: Float[Array, "n c"]) -> Float[Array, "S n c"]:
+        normed_fourier = self.norm_fourier(self.fourier_embed(times))
+        s = self.fourier_to_single(normed_fourier)[:, None, :] + s_static[None]
+        for transition in self.transitions:
+            s = transition(s) + s
+        return s
+
     def __call__(self, times: Float[Array, " S"], s_trunk: Array, s_inputs: Array) -> Float[Array, "S n c"]:
         """`times` may be `[1]` (one level shared by every sample): the result then has a size-1 sample axis that
         broadcasts.
         """
-        s = self.single_embed(self.norm_single(jnp.concatenate([s_trunk, s_inputs], axis=-1)))
-        normed_fourier = self.norm_fourier(self.fourier_embed(times))
-        s = self.fourier_to_single(normed_fourier)[:, None, :] + s[None]
-        for transition in self.transitions:
-            s = transition(s) + s
-        return s
+        return self.step(times, self.static(s_trunk, s_inputs))
 
 
 class PairwiseConditioning(eqx.Module):

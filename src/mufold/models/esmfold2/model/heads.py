@@ -341,6 +341,17 @@ class _ConfidenceHeadBase(eqx.Module):
     ) -> dict[str, Array]:
         """What the variant adds to the pLDDT outputs: PAE, and for the release head PDE and resolved logits."""
 
+    def prepare_trunk(
+        self, z: Array, kernel: TriangleKernel, *, trunk_dtype: DTypeLike | None = None, remat: bool = False
+    ) -> tuple[Any, Any] | None:
+        use_bf16 = bf16_pair_carry(
+            int(z.shape[0]), precision="bf16" if trunk_dtype == jnp.bfloat16 else "fp32", remat=remat
+        )
+        with autocast(trunk_dtype):
+            return self.folding_trunk.prepare_weights(
+                jax.ShapeDtypeStruct(z.shape, jnp.bfloat16 if use_bf16 else jnp.float32), kernel
+            )
+
     def __call__(
         self,
         s_inputs: Float[Array, "n d_inputs"],
@@ -361,6 +372,7 @@ class _ConfidenceHeadBase(eqx.Module):
         trunk_dtype: DTypeLike | None = None,
         keep_logits: bool = True,
         compute_tm_expected: bool = False,
+        prepared: tuple[Any, Any] | None = None,
     ) -> dict[str, Array]:
         n = int(z.shape[0])
         use_bf16_pair = bf16_pair_carry(n, precision="bf16" if trunk_dtype == jnp.bfloat16 else "fp32", remat=remat)
@@ -380,7 +392,7 @@ class _ConfidenceHeadBase(eqx.Module):
             pair = self._add_distance_embedding(initial_pair, x_pred, distogram_atom_idx)
         pmask = _pair_mask(token_attention_mask)
         with autocast(trunk_dtype):
-            delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat)
+            delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat, prepared=prepared)
         pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
         single_at_atoms = self.row_attention_pooling(pair, token_attention_mask)[atom_to_token]
         plddt_logits = self.plddt_logits(single_at_atoms, intra_token_idx)

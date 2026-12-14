@@ -48,15 +48,18 @@ class Transition(eqx.Module):
         chunk_size: int | None = None,
         kernel: TriangleKernel = "xla",
         residual: bool = False,
+        update: Float[Array, "... c"] | None = None,
     ) -> Float[Array, "... c"]:
         if chunk_size is not None and chunk_size < 0:
             raise ValueError("chunk_size must be non-negative")
-        fused = self._fused(x, residual) if kernel != "xla" else None
+        fused = self._fused(x, residual, update=update) if kernel != "xla" else None
         if fused is not None:
             return fused
+        if update is not None:
+            x = x + update
         if chunk_size == 0:
-            update = self._apply(x)
-            return x + update if residual else update
+            out = self._apply(x)
+            return x + out if residual else out
         return self._chunked(x, chunk_size, residual=residual)
 
     def _weights(self) -> tuple[Array, Array] | None:
@@ -67,7 +70,9 @@ class Transition(eqx.Module):
         stacked = jnp.concatenate([a.weight, b.weight]) if self.stacked_ab is None else self.stacked_ab
         return stacked, out.weight
 
-    def _fused(self, x: Float[Array, "... c"], residual: bool) -> Float[Array, "... c"] | None:
+    def _fused(
+        self, x: Float[Array, "... c"], residual: bool, *, update: Float[Array, "... c"] | None = None
+    ) -> Float[Array, "... c"] | None:
         weights, norm = self._weights(), self.layernorm1
         dtype = compute_dtype() or x.dtype
         if weights is None or norm.weight is None or norm.bias is None:
@@ -75,7 +80,7 @@ class Transition(eqx.Module):
         if not fused_swiglu_supported(dtype, x.shape[-1], *weights):
             return None
         return swiglu_transition(
-            x, norm.weight, norm.bias, *weights, eps=norm.eps, residual=residual, matmul_dtype=dtype
+            x, norm.weight, norm.bias, *weights, eps=norm.eps, residual=residual, update=update, matmul_dtype=dtype
         )
 
     def _apply(self, x: Float[Array, "... c"]) -> Float[Array, "... c"]:

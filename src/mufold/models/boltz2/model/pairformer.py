@@ -154,6 +154,24 @@ class PairformerLayer(eqx.Module):
         return (self.attention, self.transition_s)
 
 
+def _prepare_pair_stack(
+    layers: list | Stacked, what: str, z: Any, kernel: TriangleKernelSpec
+) -> tuple[Any, Any, Any, Any]:
+    stacked, static = stack_blocks(layers, what)
+    sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
+    plan = _plan_pair_layer(sample, z, kernel)
+    prepared = None
+    if plan is not None:
+        infer = cuda_infer(split_triangle_kernels(kernel)[0])
+        assert infer is not None
+        prepared = _prepare_pair_layer(stacked, plan, infer)
+    else:
+        stacked = cast_stacked_bf16(
+            stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
+        )
+    return stacked, static, plan, prepared
+
+
 class PairformerModule(eqx.Module):
     layers: list[PairformerLayer] | Stacked
 
@@ -177,18 +195,7 @@ class PairformerModule(eqx.Module):
         self, z: Float[Array, "n n c_z"], kernel: TriangleKernelSpec = "auto"
     ) -> tuple[Any, Any, Any, Any, Array | None]:
         """Pre-stack and optionally FP8-quantize pair weights once outside a recycle or sample loop."""
-        stacked, static = stack_blocks(self.layers, "Pairformer")
-        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_layer(sample, z, kernel)
-        prepared = None
-        if plan is not None:
-            infer = cuda_infer(split_triangle_kernels(kernel)[0])
-            assert infer is not None
-            prepared = _prepare_pair_layer(stacked, plan, infer)
-        else:
-            stacked = cast_stacked_bf16(
-                stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"
-            )
+        stacked, static, plan, prepared = _prepare_pair_stack(self.layers, "Pairformer", z, kernel)
         attn = stacked.attention
         qkvg = (
             jnp.concatenate([attn.proj_q.weight, attn.proj_k.weight, attn.proj_v.weight, attn.proj_g.weight], axis=-2)
@@ -288,6 +295,10 @@ class PairformerNoSeqModule(eqx.Module):
             for k in jax.random.split(key, num_blocks)
         ]
 
+    def prepare_pair(self, z: Any, kernel: TriangleKernelSpec = "auto") -> tuple[Any, Any, Any, Any]:
+        """Pre-stack and optionally FP8-quantize pair weights once outside a recycle or template loop."""
+        return _prepare_pair_stack(self.layers, "PairformerNoSeq", z, kernel)
+
     def __call__(
         self,
         z: Float[Array, "n n c_z"],
@@ -295,21 +306,16 @@ class PairformerNoSeqModule(eqx.Module):
         *,
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
+        prepared_stack: tuple[Any, Any, Any, Any] | None = None,
     ) -> Float[Array, "n n c_z"]:
         z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32
         z_carry = z.astype(z_dtype)
         if not self.layers:
             return z_carry
-        stacked, static = stack_blocks(self.layers, "PairformerNoSeq")
-        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        plan = _plan_pair_layer(sample, z_carry, kernel)
-        prepared = None
-        if plan is not None:
-            infer = cuda_infer(split_triangle_kernels(kernel)[0])
-            assert infer is not None
-            prepared = _prepare_pair_layer(stacked, plan, infer)
+        if prepared_stack is not None:
+            stacked, static, plan, prepared = prepared_stack
         else:
-            stacked = cast_stacked_bf16(stacked)
+            stacked, static, plan, prepared = self.prepare_pair(z_carry, kernel)
         return scan_steps(
             lambda carry_, xs: eqx.combine(xs[0], static)(
                 carry_, pair_mask, kernel=kernel, pair_plan=plan, prepared_pair=xs[1]

@@ -92,8 +92,10 @@ class Transition(eqx.Module):
         *,
         kernel: TriangleKernel = "xla",
         added: Float[Array, "... c"] | None = None,
+        residual: bool | None = None,
     ) -> Float[Array, "... c"]:
         """The transition of `x`, or of `x + added` (the residual add before it, fused with it on a GPU)."""
+        use_residual = self.residual if residual is None else residual
         norm, w12, w3 = self.norm, self.ffn.w12.weight, self.ffn.w3.weight
         dtype = compute_dtype() or x.dtype
         if kernel != "xla" and fused_swiglu_supported(dtype, x.shape[-1], w12, w3):
@@ -106,13 +108,13 @@ class Transition(eqx.Module):
                 w12,
                 w3,
                 eps=norm.eps,
-                residual=self.residual,
+                residual=use_residual,
                 update=added,
                 matmul_dtype=dtype,
             )
         if added is not None:
             x = x + added
-        return _swiglu_chunked(x, self.norm, w12, self.ffn.w3, None, residual=self.residual)
+        return _swiglu_chunked(x, self.norm, w12, self.ffn.w3, None, residual=use_residual)
 
 
 class TriangleMultiplicativeBlock(eqx.Module):
@@ -221,7 +223,7 @@ class FoldingTrunk(eqx.Module):
             PairUpdateBlock(d_pair, expansion_ratio, key=block_key) for block_key in jax.random.split(key, n_layers)
         ]
 
-    def prepare_weights(self, pair: Array, kernel: TriangleKernel) -> tuple[Any, Any] | None:
+    def prepare_weights(self, pair: Any, kernel: TriangleKernel) -> tuple[Any, Any] | None:
         """Pre-prepare stacked pair-block weights once outside a recurrence loop."""
         if not self.blocks:
             return None

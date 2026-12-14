@@ -41,6 +41,7 @@ class DenoiserContext(eqx.Module):
 
     atoms: AtomConditioning
     token: Prepared | None
+    single_s: Float[Array, "... n c_s"] | None = None
 
 
 class DiffusionConditioning(eqx.Module):
@@ -160,16 +161,28 @@ class DiffusionConditioning(eqx.Module):
                 axis=-3,
             )
 
+    def prepare_single(
+        self,
+        s_inputs: Float[Array, "... n c_s_inputs"],
+        s_trunk: Float[Array, "... n c_s"],
+    ) -> Float[Array, "... n c_s"]:
+        """The noise-independent single conditioning, shared across all denoising steps."""
+        with autocast(None):
+            single_s = jnp.concatenate([s_trunk.astype(jnp.float32), s_inputs.astype(jnp.float32)], axis=-1)
+            return self.linear_no_bias_s(self.layernorm_s(single_s))
+
     def __call__(
         self,
         noise_level: Float[Array, " n_sample"],
         s_inputs: Float[Array, "... n c_s_inputs"],
         s_trunk: Float[Array, "... n c_s"],
         pair_z: Float[Array, "... n n c_zpd"],
+        *,
+        single_s: Float[Array, "... n c_s"] | None = None,
     ) -> Float[Array, "... n_sample n c_s"]:
         with autocast(None):
-            single_s = jnp.concatenate([s_trunk.astype(jnp.float32), s_inputs.astype(jnp.float32)], axis=-1)
-            single_s = self.linear_no_bias_s(self.layernorm_s(single_s))
+            if single_s is None:
+                single_s = self.prepare_single(s_inputs, s_trunk)
 
             # Noise enters as log-sigma relative to the data scale, Fourier-featurized.
             noise_ratio = jnp.clip(noise_level.astype(jnp.float32) / self.sigma_data, min=1e-10)
@@ -266,6 +279,7 @@ class DiffusionModule(eqx.Module):
         pair_z: Float[Array, "... n n c_zpd"],
         cache: tuple[Array, Array],
         *,
+        s_inputs: Float[Array, "... n c_s_inputs"] | None = None,
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         hoist_token_biases: bool = True,
     ) -> DenoiserContext:
@@ -281,7 +295,8 @@ class DiffusionModule(eqx.Module):
         token = None
         if hoist_token_biases:
             token = self.diffusion_transformer.prepare(z=pair_z.astype(jnp.float32), extra_attn_bias=extra_attn_bias)
-        return DenoiserContext(atoms, token)
+        single_s = self.diffusion_conditioning.prepare_single(s_inputs, s_trunk) if s_inputs is not None else None
+        return DenoiserContext(atoms, token, single_s)
 
     def f_forward(
         self,
@@ -297,7 +312,9 @@ class DiffusionModule(eqx.Module):
         context: DenoiserContext | None = None,
     ) -> Float[Array, "... n_sample n_atom 3"]:
         """The raw network output on unit-variance coordinates."""
-        s_single = self.diffusion_conditioning(noise_level, s_inputs, s_trunk, pair_z)
+        s_single = self.diffusion_conditioning(
+            noise_level, s_inputs, s_trunk, pair_z, single_s=None if context is None else context.single_s
+        )
 
         if context is None:
             # The atom encoder conditions on the *trunk* single embedding, given

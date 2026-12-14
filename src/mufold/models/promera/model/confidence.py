@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import equinox as eqx
 import jax
@@ -102,6 +102,7 @@ class ConfidenceModule(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         padded: bool = True,
+        prepared_stack: tuple[Any, Any, Any, Any] | None = None,
     ) -> dict[str, Array]:
         s_inputs = trunk.s_inputs
         s, z = (trunk.s_init, trunk.z_init) if self.inp_only else (trunk.s, trunk.z)
@@ -114,7 +115,7 @@ class ConfidenceModule(eqx.Module):
             z = z + self.dist_bin_pairwise_embed(distogram)
         mask = feats["token_pad_mask"].astype(jnp.float32)
         pair_mask = mask[:, None] * mask[None, :] if padded else None
-        s, z = self.pairformer_stack(s, z, mask, pair_mask, kernel=kernel, remat=remat)
+        s, z = self.pairformer_stack(s, z, mask, pair_mask, kernel=kernel, remat=remat, prepared_stack=prepared_stack)
         return self.confidence_heads(s, z)
 
 
@@ -154,6 +155,7 @@ class ContactModule(eqx.Module):
         x_pred: Array,
         *,
         kernel: TriangleKernelSpec = "auto",
+        prepared_stack: tuple[Any, Any, Any, Any] | None = None,
     ) -> dict[str, Array]:
         s_inputs = trunk.s_inputs
         s = self.s_norm(trunk.s)
@@ -162,6 +164,8 @@ class ContactModule(eqx.Module):
         pred_dist = _rep_atom_distances(feats, x_pred)
         z = z + self.dist_bin_pairwise_embed(jnp.sum(pred_dist[..., None] > self.boundaries, -1))
         mask = feats["token_pad_mask"].astype(jnp.float32)
-        s, z = self.pairformer_stack(s, z, mask, mask[:, None] * mask[None, :], kernel=kernel)
+        s, z = self.pairformer_stack(
+            s, z, mask, mask[:, None] * mask[None, :], kernel=kernel, prepared_stack=prepared_stack
+        )
         contact_logits = self.to_contact_logits(z + jnp.swapaxes(z, 0, 1))[..., 0]
         return {"contact_logits": contact_logits, "pred_dist": pred_dist}

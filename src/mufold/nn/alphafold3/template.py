@@ -12,7 +12,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import bf16_pair_carry
+from mufold.nn.precision import bf16_pair_carry, compute_dtype
 
 __all__ = ["TemplateEmbedder", "fold_template_slots", "template_pair_features"]
 
@@ -149,6 +149,69 @@ class TemplateEmbedder(eqx.Module):
         )
         return self.layernorm_v(v)
 
+    def _slots(
+        self, features: Float[Array, "n_templ n n 108"] | tuple[Mapping[str, Array], Float[Array, "... n n"]]
+    ) -> tuple[Any, int, Any]:
+        """Return ``(scan_xs, n_templ, for_slot)`` where ``for_slot(slot)(i0, sz)`` projects one row slab."""
+        if isinstance(features, tuple):
+            raw_t, valid = features
+            n_templ = int(raw_t["template_aatype"].shape[0])
+            xs: Any = (
+                raw_t["template_distogram"],
+                raw_t["template_pseudo_beta_mask"],
+                raw_t["template_aatype"],
+                raw_t["template_unit_vector"],
+                raw_t["template_backbone_frame_mask"],
+            )
+            if valid.ndim == 3:
+                xs = (*xs, valid)
+
+            def for_slot(slot: Any) -> Any:
+                dgram, pb, aatype, unit, bb, *rest = slot
+                v_slot = rest[0] if rest else valid
+                restype = jax.nn.one_hot(aatype, N_RESTYPES)
+                return lambda i0, sz: self.linear_no_bias_a(
+                    _template_pair_features_slab(dgram, pb, restype, unit, bb, v_slot, i0, sz)
+                )
+
+            return xs, n_templ, for_slot
+        return (
+            features,
+            int(features.shape[0]),
+            lambda slot: lambda i0, sz: self.linear_no_bias_a(jax.lax.dynamic_slice_in_dim(slot, i0, sz, axis=0)),
+        )
+
+    def prepare(
+        self,
+        features: Float[Array, "n_templ n n 108"] | tuple[Mapping[str, Array], Float[Array, "... n n"]],
+        z: Float[Array, "... n n c_z"],
+        *,
+        trimul_kernel: TriangleKernel = "auto",
+        triattn_kernel: TriangleKernel = "auto",
+        remat: bool = False,
+        precompute: bool = False,
+    ) -> tuple[tuple[tuple[Any, Any, Any, Any], ...], Float[Array, "n_templ n n c"] | None]:
+        """Hoist template pairformer weights and (within 512 MiB) projected template features outside recycles."""
+        n_tok = int(z.shape[-2])
+        c_out = self.linear_no_bias_u.in_features
+        acc_dtype = (
+            jnp.bfloat16
+            if bf16_pair_carry(n_tok, remat=remat)
+            else (compute_dtype() or jnp.result_type(z.dtype, self.linear_no_bias_z.weight.dtype))
+        )
+        groups = self.pairformer_stack.prepare_pair(
+            jax.ShapeDtypeStruct((*z.shape[:-1], c_out), acc_dtype),
+            trimul_kernel=trimul_kernel,
+            triattn_kernel=triattn_kernel,
+        )
+        precomputed_a = None
+        if precompute and not remat:
+            xs, n_templ, for_slot = self._slots(features)
+            if n_templ * n_tok * n_tok * c_out * 4 <= (512 << 20):
+                r_chunk = row_chunk_size(n_tok, n_tok * max(c_out, 108) * 4)
+                precomputed_a = jax.lax.map(lambda slot: map_rows(n_tok, for_slot(slot), chunk_size=r_chunk), xs)
+        return groups, precomputed_a
+
     def __call__(
         self,
         features: Float[Array, "n_templ n n 108"] | tuple[Mapping[str, Array], Float[Array, "... n n"]],
@@ -159,6 +222,7 @@ class TemplateEmbedder(eqx.Module):
         trimul_kernel: TriangleKernel = "auto",
         triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
+        prepared: tuple[tuple[tuple[Any, Any, Any, Any], ...], Float[Array, "n_templ n n c"] | None] | None = None,
     ) -> Float[Array, "n n c_z"]:
         n_tok = int(z.shape[0])
         c_z = int(z.shape[-1])
@@ -172,82 +236,50 @@ class TemplateEmbedder(eqx.Module):
             lambda i0, sz: self.linear_no_bias_z(self.layernorm_z(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0)))
         )
         acc_dtype = jnp.bfloat16 if bf16_carry else z_proj.dtype
-        if isinstance(features, tuple):
-            raw_t, valid = features
-            n_templ = raw_t["template_aatype"].shape[0]
-            per_slot_valid = valid.ndim == 3
-            scan_xs: Any = (
-                raw_t["template_distogram"],
-                raw_t["template_pseudo_beta_mask"],
-                raw_t["template_aatype"],
-                raw_t["template_unit_vector"],
-                raw_t["template_backbone_frame_mask"],
+        prepared_groups, precomputed_a = (None, None) if prepared is None else prepared
+        if prepared_groups is None:
+            v_spec = jax.ShapeDtypeStruct((*z.shape[:-1], self.linear_no_bias_u.in_features), acc_dtype)
+            prepared_groups = self.pairformer_stack.prepare_pair(
+                v_spec, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
             )
-            if per_slot_valid:
-                scan_xs = (*scan_xs, valid)
+        if precomputed_a is not None:
+            scan_xs: Any = precomputed_a
+            n_templ = precomputed_a.shape[0]
 
-            def _build_v(slot: Any) -> Array:
-                if per_slot_valid:
-                    dgram, pb, aatype, unit, bb, v_slot = slot
-                else:
-                    dgram, pb, aatype, unit, bb = slot
-                    v_slot = valid
-                restype = jax.nn.one_hot(aatype, N_RESTYPES)
-                return _rows(
-                    lambda i0, sz: (
-                        jax.lax.dynamic_slice_in_dim(z_proj, i0, sz, axis=0)
-                        + self.linear_no_bias_a(
-                            _template_pair_features_slab(dgram, pb, restype, unit, bb, v_slot, i0, sz)
-                        )
-                    ).astype(acc_dtype)
-                )
+            def for_slot(slot: Any) -> Any:
+                return lambda i0, sz: jax.lax.dynamic_slice_in_dim(slot, i0, sz, axis=0)
         else:
-            n_templ = features.shape[0]
-            scan_xs = features
+            scan_xs, n_templ, for_slot = self._slots(features)
 
-            def _build_v(slot: Any) -> Array:
-                return _rows(
-                    lambda i0, sz: (
-                        jax.lax.dynamic_slice_in_dim(z_proj, i0, sz, axis=0)
-                        + self.linear_no_bias_a(jax.lax.dynamic_slice_in_dim(slot, i0, sz, axis=0))
-                    ).astype(acc_dtype)
-                )
+        def _step(acc: Array, slot: Any, weight: Array | None = None) -> tuple[Array, None]:
+            a_slab = for_slot(slot)
+            v = _rows(
+                lambda i0, sz: (jax.lax.dynamic_slice_in_dim(z_proj, i0, sz, axis=0) + a_slab(i0, sz)).astype(acc_dtype)
+            )
+            _, v = self.pairformer_stack(
+                None,
+                v,
+                pair_mask,
+                trimul_kernel=trimul_kernel,
+                triattn_kernel=triattn_kernel,
+                remat=remat,
+                prepared_groups=prepared_groups,
+            )
+
+            def _accum(i0: Any, sz: int) -> Array:
+                term = self.layernorm_v(jax.lax.dynamic_slice_in_dim(v, i0, sz, axis=0)).astype(acc.dtype)
+                return jax.lax.dynamic_slice_in_dim(acc, i0, sz, axis=0) + (term if weight is None else term * weight)
+
+            return _rows(_accum), None
 
         # Scan sequentially over templates instead of vmapping all template slots at once (4x lower peak VRAM).
         init = jnp.zeros((*z.shape[:-1], self.linear_no_bias_u.in_features), dtype=acc_dtype)
         if multiplicity is None:
-
-            def accum_plain(acc: Array, slot: Any) -> tuple[Array, None]:
-                v = _build_v(slot)
-                _, v = self.pairformer_stack(
-                    None, v, pair_mask, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel, remat=remat
-                )
-                return _rows(
-                    lambda i0, sz: (
-                        jax.lax.dynamic_slice_in_dim(acc, i0, sz, axis=0)
-                        + self.layernorm_v(jax.lax.dynamic_slice_in_dim(v, i0, sz, axis=0)).astype(acc.dtype)
-                    )
-                ), None
-
-            u_sum, _ = jax.lax.scan(accum_plain, init, scan_xs)
+            u_sum, _ = jax.lax.scan(_step, init, scan_xs)
             denom: Array | float = jnp.asarray(1e-7 + n_templ, dtype=acc_dtype)
         else:
             weights = multiplicity.astype(acc_dtype)
-
-            def accum_weighted(acc: Array, xs: tuple[Any, Array]) -> tuple[Array, None]:
-                slot, w = xs
-                v = _build_v(slot)
-                _, v = self.pairformer_stack(
-                    None, v, pair_mask, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel, remat=remat
-                )
-                return _rows(
-                    lambda i0, sz: (
-                        jax.lax.dynamic_slice_in_dim(acc, i0, sz, axis=0)
-                        + self.layernorm_v(jax.lax.dynamic_slice_in_dim(v, i0, sz, axis=0)).astype(acc.dtype) * w
-                    )
-                ), None
-
-            u_sum, _ = jax.lax.scan(accum_weighted, init, (scan_xs, weights))
+            u_sum, _ = jax.lax.scan(lambda acc, xs: _step(acc, *xs), init, (scan_xs, weights))
             denom = (jnp.float32(1e-7) + weights.astype(jnp.float32).sum()).astype(acc_dtype)
         return _rows(
             lambda i0, sz: self.linear_no_bias_u(

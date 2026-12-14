@@ -17,7 +17,7 @@ from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.kernels import TriangleKernel, cuda_infer
 from mufold.nn.linear import Linear
-from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
+from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel, try_opm_proj_add
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, prestack, scan_blocks, stack_blocks
@@ -40,6 +40,11 @@ __all__ = [
 NUM_RES_TYPES = 33
 
 MASKED_BIAS = -1e5
+
+
+def _opm_n_valid(mask: Array) -> Array:
+    mask_f = mask.astype(jnp.float32)
+    return jnp.maximum(mask_f @ mask_f.T, 1.0)[..., None]
 
 
 class OuterProductMean(eqx.Module):
@@ -96,6 +101,67 @@ class OuterProductMean(eqx.Module):
             out = out + (self.Wout.bias.astype(jnp.float32) / denom[..., None]).astype(out.dtype)
         return out
 
+    def _run(
+        self,
+        m: Float[Array, "n s c"],
+        msa_attention_mask: Float[Array, "n s"],
+        *,
+        pair: Float[Array, "n n p"] | None = None,
+        chunk_size: int | None = None,
+        scale: Array | None = None,
+        n_valid: Float[Array, "n n 1"] | None = None,
+    ) -> Float[Array, "n n p"]:
+        m_norm = self.norm(m)
+        w_m = self.W(m_norm)
+        a, b = jnp.split(w_m * msa_attention_mask[..., None].astype(w_m.dtype), 2, axis=-1)
+        n, s_rows, d_h = a.shape
+        if (
+            fused := try_opm_proj_add(
+                a,
+                b,
+                lambda: (n_valid if n_valid is not None else _opm_n_valid(msa_attention_mask))[..., 0],
+                self.Wout,
+                bias_div_num=not self.divide_outer_before_proj,
+                add_to=pair,
+                scale=scale,
+                transpose_ab=True,
+                allowed=(s_rows > 1 and chunk_size in (None, 0)),
+            )
+        ) is not None:
+            return fused
+        if pair is None and (chunk_size == 0 or (chunk_size is None and s_rows == 1)):
+            nv = _opm_n_valid(msa_attention_mask) if n_valid is None else n_valid
+            return self._project(a, b, nv.astype(m_norm.dtype))
+        mask = msa_attention_mask.astype(m_norm.dtype)
+        opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(s_rows > 1 and a.ndim == 3))
+        a_sn = jnp.swapaxes(a, 0, 1) if opm_fn is not None else None
+        b_sn = jnp.swapaxes(b, 0, 1) if opm_fn is not None else None
+        if s_rows == 1:
+            cs = row_chunk_size(n, n * self.Wout.out_features * 4, chunk_size=chunk_size)
+        else:
+            item = 2 if (opm_fn is not None or a.dtype == jnp.bfloat16) else max(a.dtype.itemsize, 4)
+            cs = row_chunk_size(
+                n, n * d_h * d_h * item, budget=(128 << 20) if item == 2 else (64 << 20), chunk_size=chunk_size
+            )
+
+        def opm_slab(i0: Array | int, size: int) -> Array:
+            if n_valid is not None:
+                nv_i = jax.lax.dynamic_slice_in_dim(n_valid, i0, size, axis=0)
+            else:
+                mask_i = jax.lax.dynamic_slice_in_dim(mask, i0, size, axis=0)
+                nv_i = jnp.maximum(mask_i @ mask.T, 1.0)[..., None]
+            if opm_fn is not None and a_sn is not None and b_sn is not None:
+                sl = self._project_opm_sn(jax.lax.dynamic_slice_in_dim(a_sn, i0, size, axis=1), b_sn, nv_i, opm_fn)
+            else:
+                sl = self._project(jax.lax.dynamic_slice_in_dim(a, i0, size, axis=0), b, nv_i.astype(m_norm.dtype))
+            return sl if scale is None else sl * scale.astype(sl.dtype)
+
+        if pair is None:
+            return map_rows(n, opm_slab, chunk_size=cs)
+        return update_rows_inplace(
+            pair, lambda p_sl, i0, sz: p_sl + opm_slab(i0, sz).astype(pair.dtype), chunk_size=cs, remat=False
+        )
+
     def __call__(
         self,
         m: Float[Array, "n s c"],
@@ -104,47 +170,7 @@ class OuterProductMean(eqx.Module):
         chunk_size: int | None = None,
     ) -> Float[Array, "n n p"]:
         """chunk_size bounds the row dimension of the outer-product intermediate."""
-        m_norm = self.norm(m)
-        mask = msa_attention_mask.astype(m_norm.dtype)
-        a, b = jnp.split(self.W(m_norm) * mask[..., None], 2, axis=-1)
-        n_valid = jnp.maximum(mask @ mask.T, 1.0)[..., None]
-        if chunk_size == 0 or (chunk_size is None and a.shape[1] == 1):
-            return self._project(a, b, n_valid)
-        n, _, d_h = a.shape
-        opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(a.ndim == 3))
-        if opm_fn is not None:
-            # Hoist the [N, S, 32] -> [S, N, 32] transpose once outside the row-chunk loop.
-            a_sn = jnp.swapaxes(a, 0, 1)
-            b_sn = jnp.swapaxes(b, 0, 1)
-            rc = (
-                chunk_size
-                if chunk_size is not None
-                else row_chunk_size(n, n * d_h * d_h * 2, budget=128 << 20, max_chunk=n)
-            )
-            return map_rows(
-                n,
-                lambda i0, sz: self._project_opm_sn(
-                    jax.lax.dynamic_slice_in_dim(a_sn, i0, sz, axis=1),
-                    b_sn,
-                    jax.lax.dynamic_slice_in_dim(n_valid, i0, sz, axis=0),
-                    opm_fn,
-                ),
-                chunk_size=rc,
-            )
-        rc = (
-            chunk_size
-            if chunk_size is not None
-            else row_chunk_size(n, n * d_h * d_h * max(a.dtype.itemsize, 4), budget=64 << 20, max_chunk=n)
-        )
-        return map_rows(
-            n,
-            lambda i0, sz: self._project(
-                jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=0),
-                b,
-                jax.lax.dynamic_slice_in_dim(n_valid, i0, sz, axis=0),
-            ),
-            chunk_size=rc,
-        )
+        return self._run(m, msa_attention_mask, chunk_size=chunk_size)
 
     def add_to(
         self,
@@ -154,36 +180,10 @@ class OuterProductMean(eqx.Module):
         *,
         chunk_size: int | None = None,
         scale: Array | None = None,
+        n_valid: Float[Array, "n n 1"] | None = None,
     ) -> Float[Array, "n n p"]:
         """Add the outer-product mean into ``pair`` row-slab by row-slab in-place."""
-        m_norm = self.norm(m)
-        mask = msa_attention_mask.astype(m_norm.dtype)
-        a, b = jnp.split(self.W(m_norm) * mask[..., None], 2, axis=-1)
-        n, s_rows, d_h = a.shape
-        opm_fn = resolve_opm_kernel(a, b, self.Wout, allowed=(s_rows > 1 and a.ndim == 3))
-        a_sn = jnp.swapaxes(a, 0, 1) if opm_fn is not None else None
-        b_sn = jnp.swapaxes(b, 0, 1) if opm_fn is not None else None
-        if s_rows == 1:
-            cs = row_chunk_size(n, n * self.Wout.out_features * 4, chunk_size=chunk_size)
-        else:
-            item = 2 if (opm_fn is not None or a.dtype == jnp.bfloat16) else max(a.dtype.itemsize, 4)
-            budget = (128 << 20) if item == 2 else (64 << 20)
-            cs = row_chunk_size(n, n * d_h * d_h * item, budget=budget, chunk_size=chunk_size)
-
-        def opm_slab(i0: Array | int, size: int) -> Array:
-            mask_i = jax.lax.dynamic_slice_in_dim(mask, i0, size, axis=0)
-            nv_i = jnp.maximum(mask_i @ mask.T, 1.0)[..., None]
-            if opm_fn is not None:
-                assert a_sn is not None
-                assert b_sn is not None
-                sl = self._project_opm_sn(jax.lax.dynamic_slice_in_dim(a_sn, i0, size, axis=1), b_sn, nv_i, opm_fn)
-            else:
-                sl = self._project(jax.lax.dynamic_slice_in_dim(a, i0, size, axis=0), b, nv_i)
-            return sl if scale is None else sl * scale.astype(sl.dtype)
-
-        return update_rows_inplace(
-            pair, lambda p_sl, i0, sz: p_sl + opm_slab(i0, sz).astype(pair.dtype), chunk_size=cs, remat=False
-        )
+        return self._run(m, msa_attention_mask, pair=pair, chunk_size=chunk_size, scale=scale, n_valid=n_valid)
 
 
 class MSAPairWeightedAveraging(eqx.Module):
@@ -205,16 +205,22 @@ class MSAPairWeightedAveraging(eqx.Module):
         self.Wgate = Linear(d_msa, n_heads * head_width, key=k_gate, use_bias=False)
         self.Wout = Linear(n_heads * head_width, d_msa, key=k_out, use_bias=False)
 
+    def _attention_weights_heads_first(
+        self, pair_repr: Float[Array, "n n cp"], pair_attention_mask: Float[Array, "n n"] | Bool[Array, "n n"]
+    ) -> Float[Array, "h n n"]:
+        """``softmax_j`` of the masked per-head pair bias, ``[head, i, j]``."""
+        ln, proj = self.compute_bias
+        assert isinstance(ln, LayerNorm)
+        assert isinstance(proj, Linear)
+        bias = project_pair_bias(pair_repr, ln, proj, heads_first=True)
+        bias = jnp.where(pair_attention_mask.astype(bool)[None], bias, MASKED_BIAS)
+        return jax.nn.softmax(bias, axis=-1)
+
     def attention_weights(
         self, pair_repr: Float[Array, "n n cp"], pair_attention_mask: Float[Array, "n n"] | Bool[Array, "n n"]
     ) -> Float[Array, "n n h"]:
         """``softmax_j`` of the masked per-head pair bias, ``[i, j, head]``."""
-        ln, proj = self.compute_bias
-        assert isinstance(ln, LayerNorm)
-        assert isinstance(proj, Linear)
-        bias = project_pair_bias(pair_repr, ln, proj, heads_first=False)
-        bias = jnp.where(pair_attention_mask.astype(bool)[..., None], bias, MASKED_BIAS)
-        return jax.nn.softmax(bias, axis=-2)
+        return jnp.moveaxis(self._attention_weights_heads_first(pair_repr, pair_attention_mask), 0, -1)
 
     def __call__(
         self,
@@ -224,16 +230,15 @@ class MSAPairWeightedAveraging(eqx.Module):
     ) -> Float[Array, "n s c"]:
         n, s, _ = msa_repr.shape
         h, dh = self.n_heads, self.head_width
-        attn = self.attention_weights(pair_repr, pair_attention_mask)
+        w_hnn = self._attention_weights_heads_first(pair_repr, pair_attention_mask)
 
-        pwa = prepare_pwa_cuda(dh, attn.dtype, self.Wv, self.Wgate)
+        pwa = prepare_pwa_cuda(dh, w_hnn.dtype, self.Wv, self.Wgate)
         use_pwa = pwa is not None
-        w_hnn = jnp.moveaxis(attn, -1, 0) if use_pwa else None
 
         def apply_slab(slab: Array) -> Array:
             s_cur = slab.shape[1]
             msa_normed = self.norm_single(slab)
-            if pwa is not None and w_hnn is not None:
+            if pwa is not None:
                 pwa_fn, w_vg = pwa
                 # Transpose [N, S, C] -> [S, N, C] so fused msa_pwa_bf16 runs zero-transpose packed [v|g].
                 m_sn = jnp.swapaxes(msa_normed, 0, 1).astype(jnp.bfloat16)
@@ -242,7 +247,7 @@ class MSAPairWeightedAveraging(eqx.Module):
                 return self.Wout(go)
             v = self.Wv(msa_normed).reshape(n, s_cur, h, dh)
             gate = jax.nn.sigmoid(self.Wgate(msa_normed)).reshape(n, s_cur, h, dh)
-            output = jnp.einsum("ijh,jmhd->imhd", attn, v) * gate
+            output = jnp.einsum("hij,jmhd->imhd", w_hnn, v) * gate
             return self.Wout(output.reshape(n, s_cur, h * dh))
 
         per_seq = n * (3 * h * dh) * (2 if use_pwa else max(msa_repr.dtype.itemsize, 4))
@@ -366,11 +371,12 @@ class MSAEncoderBlock(_MSABlock):
         chunk_size: int | None = None,
         pair_plan: Any = None,
         prepared_pair: Any = None,
+        n_valid: Float[Array, "n n 1"] | None = None,
     ) -> tuple[Float[Array, "n s c"], Float[Array, "n n cp"]]:
-        pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size)
+        pair = self.outer_product_mean.add_to(pair, m, msa_attention_mask, chunk_size=chunk_size, n_valid=n_valid)
         if self.msa_pair_weighted_averaging is not None and self.msa_transition is not None:
-            m = m + self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)
-            m = m + self.msa_transition(m, kernel=kernel)
+            pwa_out = self.msa_pair_weighted_averaging(m, pair, pair_attention_mask)
+            m = self.msa_transition(m, kernel=kernel, added=pwa_out, residual=True)
         return m, self.update_pair(
             pair, pair_attention_mask, kernel=kernel, pair_plan=pair_plan, prepared_pair=prepared_pair
         )
@@ -401,6 +407,7 @@ class ExperimentalMSAEncoderBlock(_MSABlock):
         *,
         kernel: TriangleKernel = "auto",
         chunk_size: int | None = None,
+        n_valid: Float[Array, "n n 1"] | None = None,
     ) -> tuple[Float[Array, "n s c"], Float[Array, "n n cp"]]:
         assert self.msa_pair_weighted_averaging is not None
         assert self.msa_transition is not None
@@ -408,7 +415,7 @@ class ExperimentalMSAEncoderBlock(_MSABlock):
         msa_repr = msa_repr + gate(self.msa_pair_weighted_averaging(msa_repr, pair_repr, pair_attention_mask))
         msa_repr = msa_repr + gate(self.msa_transition(msa_repr))
         pair_repr = self.outer_product_mean.add_to(
-            pair_repr, msa_repr, msa_attention_mask, chunk_size=chunk_size, scale=msa_track_mask
+            pair_repr, msa_repr, msa_attention_mask, chunk_size=chunk_size, scale=msa_track_mask, n_valid=n_valid
         )
         return msa_repr, self.update_pair(pair_repr, pair_attention_mask, msa_track_mask, kernel=kernel)
 
@@ -558,6 +565,7 @@ class MSAEncoder(_MSAEncoder):
         last = self.blocks[-1]
         assert isinstance(last, MSAEncoderBlock)
         lead_prep, last_prep = (None, None) if prepared is None else prepared
+        n_valid = _opm_n_valid(msa_mask)
         if leading:
             if lead_prep is not None:
                 stacked, static, plan, q_stacked = lead_prep
@@ -586,6 +594,7 @@ class MSAEncoder(_MSAEncoder):
                         chunk_size=chunk_size,
                         pair_plan=plan,
                         prepared_pair=q_params,
+                        n_valid=n_valid,
                     )
                     return out, None
 
@@ -593,7 +602,7 @@ class MSAEncoder(_MSAEncoder):
             else:
 
                 def apply(block: MSAEncoderBlock, carry: tuple[Array, Array]) -> tuple[Array, Array]:
-                    return block(*carry, msa_mask, pair_mask, kernel=kernel, chunk_size=chunk_size)
+                    return block(*carry, msa_mask, pair_mask, kernel=kernel, chunk_size=chunk_size, n_valid=n_valid)
 
                 carry = scan_blocks(
                     leading, (m, z), eqx.filter_checkpoint(apply) if remat else apply, what="MSAEncoder"
@@ -605,7 +614,14 @@ class MSAEncoder(_MSAEncoder):
 
         def run_last(block: MSAEncoderBlock, c: tuple[Array, Array]) -> tuple[Array, Array]:
             return block(
-                *c, msa_mask, pair_mask, kernel=kernel, chunk_size=chunk_size, pair_plan=last_plan, prepared_pair=q_last
+                *c,
+                msa_mask,
+                pair_mask,
+                kernel=kernel,
+                chunk_size=chunk_size,
+                pair_plan=last_plan,
+                prepared_pair=q_last,
+                n_valid=n_valid,
             )
 
         return (eqx.filter_checkpoint(run_last) if remat else run_last)(last, carry)[1]
@@ -655,9 +671,10 @@ class ExperimentalMSAEncoder(_MSAEncoder):
     ) -> Array:
         del prepared
         track = jnp.any(msa_mask[:, 1:] != 0)  # false for a single row (an empty slice)
+        n_valid = _opm_n_valid(msa_mask)
 
         def apply(block: ExperimentalMSAEncoderBlock, carry: tuple[Array, Array]) -> tuple[Array, Array]:
-            return block(*carry, msa_mask, pair_mask, track, kernel=kernel, chunk_size=chunk_size)
+            return block(*carry, msa_mask, pair_mask, track, kernel=kernel, chunk_size=chunk_size, n_valid=n_valid)
 
         _, pair = scan_blocks(
             self.blocks, (m, z), eqx.filter_checkpoint(apply) if remat else apply, what="ExperimentalMSAEncoder"

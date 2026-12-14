@@ -7,12 +7,13 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.config import Dims, ScoreModelConfig
 from mufold.models.boltz2.model.encoders import AtomEncoder
+from mufold.nn.attention import project_pair_bias
 from mufold.nn.conditioning import PairwiseConditioning
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.scan import Stacked, stack_blocks
 
-__all__ = ["DiffusionConditioning", "DiffusionConditioningOutput"]
+__all__ = ["DiffusionConditioning", "DiffusionConditioningOutput", "project_pair_biases_heads_first"]
 
 type Feats = dict[str, Array]
 
@@ -30,22 +31,29 @@ def _heads(c_in: int, n_heads: int, depth: int, key: PRNGKeyArray) -> list[list]
     return [[LayerNorm(c_in), linear(c_in, n_heads, k)] for k in jax.random.split(key, depth)]
 
 
-def _project(heads: list[list] | Stacked, x: Array) -> Array:
+def _project(
+    heads: list[list] | Stacked, x: Array, *, heads_first: bool = False, out_dtype: Any | None = None
+) -> Array:
     if not heads:
-        return jnp.zeros((*x.shape[:-1], 0), x.dtype)
+        return jnp.zeros((0,) if heads_first else (*x.shape[:-1], 0), x.dtype if out_dtype is None else out_dtype)
     params, static = stack_blocks(heads, "diffusion_conditioning")
-    if len(heads) == 1:
-        norm, proj = eqx.combine(jax.tree.map(lambda a: a[0], params), static)
-        return proj(norm(x))
 
     # Map sequentially over stacked (LayerNorm, Linear) heads so XLA never materializes
     # all 24 [M, M, 128] LayerNorm copies simultaneously (up to 75 GiB at M=2560).
     def _apply(pair: Any) -> Array:
         norm, proj = eqx.combine(pair, static)
-        return proj(norm(x))
+        return project_pair_bias(x, norm, proj, out_dtype=out_dtype, heads_first=heads_first)
 
+    if len(heads) == 1:
+        out = _apply(jax.tree.map(lambda a: a[0], params))
+        return out[None] if heads_first else out
     out = jax.lax.map(jax.checkpoint(_apply, prevent_cse=False), params)
-    return jnp.moveaxis(out, 0, -2).reshape(*x.shape[:-1], -1)
+    return out if heads_first else jnp.moveaxis(out, 0, -2).reshape(*x.shape[:-1], -1)
+
+
+def project_pair_biases_heads_first(heads: list[list] | Stacked, x: Array, *, out_dtype: Any | None = None) -> Array:
+    """Project every layer's pair bias directly into `[depth, ..., h, q, k]`."""
+    return _project(heads, x, heads_first=True, out_dtype=out_dtype)
 
 
 class DiffusionConditioning(eqx.Module):

@@ -32,7 +32,7 @@ from mufold.nn.precision import compute_dtype
 from mufold.nn.scan import Stacked, scan_blocks, stack_blocks
 from mufold.nn.transition import PackedTransition
 
-PAIR_BIAS_CACHE_BUDGET = 256 << 20
+PAIR_BIAS_CACHE_BUDGET = 2 << 30
 
 
 class LayerModulations(NamedTuple):
@@ -53,7 +53,7 @@ class StaticContext(NamedTuple):
     coords_cond: Array
     is_dynamics_conditioned: Array
     dt: Array
-    attention_biases: tuple[Array, Array] | None = None
+    attention_biases: tuple[Array | None, Array | None] | None = None
     a_base: Array | None = None
     single_base: Array | None = None
     layer_modulations: LayerModulations | None = None
@@ -297,10 +297,11 @@ class DualStreamDiffusionLayer(eqx.Module):
         context: StaticContext,
         lns_scale: Array | float,
         *,
-        pair_biases: tuple[Array, Array] | None = None,
+        pair_biases: tuple[Array | None, Array | None] | None = None,
         modulations: LayerModulations | None = None,
         c_padded: Array | None = None,
         packed_w_qkvg: tuple[Array, Array] | None = None,
+        token_bias_includes_mask: bool = False,
     ) -> tuple[Array, Array]:
         token_bias, atom_bias = (None, None) if pair_biases is None else pair_biases
         token_w_qkvg, atom_w_qkvg = (None, None) if packed_w_qkvg is None else packed_w_qkvg
@@ -335,6 +336,7 @@ class DualStreamDiffusionLayer(eqx.Module):
             pair_bias=token_bias,
             modulation=None if modulations is None else modulations.token,
             packed_w_qkvg=token_w_qkvg,
+            bias_includes_mask=token_bias_includes_mask,
         )
         return self.coupling(s, q, c, context, lns_scale, modulations=modulations, c_padded=c_pad)
 
@@ -441,15 +443,27 @@ class DualStreamDiffusionModule(eqx.Module):
             # Cache time-independent projections once per ensemble. Bound the
             # additional live memory and fall back for large token/atom axes.
             stacked = Stacked(*stack_blocks(self.layers, "diffusion bias cache"))
-            token = stacked.static.token_block.attention.pair_bias_attn.num_heads * z.shape[0] ** 2
+            token_heads = stacked.static.token_block.attention.pair_bias_attn.num_heads
             atom_heads = stacked.static.atom_block.transformer_layer.attention.attention_layer.pair_bias_attn.num_heads
-            atom_size = atom_heads * atom.p.shape[0] * atom.p.shape[1] * atom.p.shape[2]
-            if (token + atom_size) * len(stacked) * z.dtype.itemsize <= PAIR_BIAS_CACHE_BUDGET:
+            token_bytes = len(stacked) * token_heads * z.shape[0] ** 2 * 4
+            atom_bytes = (
+                len(stacked) * atom_heads * atom.p.shape[0] * atom.p.shape[1] * atom.p.shape[2] * atom.p.dtype.itemsize
+            )
+            tok_mask = feats["token_pad_mask"]
+            cache_token = token_bytes <= PAIR_BIAS_CACHE_BUDGET
+            cache_atom = atom_bytes <= PAIR_BIAS_CACHE_BUDGET
 
-                def project(layer: DualStreamDiffusionLayer) -> tuple[Array, Array]:
-                    return layer.token_block.compute_pair_bias(z), layer.atom_block.compute_pair_bias(atom.p)
+            def project_tok(layer: DualStreamDiffusionLayer) -> Array:
+                tb = layer.token_block.compute_pair_bias(z, out_dtype=jnp.float32)
+                return jnp.where(tok_mask[None, None, :], tb, jnp.float32(-1e6))
 
-                biases = stacked.map(eqx.filter_checkpoint(project))
+            if cache_token or cache_atom:
+                biases = (
+                    stacked.map(eqx.filter_checkpoint(project_tok)) if cache_token else None,
+                    stacked.map(eqx.filter_checkpoint(lambda layer: layer.atom_block.compute_pair_bias(atom.p)))
+                    if cache_atom
+                    else None,
+                )
             if (
                 compute_dtype() == jnp.bfloat16
                 and cuda_dt_op("supports_indexed_adaln", "indexed_adaln_atom_pre") is not None
@@ -531,14 +545,8 @@ class DualStreamDiffusionModule(eqx.Module):
             a, q, i = carry
             scale = jax.lax.rsqrt(i + 1.0) if self.use_lns else 1.0
             index = i.astype(jnp.int32)
-            biases = (
-                None
-                if context.attention_biases is None
-                else (
-                    context.attention_biases[0][index],
-                    context.attention_biases[1][index],
-                )
-            )
+            tb_all, ab_all = (None, None) if context.attention_biases is None else context.attention_biases
+            biases = (None if tb_all is None else tb_all[index], None if ab_all is None else ab_all[index])
             mods = (
                 None
                 if context.layer_modulations is None
@@ -563,6 +571,7 @@ class DualStreamDiffusionModule(eqx.Module):
                 modulations=mods,
                 c_padded=c_pad,
                 packed_w_qkvg=w_qkvg,
+                token_bias_includes_mask=tb_all is not None,
             )
             return a, q, i + 1
 

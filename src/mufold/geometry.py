@@ -272,7 +272,7 @@ def weighted_rigid_align(
         return jnp.einsum("...ni,...ji->...nj", true_c, rot, precision=precision) + pred_centroid
 
     if (
-        precision is None
+        precision in (None, jax.lax.Precision.HIGHEST)
         and not is_differentiating()
         and true_coords.ndim >= 2
         and true_coords.shape[-1] == 3

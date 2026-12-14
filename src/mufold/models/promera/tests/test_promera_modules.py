@@ -119,7 +119,7 @@ def run_diffusion_transformer_layer(fx, i):
 def run_atom_transformer(fx, i):
     m = AtomTransformer(32, 128, dim=16, dim_single_cond=16, dim_pairwise=4, depth=2, heads=2, key=KEY)
     m = _load(m, fx)
-    biases = m.pair_biases(i["p"], n_samples=2)
+    biases = m.pair_biases(i["p"])
     return m(i["q"], i["c"][None], biases, i["mask"], jnp.asarray(indexing_matrix(3, 32, 128)))
 
 

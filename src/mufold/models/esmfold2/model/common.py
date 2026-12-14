@@ -57,12 +57,16 @@ class InputsEmbedder(eqx.Module):
             atoms.atom_to_token,
             n_tokens=n_tokens,
             windowed=windowed,
+            token_atom_index=atoms.token_atom_index,
+            token_atom_mask=atoms.token_atom_mask,
         ).a
         return jnp.concatenate([a, aatype, profile, deletion_mean[:, None]], axis=-1)
 
 
 def atoms_of(f: Mapping[str, Any]) -> AtomFeatures:
     mask = jnp.asarray(f["atom_attention_mask"]).astype(bool)
+    t_idx = f.get("token_atom_index")
+    t_mask = f.get("token_atom_mask")
     return AtomFeatures(
         jnp.asarray(f["ref_pos"], jnp.float32),
         jnp.asarray(f["ref_charge"]),
@@ -71,6 +75,8 @@ def atoms_of(f: Mapping[str, Any]) -> AtomFeatures:
         jnp.asarray(f["ref_atom_name_chars"]),
         jnp.asarray(f["ref_space_uid"]),
         jnp.where(mask, jnp.asarray(f["atom_to_token"]), 0),
+        None if t_idx is None else jnp.asarray(t_idx),
+        None if t_mask is None else jnp.asarray(t_mask),
     )
 
 
@@ -470,6 +476,7 @@ class ESMFold2Common(eqx.Module):
         z = z.astype(jnp.float32)
         atom_to_token = atoms_of(f).atom_to_token
         base_pair = head.initial_pair(inputs.s_inputs, z, inputs.relpos, inputs.token_bonds)
+        prepared = head.prepare_trunk(z, kernel, trunk_dtype=trunk_dtype, remat=remat)
 
         def one(x_pred: Array) -> dict[str, Array]:
             return head(
@@ -486,6 +493,7 @@ class ESMFold2Common(eqx.Module):
                 kernel=kernel,
                 remat=remat,
                 trunk_dtype=trunk_dtype,
+                prepared=prepared,
             )
 
         return jax.lax.map(one, coords, batch_size=batch_size)

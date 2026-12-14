@@ -206,12 +206,21 @@ class AttentionPairBias(eqx.Module):
         self.proj_o = Linear(c_s, c_s, key=keys[3], use_bias=False)
         self.num_heads, self.window = num_heads, window
 
-    def compute_pair_bias(self, z: Array) -> Array:
+    def compute_pair_bias(self, z: Array, *, out_dtype: Any | None = None) -> Array:
         if self.window is None and z.ndim == 3:
-            return project_pair_bias(z, self.norm_z, self.proj_z, heads_first=True)
-        return jnp.moveaxis(self.proj_z(self.norm_z(z)), -1, 0 if self.window is None else 1)
+            return project_pair_bias(z, self.norm_z, self.proj_z, out_dtype=out_dtype, heads_first=True)
+        out = jnp.moveaxis(self.proj_z(self.norm_z(z)), -1, 0 if self.window is None else 1)
+        return out if out_dtype is None or out.dtype == out_dtype else out.astype(out_dtype)
 
-    def __call__(self, s: Array, z: Array, mask: Array, *, pair_bias: Array | None = None) -> Array:
+    def __call__(
+        self,
+        s: Array,
+        z: Array,
+        mask: Array,
+        *,
+        pair_bias: Array | None = None,
+        bias_includes_mask: bool = False,
+    ) -> Array:
         s = s if self.norm_s is None else self.norm_s(s)
         n, c = s.shape
         if (
@@ -232,7 +241,9 @@ class AttentionPairBias(eqx.Module):
         if self.window is None:
             q = q + self.proj_q_bias
             q, k, v = (x.reshape(n, heads, d) for x in (q, k, v))
-            out = _masked_pair_attention(q, k, v, bias, mask, d=d, use_fused=use_fused).reshape(n, c)
+            out = _masked_pair_attention(
+                q, k, v, bias, mask, d=d, use_fused=use_fused, bias_includes_mask=bias_includes_mask
+            ).reshape(n, c)
             return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
         w, h = self.window
         if (
@@ -262,15 +273,27 @@ class AttentionPairBias(eqx.Module):
         return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
 
 
-def _masked_pair_attention(q: Array, k: Array, v: Array, bias: Array, mask: Array, *, d: int, use_fused: bool) -> Array:
+def _masked_pair_attention(
+    q: Array,
+    k: Array,
+    v: Array,
+    bias: Array,
+    mask: Array,
+    *,
+    d: int,
+    use_fused: bool,
+    bias_includes_mask: bool = False,
+) -> Array:
     if use_fused:
         k = jnp.where(mask[..., None, None], k, 0.0)
         v = jnp.where(mask[..., None, None], v, 0.0)
         attn_bias = bias.astype(jnp.float32) if cuda_rt_available() else bias
-        masked_bias = jnp.where(mask[..., None, None, :], attn_bias, -1e6)
+        masked_bias = attn_bias if bias_includes_mask else jnp.where(mask[..., None, None, :], attn_bias, -1e6)
         return dot_product_attention(q * d**-0.5, k, v, bias=masked_bias)
     attn = jnp.einsum("...ihd,...jhd->...hij", q, k) / d**0.5
-    logits = jnp.where(mask[..., None, None, :], (attn + bias).astype(jnp.float32), -1e6)
+    logits = (attn + bias).astype(jnp.float32)
+    if not bias_includes_mask:
+        logits = jnp.where(mask[..., None, None, :], logits, -1e6)
     weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
     return jnp.einsum("...hij,...jhd->...ihd", weights, v)
 
@@ -303,11 +326,19 @@ class AttentionLayer(eqx.Module):
     ) -> None:
         self.pair_bias_attn = AttentionPairBias(dim, dim_pairwise, heads, key=key, window=window)
 
-    def compute_pair_bias(self, pairs: Array) -> Array:
-        return self.pair_bias_attn.compute_pair_bias(pairs)
+    def compute_pair_bias(self, pairs: Array, *, out_dtype: Any | None = None) -> Array:
+        return self.pair_bias_attn.compute_pair_bias(pairs, out_dtype=out_dtype)
 
-    def __call__(self, x: Array, pairs: Array, mask: Array, *, pair_bias: Array | None = None) -> Array:
-        return self.pair_bias_attn(x, pairs, mask, pair_bias=pair_bias)
+    def __call__(
+        self,
+        x: Array,
+        pairs: Array,
+        mask: Array,
+        *,
+        pair_bias: Array | None = None,
+        bias_includes_mask: bool = False,
+    ) -> Array:
+        return self.pair_bias_attn(x, pairs, mask, pair_bias=pair_bias, bias_includes_mask=bias_includes_mask)
 
 
 class SlidingWindowAttentionLayer(eqx.Module):
@@ -316,11 +347,19 @@ class SlidingWindowAttentionLayer(eqx.Module):
     def __init__(self, dim: int, dim_pairwise: int, heads: int, window: tuple[int, int], *, key: Array) -> None:
         self.attention_layer = AttentionLayer(dim, dim_pairwise, heads, key=key, window=window)
 
-    def compute_pair_bias(self, pairs: Array) -> Array:
-        return self.attention_layer.compute_pair_bias(pairs)
+    def compute_pair_bias(self, pairs: Array, *, out_dtype: Any | None = None) -> Array:
+        return self.attention_layer.compute_pair_bias(pairs, out_dtype=out_dtype)
 
-    def __call__(self, x: Array, pairs: Array, mask: Array, *, pair_bias: Array | None = None) -> Array:
-        return self.attention_layer(x, pairs, mask, pair_bias=pair_bias)
+    def __call__(
+        self,
+        x: Array,
+        pairs: Array,
+        mask: Array,
+        *,
+        pair_bias: Array | None = None,
+        bias_includes_mask: bool = False,
+    ) -> Array:
+        return self.attention_layer(x, pairs, mask, pair_bias=pair_bias, bias_includes_mask=bias_includes_mask)
 
 
 def _transition_weights_if_bf16_fusable(tr: Any, c_in: int, hidden: int) -> tuple[Array, Array] | None:
@@ -368,8 +407,8 @@ class ConditionedTransformerLayer(eqx.Module):
         )
         self.transition = Transition(dim, transition_hidden, key=keys[2], use_norm=False)
 
-    def compute_pair_bias(self, pairs: Array) -> Array:
-        return self.attention.compute_pair_bias(pairs)
+    def compute_pair_bias(self, pairs: Array, *, out_dtype: Any | None = None) -> Array:
+        return self.attention.compute_pair_bias(pairs, out_dtype=out_dtype)
 
     def compute_modulation(self, c: Array) -> Array:
         return sequential(self.cond, c)
@@ -386,6 +425,7 @@ class ConditionedTransformerLayer(eqx.Module):
         modulation: Array | None = None,
         atom_ids: Array | None = None,
         packed_w_qkvg: Array | None = None,
+        bias_includes_mask: bool = False,
     ) -> Array:
         if compute_dtype() == jnp.bfloat16 and x.ndim == 2:
             if isinstance(self.attention, SlidingWindowAttentionLayer) and x.shape[-1] == 128 and atom_ids is not None:
@@ -439,16 +479,19 @@ class ConditionedTransformerLayer(eqx.Module):
                     w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
                     w_up, w_dn = tr_w
                     q, k, v, g_sig = be2_pre(x, mod, mask, w_qkvg, attn.proj_q_bias, lns_scale)
-                    bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
-                    attn_out = hpf_jax.biased_attention(
-                        q, k, v, bias.astype(jnp.bfloat16), mask[None, None, :], scale=48**-0.5
-                    ).reshape(x.shape[0], 768)
+                    bias = attn.compute_pair_bias(pairs, out_dtype=jnp.float32) if pair_bias is None else pair_bias
+                    attn_mask = None if bias_includes_mask else mask[None, None, :]
+                    attn_out = hpf_jax.biased_attention(q, k, v, bias, attn_mask, scale=48**-0.5).reshape(
+                        x.shape[0], 768
+                    )
                     return be2_post(attn_out, g_sig, x, mod, attn.proj_o.weight, w_up, w_dn, lns_scale)
         mod = self.compute_modulation(c) if modulation is None else modulation
         if atom_ids is not None:
             mod = mod[atom_ids]
         aa, ab, ag, ma, mb, mg = jnp.split(mod, 6, axis=-1)
-        x = x + ag * self.attention(lns_scale * ada_ln(x, aa, ab), pairs, mask, pair_bias=pair_bias)
+        x = x + ag * self.attention(
+            lns_scale * ada_ln(x, aa, ab), pairs, mask, pair_bias=pair_bias, bias_includes_mask=bias_includes_mask
+        )
         return x + mg * self.transition(lns_scale * ada_ln(x, ma, mb))
 
 

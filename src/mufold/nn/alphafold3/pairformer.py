@@ -299,7 +299,7 @@ class PairformerStack(eqx.Module):
 
     def prepare_pair(
         self,
-        z: Float[Array, "... n n c_z"],
+        z: Any,
         *,
         trimul_kernel: TriangleKernel = "auto",
         triattn_kernel: TriangleKernel = "auto",

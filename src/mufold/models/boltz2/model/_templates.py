@@ -17,6 +17,16 @@ from mufold.nn.precision import autocast, bf16_pair_carry
 type Feats = dict[str, Array]
 
 NUM_TOKENS = const.num_tokens  # 33
+_TEMPLATE_KEYS = (
+    "template_cb",
+    "template_ca",
+    "template_frame_rot",
+    "template_frame_t",
+    "template_mask_cb",
+    "template_mask_frame",
+    "visibility_ids",
+    "template_restype",
+)
 
 
 def torch_linspace(start: float, end: float, steps: int) -> np.ndarray:
@@ -81,6 +91,9 @@ class TemplateV2Module(eqx.Module):
         res_type: Array,
         i0: Array | int,
         size: int,
+        *,
+        edges: Array | None = None,
+        res_j_proj: Array | None = None,
     ) -> Float[Array, "r n d"]:
         f32 = jnp.float32
         w = self.a_proj.weight.astype(f32)  # [d, 109]
@@ -105,7 +118,8 @@ class TemplateV2Module(eqx.Module):
 
         # Distogram of CB distances: count of edges strictly below the distance.
         dists = jnp.sqrt(jnp.sum(jnp.square(cb_i[:, None] - cb[None, :]), axis=-1))
-        edges = jnp.asarray(torch_linspace(self.min_dist, self.max_dist, nb - 1))
+        if edges is None:
+            edges = jnp.asarray(torch_linspace(self.min_dist, self.max_dist, nb - 1))
         bins = jnp.sum(dists[..., None] > edges, axis=-1)
 
         # The length-one trailing axis normalizes the local coordinates component by component.
@@ -117,7 +131,8 @@ class TemplateV2Module(eqx.Module):
         same_vis = (vis_i[:, None] == vis[None, :]).astype(f32)
 
         geometric = w_dist.T[bins] + pair_cb[..., None] * w_cb + unit @ w_unit.T + pair_frame[..., None] * w_frame
-        return geometric * same_vis[..., None] + (res_i @ w_res_i.T)[:, None] + (res_type @ w_res_j.T)[None, :]
+        res_j = (res_type @ w_res_j.T) if res_j_proj is None else res_j_proj
+        return geometric * same_vis[..., None] + (res_i @ w_res_i.T)[:, None] + res_j[None, :]
 
     def _template_features_one(
         self,
@@ -133,19 +148,42 @@ class TemplateV2Module(eqx.Module):
         return self._template_features_slab(cb, ca, rot, trans, cb_mask, frame_mask, vis, res_type, 0, int(cb.shape[0]))
 
     def template_features(self, feats: Feats) -> Float[Array, "t n n d"]:
-        return jax.lax.map(
-            lambda args: self._template_features_one(*args),
-            (
-                feats["template_cb"],
-                feats["template_ca"],
-                feats["template_frame_rot"],
-                feats["template_frame_t"],
-                feats["template_mask_cb"],
-                feats["template_mask_frame"],
-                feats["visibility_ids"],
-                feats["template_restype"],
-            ),
+        return jax.lax.map(lambda args: self._template_features_one(*args), tuple(feats[k] for k in _TEMPLATE_KEYS))
+
+    def prepare(
+        self,
+        feats: Feats,
+        z_dtype: Any,
+        kernel: TriangleKernelSpec = "auto",
+        *,
+        remat: bool = False,
+        precompute: bool = False,
+    ) -> tuple[tuple[Any, Any, Any, Any] | None, Float[Array, "t n n d"] | None]:
+        """Hoist template pairformer weights and (within 512 MiB) FP32 template features outside recycles."""
+        n_t, n_tok = int(feats["template_cb"].shape[0]), int(feats["template_cb"].shape[1])
+        d_tpl = self.u_proj.in_features
+        prepared_stack = (
+            self.pairformer.prepare_pair(jax.ShapeDtypeStruct((n_tok, n_tok, d_tpl), z_dtype), kernel)
+            if self.pairformer.layers
+            else None
         )
+        precomputed = None
+        if precompute and not remat and n_t * n_tok * n_tok * d_tpl * 4 <= (512 << 20):
+            r_chunk = row_chunk_size(n_tok, n_tok * max(d_tpl, 109) * 4)
+            edges = jnp.asarray(torch_linspace(self.min_dist, self.max_dist, self.num_bins - 1))
+            w_res_j = self.a_proj.weight.astype(jnp.float32)[:, self.num_bins + 5 + NUM_TOKENS :]
+
+            def one(args: tuple[Array, ...]) -> Array:
+                with autocast(None):
+                    res_j_proj = args[7].astype(jnp.float32) @ w_res_j.T
+                    return map_rows(
+                        n_tok,
+                        lambda i0, sz: self._template_features_slab(*args, i0, sz, edges=edges, res_j_proj=res_j_proj),
+                        chunk_size=r_chunk,
+                    )
+
+            precomputed = jax.lax.map(one, tuple(feats[k] for k in _TEMPLATE_KEYS))
+        return prepared_stack, precomputed
 
     def __call__(
         self,
@@ -155,6 +193,7 @@ class TemplateV2Module(eqx.Module):
         *,
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
+        prepared: tuple[tuple[Any, Any, Any, Any] | None, Float[Array, "t n n d"] | None] | None = None,
     ) -> Float[Array, "n n c_z"]:
         template_mask = jnp.any(feats["template_mask"] != 0, axis=1).astype(jnp.float32)
         num_templates = jnp.maximum(template_mask.sum(), 1.0)
@@ -168,34 +207,55 @@ class TemplateV2Module(eqx.Module):
 
         z_base = _rows(lambda i0, sz: self.z_proj(self.z_norm(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0))))
 
-        # Scan sequentially over templates: build, refine, norm, and accumulate one [n, n, d] slab at a time
-        # instead of materializing [T, n, n, d] x 4 (~25 GiB at N=2560, T=4).
-        per_template = (
-            feats["template_cb"],
-            feats["template_ca"],
-            feats["template_frame_rot"],
-            feats["template_frame_t"],
-            feats["template_mask_cb"],
-            feats["template_mask_frame"],
-            feats["visibility_ids"],
-            feats["template_restype"],
-            template_mask,
+        z_dtype = jnp.bfloat16 if bf16_carry else jnp.float32
+        prepared_stack, precomputed = (None, None) if prepared is None else prepared
+        if prepared_stack is None and self.pairformer.layers:
+            prepared_stack = self.pairformer.prepare_pair(jax.ShapeDtypeStruct(z_base.shape, z_dtype), kernel)
+
+        edges = (
+            None
+            if precomputed is not None
+            else jnp.asarray(torch_linspace(self.min_dist, self.max_dist, self.num_bins - 1))
+        )
+        w_res_j = (
+            None
+            if precomputed is not None
+            else self.a_proj.weight.astype(jnp.float32)[:, self.num_bins + 5 + NUM_TOKENS :]
         )
 
-        z_dtype = jnp.bfloat16 if bf16_carry else jnp.float32
+        # Scan sequentially over templates: build, refine, norm, and accumulate one [n, n, d] slab at a time
+        # instead of materializing [T, n, n, d] x 4 (~25 GiB at N=2560, T=4).
+        scan_xs: Any = (
+            (precomputed, template_mask)
+            if precomputed is not None
+            else (tuple(feats[k] for k in _TEMPLATE_KEYS), template_mask)
+        )
 
-        def step(acc: Array, xs: tuple[Array, ...]) -> tuple[Array, None]:
-            *tpl_args, t_mask = xs
+        def step(acc: Array, xs: tuple[Any, Array]) -> tuple[Array, None]:
+            src, t_mask = xs
+            if precomputed is not None:
 
-            def _build_slab(i0: Array | int, sz: int) -> Array:
-                zb_sl = jax.lax.dynamic_slice_in_dim(z_base, i0, sz, axis=0)
+                def _build_slab(i0: Array | int, sz: int) -> Array:
+                    v_sl = jax.lax.dynamic_slice_in_dim(z_base, i0, sz, axis=0) + jax.lax.dynamic_slice_in_dim(
+                        src, i0, sz, axis=0
+                    )
+                    return v_sl.astype(z_dtype) if z_dtype == jnp.bfloat16 else v_sl
+            else:
+                assert w_res_j is not None
                 with autocast(None):
-                    at_sl = self._template_features_slab(*tpl_args, i0, sz)
-                v_sl = zb_sl + at_sl
-                return v_sl.astype(z_dtype) if z_dtype == jnp.bfloat16 else v_sl
+                    res_j_proj = src[7].astype(jnp.float32) @ w_res_j.T
+
+                def _build_slab(i0: Array | int, sz: int) -> Array:
+                    zb_sl = jax.lax.dynamic_slice_in_dim(z_base, i0, sz, axis=0)
+                    with autocast(None):
+                        at_sl = self._template_features_slab(*src, i0, sz, edges=edges, res_j_proj=res_j_proj)
+                    v_sl = zb_sl + at_sl
+                    return v_sl.astype(z_dtype) if z_dtype == jnp.bfloat16 else v_sl
 
             v_t = _rows(_build_slab)
-            pf = self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat).astype(v_t.dtype)
+            pf = self.pairformer(v_t, pair_mask, kernel=kernel, remat=remat, prepared_stack=prepared_stack).astype(
+                v_t.dtype
+            )
 
             def _norm_accum_slab(i0: Array | int, sz: int) -> Array:
                 v_sl = jax.lax.dynamic_slice_in_dim(v_t, i0, sz, axis=0)
@@ -207,7 +267,7 @@ class TemplateV2Module(eqx.Module):
             return _rows(_norm_accum_slab), None
 
         init = jnp.zeros(z_base.shape, dtype=z_dtype)
-        u_sum, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, init, per_template)
+        u_sum, _ = jax.lax.scan(jax.checkpoint(step) if remat else step, init, scan_xs)
         inv_n = (jnp.float32(1.0) / num_templates).astype(u_sum.dtype) if bf16_carry else None
         return _rows(
             lambda i0, sz: self.u_proj(

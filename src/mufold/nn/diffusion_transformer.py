@@ -7,8 +7,9 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, PRNGKeyArray
 
-from mufold.nn.attention import AttentionPairBias, project_pair_bias
-from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_dt_op
+from mufold.nn.atoms import single_to_keys
+from mufold.nn.attention import AttentionPairBias, _cudnn_attention_enabled, project_pair_bias
+from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_dt_op, stage_backend_available
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -26,6 +27,7 @@ __all__ = [
     "Modulation",
     "TokenProjections",
     "TransitionCondition",
+    "prepare_atom_transformers",
     "prepare_dt_bundle",
     "swiglu",
 ]
@@ -667,3 +669,48 @@ class DiffusionTransformer(eqx.Module):
             preserve_input_dtype=False,
             mask=None if bias_includes_mask else mask,
         )
+
+
+def prepare_atom_transformers(
+    encoder: Any,
+    decoder: Any,
+    atom_pad_mask: Array,
+    encoder_biases: Array,
+    decoder_biases: Array,
+    encoder_conditions: LayerCondition | None,
+    decoder_conditions: LayerCondition | None,
+) -> tuple[Array, Array, LayerCondition | None, LayerCondition | None, DtWeights | None, DtWeights | None, bool]:
+    """Pre-apply atom padding mask to biases and pack BF16 atom DT weights when eligible."""
+    use_bf16 = compute_dtype() == jnp.bfloat16
+    default_prec = jax.config.jax_default_matmul_precision is None
+    stage_gpu = stage_backend_available() and default_prec
+    masked = False
+    if (
+        default_prec
+        and (stage_gpu or (use_bf16 and _cudnn_attention_enabled(32)))
+        and encoder.attn_window_queries == decoder.attn_window_queries
+        and encoder.attn_window_keys == decoder.attn_window_keys
+    ):
+        key_mask = single_to_keys(
+            atom_pad_mask.astype(jnp.float32)[..., None],
+            None,
+            encoder.attn_window_queries,
+            encoder.attn_window_keys,
+        )[..., 0]
+        atom_pad = (1.0 - key_mask[None, :, None, None, :]) * -1e6
+        bias_dt = jnp.float32 if stage_gpu else jnp.bfloat16
+        if encoder_biases.ndim == 5:
+            encoder_biases = (encoder_biases.astype(jnp.float32) + atom_pad).astype(bias_dt)
+        if decoder_biases.ndim == 5:
+            decoder_biases = (decoder_biases.astype(jnp.float32) + atom_pad).astype(bias_dt)
+        masked = True
+
+    def _pack(mod: Any, cond: LayerCondition | None) -> tuple[LayerCondition | None, DtWeights | None]:
+        dt = mod.diffusion_transformer.prepare_atom_dt_weights() if use_bf16 and masked and cond is not None else None
+        if dt is not None and cond is not None:
+            cond = jax.tree.map(lambda x: x.astype(jnp.bfloat16), cond)
+        return cond, dt
+
+    encoder_conditions, encoder_dt = _pack(encoder, encoder_conditions)
+    decoder_conditions, decoder_dt = _pack(decoder, decoder_conditions)
+    return encoder_biases, decoder_biases, encoder_conditions, decoder_conditions, encoder_dt, decoder_dt, masked

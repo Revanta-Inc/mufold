@@ -67,16 +67,17 @@ def windowed_biased_attention(
     return out[..., :n, :, :] if q_pad else out
 
 
-def _valid_grid(n: int, q_pad: int, pad_left: int, pad_right: int) -> Array:
-    key_pos = jnp.arange(n + pad_left + pad_right) - pad_left
-    return (jnp.arange(n + q_pad) < n)[:, None] & ((key_pos >= 0) & (key_pos < n))
+def _window_valid(n: int, n_trunks: int, n_queries: int, n_keys: int, pad_left: int) -> Array:
+    """Analytical per-window validity mask `[n_trunks, n_queries, n_keys]` without an `O(n^2)` grid."""
+    q_valid = jnp.arange(n_trunks * n_queries).reshape(n_trunks, n_queries) < n
+    k_pos = jnp.arange(n_trunks)[:, None] * n_queries + jnp.arange(n_keys)[None, :] - pad_left
+    return q_valid[:, :, None] & ((k_pos >= 0) & (k_pos < n))[:, None, :]
 
 
 def trunk_pad_mask(n: int, n_queries: int, n_keys: int) -> Array:
     """Per-window validity mask, `[n_trunks, n_queries, n_keys]`."""
-    q_idx, k_idx, q_pad, pad_left, pad_right = trunk_indices(n, n_queries, n_keys)
-    grid = _valid_grid(n, q_pad, pad_left, pad_right)
-    return grid[q_idx[:, :, None], k_idx[:, None, :]]
+    q_idx, _, _, pad_left, _ = trunk_indices(n, n_queries, n_keys)
+    return _window_valid(n, q_idx.shape[0], n_queries, n_keys, pad_left)
 
 
 def dot_product_attention(
@@ -201,17 +202,15 @@ def local_attention(
 
     # The bias is padded and gathered with an explicit head axis at -3, so the
     # trunk axis the gather introduces lands at -3 and the head axis at -4.
+    valid = _window_valid(n, q_idx.shape[0], n_queries, n_keys, pad_left)
     if bias is None:
-        padded = jnp.zeros((1, n + q_pad, n + pad_left + pad_right), q.dtype)
+        bias_trunked = jnp.where(valid, jnp.zeros((), q.dtype), -inf)[None]
     else:
         bias_pad = [(0, 0)] * bias.ndim
         bias_pad[-2] = (0, q_pad)
         bias_pad[-1] = (pad_left, pad_right)
         padded = jnp.pad(bias, bias_pad, constant_values=-inf)
-
-    padded = jnp.where(_valid_grid(n, q_pad, pad_left, pad_right), padded, -inf)
-
-    bias_trunked = padded[..., q_idx[:, :, None], k_idx[:, None, :]]
+        bias_trunked = jnp.where(valid, padded[..., q_idx[:, :, None], k_idx[:, None, :]], -inf)
     if trunked_bias is not None:
         bias_trunked = bias_trunked + trunked_bias
     # [..., h, n_trunks, q, k] -> [..., n_trunks, h, q, k]: trunks are a batch
@@ -277,6 +276,9 @@ class Attention(eqx.Module):
         inf: float = 1e10,
     ) -> Float[Array, "... q c_q"]:
         """An additive logit bias must include a head axis. Use size one to broadcast across heads."""
+        q = self.split_heads(self.linear_q(q_x))
+        k = self.split_heads(self.linear_k(kv_x))
+        v = self.split_heads(self.linear_v(kv_x))
         work = compute_dtype()
         if (
             n_queries
@@ -285,19 +287,18 @@ class Attention(eqx.Module):
             and trunked_attn_bias is not None
             and self.c_hidden == 32
             and stage_backend_available()
-            and work == jnp.bfloat16
+            and (work == jnp.bfloat16 or (work in (None, jnp.float32) and q.dtype == jnp.float32))
             and jax.config.jax_default_matmul_precision is None
             and n_queries % 2 == 0
             and n_keys % 2 == 0
             and n_keys >= n_queries
             and windowed_biased_attention_op() is not None
         ):
+            target = work or q.dtype
             n = q_x.shape[-2]
             n_pad = n + ((-n) % n_queries)
-            q = self.split_heads(self.linear_q(q_x)).astype(work)
-            k = self.split_heads(self.linear_k(kv_x)).astype(work)
-            v = self.split_heads(self.linear_v(kv_x)).astype(work)
-            g = None if self.linear_g is None else self.split_heads(self.linear_g(q_x)).astype(work)
+            q, k, v = q.astype(target), k.astype(target), v.astype(target)
+            g = None if self.linear_g is None else self.split_heads(self.linear_g(q_x)).astype(target)
             bias = jnp.swapaxes(trunked_attn_bias, -4, -3)
             if bias.ndim == 5 and bias.shape[0] == 1 and q.ndim == 4:
                 bias = bias[0]
@@ -315,9 +316,7 @@ class Attention(eqx.Module):
             )
             return self.linear_o(out.reshape(*out.shape[:-2], -1))
 
-        q = self.split_heads(self.linear_q(q_x)) / math.sqrt(self.c_hidden)
-        k = self.split_heads(self.linear_k(kv_x))
-        v = self.split_heads(self.linear_v(kv_x))
+        q = q / math.sqrt(self.c_hidden)
 
         if n_queries and n_keys:
             out = local_attention(q, k, v, n_queries, n_keys, attn_bias, trunked_attn_bias, inf)

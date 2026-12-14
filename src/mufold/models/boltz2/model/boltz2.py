@@ -202,20 +202,16 @@ class Boltz2(eqx.Module):
         n_tok = int(trunk.z.shape[0])
         hoist = n_tok <= large_n_above(1.5)
         conditioning, z_cond = self.diffusion_conditioning.encode_pair_and_atoms(
-            trunk.s,
-            trunk.z,
-            trunk.relpos,
-            feats,
-            rel_pos=self.rel_pos,
-            project_token_bias=hoist,
+            trunk.s, trunk.z, trunk.relpos, feats, rel_pos=self.rel_pos, project_token_bias=False
         )
         return self.structure_module.context(
             feats,
             trunk.s_inputs.astype(jnp.float32),
             trunk.s.astype(jnp.float32),
             conditioning,
-            z_cond=None if hoist else z_cond,
-            token_trans_proj_z=None if hoist else self.diffusion_conditioning.token_trans_proj_z,
+            z_cond=z_cond,
+            token_trans_proj_z=self.diffusion_conditioning.token_trans_proj_z,
+            hoist_token_biases=hoist,
         )
 
     def confidence(

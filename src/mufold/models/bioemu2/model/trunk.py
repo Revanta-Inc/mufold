@@ -172,7 +172,7 @@ class PairWeightedAveraging(eqx.Module):
         weights_h = jax.nn.softmax(jnp.where(mask[None], bias_h, -1e6), axis=-1)
 
         v_dtype = compute_dtype() or jnp.result_type(m.dtype, self.proj_m.weight.dtype)
-        pwa = prepare_pwa_cuda(self.c_h, v_dtype, self.proj_m, self.proj_g, allowed=(self.c_h == 32))
+        pwa = prepare_pwa_cuda(self.c_h, v_dtype, self.proj_m, self.proj_g)
         weights_bf16 = weights_h.astype(jnp.bfloat16) if pwa is not None else None
         weights_ijh = jnp.moveaxis(weights_h, 0, -1) if pwa is None else None
 
@@ -360,6 +360,13 @@ class PairMixerMSAModule(eqx.Module):
         assert infer is not None
         return stacked, static, plan, _prepare_mixer(stacked, plan, infer)
 
+    def embed(self, emb: Array, feats: dict[str, Array], *, bf16: bool = False) -> Array:
+        parts = [feats["msa"], feats["has_deletion"][..., None], feats["deletion_value"][..., None]]
+        if self.use_paired_feature:
+            parts.append(feats["msa_paired"][..., None])
+        with autocast(jnp.bfloat16 if bf16 else None):
+            return self.msa_proj(jnp.concatenate(parts, -1)) + self.s_proj(emb)[None, :]
+
     def __call__(
         self,
         z: Array,
@@ -369,12 +376,9 @@ class PairMixerMSAModule(eqx.Module):
         kernel: TriangleKernel,
         remat: bool,
         prepared: tuple[Any, Any, Any, Any] | None = None,
+        m_init: Array | None = None,
     ) -> Array:
-        parts = [feats["msa"], feats["has_deletion"][..., None], feats["deletion_value"][..., None]]
-        if self.use_paired_feature:
-            parts.append(feats["msa_paired"][..., None])
-        with autocast(jnp.bfloat16 if bf16_pair_carry(int(z.shape[0]), remat=remat) else None):
-            m = self.msa_proj(jnp.concatenate(parts, -1)) + self.s_proj(emb)[None, :]
+        m = self.embed(emb, feats, bf16=bf16_pair_carry(int(z.shape[0]), remat=remat)) if m_init is None else m_init
         mask = feats["token_pad_mask"]
         pair_mask = mask[:, None] & mask[None, :]
         if not self.layers:
@@ -581,12 +585,17 @@ class PairMixerSequenceEmbedder(eqx.Module):
         )
         q_msa = self.msa_module.prepare_weights(carry[1], kernel)
         q_mixer = self.pairmixer_module.prepare_weights(carry[1], kernel)
+        m_init = (
+            self.msa_module.embed(s_inputs, feats, bf16=z_dtype == jnp.bfloat16)
+            if (not remat and recycling_steps > 0 and feats["msa_mask"].size <= 1_000_000)
+            else None
+        )
 
         def step(carry_: tuple[Array, Array], _: None) -> tuple[Array, Array]:
             s, z = carry_
             s = s_init + self.s_recycle(self.s_norm(s))
             z = _recycle_pair(z_init, z, self.z_norm, self.z_recycle, z_dtype=z_dtype, init_pair_slab=slab_fn)
-            z = self.msa_module(z, s_inputs, feats, kernel=kernel, remat=remat, prepared=q_msa)
+            z = self.msa_module(z, s_inputs, feats, kernel=kernel, remat=remat, prepared=q_msa, m_init=m_init)
             return s, self.pairmixer_module(z, pair_mask, kernel=kernel, remat=remat, prepared=q_mixer)
 
         s, z = recycle(

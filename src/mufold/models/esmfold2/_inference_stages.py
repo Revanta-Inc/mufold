@@ -220,6 +220,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
             )
         )
         keep_logits = statics["keep_confidence_logits"]
+        prepared = head.prepare_trunk(z_in, kernel, trunk_dtype=trunk_dtype)
 
         def one(x_pred: Array) -> dict[str, Array]:
             return head(
@@ -237,6 +238,7 @@ def _bind_stages(static: Model, statics: Mapping[str, Any]) -> tuple[Callable[..
                 trunk_dtype=trunk_dtype,
                 keep_logits=keep_logits,
                 compute_tm_expected=True,
+                prepared=prepared,
             )
 
         out = map_samples(one, coords)
