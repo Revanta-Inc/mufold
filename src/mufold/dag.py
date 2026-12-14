@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from itertools import count
-from typing import Any, Protocol, Self, overload
+from typing import Any, Literal, Protocol, Self, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -25,6 +25,7 @@ from mufold._dag_prims import (
     grad,
     loop,
     map,
+    ref,
     value_and_grad,
 )
 from mufold._dag_trace import trace_dag
@@ -50,6 +51,7 @@ __all__ = [
     "grad",
     "loop",
     "map",
+    "ref",
     "trace_dag",
     "value_and_grad",
 ]
@@ -389,6 +391,20 @@ def _enqueue_handle_release(sess_ref: weakref.ref["Session"], hid: str) -> None:
         sess._pending_releases.add(hid)
 
 
+class _RunDecorator(Protocol):
+    @overload
+    def __call__(self, fn: Callable[..., jax.Array]) -> Callable[..., Handle]: ...
+    @overload
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]: ...
+
+
+class _FetchDecorator(Protocol):
+    @overload
+    def __call__(self, fn: Callable[..., jax.Array]) -> Callable[..., np.ndarray]: ...
+    @overload
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]: ...
+
+
 class Session:
     """User-facing DAG tracing & execution session with GC-backed handle lifecycle and warm ``FnId`` caching."""
 
@@ -487,7 +503,13 @@ class Session:
             raise KeyError(f"unknown binding {name!r}; available: {list(names)}")
         return name
 
-    def binding(self, name: str | None = None, **default_options: Any) -> StageBinding:
+    @overload
+    def binding[T](self, name: str | None = None, *, as_type: type[T], **default_options: Any) -> T: ...
+
+    @overload
+    def binding(self, name: str | None = None, *, as_type: None = None, **default_options: Any) -> StageBinding: ...
+
+    def binding(self, name: str | None = None, *, as_type: type[Any] | None = None, **default_options: Any) -> Any:
         self._require_open()
         bname = self._resolve_binding(name)
         proxy = self._proxies.get(bname)
@@ -499,7 +521,8 @@ class Session:
                 _session_ref=self._self_ref,
             )
             self._proxies[bname] = proxy
-        return proxy.with_options(**default_options) if default_options else proxy
+        out = proxy.with_options(**default_options) if default_options else proxy
+        return cast(Any, out) if as_type is not None else out
 
     def __getitem__(self, name: str) -> StageBinding:
         return self.binding(name)
@@ -518,10 +541,30 @@ class Session:
     def metadata(self, binding: str | None = None) -> dict[str, Any]:
         return self._backend.metadata(self._resolve_binding(binding))
 
+    @overload
+    def put(self, pytree: jax.Array | np.ndarray | np.generic | OpaqueHandle | Handle) -> Handle: ...
+
+    @overload
+    def put(
+        self, pytree: Mapping[str, jax.Array | np.ndarray | np.generic | OpaqueHandle | Handle]
+    ) -> dict[str, Handle]: ...
+
+    @overload
+    def put(self, pytree: Any) -> Any: ...
+
     def put(self, pytree: Any) -> Any:
         self._require_open()
         self._check_handles_owned(pytree)
         return _upload_tree(pytree, self._backend, on_put=self._attach)
+
+    @overload
+    def fetch(self, pytree_of_handles: Handle) -> np.ndarray: ...
+
+    @overload
+    def fetch(self, pytree_of_handles: Mapping[str, Handle]) -> dict[str, np.ndarray]: ...
+
+    @overload
+    def fetch(self, pytree_of_handles: Any) -> Any: ...
 
     def fetch(self, pytree_of_handles: Any) -> Any:
         self._require_open()
@@ -564,6 +607,36 @@ class Session:
                 return trace_dag(target, all_args, fetch=fetch, release=rel_ids, known_fn_ids=self._fn_ids_by_digest)
 
         return tracer
+
+    @overload
+    def run(
+        self,
+        fn: Callable[..., jax.Array],
+        *,
+        fetch: Literal[False] = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., Handle]: ...
+
+    @overload
+    def run(
+        self,
+        fn: Callable[..., jax.Array],
+        *,
+        fetch: Literal[True],
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., np.ndarray]: ...
+
+    @overload
+    def run(
+        self,
+        fn: Callable[..., Any],
+        *,
+        fetch: bool = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., Any]: ...
 
     def run(
         self,
@@ -643,7 +716,54 @@ class Session:
         return runner
 
     @overload
-    def fn(self, fn: Callable[..., Any]) -> Callable[..., Any]: ...
+    def fn(
+        self,
+        fn: Callable[..., jax.Array],
+        *,
+        fetch: Literal[False] = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., Handle]: ...
+
+    @overload
+    def fn(
+        self,
+        fn: Callable[..., jax.Array],
+        *,
+        fetch: Literal[True],
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., np.ndarray]: ...
+
+    @overload
+    def fn(
+        self,
+        fn: Callable[..., Any],
+        *,
+        fetch: bool = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> Callable[..., Any]: ...
+
+    @overload
+    def fn(
+        self,
+        fn: None = None,
+        *,
+        fetch: Literal[False] = False,
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> _RunDecorator: ...
+
+    @overload
+    def fn(
+        self,
+        fn: None = None,
+        *,
+        fetch: Literal[True],
+        release: Sequence[Any] = (),
+        on_event: Callable[[LoopEvent], None] | None = None,
+    ) -> _FetchDecorator: ...
 
     @overload
     def fn(

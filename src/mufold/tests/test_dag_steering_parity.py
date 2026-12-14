@@ -3,7 +3,7 @@
 import gc
 import math
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -26,7 +26,7 @@ from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.data.features import JobFeatures
 from mufold.models.boltz2.model.boltz2 import Boltz2, distogram_logits
 from mufold.models.boltz2.sampler import sample as boltz_sample
-from mufold.models.boltz2.stages import Boltz2Stages
+from mufold.models.boltz2.stages import Boltz2Stages, Boltz2StagesProxy, Boltz2TrunkOut
 from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
 from mufold.nn.kernels import fast_inference
@@ -47,20 +47,40 @@ from mufold.steering import (
     steer,
 )
 
+type _Offset = jax.Array | tuple[jax.Array, jax.Array]
+
+
+class _RoundCarry(NamedTuple):
+    offset: _Offset
+    m_buf: _Offset
+    v_buf: _Offset
+    best_off: _Offset
+    best_tot: jax.Array
+    best_is_last: jax.Array
+    r_upd: jax.Array
+    step_idx: jax.Array
+    early: jax.Array
+    nonfin: jax.Array
+
 
 def steer_via_dag(
     session: Session,
     objective: OutputLoss,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
     *,
-    initial_carry: dict[str, Handle] | None = None,
+    initial_carry: dict[str, Handle] | Boltz2TrunkOut[Handle] | None = None,
     key: jax.Array | int = 0,
     binding: str | None = None,
 ) -> tuple[dict[str, Handle], SteeringReport]:
     """Client-only µIR (``mufold.dag``) implementation of ``mufold.steering.steer()``."""
     prng_key = jax.random.key(key) if isinstance(key, int) else key
-    fold, meta = session.binding(binding, fast_inference=False), session.metadata(binding)
-    initial = fold.trunk_step() if initial_carry is None else dict(initial_carry)
+    fold = session.binding(binding, as_type=Boltz2StagesProxy, fast_inference=False)
+    meta = session.metadata(binding)
+    initial: Boltz2TrunkOut[Handle] = (
+        fold.trunk_step()
+        if initial_carry is None
+        else {"s": initial_carry["s"], "z": initial_carry["z"], "distogram_logits": initial_carry["distogram_logits"]}
+    )
     z_shape, disto_shape = initial["z"].shape, initial["distogram_logits"].shape
     assert z_shape is not None
     assert disto_shape is not None
@@ -101,15 +121,16 @@ def steer_via_dag(
     def eval_host_fn(disto: jax.Array) -> tuple[jax.Array, dict[str, Any]]:
         return eval_obj(disto)
 
-    def evaluate_host(state: dict[str, Handle]) -> tuple[float, dict[str, Any]]:
+    def evaluate_host(state: Boltz2TrunkOut[Handle]) -> tuple[float, dict[str, Any]]:
         loss_arr, metrics_arr = eval_host_fn(state["distogram_logits"])
         return float(np.asarray(loss_arr)), jax.tree.map(np.asarray, metrics_arr)
 
     @session.fn
     def compute_scale(z_arr: jax.Array) -> jax.Array:
         z0, v_elem = z_arr.astype(jnp.float32), jnp.float32(valid_elem_count)
-        mean = jnp.where(valid_pair_mask_h, z0, jnp.float32(0.0)).sum() / v_elem
-        s_val = jnp.sqrt(jnp.where(valid_pair_mask_h, jnp.square(z0 - mean), jnp.float32(0.0)).sum() / v_elem)
+        v_mask = dag.ref(valid_pair_mask_h)
+        mean = jnp.where(v_mask, z0, jnp.float32(0.0)).sum() / v_elem
+        s_val = jnp.sqrt(jnp.where(v_mask, jnp.square(z0 - mean), jnp.float32(0.0)).sum() / v_elem)
         return jnp.where(s_val > jnp.float32(0.0), s_val, jnp.float32(1.0))
 
     scale_h = compute_scale(initial["z"])
@@ -129,16 +150,16 @@ def steer_via_dag(
         base_steps, rem = divmod(config.steps, n_rounds)
         round_steps = [base_steps + (1 if r < rem else 0) for r in range(n_rounds)]
         lookaheads = config.lookahead_for(n_rounds)
-        zero_states: list[dict[str, Handle]] = [initial]
+        zero_states: list[Boltz2TrunkOut[Handle]] = [initial]
 
-        def zero_at(depth: int) -> dict[str, Handle]:
+        def zero_at(depth: int) -> Boltz2TrunkOut[Handle]:
             while len(zero_states) <= depth:
                 prev = zero_states[-1]
                 zero_states.append(fold.trunk_step(s=prev["s"], z=prev["z"]))
             return zero_states[depth]
 
         use_jsd, use_reg = config.jsd_weight > 0, config.reg_weight > 0
-        jsd_w_h = (
+        jsd_w_h: Handle = (
             session.run(
                 lambda logits: _jsd_weights(
                     DistanceDistribution.from_metadata(meta, logits),
@@ -156,14 +177,24 @@ def steer_via_dag(
 
         def execute_round(
             rnd: int, n_steps: int, la: int, anchor: dict[str, Handle], zero_disto_h: Handle
-        ) -> tuple[dict[str, Handle], dict[str, Handle], float, float, int, bool]:
-            s_a_h: Any = anchor["s"]
-            z_a_h: Any = anchor["z"]
+        ) -> tuple[Boltz2TrunkOut[Handle], dict[str, Handle], float, float, int, bool]:
+            s_a_h = anchor["s"]
+            z_a_h = anchor["z"]
 
-            def round_forward(offset: Any, ref_p: Any) -> tuple[Any, ...]:
-                masked = _materialize_offset(offset, opt_pair_mask_h)
-                z_in = (z_a_h.astype(jnp.float32) + scale_h * masked).astype(z_a_h.dtype)
-                first = fold.trunk_step(s=s_a_h, z=z_in)
+            def round_forward(
+                offset: _Offset, ref_p: jax.Array
+            ) -> tuple[
+                Boltz2TrunkOut[jax.Array],
+                Boltz2TrunkOut[jax.Array],
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+            ]:
+                masked = _materialize_offset(offset, dag.ref(opt_pair_mask_h))
+                z_a = dag.ref(z_a_h)
+                z_in = (z_a.astype(jnp.float32) + dag.ref(scale_h) * masked).astype(z_a.dtype)
+                first = fold.trunk_step(s=dag.ref(s_a_h), z=z_in)
                 task_loss, satisfied = eval_task(first["distogram_logits"])
                 last = first
                 for _ in range(1, la):
@@ -176,7 +207,7 @@ def steer_via_dag(
                 total = task_loss
                 if use_jsd:
                     total = total + jnp.float32(config.jsd_weight) * _jsd_distogram(
-                        ref_p, last["distogram_logits"], jsd_w_h
+                        ref_p, last["distogram_logits"], dag.ref(jsd_w_h)
                     )
                 if use_reg:
                     total = total + jnp.float32(config.reg_weight) * (
@@ -187,17 +218,17 @@ def steer_via_dag(
             r_key = prng_key if n_rounds == 1 else jax.random.fold_in(prng_key, 1000 + rnd)
             init_off = _init_params(z_zero_template, token_mask, config.rank, jax.random.fold_in(r_key, 0))
             init_carry_h = session.put(
-                (
-                    init_off,
-                    jax.tree.map(jnp.zeros_like, init_off),
-                    jax.tree.map(lambda _: jnp.zeros((), dtype=jnp.float32), init_off),
-                    init_off,
-                    jnp.float32(jnp.inf),
-                    jnp.bool_(True),
-                    jnp.float32(0.0),
-                    jnp.float32(0.0),
-                    jnp.bool_(False),
-                    jnp.bool_(False),
+                _RoundCarry(
+                    offset=init_off,
+                    m_buf=jax.tree.map(jnp.zeros_like, init_off),
+                    v_buf=jax.tree.map(lambda _: jnp.zeros((), dtype=jnp.float32), init_off),
+                    best_off=init_off,
+                    best_tot=jnp.float32(jnp.inf),
+                    best_is_last=jnp.bool_(True),
+                    r_upd=jnp.float32(0.0),
+                    step_idx=jnp.float32(0.0),
+                    early=jnp.bool_(False),
+                    nonfin=jnp.bool_(False),
                 )
             )
             step_t0 = [time.perf_counter()]
@@ -208,24 +239,25 @@ def steer_via_dag(
                 step_t0[0] = now
 
             @session.fn(on_event=on_loop_event)
-            def run_round(init_carry: Any) -> Any:
-                ref_p = jax.nn.softmax(jnp.asarray(zero_disto_h, jnp.float32), axis=-1) if use_jsd else zero_disto_h
+            def run_round(init_carry: _RoundCarry) -> tuple[_RoundCarry, dict[str, jax.Array]]:
+                zero_disto = dag.ref(zero_disto_h)
+                ref_p = jax.nn.softmax(jnp.asarray(zero_disto, jnp.float32), axis=-1) if use_jsd else zero_disto
 
-                def loss_fn(offset: Any) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+                def loss_fn(offset: _Offset) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
                     _, _, _, total, task_loss, satisfied = round_forward(offset, ref_p)
                     return total, (task_loss, satisfied)
 
-                def step(carry: Any) -> tuple[Any, dict[str, jax.Array]]:
+                def step(carry: _RoundCarry) -> tuple[_RoundCarry, dict[str, jax.Array]]:
                     offset, m_buf, v_buf, best_off, best_tot, best_is_last, r_upd, step_idx, _, _ = carry
                     (total, (task_loss, satisfied)), grad_off = dag.value_and_grad(loss_fn, has_aux=True)(offset)
                     g_norm = jnp.sqrt(sum((jnp.square(g).sum() for g in jax.tree.leaves(grad_off)), jnp.float32(0.0)))
                     is_finite = jnp.isfinite(total) & jnp.isfinite(task_loss) & jnp.isfinite(g_norm)
                     better = total < best_tot
                     new_best_tot = jnp.where(better, total, best_tot)
-                    new_best_off = jax.tree.map(lambda o, b: jnp.where(better, o, b), offset, best_off)
+                    new_best_off: _Offset = jax.tree.map(lambda o, b: jnp.where(better, o, b), offset, best_off)
                     cur_best_is_last = jnp.where(better, jnp.bool_(True), best_is_last)
 
-                    at_tol = tol_enabled_h & (task_loss <= jnp.float32(config.tolerance or 0.0))
+                    at_tol = dag.ref(tol_enabled_h) & (task_loss <= jnp.float32(config.tolerance or 0.0))
                     hit_goal = satisfied | at_tol
                     should_stop = (~is_finite) | hit_goal | ((g_norm == jnp.float32(0.0)) & (~satisfied))
 
@@ -241,29 +273,29 @@ def steer_via_dag(
                         grad_off,
                         m_buf,
                         v_buf,
-                        param_mask_h,
-                        opt_pair_mask_h,
+                        dag.ref(param_mask_h),
+                        dag.ref(opt_pair_mask_h),
                         next_upd,
                         lr_t,
                         config.max_pair_norm,
                     )
 
-                    def keep_if_stopped(cur: Any, nxt: Any) -> Any:
+                    def keep_if_stopped(cur: _Offset, nxt: _Offset) -> _Offset:
                         return jax.tree.map(lambda a, b: jnp.where(should_stop, a, b), cur, nxt)
 
-                    next_carry = (
-                        keep_if_stopped(offset, s_off),
-                        keep_if_stopped(m_buf, s_m),
-                        keep_if_stopped(v_buf, s_v),
-                        new_best_off,
-                        new_best_tot,
-                        jnp.where(
+                    next_carry = _RoundCarry(
+                        offset=keep_if_stopped(offset, s_off),
+                        m_buf=keep_if_stopped(m_buf, s_m),
+                        v_buf=keep_if_stopped(v_buf, s_v),
+                        best_off=new_best_off,
+                        best_tot=new_best_tot,
+                        best_is_last=jnp.where(
                             hit_goal, jnp.bool_(True), jnp.where(should_stop, cur_best_is_last, jnp.bool_(False))
                         ),
-                        jnp.where(should_stop, r_upd, next_upd),
-                        step_idx + jnp.float32(1.0),
-                        jnp.where(hit_goal, at_tol, jnp.bool_(False)),
-                        ~is_finite,
+                        r_upd=jnp.where(should_stop, r_upd, next_upd),
+                        step_idx=step_idx + jnp.float32(1.0),
+                        early=jnp.where(hit_goal, at_tol, jnp.bool_(False)),
+                        nonfin=~is_finite,
                     )
                     return next_carry, {"task": task_loss, "stop": should_stop}
 
@@ -279,8 +311,11 @@ def steer_via_dag(
             rnd_updates, rnd_early = round(float(r_upd_h.item())), bool(early_h.item())
 
             @session.fn
-            def eval_round(offset: Any) -> tuple[Any, ...]:
-                ref_p = jax.nn.softmax(jnp.asarray(zero_disto_h, jnp.float32), axis=-1) if use_jsd else zero_disto_h
+            def eval_round(
+                offset: _Offset,
+            ) -> tuple[dict[str, jax.Array], Boltz2TrunkOut[jax.Array], jax.Array, jax.Array, jax.Array]:
+                zero_disto = dag.ref(zero_disto_h)
+                ref_p = jax.nn.softmax(jnp.asarray(zero_disto, jnp.float32), axis=-1) if use_jsd else zero_disto
                 first, last, masked, total, _, _ = round_forward(offset, ref_p)
                 rms_sq = jnp.square(masked).sum() / jnp.float32(valid_elem_count)
                 pair_max = jnp.sqrt(jnp.max(jnp.mean(jnp.square(masked), axis=-1)))
@@ -330,7 +365,9 @@ def steer_via_dag(
         @session.fn(fetch=True)
         def final_jsd(z_disto: jax.Array, r_disto: jax.Array) -> jax.Array:
             ref_p = jax.nn.softmax(jnp.asarray(z_disto, jnp.float32), axis=-1)
-            return _jsd_distogram(ref_p, r_disto, valid_pair_mask_h[..., 0].astype(jnp.float32) / valid_pair_count)
+            return _jsd_distogram(
+                ref_p, r_disto, dag.ref(valid_pair_mask_h)[..., 0].astype(jnp.float32) / valid_pair_count
+            )
 
         distogram_jsd = float(np.asarray(final_jsd(zero_state["distogram_logits"], released["distogram_logits"])))
     else:
@@ -341,7 +378,12 @@ def steer_via_dag(
     if not math.isfinite(pre_release) or not math.isfinite(after):
         raise FloatingPointError("nonfinite released steering loss")
 
-    return released, SteeringReport(
+    released_dict: dict[str, Handle] = {
+        "s": released["s"],
+        "z": released["z"],
+        "distogram_logits": released["distogram_logits"],
+    }
+    return released_dict, SteeringReport(
         loss_before=before,
         loss_at_zero_offset=loss_at_zero,
         loss_before_release=pre_release,

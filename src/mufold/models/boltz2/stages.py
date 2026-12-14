@@ -1,8 +1,9 @@
 """Boltz-2 ``ModelStages`` adapter with precision-consistent stage boundaries."""
 
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NotRequired, Protocol, Self, TypedDict, overload
 
 import equinox as eqx
 import jax
@@ -10,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.convert import check_weight_precision
+from mufold.dag import Handle, OpaqueToken
 from mufold.models.boltz2._inference_stages import _device_feats, _prepare_stage_features
 from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.data.features import JobFeatures
@@ -36,7 +38,255 @@ from mufold.stages import (
     unwrap_opaque,
 )
 
-__all__ = ["Boltz2Embedded", "Boltz2Stages"]
+__all__ = [
+    "Boltz2AffinityOut",
+    "Boltz2ConfidenceOut",
+    "Boltz2DenoiseOut",
+    "Boltz2DiffCtxOut",
+    "Boltz2DistogramOut",
+    "Boltz2EmbedOut",
+    "Boltz2Embedded",
+    "Boltz2SampleOut",
+    "Boltz2Stages",
+    "Boltz2StagesProxy",
+    "Boltz2TrunkOut",
+]
+
+
+class Boltz2EmbedOut[T, O](TypedDict):
+    s_inputs: T
+    s_init: T
+    z_init: T
+    embedded: O
+
+
+class Boltz2TrunkOut[T](TypedDict):
+    s: T
+    z: T
+    distogram_logits: T
+
+
+class Boltz2DistogramOut[T](TypedDict):
+    distogram_logits: T
+
+
+class Boltz2DiffCtxOut[T](TypedDict):
+    diff_ctx: T
+
+
+class Boltz2DenoiseOut[T](TypedDict):
+    x_denoised: T
+
+
+class Boltz2SampleOut[T](TypedDict):
+    coords: T
+
+
+class Boltz2ConfidenceOut[T](TypedDict):
+    plddt_token: T
+    pae: T
+    pde: T
+    ptm: T
+    iptm: T
+    ranking_score: T
+    plddt_logits: NotRequired[T]
+    pae_logits: NotRequired[T]
+    pde_logits: NotRequired[T]
+    resolved_logits: NotRequired[T]
+
+
+class Boltz2AffinityOut[T](TypedDict):
+    affinity_pred_value: T
+    affinity_probability_binary: T
+
+
+class Boltz2StagesProxy(Protocol):
+    """Typed stage proxy protocol for ``session.binding(..., as_type=Boltz2StagesProxy)``."""
+
+    def with_options(self, **defaults: Any) -> Self: ...
+    def options(self, **defaults: Any) -> AbstractContextManager[None]: ...
+    def embed(self) -> Boltz2EmbedOut[Handle, Handle]: ...
+
+    @overload
+    def embed_sequence(
+        self,
+        *,
+        res_probs: jax.Array,
+        aln_probs: jax.Array | None = None,
+        prof_probs: jax.Array | None = None,
+        rows: Sequence[int] | None = None,
+        straight_through: Sequence[str] = (),
+    ) -> Boltz2EmbedOut[jax.Array, OpaqueToken]: ...
+
+    @overload
+    def embed_sequence(
+        self,
+        *,
+        res_probs: Handle,
+        aln_probs: Handle | None = None,
+        prof_probs: Handle | None = None,
+        rows: Sequence[int] | None = None,
+        straight_through: Sequence[str] = (),
+    ) -> Boltz2EmbedOut[Handle, Handle]: ...
+
+    @overload
+    def trunk_step(
+        self,
+        *,
+        s: jax.Array,
+        z: jax.Array,
+        embedded: OpaqueToken | Handle | None = None,
+        key: jax.Array | None = None,
+        fast_inference: bool = ...,
+        recycles: int = ...,
+        remat: bool = ...,
+        stop_recycling_gradient: bool = ...,
+    ) -> Boltz2TrunkOut[jax.Array]: ...
+
+    @overload
+    def trunk_step(
+        self,
+        *,
+        embedded: OpaqueToken,
+        key: jax.Array | None = None,
+        fast_inference: bool = ...,
+        recycles: int = ...,
+        remat: bool = ...,
+        stop_recycling_gradient: bool = ...,
+    ) -> Boltz2TrunkOut[jax.Array]: ...
+
+    @overload
+    def trunk_step(
+        self,
+        *,
+        s: Handle | None = None,
+        z: Handle | None = None,
+        embedded: Handle | None = None,
+        key: Handle | jax.Array | None = None,
+        fast_inference: bool = ...,
+        recycles: int = ...,
+        remat: bool = ...,
+        stop_recycling_gradient: bool = ...,
+    ) -> Boltz2TrunkOut[Handle]: ...
+
+    def distogram[T: (jax.Array, Handle)](self, *, z: T) -> Boltz2DistogramOut[T]: ...
+
+    @overload
+    def prepare_diffusion(
+        self,
+        *,
+        s: jax.Array,
+        z: jax.Array,
+        embedded: OpaqueToken | Handle | None = None,
+        ad_compatible: bool = ...,
+    ) -> Boltz2DiffCtxOut[OpaqueToken]: ...
+
+    @overload
+    def prepare_diffusion(
+        self,
+        *,
+        s: Handle,
+        z: Handle,
+        embedded: Handle | None = None,
+        ad_compatible: bool = ...,
+    ) -> Boltz2DiffCtxOut[Handle]: ...
+
+    @overload
+    def denoise(
+        self,
+        *,
+        diff_ctx: OpaqueToken | Handle,
+        x_noisy: jax.Array,
+        sigma: jax.Array,
+    ) -> Boltz2DenoiseOut[jax.Array]: ...
+
+    @overload
+    def denoise(
+        self,
+        *,
+        diff_ctx: Handle,
+        x_noisy: Handle,
+        sigma: Handle | jax.Array,
+    ) -> Boltz2DenoiseOut[Handle]: ...
+
+    @overload
+    def sample(
+        self,
+        *,
+        s: jax.Array,
+        z: jax.Array,
+        key: jax.Array,
+        embedded: OpaqueToken | Handle | None = None,
+        num_samples: int = ...,
+        steps: int = ...,
+        masked_centering: bool = ...,
+    ) -> Boltz2SampleOut[jax.Array]: ...
+
+    @overload
+    def sample(
+        self,
+        *,
+        s: Handle,
+        z: Handle,
+        key: Handle | jax.Array,
+        embedded: Handle | None = None,
+        num_samples: int = ...,
+        steps: int = ...,
+        masked_centering: bool = ...,
+    ) -> Boltz2SampleOut[Handle]: ...
+
+    @overload
+    def confidence(
+        self,
+        *,
+        s: jax.Array,
+        z: jax.Array,
+        coords: jax.Array,
+        embedded: OpaqueToken | Handle | None = None,
+        distogram_logits: jax.Array | None = None,
+        key: jax.Array | None = None,
+        keep_logits: bool = ...,
+        fast_inference: bool = ...,
+        remat: bool = ...,
+    ) -> Boltz2ConfidenceOut[jax.Array]: ...
+
+    @overload
+    def confidence(
+        self,
+        *,
+        s: Handle,
+        z: Handle,
+        coords: Handle | jax.Array,
+        embedded: Handle | None = None,
+        distogram_logits: Handle | None = None,
+        key: Handle | jax.Array | None = None,
+        keep_logits: bool = ...,
+        fast_inference: bool = ...,
+        remat: bool = ...,
+    ) -> Boltz2ConfidenceOut[Handle]: ...
+
+    @overload
+    def affinity(
+        self,
+        *,
+        s: jax.Array,
+        z: jax.Array,
+        coords: jax.Array,
+        embedded: OpaqueToken | Handle | None = None,
+        iptm: jax.Array | None = None,
+    ) -> Boltz2AffinityOut[jax.Array]: ...
+
+    @overload
+    def affinity(
+        self,
+        *,
+        s: Handle,
+        z: Handle,
+        coords: Handle | jax.Array,
+        embedded: Handle | None = None,
+        iptm: Handle | jax.Array | None = None,
+    ) -> Boltz2AffinityOut[Handle]: ...
+
 
 _LOGIT_PORTS = ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits")
 _CARRY_DTYPES: dict[Precision, tuple[jnp.dtype, str]] = {

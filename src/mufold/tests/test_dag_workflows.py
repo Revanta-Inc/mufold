@@ -5,7 +5,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypedDict, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -19,7 +19,7 @@ from mufold.design.structure import BinderTargetContact, structure_output_from_m
 from mufold.ir.decode import FunctionCache
 from mufold.ir.schema import CallStageOp, DagIR
 from mufold.models.boltz2.design import BoltzDesignLoss
-from mufold.models.boltz2.stages import Boltz2Stages
+from mufold.models.boltz2.stages import Boltz2Stages, Boltz2StagesProxy
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
 from mufold.nn.precision import Precision
 from mufold.stages import OpaqueHandle, PortSpec, StageExecutorCache, StageSpec, unwrap_opaque
@@ -493,7 +493,8 @@ def test_model_agnostic_ergonomics_gc_reclamation_and_session_guards(boltz2_stag
         assert box["scale"].item() == pytest.approx(2.0)
 
         def helper_shift(v: jax.Array) -> jax.Array:
-            return (v + shift_h) * box["scale"]
+            # Implicit closure handle rebinding (tested alongside explicit dag.ref() below).
+            return (v + cast(Any, shift_h)) * box["scale"]
 
         @session.fn
         def closure_grad_loop(x_init: Any) -> Any:
@@ -663,3 +664,88 @@ def test_model_agnostic_ergonomics_gc_reclamation_and_session_guards(boltz2_stag
         ).shared_contact_rows
         is False
     )
+
+
+class _DummyOut[T](TypedDict):
+    y: T
+
+
+class _DummyProxy(Protocol):
+    @overload
+    def scale_only(self, *, x: jax.Array, alpha: float = ...) -> _DummyOut[jax.Array]: ...
+    @overload
+    def scale_only(self, *, x: Handle, alpha: float = ...) -> _DummyOut[Handle]: ...
+
+
+class _HandleHolder:
+    """Opaque box not walked by ``_bind_closed_handles``, exercising ``dag.ref()`` on raw ``Handle``s."""
+
+    def __init__(self, handle: Handle) -> None:
+        self.handle = handle
+
+
+def test_dag_ref_and_typed_binding(boltz2_stages: Boltz2Stages) -> None:
+    """Verify ``dag.ref()`` parity & guards and ``session.binding(..., as_type=...)``."""
+    dummy = _DummyGenericStages()
+    x0 = jnp.array([1.0, -2.0, 3.0, 0.5], dtype=jnp.float32)
+
+    with Session.local(dummy) as s1, Session.local(dummy) as s2:
+        bias_h = s1.put(jnp.array([0.5, 1.5, -1.0, 2.0], dtype=jnp.float32))
+        gain_holder = _HandleHolder(s1.put(jnp.array([2.0, 0.5, 1.0, 3.0], dtype=jnp.float32)))
+        opaque_h = s1.initial_handles()["ctx"]
+        opaque_holder = _HandleHolder(opaque_h)
+        other_h = s2.put(jnp.ones((4,), dtype=jnp.float32))
+        other_holder = _HandleHolder(other_h)
+
+        # Outside any trace -> RuntimeError.
+        with pytest.raises(RuntimeError, match=r"dag\.ref\(\) can only be called inside"):
+            dag.ref(bias_h)
+
+        # Typed non-protein binding via as_type + default_options (both eager and traced).
+        typed_mdl = s1.binding("mdl", as_type=_DummyProxy, alpha=2.0)
+        eager_out = typed_mdl.scale_only(x=bias_h)["y"]
+        assert isinstance(eager_out, Handle)
+        np.testing.assert_allclose(eager_out.fetch(), np.array([1.0, 3.0, -2.0, 4.0], dtype=np.float32), atol=1e-6)
+
+        @s1.fn(fetch=True)
+        def affine_with_ref(x: jax.Array) -> jax.Array:
+            shifted = typed_mdl.scale_only(x=x + dag.ref(bias_h))["y"]
+            return shifted * dag.ref(gain_holder.handle)
+
+        expected = (
+            (x0 + jnp.array([0.5, 1.5, -1.0, 2.0], dtype=jnp.float32))
+            * 2.0
+            * jnp.array([2.0, 0.5, 1.0, 3.0], dtype=jnp.float32)
+        )
+        np.testing.assert_allclose(affine_with_ref(x0), np.asarray(expected), atol=1e-6)
+
+        # Opaque handle (both auto-bound OpaqueToken and raw Handle) -> ValueError.
+        with pytest.raises(ValueError, match=r"dag\.ref\(\) cannot convert an opaque Handle"):
+            s1.trace(lambda x: x + dag.ref(opaque_h))(x0)
+        with pytest.raises(ValueError, match=r"dag\.ref\(\) cannot convert an opaque Handle"):
+            s1.trace(lambda x: x + dag.ref(opaque_holder.handle))(x0)
+
+        # Cross-session handle (both closed-over and raw Handle) -> ValueError.
+        with pytest.raises(ValueError, match="different Session"):
+            s1.trace(lambda x: x + dag.ref(other_h))(x0)
+        with pytest.raises(ValueError, match="different Session"):
+            s1.trace(lambda x: x + dag.ref(other_holder.handle))(x0)
+
+        # Non-Handle value inside trace -> TypeError.
+        for bad_val in (x0, "not_a_handle"):
+            with pytest.raises(TypeError, match=r"dag\.ref\(\) expected a Handle"):
+                s1.trace(lambda x, v=bad_val: x + dag.ref(v))(x0)
+
+    # Typed Boltz-2 proxy via session.binding(..., as_type=Boltz2StagesProxy).
+    with Session.local(boltz2_stages) as session:
+        fold = session.binding(as_type=Boltz2StagesProxy, fast_inference=False)
+        eager_trunk = fold.trunk_step()
+        assert isinstance(eager_trunk["z"], Handle)
+
+        @session.fn(fetch=True)
+        def traced_disto(s: jax.Array, z: jax.Array) -> jax.Array:
+            t = fold.trunk_step(s=s, z=z)
+            return fold.distogram(z=t["z"])["distogram_logits"]
+
+        logits = traced_disto(eager_trunk["s"], eager_trunk["z"])
+        assert logits.shape == (8, 8, 64)

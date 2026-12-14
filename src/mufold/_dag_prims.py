@@ -7,7 +7,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -232,6 +232,21 @@ def _capture_handles(tree: Any) -> Any:
         tree,
         is_leaf=lambda x: isinstance(x, (Handle, OpaqueToken)),
     )
+
+
+def ref(handle: Handle) -> jax.Array:
+    """Explicitly reference a session-resident tensor ``Handle`` as a traced ``jax.Array``."""
+    if _ACTIVE_SESSION_REF.get() is None:
+        raise RuntimeError("dag.ref() can only be called inside session.run / @session.fn tracing")
+    if isinstance(handle, OpaqueToken):
+        raise ValueError("dag.ref() cannot convert an opaque Handle to a jax.Array")
+    if isinstance(handle, jax_core.Tracer):
+        return cast(jax.Array, handle)
+    if isinstance(handle, Handle):
+        if handle.is_opaque:
+            raise ValueError("dag.ref() cannot convert an opaque Handle to a jax.Array")
+        return cast(jax.Array, _capture_handle_leaf(handle))
+    raise TypeError(f"dag.ref() expected a Handle, got {type(handle).__name__}")
 
 
 def _rebind_cell(cell: types.CellType, walk: Callable[[Any], Any]) -> types.CellType:
@@ -563,6 +578,31 @@ def _make_grad_wrapper(
     return wrapped
 
 
+@overload
+def value_and_grad[X](
+    fn: Callable[[X], jax.Array],
+    argnums: Literal[0] = 0,
+    has_aux: Literal[False] = False,
+) -> Callable[[X], tuple[jax.Array, X]]: ...
+
+
+@overload
+def value_and_grad[X, Aux](
+    fn: Callable[[X], tuple[jax.Array, Aux]],
+    argnums: Literal[0] = 0,
+    *,
+    has_aux: Literal[True],
+) -> Callable[[X], tuple[tuple[jax.Array, Aux], X]]: ...
+
+
+@overload
+def value_and_grad(
+    fn: Callable[..., Any],
+    argnums: int | Sequence[int] = 0,
+    has_aux: bool = False,
+) -> Callable[..., Any]: ...
+
+
 def value_and_grad(
     fn: Callable[..., Any],
     argnums: int | Sequence[int] = 0,
@@ -572,6 +612,31 @@ def value_and_grad(
     return _make_grad_wrapper(fn, argnums=argnums, has_aux=has_aux, return_value=True)
 
 
+@overload
+def grad[X](
+    fn: Callable[[X], jax.Array],
+    argnums: Literal[0] = 0,
+    has_aux: Literal[False] = False,
+) -> Callable[[X], X]: ...
+
+
+@overload
+def grad[X, Aux](
+    fn: Callable[[X], tuple[jax.Array, Aux]],
+    argnums: Literal[0] = 0,
+    *,
+    has_aux: Literal[True],
+) -> Callable[[X], tuple[X, Aux]]: ...
+
+
+@overload
+def grad(
+    fn: Callable[..., Any],
+    argnums: int | Sequence[int] = 0,
+    has_aux: bool = False,
+) -> Callable[..., Any]: ...
+
+
 def grad(
     fn: Callable[..., Any],
     argnums: int | Sequence[int] = 0,
@@ -579,6 +644,28 @@ def grad(
 ) -> Callable[..., Any]:
     """Return gradients of ``fn`` across stage boundaries and pure JAX ops, lowering to ``GradOp``."""
     return _make_grad_wrapper(fn, argnums=argnums, has_aux=has_aux, return_value=False)
+
+
+@overload
+def loop[C, H: Mapping[str, Any]](
+    body_fn: Callable[[C], tuple[C, H]],
+    init_carry: C,
+    *,
+    max_iters: int,
+    track_best: tuple[str, Literal["min", "max"]] | None = None,
+    stop_key: str = "stop",
+) -> tuple[C, H]: ...
+
+
+@overload
+def loop[C](
+    body_fn: Callable[[C], C],
+    init_carry: C,
+    *,
+    max_iters: int,
+    track_best: None = None,
+    stop_key: str = "stop",
+) -> C: ...
 
 
 def loop(
@@ -729,12 +816,12 @@ def _expand_in_axes(xs: tuple[Any, ...], in_axes: Any) -> list[int | None]:
     return flat_axes
 
 
-def map(
-    fn: Callable[..., Any],
+def map[**P, R](
+    fn: Callable[P, R],
     *,
     in_axes: Any = 0,
     microbatch_size: int = 1,
-) -> Callable[..., Any]:
+) -> Callable[P, R]:
     """Map ``fn`` across a batch axis with microbatching across stage boundaries, lowering to ``MapOp``."""
     if isinstance(microbatch_size, bool) or not isinstance(microbatch_size, int) or not (1 <= microbatch_size <= 1024):
         raise ValueError(f"microbatch_size must be an int in [1, 1024], got {microbatch_size!r}")
@@ -822,4 +909,4 @@ def map(
         )
         return td_box[0].unflatten(raw)
 
-    return mapped
+    return cast(Callable[P, R], mapped)
