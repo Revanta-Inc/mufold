@@ -291,7 +291,23 @@ def write_bcif(
     name = name or _default_entry_name(path)
     block = pdbx.BinaryCIFBlock()
     _populate_block(block, atoms, name=name, components=components)
-    pdbx.BinaryCIFFile({name: block}).write(path)
+    _compress_lossless(pdbx.BinaryCIFFile({name: block})).write(path)
+
+
+def _compress_lossless(file: pdbx.BinaryCIFFile) -> pdbx.BinaryCIFFile:
+    """Compress ``file``, keeping float columns as raw bytes unless fixed-point decodes them exactly."""
+    file = pdbx.compress(file)
+    for block in file.values():
+        for category in block.values():
+            for field, column in list(category.items()):
+                data = column.data
+                if not np.issubdtype(data.array.dtype, np.floating):
+                    continue
+                decoded = pdbx.BinaryCIFData.deserialize(data.serialize()).array.astype(data.array.dtype)
+                if not np.array_equal(decoded, data.array):
+                    raw = pdbx.BinaryCIFData(data.array, [pdbx.ByteArrayEncoding()])
+                    category[field] = pdbx.BinaryCIFColumn(raw, column.mask)
+    return file
 
 
 def _default_entry_name(path: PathLike[str] | str | IO[str] | IO[bytes]) -> str:
