@@ -14,7 +14,7 @@ from mufold.nn.diffusion_transformer import (
     FoldedConditioning,
     prepare_dt_bundle,
 )
-from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
+from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -445,6 +445,8 @@ class DiffusionTransformer(eqx.Module):
         if s is not None:
             condition = stack(lambda b: b.condition(s))
         dt_bundle = self._prepare_dt_weights() if (z is not None and not local and s is None) else None
+        if dt_bundle is not None and bias is not None and cuda_rt_available():
+            bias = bias.astype(jnp.float32)  # what the stage runtime's attention reads: widen here, not at every step
         folded = self.fold_conditioning() if s is None and not local and dt_bundle is None else None
         return Prepared(bias, condition, dt_bundle, folded)  # ty: ignore[invalid-argument-type]
 
