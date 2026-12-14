@@ -252,6 +252,7 @@ def _confidence_stage(
         else jnp.broadcast_to(jnp.where(token_mask, 0.0, -1e9)[None, :], (token_mask.shape[0],) * 2)
     )
     compute = None if keep_logits else {"plddt", "pae", "pde"}
+    prepared_groups = head.pairformer_stack.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
 
     def score(sample: Float[Array, "n_atom 3"]) -> ConfidencePredictions | ReducedAf3Confidence:
         preds = head.score(
@@ -265,6 +266,7 @@ def _confidence_stage(
             compute=compute,
             trimul_kernel=trimul_kernel,
             triattn_kernel=triattn_kernel,
+            prepared_groups=prepared_groups,
         )
         if keep_logits:
             return preds

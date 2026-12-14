@@ -109,9 +109,7 @@ def _run_stages(
     trunk = eqx.filter_jit(lambda m, f: m.pairformer_forward(f, 2, key=jax.random.key(0), kernel="xla"))(model, feats)
     cfg = InferenceConfig(recycling_steps=1, diffusion_steps=3, diffusion_samples=2)
     score = model.structure_module.score_model
-    ctx = eqx.filter_jit(
-        lambda m, f, t: score.context(f, t.s_inputs, t.s, t.z, t.relpos, 2, broadcast_window_bias=True)
-    )(model, feats, trunk)
+    ctx = eqx.filter_jit(lambda m, f, t: score.context(f, t.s_inputs, t.s, t.z, t.relpos, 2))(model, feats, trunk)
     coords = eqx.filter_jit(
         lambda m, f, c: sample_diffusion(
             m.structure_module,

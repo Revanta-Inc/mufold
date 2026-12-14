@@ -12,7 +12,7 @@ from mufold.models.promera.model.transformers import (
     single_to_keys,
 )
 from mufold.models.promera.nn import linear
-from mufold.nn.atoms import broadcast_to_atoms, mean_over_atoms
+from mufold.nn.atoms import broadcast_to_atoms, mean_over_atoms, mean_over_token_atoms
 from mufold.nn.conditioning import FourierEmbedding, PairwiseConditioning, SingleConditioning
 from mufold.nn.embedding import wrap_cyclic_offset
 from mufold.nn.linear import Linear
@@ -251,9 +251,9 @@ class AtomAttentionEncoder(eqx.Module):
                 p = p + _run(self.p_mlp, p)
         return AtomContext(q=q, c=c, p=p, matrix=matrix)
 
-    def pair_biases(self, ctx: AtomContext, n_samples: int, *, broadcast: bool = False) -> Array:
+    def pair_biases(self, ctx: AtomContext) -> Array:
         assert ctx.p is not None
-        return self.atom_encoder.pair_biases(ctx.p, n_samples, broadcast=broadcast)
+        return self.atom_encoder.pair_biases(ctx.p)
 
     def __call__(
         self,
@@ -262,6 +262,9 @@ class AtomAttentionEncoder(eqx.Module):
         biases: Array | None = None,
         r: Float[Array, "S N 3"] | None = None,
         conditions: LayerCondition | None = None,
+        *,
+        bias_includes_mask: bool = False,
+        atom_dt_bundle: Any = None,
     ) -> tuple[Array, Array]:
         q = ctx.q[None]
         if self.structure_prediction:
@@ -274,11 +277,24 @@ class AtomAttentionEncoder(eqx.Module):
                 q = q.astype(jnp.float32) + self.r_to_q_trans(r.astype(jnp.float32))
         if self.atom_encoder_depth > 0:
             assert biases is not None
-            q = self.atom_encoder(q, ctx.c[None], biases, feats["atom_pad_mask"], ctx.matrix, conditions)
+            q = self.atom_encoder(
+                q,
+                ctx.c[None],
+                biases,
+                feats["atom_pad_mask"],
+                ctx.matrix,
+                conditions,
+                bias_includes_mask=bias_includes_mask,
+                atom_dt_bundle=atom_dt_bundle,
+            )
 
         q_to_a = _run(self.atom_to_token_trans, q).astype(jnp.float32)
-        n_tokens = feats["restype"].shape[0]
-        a = mean_over_atoms(q_to_a, feats["atom_to_token"], feats["atom_pad_mask"], n_tokens)
+        with autocast(None):
+            if "token_atom_index" in feats and "token_atom_mask" in feats:
+                a = mean_over_token_atoms(q_to_a, feats["token_atom_index"], feats["token_atom_mask"])
+            else:
+                n_tokens = feats["restype"].shape[0]
+                a = mean_over_atoms(q_to_a, feats["atom_to_token"], feats["atom_pad_mask"], n_tokens)
         return a, q
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:
@@ -335,13 +351,25 @@ class AtomAttentionDecoder(eqx.Module):
         biases: Array,
         feats: Feats,
         conditions: LayerCondition | None = None,
+        *,
+        bias_includes_mask: bool = False,
+        atom_dt_bundle: Any = None,
     ) -> Float[Array, "S N 3"]:
         with autocast(None):
             a_to_q = broadcast_to_atoms(
                 self.a_to_q_trans(a.astype(jnp.float32)), feats["atom_to_token"], feats["atom_pad_mask"]
             )
         q = q.astype(jnp.float32) + a_to_q
-        q = self.atom_decoder(q, ctx.c[None], biases, feats["atom_pad_mask"], ctx.matrix, conditions)
+        q = self.atom_decoder(
+            q,
+            ctx.c[None],
+            biases,
+            feats["atom_pad_mask"],
+            ctx.matrix,
+            conditions,
+            bias_includes_mask=bias_includes_mask,
+            atom_dt_bundle=atom_dt_bundle,
+        )
         with autocast(None):
             return _run(self.atom_feat_to_atom_pos_update, q.astype(jnp.float32))
 

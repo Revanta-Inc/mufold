@@ -23,6 +23,7 @@ from mufold.models.esmfold2.model._atom_attention import (
     rms_norm,
     windowed_band_attention,
 )
+from mufold.nn.atoms import mean_over_token_atoms
 from mufold.nn.attention import windowed_biased_attention
 from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, windowed_biased_attention_op
 from mufold.nn.linear import Linear
@@ -659,6 +660,8 @@ class EsmFold2AtomEncoder(eqx.Module):
         windowed: bool = True,
         modulations: Float[Array, "b n m"] | None = None,
         w_qkvgs: Float[Array, "b 4c c"] | None = None,
+        token_atom_index: Int[Array, "l slots"] | None = None,
+        token_atom_mask: Float[Array, "l slots"] | None = None,
     ) -> AtomEncoding:
         """Run the blocks and aggregate to tokens. ``r_l`` (noisy coordinates / ``sigma``) needs ``coords_linear``."""
         q = base.c
@@ -680,7 +683,11 @@ class EsmFold2AtomEncoder(eqx.Module):
             modulations=modulations,
             w_qkvgs=w_qkvgs,
         )
-        a = scatter_atom_to_token(jax.nn.relu(self.atom_to_token_linear(q)), atom_to_token, n_tokens, base.params.mask)
+        q_proj = jax.nn.relu(self.atom_to_token_linear(q))
+        if token_atom_index is not None and token_atom_mask is not None:
+            a = mean_over_token_atoms(q_proj, token_atom_index, token_atom_mask)
+        else:
+            a = scatter_atom_to_token(q_proj, atom_to_token, n_tokens, base.params.mask)
         return AtomEncoding(a, q, base.c, base.params, intermediates)
 
     def __call__(
@@ -698,6 +705,8 @@ class EsmFold2AtomEncoder(eqx.Module):
         n_tokens: int,
         return_intermediates: bool = False,
         windowed: bool = True,
+        token_atom_index: Int[Array, "l slots"] | None = None,
+        token_atom_mask: Float[Array, "l slots"] | None = None,
     ) -> AtomEncoding:
         base = self.embed_features(
             ref_pos,
@@ -716,6 +725,8 @@ class EsmFold2AtomEncoder(eqx.Module):
             n_tokens=n_tokens,
             return_intermediates=return_intermediates,
             windowed=windowed,
+            token_atom_index=token_atom_index,
+            token_atom_mask=token_atom_mask,
         )
 
 

@@ -299,6 +299,18 @@ class Protenix(eqx.Module):
         )
         msa = batch["msa"]
         msa_in = msa.astype(s_inputs.dtype) if msa.ndim == 3 else msa
+        template_prepared = (
+            self.template_embedder.prepare(
+                templates,
+                z,
+                trimul_kernel=trimul_kernel,
+                triattn_kernel=triattn_kernel,
+                remat=remat,
+                precompute=n_cycle > 1,
+            )
+            if templates is not None
+            else None
+        )
         msa_prepared = self.msa_module.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
         pairformer_prepared = self.pairformer_stack.prepare_pair(
             z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
@@ -327,6 +339,7 @@ class Protenix(eqx.Module):
                     trimul_kernel=trimul_kernel,
                     triattn_kernel=triattn_kernel,
                     remat=remat,
+                    prepared=template_prepared,
                 )
 
             if order is not None and depth is not None:
@@ -343,14 +356,13 @@ class Protenix(eqx.Module):
                 active_seqs = None
 
             # Embed the alignment per recycle rather than holding [S, N, c_m] across all recycles and Pairformer.
-            with autocast(jnp.bfloat16 if use_bf16_z else None):
-                embedded_msa = self.msa_module.embed_msa(
-                    msa_c,
-                    has_del_c,
-                    del_val_c,
-                    s_inputs,
-                    active_seqs=active_seqs,
-                )
+            embedded_msa = self.msa_module.embed_msa(
+                msa_c,
+                has_del_c,
+                del_val_c,
+                s_inputs,
+                active_seqs=active_seqs,
+            )
             msa_mask = (row_mask[:, None] & token_mask[None, :]).astype(jnp.float32)
             z = self.msa_module(
                 embedded_msa,
@@ -410,6 +422,7 @@ class Protenix(eqx.Module):
             trunk.s,
             pair_z,
             cache,
+            s_inputs=trunk.s_inputs,
             extra_attn_bias=attn_bias,
             hoist_token_biases=hoist_token_biases(
                 transformer.n_blocks, transformer.n_heads, pair_z.shape[-2], itemsize=bias_itemsize
@@ -520,6 +533,9 @@ class Protenix(eqx.Module):
         rep = batch["rep_atom_idx"]
         compute = None if keep_logits else {"plddt", "pae", "pde"}
         asym_id = batch["asym_id"]
+        prepared_groups = head.pairformer_stack.prepare_pair(
+            z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
+        )
 
         def score(x: Float[Array, "n_atom 3"]) -> ConfidencePredictions | ReducedAf3Confidence:
             preds = head.score(
@@ -533,6 +549,7 @@ class Protenix(eqx.Module):
                 compute=compute,
                 trimul_kernel=trimul_kernel,
                 triattn_kernel=triattn_kernel,
+                prepared_groups=prepared_groups,
             )
             return preds if keep_logits else reduce_af3_confidence(preds, asym_id, token_mask if padded else None)
 

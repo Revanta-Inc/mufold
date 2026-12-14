@@ -17,7 +17,7 @@ from mufold.nn.alphafold3.embedders import (
 )
 from mufold.nn.alphafold3.embedders import initial_pair as af3_initial_pair
 from mufold.nn.alphafold3.heads import ConfidenceHead, DistogramHead
-from mufold.nn.alphafold3.msa import MSAModule
+from mufold.nn.alphafold3.msa import MSAModule, opm_mask_norm
 from mufold.nn.alphafold3.pairformer import PairformerStack
 from mufold.nn.alphafold3.sampler import SamplerConfig, sample_diffusion
 from mufold.nn.alphafold3.template import TemplateEmbedder
@@ -329,11 +329,24 @@ class OpenDDE(eqx.Module):
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
         subsample = msa is not None and msa_key is not None and depth > 0 and msa["msa"].shape[0] > depth
         cycle_keys = jax.random.split(msa_key, n_cycle) if subsample and msa_key is not None else None
+        template_prepared = (
+            self.template_embedder.prepare(
+                template_features,
+                z,
+                trimul_kernel=trimul_kernel,
+                triattn_kernel=triattn_kernel,
+                remat=remat,
+                precompute=n_cycle > 1,
+            )
+            if (template_features is not None and has_templates)
+            else None
+        )
         msa_prepared = (
             self.msa_module.prepare_pair(z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel)
             if msa is not None
             else None
         )
+        msa_opm_norm = opm_mask_norm(msa_mask) if (msa is not None and not subsample and msa_mask is not None) else None
         pairformer_prepared = self.pairformer_stack.prepare_pair(
             z, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
         )
@@ -350,6 +363,7 @@ class OpenDDE(eqx.Module):
                     trimul_kernel=trimul_kernel,
                     triattn_kernel=triattn_kernel,
                     remat=remat,
+                    prepared=template_prepared,
                 )
             if msa is not None:
                 step_msa, step_mask = (
@@ -357,10 +371,9 @@ class OpenDDE(eqx.Module):
                     if subsample and cycle_key is not None
                     else (msa, msa_mask)
                 )
-                with autocast(jnp.bfloat16 if use_bf16_z else None):
-                    embedded_msa = self.msa_module.embed_msa(
-                        step_msa["msa"], step_msa["has_deletion"], step_msa["deletion_value"], s_inputs
-                    )
+                embedded_msa = self.msa_module.embed_msa(
+                    step_msa["msa"], step_msa["has_deletion"], step_msa["deletion_value"], s_inputs
+                )
                 z = self.msa_module(
                     embedded_msa,
                     z,
@@ -371,6 +384,7 @@ class OpenDDE(eqx.Module):
                     triattn_kernel=triattn_kernel,
                     remat=remat,
                     prepared_pair=msa_prepared,
+                    opm_norm=msa_opm_norm,
                 )
             with autocast(None):
                 s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
@@ -492,6 +506,7 @@ class OpenDDE(eqx.Module):
             trunk.s,
             pair_z,
             cache,
+            s_inputs=trunk.s_inputs,
             extra_attn_bias=extra_attn_bias,
             hoist_token_biases=hoist_token_biases(
                 transformer.n_blocks, n_heads, pair_z.shape[-2], itemsize=bias_itemsize

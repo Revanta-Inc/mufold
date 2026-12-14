@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any
 
 import equinox as eqx
@@ -19,6 +20,7 @@ __all__ = [
     "msa_row_update",
     "prepare_pwa_cuda",
     "resolve_opm_kernel",
+    "try_opm_proj_add",
 ]
 
 # Target peak workspace per chunk along sequence or token axes in MSA ops.
@@ -41,6 +43,58 @@ def resolve_opm_kernel(a: Array, b: Array, proj_out: Linear, *, allowed: bool = 
     return None
 
 
+def try_opm_proj_add(
+    a: Array,
+    b: Array,
+    denom: Array | Callable[[], Array],
+    proj_out: Linear,
+    *,
+    bias_div_num: bool,
+    include_bias: bool = True,
+    add_to: Array | None = None,
+    scale: Array | None = None,
+    transpose_ab: bool = False,
+    allowed: bool = True,
+) -> Array | None:
+    """Run fused ``outer_product_mean_proj_add`` CUDA kernel when inputs qualify, else None."""
+    if not (
+        allowed
+        and a.ndim == b.ndim == 3
+        and a.shape[-1] == b.shape[-1] == 32
+        and a.dtype == b.dtype == jnp.bfloat16
+        and proj_out.precision is None
+        and proj_out.weight.ndim == 2
+        and proj_out.weight.shape[-1] == 1024
+        and (add_to is None or add_to.dtype in (jnp.bfloat16, jnp.float32))
+    ):
+        return None
+    if (fn := cuda_dt_op("supports_outer_product_mean_proj_add", "outer_product_mean_proj_add")) is None:
+        return None
+    if transpose_ab:
+        a, b = jnp.swapaxes(a, 0, 1), jnp.swapaxes(b, 0, 1)
+    d = (denom if isinstance(denom, jax.Array) else denom()).astype(jnp.float32)
+    return fn(
+        a,
+        b,
+        d,
+        proj_out.weight,
+        bias=proj_out.bias if include_bias else None,
+        bias_div_num=bias_div_num,
+        add_to=add_to,
+        scale=None if scale is None else scale.astype(jnp.float32),
+    )
+
+
+def _pwa_op(head_dim: int) -> Any | None:
+    if head_dim not in (8, 16, 32):
+        return None
+    return cuda_dt_op(
+        "supports_msa_pair_weighted_averaging",
+        "msa_pair_weighted_averaging",
+        flag_kwargs={"head_dim": head_dim} if head_dim != 32 else None,
+    )
+
+
 def prepare_pwa_cuda(
     head_dim: int,
     dtype: Any,
@@ -52,17 +106,13 @@ def prepare_pwa_cuda(
     """Return ``(pwa_fn, w_vg_bf16)`` for fused zero-transpose ``msa_pair_weighted_averaging``, else None."""
     if (
         not allowed
-        or head_dim not in (16, 32)
         or dtype != jnp.bfloat16
         or proj_v.bias is not None
         or proj_g.bias is not None
         or proj_v.precision is not None
         or proj_g.precision is not None
+        or (pwa_fn := _pwa_op(head_dim)) is None
     ):
-        return None
-    flag_kwargs = {"head_dim": head_dim} if head_dim != 32 else None
-    pwa_fn = cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging", flag_kwargs=flag_kwargs)
-    if pwa_fn is None:
         return None
     w_vg = jnp.concatenate([proj_v.weight, proj_g.weight], axis=0).astype(jnp.bfloat16)
     return pwa_fn, w_vg
@@ -104,9 +154,25 @@ class OuterProductMean(eqx.Module):
         n_seq, n_tok, c_in = m.shape
         c = self.proj_a.out_features
         if num_mask is None:
-            num_mask = jnp.maximum(jnp.einsum("si,sj->ij", mask, mask), 1)
+            mask_f = mask.astype(jnp.float32)
+            num_mask = jnp.maximum(jnp.einsum("si,sj->ij", mask_f, mask_f, preferred_element_type=jnp.float32), 1.0)
         else:
-            num_mask = num_mask.astype(m.dtype)
+            num_mask = num_mask.astype(jnp.float32)
+
+        def emit_rows(
+            slab_fn: Callable[[Array, Array], Array], a_src: Array, i_chunk: int, target: Array | None
+        ) -> Array:
+            def run_slab(i0: Array | int, sz: int) -> Array:
+                return slab_fn(
+                    jax.lax.dynamic_slice_in_dim(a_src, i0, sz, axis=1),
+                    jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
+                )
+
+            if target is not None:
+                return update_rows_inplace(
+                    target, lambda z_sl, i0, sz: z_sl + run_slab(i0, sz).astype(target.dtype), chunk_size=i_chunk
+                )
+            return map_rows(n_tok, run_slab, chunk_size=i_chunk)
 
         if n_seq < c:
             ln = self.norm(m)
@@ -124,8 +190,7 @@ class OuterProductMean(eqx.Module):
 
             def shallow_slab(a_i: Array, num_i: Array) -> Array:
                 z_i = (
-                    jnp.einsum("sic,sjoc->ijo", a_i, t, preferred_element_type=jnp.float32)
-                    / num_i[..., None].astype(jnp.float32)
+                    jnp.einsum("sic,sjoc->ijo", a_i, t, preferred_element_type=jnp.float32) / num_i[..., None]
                 ).astype(t.dtype)
                 return z_i + bias
 
@@ -134,28 +199,22 @@ class OuterProductMean(eqx.Module):
             i_chunk = row_chunk_size(
                 n_tok, n_tok * c_out * 4, budget=MSA_INTERMEDIATE_BUDGET, max_chunk=None, chunk_size=chunk_size
             )
-            if add_to is not None:
-                return update_rows_inplace(
-                    add_to,
-                    lambda z_sl, i0, sz: (
-                        z_sl
-                        + shallow_slab(
-                            jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=1),
-                            jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
-                        ).astype(add_to.dtype)
-                    ),
-                    chunk_size=i_chunk,
-                )
-            return map_rows(
-                n_tok,
-                lambda i0, sz: shallow_slab(
-                    jax.lax.dynamic_slice_in_dim(a, i0, sz, axis=1),
-                    jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
-                ),
-                chunk_size=i_chunk,
-            )
+            return emit_rows(shallow_slab, a, i_chunk, add_to)
 
         def outer_for_ab(a_s: Array, b_s: Array, *, with_bias: bool, target: Array | None = None) -> Array:
+            if (
+                fused := try_opm_proj_add(
+                    a_s,
+                    b_s,
+                    num_mask,
+                    self.proj_o,
+                    bias_div_num=False,
+                    include_bias=with_bias,
+                    add_to=target,
+                    allowed=chunk_size in (None, 0),
+                )
+            ) is not None:
+                return fused
             proj = self.proj_o if with_bias else self._proj_o_linear
             opm_fn = resolve_opm_kernel(a_s, b_s, self.proj_o)
 
@@ -173,26 +232,7 @@ class OuterProductMean(eqx.Module):
                 n_tok, n_tok * c * c * elem_bytes, budget=MSA_INTERMEDIATE_BUDGET, max_chunk=None, chunk_size=chunk_size
             )
             # Walk left-token slabs without copying [s, n, c] into [n, s, c].
-            if target is not None:
-                return update_rows_inplace(
-                    target,
-                    lambda z_sl, i0, sz: (
-                        z_sl
-                        + outer_slab(
-                            jax.lax.dynamic_slice_in_dim(a_s, i0, sz, axis=1),
-                            jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
-                        ).astype(target.dtype)
-                    ),
-                    chunk_size=i_chunk,
-                )
-            return map_rows(
-                n_tok,
-                lambda i0, sz: outer_slab(
-                    jax.lax.dynamic_slice_in_dim(a_s, i0, sz, axis=1),
-                    jax.lax.dynamic_slice_in_dim(num_mask, i0, sz, axis=0),
-                ),
-                chunk_size=i_chunk,
-            )
+            return emit_rows(outer_slab, a_s, i_chunk, target)
 
         ab_dtype = (
             m.dtype
@@ -300,11 +340,7 @@ class PairWeightedAveraging(eqx.Module):
         w_mg: Array | None = None,
     ) -> Float[Array, "s n c_m"]:
         m_c = self.norm_m(m_c)
-        pwa_fn = (
-            cuda_dt_op("supports_msa_pair_weighted_averaging", "msa_pair_weighted_averaging")
-            if self.c_h == 32 and w.ndim == 3
-            else None
-        )
+        pwa_fn = _pwa_op(self.c_h) if w.ndim == 3 else None
         if w_mg is not None and m_c.ndim == 3 and w.dtype == jnp.bfloat16 and pwa_fn is not None:
             m_bf16 = m_c.astype(jnp.bfloat16)
             vg = (m_bf16 @ w_mg.T).reshape(*m_c.shape[:2], 2, self.num_heads, self.c_h)
@@ -322,7 +358,7 @@ class PairWeightedAveraging(eqx.Module):
         return self.proj_o(g * o)
 
     def _packed_mg_weight(self, w: Array) -> Array | None:
-        packed = prepare_pwa_cuda(self.c_h, w.dtype, self.proj_m, self.proj_g, allowed=(w.ndim == 3 and self.c_h == 32))
+        packed = prepare_pwa_cuda(self.c_h, w.dtype, self.proj_m, self.proj_g, allowed=(w.ndim == 3))
         return None if packed is None else packed[1]
 
     def __call__(

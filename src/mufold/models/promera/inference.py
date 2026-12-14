@@ -24,6 +24,7 @@ from mufold.models.promera.metrics import Summary, rank_samples, summarize_sampl
 from mufold.models.promera.model import PromeraModel, TrunkOutputs
 from mufold.models.promera.sampler import sample_diffusion
 from mufold.nn.alphafold3.confidence import pae_tm_matrices
+from mufold.nn.atoms import token_atom_table
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, check_precision, precision_dtype, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
@@ -202,7 +203,6 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
     network_dtype = precision_dtype(statics["precision"])
     sampler_dtype = precision_dtype(statics["sampler_precision"])
     masked_centering: bool = statics["masked_centering"]
-    broadcast_window_bias: bool = statics["broadcast_window_bias"]
     keep_logits: bool = statics["keep_confidence_logits"]
 
     def trunk(params: Any, feats: dict, key: jax.Array) -> TrunkOutputs:
@@ -222,7 +222,6 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
                 trunk.z,
                 trunk.relpos,
                 cfg.diffusion_samples,
-                broadcast_window_bias=broadcast_window_bias,
             )
             return sample_diffusion(
                 model.structure_module,
@@ -240,16 +239,19 @@ def _stages(static: PromeraModel, statics: Mapping[str, Any]) -> tuple:
         tok_mask = feats["token_pad_mask"]
         aid = feats["asym_id"]
 
-        # Score samples sequentially to bound peak activation memory.
-        def one(x: jax.Array) -> tuple[dict, dict]:
-            conf = model.sm_confidence_module(feats, trunk, x, kernel=kernel)
-            pae_probs = jax.nn.softmax(conf["pae_logits"].astype(jnp.float32), axis=-1)
-            conf["ptm_arr"], conf["pair_ptm_arr"] = pae_tm_matrices(pae_probs, aid, tok_mask)
-            if not keep_logits:
-                conf = {k: v for k, v in conf.items() if k not in ("plddt_logits", "pae_logits", "pde_logits")}
-            return conf, model.contact_module(feats, trunk, x, kernel=kernel)
-
         with autocast(network_dtype):
+            conf_prepared = model.sm_confidence_module.pairformer_stack.prepare_pair(trunk.z, kernel)
+            contact_prepared = model.contact_module.pairformer_stack.prepare_pair(trunk.z, kernel)
+
+            # Score samples sequentially to bound peak activation memory.
+            def one(x: jax.Array) -> tuple[dict, dict]:
+                conf = model.sm_confidence_module(feats, trunk, x, kernel=kernel, prepared_stack=conf_prepared)
+                pae_probs = jax.nn.softmax(conf["pae_logits"].astype(jnp.float32), axis=-1)
+                conf["ptm_arr"], conf["pair_ptm_arr"] = pae_tm_matrices(pae_probs, aid, tok_mask)
+                if not keep_logits:
+                    conf = {k: v for k, v in conf.items() if k not in ("plddt_logits", "pae_logits", "pde_logits")}
+                return conf, model.contact_module(feats, trunk, x, kernel=kernel, prepared_stack=contact_prepared)
+
             return widen_float32(jax.lax.map(one, coords))
 
     return trunk, sample, score
@@ -269,7 +271,6 @@ def _compiled(
     *,
     keep_confidence_logits: bool,
     masked_centering: bool = False,
-    broadcast_window_bias: bool = False,
 ) -> tuple[Any, tuple]:
     effective_sampler = sampler_precision or precision
     check_weight_precision(model.pairformer_module, precision)
@@ -280,7 +281,6 @@ def _compiled(
         "precision": precision,
         "sampler_precision": effective_sampler,
         "masked_centering": masked_centering,
-        "broadcast_window_bias": broadcast_window_bias,
         "keep_confidence_logits": keep_confidence_logits,
     }
     stages = staged_executables(
@@ -374,6 +374,13 @@ def _prepare_job(
     features: Mapping[str, Any] = built.features
     if pad_to is not None:
         features = pad_features(features, tokens=pad_to.tokens, atoms=pad_to.atoms, msa_rows=pad_to.msa_rows)
+    ta_idx, ta_mask = token_atom_table(
+        features["atom_to_token"],
+        features["atom_pad_mask"],
+        len(features["restype"]),
+        width=None if pad_to is None else pad_to.token_atoms,
+    )
+    features = dict(features) | {"token_atom_index": ta_idx, "token_atom_mask": ta_mask}
     if soft_inputs is not None and probs_by_pos is not None:
         return built, _apply_soft_features(built, features, soft_inputs, probs_by_pos), rounded
     return built, {k: jnp.asarray(v) for k, v in features.items()}, rounded
@@ -422,7 +429,7 @@ def precompile(
     resolved_key = random_key(key)
     k_feat, k_trunk, _ = jax.random.split(resolved_key, 3)
     pad_to = opts["pad_to"]
-    built, feats, _ = _prepare_job(
+    _, feats, _ = _prepare_job(
         job,
         k_feat=k_feat,
         taxonomy=opts["taxonomy"],
@@ -442,7 +449,6 @@ def precompile(
         opts["sampler_precision"],
         keep_confidence_logits=opts["keep_confidence_logits"],
         masked_centering=pad_to is not None and pad_to.masked_centering,
-        broadcast_window_bias=pad_to is not None or not bool(built.token_mask.all()),
     )
 
 
@@ -516,7 +522,6 @@ def _predict(
         sampler_precision,
         keep_confidence_logits=keep_logits,
         masked_centering=pad_to is not None and pad_to.masked_centering,
-        broadcast_window_bias=pad_to is not None or not bool(built.token_mask.all()),
     )
     network = model.result() if loading else model
     params, _ = partition_params(network)

@@ -616,6 +616,11 @@ def trunk_forward(
             z_init = z_init.astype(z_dtype)
         z_like = z_init
     carry = initial_carry(initial_state, s_init, z_like, dtype=jnp.float32, z_dtype=z_dtype)
+    prepared_tpl = (
+        template_module.prepare(feats, z_dtype, kernel, remat=remat, precompute=recycling_steps > 0)
+        if template_module is not None
+        else None
+    )
     prepared_msa = (
         model.msa_module.prepare_pair(carry[1], kernel) if getattr(model.msa_module, "layers", None) else None
     )
@@ -638,7 +643,9 @@ def trunk_forward(
         s = s_init + model.s_recycle(model.s_norm(s))
         z = _recycle_pair(z_init, z, model.z_norm, model.z_recycle, z_dtype=z_dtype, z_init_slab=z_init_slab)
         if template_module is not None:
-            z = z + template_module(z, feats, pair_mask, kernel=kernel, remat=remat).astype(z_dtype)
+            z = z + template_module(z, feats, pair_mask, kernel=kernel, remat=remat, prepared=prepared_tpl).astype(
+                z_dtype
+            )
         z = z + model.msa_module(
             z,
             s_inputs,

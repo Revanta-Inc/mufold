@@ -9,7 +9,6 @@ from mufold.convert import load_weights
 from mufold.models.promera.config import promera_2606
 from mufold.models.promera.data.features import MODEL_KEYS, to_model_dtypes
 from mufold.models.promera.model import PromeraModel
-from mufold.models.promera.model.transformers import AtomTransformer
 from mufold.models.promera.tests._fixtures import FIXTURES, fixture_path, missing
 from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
@@ -125,22 +124,6 @@ def test_confidence_and_contact_heads_match_reference(case, model):
     np.testing.assert_allclose(contact["pred_dist"], ref["contact.pred_dist"], atol=1e-2)
 
 
-def test_atom_bias_sample_window_interleave_matches_reference():
-    at = AtomTransformer(32, 128, dim=16, dim_single_cond=16, dim_pairwise=4, depth=1, heads=2, key=jax.random.key(0))
-    K, S = 3, 2
-    p = jnp.arange(K, dtype=jnp.float32)[:, None, None, None] * jnp.ones((K, 32, 128, 4))
-    assert isinstance(at.diffusion_transformer.layers, list)
-    layer = at.diffusion_transformer.layers[0].pair_bias_attn
-    layer = eqx.tree_at(lambda l: l.proj_z[1].weight, layer, jnp.ones((2, 4)))
-    at = eqx.tree_at(lambda a: a.diffusion_transformer.layers[0].pair_bias_attn, at, layer)
-    biases = at.pair_biases(p, S)
-    per_window = at.diffusion_transformer.pair_biases(p)[0]
-    for s in range(S):
-        for k in range(K):
-            np.testing.assert_array_equal(biases[0, s, k], per_window[(s * K + k) // S])
-    np.testing.assert_array_equal(at.pair_biases(p, 1)[0, 0], per_window)
-
-
 @needs_weights
 @pytest.mark.skipif(
     not __import__("mufold.nn.kernels", fromlist=["highpairformer_available"]).highpairformer_available(),
@@ -197,7 +180,7 @@ def test_bf16_atom_encoder_preserves_coordinate_precision():
 
     def run(enc):
         ctx = enc.context(feats, s, z)
-        b, cond = enc.pair_biases(ctx, 1), enc.atom_encoder.conditions(ctx.c)
+        b, cond = enc.pair_biases(ctx), enc.atom_encoder.conditions(ctx.c)
         return enc(feats, ctx, b, r0, cond)[1], enc(feats, ctx, b, r0 + dr, cond)[1]
 
     with autocast(jnp.bfloat16):

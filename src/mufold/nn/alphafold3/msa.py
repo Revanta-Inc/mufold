@@ -13,7 +13,7 @@ from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel, cuda_infer, cuda_rt_available
 from mufold.nn.linear import Linear
-from mufold.nn.msa import resolve_opm_kernel
+from mufold.nn.msa import resolve_opm_kernel, try_opm_proj_add
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import stack_blocks
@@ -24,7 +24,15 @@ __all__ = [
     "MSAPairWeightedAveraging",
     "MSAStack",
     "OuterProductMean",
+    "opm_mask_norm",
 ]
+
+
+def opm_mask_norm(mask: Array) -> Array:
+    """FP32 per-token-pair sequence count `[..., n, n, 1]` for `OuterProductMean`."""
+    m32 = mask.astype(jnp.float32)
+    return jnp.einsum("...si,...sj->...ij", m32, m32, preferred_element_type=jnp.float32)[..., None]
+
 
 # Widths of the per-sequence MSA features concatenated on input, in order.
 MSA_FEATURE_WIDTHS = {"msa": 32, "has_deletion": 1, "deletion_value": 1}
@@ -111,6 +119,8 @@ class OuterProductMean(eqx.Module):
         *,
         chunk_size: int | None = None,
         active_seqs: Array | None = None,
+        norm: Float[Array, "... n_token n_token 1"] | None = None,
+        add_to: Float[Array, "... n_token n_token c_z"] | None = None,
     ) -> Float[Array, "... n_token n_token c_z"]:
         if mask is None:
             mask = jnp.ones(m.shape[:-1], m.dtype)
@@ -119,8 +129,8 @@ class OuterProductMean(eqx.Module):
         c_hidden = self.linear_1.out_features
 
         # Normalize by how many sequences actually cover each token pair (FP32 so deep MSAs keep exact counts).
-        mask32 = mask.astype(jnp.float32)
-        norm = jnp.einsum("...si,...sj->...ij", mask32, mask32, preferred_element_type=jnp.float32)[..., None]
+        if norm is None:
+            norm = opm_mask_norm(mask)
 
         def proj_out_linear(x: Array) -> Array:
             lin = self.linear_out
@@ -129,7 +139,20 @@ class OuterProductMean(eqx.Module):
                 return xc @ wc.T
             return (x.astype(lin.precision) @ lin.weight.astype(lin.precision).T).astype(x.dtype)
 
-        def outer_for_ab(a_s: Array, b_s: Array, *, include_bias: bool) -> Array:
+        def outer_for_ab(a_s: Array, b_s: Array, *, include_bias: bool, target: Array | None = None) -> Array:
+            if (
+                fused := try_opm_proj_add(
+                    a_s,
+                    b_s,
+                    lambda: (norm + jnp.float32(self.eps))[..., 0],
+                    self.linear_out,
+                    bias_div_num=True,
+                    include_bias=include_bias,
+                    add_to=target,
+                    allowed=(not lead and chunk_size in (None, 0)),
+                )
+            ) is not None:
+                return fused
             opm_fn = resolve_opm_kernel(a_s, b_s, self.linear_out, allowed=not lead)
 
             def outer_slab(a_i: Array, norm_i: Array) -> Array:
@@ -153,7 +176,7 @@ class OuterProductMean(eqx.Module):
                 max_chunk=None,
                 chunk_size=chunk_size,
             )
-            return map_rows(
+            out = map_rows(
                 n_tok,
                 lambda i0, size: outer_slab(
                     jax.lax.dynamic_slice_in_dim(a_s, i0, size, axis=-2),
@@ -162,6 +185,7 @@ class OuterProductMean(eqx.Module):
                 chunk_size=i_chunk,
                 axis=-3,
             )
+            return out if target is None else target + out.astype(target.dtype)
 
         ab_dtype = (
             m.dtype
@@ -169,12 +193,14 @@ class OuterProductMean(eqx.Module):
             else (compute_dtype() or jnp.result_type(m.dtype, self.linear_1.weight.dtype))
         )
 
-        def slab_for_seq(m_s: Array, mask_s: Array, *, include_bias: bool) -> Array:
+        def slab_for_seq(m_s: Array, mask_s: Array, *, include_bias: bool, target: Array | None = None) -> Array:
             ln = self.layer_norm(m_s)
             if self.linear_1.precision is None and self.linear_2.precision is None and ln.dtype != ab_dtype:
                 ln = ln.astype(ab_dtype)
             gate = mask_s[..., None].astype(ab_dtype)
-            return outer_for_ab(self.linear_1(ln) * gate, self.linear_2(ln) * gate, include_bias=include_bias)
+            return outer_for_ab(
+                self.linear_1(ln) * gate, self.linear_2(ln) * gate, include_bias=include_bias, target=target
+            )
 
         per_seq = math.prod(lead) * n_tok * (c_m + 2 * c_hidden) * m.dtype.itemsize
         s_chunk = row_chunk_size(n_seq, per_seq, budget=_OPM_SEQ_BUDGET, max_chunk=None, chunk_size=chunk_size)
@@ -182,7 +208,7 @@ class OuterProductMean(eqx.Module):
             # Cap chunk size to ~1/16 of n_seq (min 256) so inactive prefix-packed tails can be skipped.
             s_chunk = min(s_chunk, max(256, 1 << ((n_seq // 16).bit_length() - 1)))
         if n_seq <= s_chunk:
-            return slab_for_seq(m, mask, include_bias=True)
+            return slab_for_seq(m, mask, include_bias=True, target=add_to)
 
         move = m.ndim > 3
         m0 = jnp.moveaxis(m, -3, 0) if move else m
@@ -233,7 +259,8 @@ class OuterProductMean(eqx.Module):
                 z_acc = z_acc + chunk_fn(m0[full_s:], mask0[full_s:]).astype(jnp.float32)
         if self.linear_out.bias is not None:
             z_acc = z_acc + self.linear_out.bias.astype(jnp.float32) / (norm + jnp.float32(self.eps))
-        return z_acc.astype(out_dtype)
+        out = z_acc.astype(out_dtype)
+        return out if add_to is None else add_to + out.astype(add_to.dtype)
 
 
 class MSAPairWeightedAveraging(eqx.Module):
@@ -346,8 +373,8 @@ class MSAStack(eqx.Module):
         w, eqn = pwa.pair_weights(z, token_mask)
 
         def update_chunk(m_c: Array) -> Array:
-            m_c = m_c + pwa.apply_with_weights(m_c, w, eqn)
-            return self.transition_m(m_c, kernel=kernel, residual=True, chunk_size=0)
+            pwa_out = pwa.apply_with_weights(m_c, w, eqn)
+            return self.transition_m(m_c, kernel=kernel, residual=True, update=pwa_out, chunk_size=0)
 
         lead = m.shape[:-3]
         n_seq, n_tok, c_m = m.shape[-3:]
@@ -406,18 +433,19 @@ class MSABlock(eqx.Module):
         triattn_kernel: TriangleKernel = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
+        opm_norm: Array | None = None,
     ) -> tuple[Float[Array, "... n_seq n_token c_m"] | None, Float[Array, "... n_token n_token c_z"]]:
         """`msa_mask` selects the rows (and tokens) the outer product mean averages over; `token_mask` keeps padding
         tokens out of the pair-weighted averages.
         """
         if self.opm_first:
-            z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
+            z = self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs, norm=opm_norm, add_to=z)
             if self.msa_stack is not None:
                 m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs, kernel=trimul_kernel)
         else:
             assert self.msa_stack is not None
             m = self.msa_stack(m, z, token_mask, active_seqs=active_seqs, kernel=trimul_kernel)
-            z = z + self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs)
+            z = self.outer_product_mean_msa(m, msa_mask, active_seqs=active_seqs, norm=opm_norm, add_to=z)
         _, z = self.pair_stack(
             None,
             z,
@@ -571,6 +599,7 @@ class MSAModule(eqx.Module):
         triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
         prepared_pair: tuple[Any, Any] | None = None,
+        opm_norm: Array | None = None,
     ) -> Float[Array, "... n_token n_token c_z"]:
         """Returns the updated pair representation; the MSA itself is discarded."""
         if not self.blocks:
@@ -580,6 +609,13 @@ class MSAModule(eqx.Module):
         # means `is_last_block` was set on the wrong block.
         if any(block.is_last_block for block in scanned):
             raise ValueError("an MSA block before the last drops the MSA")
+
+        if opm_norm is None:
+            opm_norm = (
+                opm_mask_norm(msa_mask)
+                if msa_mask is not None
+                else jnp.full((*m.shape[:-3], m.shape[-2], m.shape[-2], 1), m.shape[-3], jnp.float32)
+            )
 
         def step(
             block: MSABlock, m: Array, z: Array, pair_plan: Any = None, prepared_pair: Any = None
@@ -595,6 +631,7 @@ class MSAModule(eqx.Module):
                 triattn_kernel=triattn_kernel,
                 pair_plan=pair_plan,
                 prepared_pair=prepared_pair,
+                opm_norm=opm_norm,
             )
 
         if prepared_pair is None:

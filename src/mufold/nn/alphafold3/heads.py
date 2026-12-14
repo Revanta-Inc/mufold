@@ -241,6 +241,7 @@ class ConfidenceHead(eqx.Module):
         triattn_kernel: TriangleKernel = "auto",
         remat: bool = False,
         row_chunk: int | None = None,
+        prepared_groups: tuple[tuple[Any, Any, Any, Any], ...] | None = None,
     ) -> ConfidencePredictions:
         wanted = {"plddt", "pae", "pde", "resolved"} if compute is None else set(compute)
         z_pair = self._add_distance_embed(z_pair, rep_coords, row_chunk=row_chunk)
@@ -253,6 +254,7 @@ class ConfidenceHead(eqx.Module):
             triattn_kernel=triattn_kernel,
             extra_attn_bias=extra_attn_bias,
             remat=remat,
+            prepared_groups=prepared_groups,
         )
         assert s_single is not None  # the confidence stack always carries `s`
         s_single = s_single.astype(jnp.float32)

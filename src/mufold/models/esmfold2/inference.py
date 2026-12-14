@@ -51,6 +51,7 @@ from mufold.models.esmfold2.summary import (
     rank_samples,
     summarize_confidence,
 )
+from mufold.nn.atoms import token_atom_table
 from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
@@ -616,6 +617,14 @@ def _prepare(
             features, tokens=pad_to.tokens, atoms=pad_to.atoms, msa_rows=pad_to.msa_rows if "msa" in features else None
         )
     f: dict[str, Any] = {k: jnp.asarray(features[k]) for k in _MODEL_KEYS if k in features}
+    ta_idx, ta_mask = token_atom_table(
+        features["atom_to_token"],
+        features["atom_attention_mask"],
+        len(features["token_index"]),
+        width=None if pad_to is None else pad_to.token_atoms,
+    )
+    f["token_atom_index"] = jnp.asarray(ta_idx)
+    f["token_atom_mask"] = jnp.asarray(ta_mask)
     soft_inputs = options.get("soft_inputs")
     soft_rows: np.ndarray | None = None
     soft_probs: np.ndarray | None = None

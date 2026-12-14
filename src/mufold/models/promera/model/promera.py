@@ -139,6 +139,12 @@ class PromeraModel(eqx.Module):
         mask = feats["token_pad_mask"].astype(jnp.float32)
         pair_mask = mask[:, None] * mask[None, :] if padded else None
         subsample = feats["msa"].shape[0] > self.msas_per_trunk_iter
+        prepared_msa = self.msa_module.prepare_pair(z_init, kernel, remat=remat)
+        prepared_pf = self.pairformer_module.prepare_pair(z_init, kernel, remat=remat)
+        msa_num_mask = None
+        if not subsample:
+            msa_mask_f = feats["msa_mask"].astype(jnp.float32)
+            msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask_f, msa_mask_f), 1)
 
         def cycle(carry: tuple[Array, Array], cycle_key: Array) -> tuple[Array, Array]:
             s, z = carry
@@ -146,8 +152,19 @@ class PromeraModel(eqx.Module):
             z = z_init + self.z_recycle(self.z_norm(z))
             msa_feats = subsample_msa(feats, self.msas_per_trunk_iter, cycle_key) if subsample else feats
             # The MSA stack returns an updated pair state, so the outer residual adds the input pair state twice.
-            z = z + self.msa_module(z, s_inputs, msa_feats, kernel=kernel, remat=remat, padded=padded)
-            s, z = self.pairformer_module(s, z.astype(jnp.float32), mask, pair_mask, kernel=kernel, remat=remat)
+            z = z + self.msa_module(
+                z,
+                s_inputs,
+                msa_feats,
+                kernel=kernel,
+                remat=remat,
+                padded=padded,
+                num_mask=msa_num_mask,
+                prepared_stack=prepared_msa,
+            )
+            s, z = self.pairformer_module(
+                s, z.astype(jnp.float32), mask, pair_mask, kernel=kernel, remat=remat, prepared_stack=prepared_pf
+            )
             # The carry stays float32 across recycles: each cycle re-enters
             # through a LayerNorm, which computes in float32 anyway, so this is
             # exact -- and lax.scan needs one carry dtype under autocast.

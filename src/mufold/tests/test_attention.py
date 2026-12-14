@@ -129,3 +129,35 @@ def test_fp32_core_on_a_fused_kernel_matches_xla():
     got = attn(s, bias, mask, kernel="highpairformer")
     scale = float(jnp.abs(want).max())
     np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-4 * scale, rtol=0)
+
+
+@pytest.mark.parametrize(("n_queries", "n_keys"), [(2, 4), (4, 8), (32, 128)])
+@pytest.mark.parametrize("n", [1, 7, 32, 50, 70])
+def test_trunk_pad_mask_matches_dense_grid(n, n_queries, n_keys):
+    from mufold.nn.attention import trunk_indices, trunk_pad_mask
+
+    q_idx, k_idx, q_pad, pad_left, pad_right = trunk_indices(n, n_queries, n_keys)
+    key_pos = np.arange(n + pad_left + pad_right) - pad_left
+    dense_grid = (np.arange(n + q_pad) < n)[:, None] & ((key_pos >= 0) & (key_pos < n))
+    expected = dense_grid[q_idx[:, :, None], k_idx[:, None, :]]
+    np.testing.assert_array_equal(np.asarray(trunk_pad_mask(n, n_queries, n_keys)), expected)
+
+
+def test_attention_windowed_fp32_dispatch(monkeypatch):
+    import mufold.nn.attention as mod
+
+    attn = Attention(c_q=64, c_k=64, c_v=64, c_hidden=32, num_heads=2, key=jax.random.key(0))
+    x = jax.random.normal(jax.random.key(1), (1, 10, 64), dtype=jnp.float32)
+    bias = jax.random.normal(jax.random.key(2), (1, 2, 3, 4, 8), dtype=jnp.float32)
+    calls = []
+
+    def fake_wba(q, k, v, b, mask, **kwargs):
+        calls.append(q.dtype)
+        return jnp.zeros_like(q)
+
+    monkeypatch.setattr(mod, "stage_backend_available", lambda: True)
+    monkeypatch.setattr(mod, "windowed_biased_attention_op", lambda: fake_wba)
+    with jax.default_matmul_precision(None), autocast(None):
+        out = attn(x, x, trunked_attn_bias=bias, n_queries=4, n_keys=8)
+    assert calls == [jnp.float32]
+    assert out.shape == x.shape

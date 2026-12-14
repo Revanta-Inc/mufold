@@ -60,15 +60,9 @@ class AtomTransformer(eqx.Module):
             key=key,
         )
 
-    def pair_biases(self, p: Float[Array, "K W H c"], n_samples: int, *, broadcast: bool = False) -> Array:
-        biases = self.diffusion_transformer.pair_biases(p)  # [depth, K, h, W, H]
-        if not self.diffusion_transformer.layers:
-            return biases
-        depth, K = biases.shape[:2]
-        if broadcast:
-            return jnp.broadcast_to(biases[:, None], (depth, n_samples, K, *biases.shape[2:]))
-        rep = jnp.repeat(biases, n_samples, axis=1)  # index j -> window j // n_samples
-        return rep.reshape(depth, n_samples, K, *biases.shape[2:])
+    def pair_biases(self, p: Float[Array, "K W H c"]) -> Array:
+        """Every layer's windowed bias, `[depth, K, h, W, H]`, shared across samples."""
+        return self.diffusion_transformer.pair_biases(p)
 
     def conditions(self, c: Float[Array, "N D"]) -> LayerCondition | None:
         """Every layer's conditioning on a fixed `c`, per window and without a sample axis: `[depth, K, W, ...]`,
@@ -86,6 +80,9 @@ class AtomTransformer(eqx.Module):
         mask: Float[Array, " N"],
         matrix: Array,
         conditions: LayerCondition | None = None,
+        *,
+        bias_includes_mask: bool = False,
+        atom_dt_bundle: object | None = None,
     ) -> Float[Array, "S N D"]:
         """`conditions` (:meth:`conditions`) replaces `c`, which is then unused."""
         W, H = self.attn_window_queries, self.attn_window_keys
@@ -95,10 +92,20 @@ class AtomTransformer(eqx.Module):
         if conditions is None:
             assert c is not None
             c = jnp.broadcast_to(c, (S, N, c.shape[-1])).reshape(S, K, W, -1)
-        mask = jnp.broadcast_to(mask, (S, N)).reshape(S, K, W)
+        mask_w = mask.reshape(K, W).astype(jnp.float32)
 
         def to_keys(x: Array) -> Array:
-            return single_to_keys(x.reshape(S, N, -1), matrix, W, H)
+            return single_to_keys(x.reshape(*x.shape[:-3], N, x.shape[-1]), matrix, W, H)
 
-        q = self.diffusion_transformer(q, c, biases, mask, to_keys, conditions)
+        q = self.diffusion_transformer(
+            q,
+            c,
+            biases,
+            mask_w,
+            to_keys,
+            conditions,
+            atom_dt_bundle=atom_dt_bundle,
+            atom_window=(W, H),
+            bias_includes_mask=bias_includes_mask,
+        )
         return q.reshape(S, N, D)
