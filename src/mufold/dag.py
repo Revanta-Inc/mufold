@@ -4,7 +4,7 @@ import functools
 import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar, Token
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from itertools import count
 from typing import Any, Protocol, Self, overload
@@ -12,8 +12,10 @@ from typing import Any, Protocol, Self, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax._src import core as jax_core
 
 from mufold._dag_prims import (
+    _ACTIVE_SESSION_REF,
     Handle,
     OpaqueToken,
     TracedDag,
@@ -36,7 +38,6 @@ from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSp
 __all__ = [
     "BackendDagResult",
     "Handle",
-    "HandleScope",
     "LocalBackend",
     "LoopEvent",
     "MissingFunctionsError",
@@ -86,7 +87,7 @@ def _allowed_stage_params(spec: StageSpec) -> set[str]:
 
 
 class StageBinding:
-    """Client-side stage proxy: ``fold.trunk_step(...)`` binds ``stage_call_p`` during JAX tracing."""
+    """Client-side stage proxy supporting traced calls inside ``session.run`` and eager calls outside."""
 
     def __init__(
         self,
@@ -94,12 +95,14 @@ class StageBinding:
         specs: Mapping[str, StageSpec],
         metadata: Mapping[str, Any],
         *,
-        _initial_handles: Callable[[], Mapping[str, Handle]] | None = None,
+        _session_ref: weakref.ref["Session"] | None = None,
+        _default_options: Mapping[str, Any] | None = None,
     ) -> None:
         self._name = name
         self._specs = dict(specs)
         self._metadata = dict(metadata)
-        self._initial_handles = _initial_handles
+        self._session_ref = _session_ref
+        self._default_options: dict[str, Any] = dict(_default_options) if _default_options else {}
         self._options_var: ContextVar[dict[str, Any] | None] = ContextVar(f"mufold_stage_options_{name}", default=None)
 
     @property
@@ -114,12 +117,35 @@ class StageBinding:
     def metadata(self) -> dict[str, Any]:
         return dict(self._metadata)
 
-    @contextmanager
-    def options(self, **defaults: Any) -> Generator[None]:
-        """Context manager supplying default static stage params for calls inside the block."""
+    def _require_session(self) -> "Session":
+        if self._session_ref is None:
+            raise RuntimeError(f"StageBinding {self._name!r} is detached from any Session")
+        sess = self._session_ref()
+        if sess is None or sess._closed:
+            raise RuntimeError(f"Session for binding {self._name!r} is closed or no longer alive")
+        return sess
+
+    def _validate_options(self, defaults: Mapping[str, Any]) -> None:
         valid = {p for s in self._specs.values() for p in _allowed_stage_params(s)}
         if unknown := sorted(set(defaults) - valid):
             raise ValueError(f"binding {self._name!r} has no stage parameter(s) {unknown}; available: {sorted(valid)}")
+
+    def with_options(self, **defaults: Any) -> "StageBinding":
+        """Return a new ``StageBinding`` carrying merged default static stage parameters."""
+        self._validate_options(defaults)
+        active_opts = self._options_var.get() or {}
+        return StageBinding(
+            self._name,
+            self._specs,
+            self._metadata,
+            _session_ref=self._session_ref,
+            _default_options={**self._default_options, **active_opts, **defaults},
+        )
+
+    @contextmanager
+    def options(self, **defaults: Any) -> Generator[None]:
+        """Context manager supplying default static stage params for calls inside the block."""
+        self._validate_options(defaults)
         token = self._options_var.set({**(self._options_var.get() or {}), **defaults})
         try:
             yield
@@ -135,18 +161,28 @@ class StageBinding:
         allowed_params = _allowed_stage_params(spec)
 
         def call_stage(**kwargs: Any) -> dict[str, Any]:
-            active_opts = self._options_var.get()
-            merged: dict[str, Any] = (
-                {k: v for k, v in active_opts.items() if k in allowed_params} if active_opts else {}
-            )
-            merged.update(kwargs)
-            missing_defaults = [p.name for p in spec.args if p.default_initial and p.name not in merged]
-            if missing_defaults and self._initial_handles is not None:
-                init_map = self._initial_handles()
-                for pname in missing_defaults:
-                    if pname in init_map:
-                        merged[pname] = init_map[pname]
-            return bind_stage_call(binding=self._name, spec=spec, kwargs=merged)
+            active_ref = _ACTIVE_SESSION_REF.get()
+            if active_ref is not None:
+                if self._session_ref is not None:
+                    active = active_ref()
+                    if active is not None and self._session_ref() is not active:
+                        raise ValueError(f"binding {self._name!r} belongs to a different Session")
+                merged: dict[str, Any] = {k: v for k, v in self._default_options.items() if k in allowed_params}
+                if active_opts := self._options_var.get():
+                    merged.update({k: v for k, v in active_opts.items() if k in allowed_params})
+                merged.update(kwargs)
+                missing_defaults = [p.name for p in spec.args if p.default_initial and p.name not in merged]
+                if missing_defaults and self._session_ref is not None:
+                    init_map = self._require_session().initial_handles(self._name)
+                    for pname in missing_defaults:
+                        if pname in init_map:
+                            merged[pname] = init_map[pname]
+                return bind_stage_call(binding=self._name, spec=spec, kwargs=merged)
+            if any(isinstance(x, jax_core.Tracer) for x in jax.tree.leaves(kwargs)) or not isinstance(
+                jax_core.trace_ctx.trace, jax_core.EvalTrace
+            ):
+                raise RuntimeError("stage calls inside jax.jit/jax.grad must be traced via session.run or @session.fn")
+            return self._require_session().run(call_stage)(**kwargs)
 
         call_stage.__name__ = stage_name
         return call_stage
@@ -262,6 +298,11 @@ class LocalBackend:
         *,
         on_event: Callable[[LoopEvent], None] | None = None,
     ) -> BackendDagResult:
+        actually_released: set[str] = set()
+
+        def _release_hook(ids: Sequence[str]) -> None:
+            actually_released.update(self.release(ids))
+
         res = execute_dag(
             dag,
             inputs=self._handles,
@@ -270,9 +311,10 @@ class LocalBackend:
             stage_cache=self._stage_cache,
             max_saved_vjp_stages=self._max_saved_vjp_stages,
             on_event=on_event,
+            on_release=_release_hook,
         )
         out_handles = {var: self._store(val) for var, val in res.outputs.items()}
-        released = self.release(res.released)
+        released = tuple(hid for hid in res.released if hid in actually_released)
         return BackendDagResult(
             outputs=out_handles,
             fetched=dict(res.fetched),
@@ -333,80 +375,39 @@ def _bind_kwargs(
     return bound, (*args, *dyn_vals)
 
 
-def _upload_tree(
-    pytree: Any,
-    backend: SessionBackend,
-    *,
-    record: Callable[[str], None],
-    bind: Callable[[Handle], Handle] | None = None,
-) -> Any:
+def _upload_tree(pytree: Any, backend: SessionBackend, *, on_put: Callable[[Handle], Handle]) -> Any:
     def upload(leaf: Any) -> Any:
         if isinstance(leaf, Handle):
             return leaf
         if _is_tensor_leaf(leaf) or isinstance(leaf, OpaqueHandle):
-            h = backend.put(leaf)
-            record(h.id)
-            return h if bind is None else bind(h)
+            return on_put(backend.put(leaf))
         return leaf
 
     return jax.tree.map(upload, pytree, is_leaf=lambda x: isinstance(x, (Handle, OpaqueHandle)) or _is_tensor_leaf(x))
 
 
-class HandleScope:
-    """Scoped handle lifetime tracker returned by :meth:`Session.scope`."""
+def _collect_dag_handle_refs(dag_ir: DagIR) -> set[str]:
+    """Return all session handle IDs referenced by ``dag_ir``."""
+    return set(dag_ir.inputs.values())
 
-    def __init__(self, session: "Session") -> None:
-        self._session = session
-        self._allocated: set[str] = set()
-        self._kept: set[str] = set()
-        self._token: Token[tuple[HandleScope, ...]] | None = None
-        self._exited = False
 
-    def keep[T](self, tree: T) -> T:
-        """Mark all :class:`Handle` leaves in ``tree`` as kept beyond this scope and return ``tree``."""
-        if self._exited:
-            raise RuntimeError("HandleScope has already exited")
-        self._session._check_handles_owned(tree)
-        for leaf in jax.tree.leaves(tree, is_leaf=lambda x: isinstance(x, Handle)):
-            if isinstance(leaf, Handle):
-                self._kept.add(leaf.id)
-        return tree
-
-    def __enter__(self) -> Self:
-        self._session._require_open()
-        if self._exited:
-            raise RuntimeError("HandleScope cannot be re-entered after exit")
-        if self._token is not None:
-            raise RuntimeError("HandleScope is already active")
-        self._token = self._session._scopes_var.set((*self._session._scopes_var.get(), self))
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self._token is not None:
-            self._session._scopes_var.reset(self._token)
-            self._token = None
-        self._exited = True
-        unkept = tuple(hid for hid in self._allocated if hid not in self._kept)
-        kept_owned = self._allocated & self._kept
-        self._allocated.clear()
-        self._kept.clear()
-        if unkept and not self._session._closed:
-            self._session.release(*unkept)
-        if parent_scopes := self._session._scopes_var.get():
-            parent_scopes[-1]._allocated.update(kept_owned)
+def _enqueue_handle_release(sess_ref: weakref.ref["Session"], hid: str) -> None:
+    sess = sess_ref()
+    if sess is not None and not sess._closed and hid in sess._owned_handles and hid not in sess._initial_handle_ids:
+        sess._pending_releases.add(hid)
 
 
 class Session:
-    """User-facing DAG tracing & execution session with handle lifecycle and warm ``FnId`` caching."""
+    """User-facing DAG tracing & execution session with GC-backed handle lifecycle and warm ``FnId`` caching."""
 
     def __init__(self, backend: SessionBackend) -> None:
         self._backend = backend
         self._owned_handles: set[str] = set()
+        self._initial_handle_ids: set[str] = set()
+        self._live_handles: weakref.WeakValueDictionary[str, Handle] = weakref.WeakValueDictionary()
+        self._pending_releases: set[str] = set()
         self._fn_ids_by_digest: dict[str, str] = {}
         self._proxies: dict[str, StageBinding] = {}
-        self._scopes_var: ContextVar[tuple[HandleScope, ...]] = ContextVar(
-            f"mufold_session_scopes_{id(self)}", default=()
-        )
         self._self_ref: weakref.ref[Session] = weakref.ref(self)
         self._closed = False
 
@@ -443,18 +444,30 @@ class Session:
                 if isinstance(leaf, Handle) and leaf._session_ref is not None and leaf._session_ref() is not self:
                     raise ValueError(f"handle {leaf.id!r} belongs to a different Session")
 
-    def _bind_handle(self, handle: Handle) -> Handle:
-        return replace(handle, _session_ref=self._self_ref)
+    def _attach(self, handle: Handle, *, initial: bool = False) -> Handle:
+        if initial:
+            self._initial_handle_ids.add(handle.id)
+        self._pending_releases.discard(handle.id)
+        self._owned_handles.add(handle.id)
+        if (existing := self._live_handles.get(handle.id)) is not None:
+            return existing
+        attached = replace(handle, _session_ref=self._self_ref)
+        self._live_handles[handle.id] = attached
+        if handle.id not in self._initial_handle_ids:
+            fin = weakref.finalize(attached, _enqueue_handle_release, self._self_ref, handle.id)
+            fin.atexit = False
+        return attached
 
-    def _record_owned_id(self, hid: str) -> None:
-        self._owned_handles.add(hid)
-        if scopes := self._scopes_var.get():
-            scopes[-1]._allocated.add(hid)
-
-    def scope(self) -> HandleScope:
-        """Create a handle scope that releases un-kept handles allocated inside it on exit."""
+    def flush_releases(self) -> tuple[str, ...]:
+        """Immediately release all GC-queued handles on the backend."""
         self._require_open()
-        return HandleScope(self)
+        if not self._pending_releases:
+            return ()
+        ids = tuple(sorted(self._pending_releases))
+        released = self._backend.release(ids)
+        self._pending_releases.difference_update(ids)
+        self._owned_handles.difference_update(ids)
+        return released
 
     def __enter__(self) -> Self:
         return self
@@ -465,10 +478,13 @@ class Session:
     def close(self) -> tuple[str, ...]:
         """Release all handles owned by this session."""
         self._closed = True
-        if not self._owned_handles:
-            return ()
-        ids = tuple(self._owned_handles)
+        ids = tuple(dict.fromkeys((*self._owned_handles, *sorted(self._pending_releases))))
         self._owned_handles.clear()
+        self._pending_releases.clear()
+        self._initial_handle_ids.clear()
+        self._live_handles.clear()
+        if not ids:
+            return ()
         return self._backend.release(ids)
 
     def _resolve_binding(self, name: str | None) -> str:
@@ -481,27 +497,19 @@ class Session:
             raise KeyError(f"unknown binding {name!r}; available: {list(names)}")
         return name
 
-    def binding(self, name: str | None = None) -> StageBinding:
+    def binding(self, name: str | None = None, **default_options: Any) -> StageBinding:
         self._require_open()
         bname = self._resolve_binding(name)
         proxy = self._proxies.get(bname)
         if proxy is None:
-            sess_ref = self._self_ref
-
-            def _get_init() -> dict[str, Handle]:
-                sess = sess_ref()
-                if sess is None or sess._closed:
-                    raise RuntimeError(f"Session for binding {bname!r} is closed or no longer alive")
-                return sess.initial_handles(bname)
-
             proxy = StageBinding(
                 bname,
                 self._backend.stage_specs(bname),
                 self._backend.metadata(bname),
-                _initial_handles=_get_init,
+                _session_ref=self._self_ref,
             )
             self._proxies[bname] = proxy
-        return proxy
+        return proxy.with_options(**default_options) if default_options else proxy
 
     def __getitem__(self, name: str) -> StageBinding:
         return self.binding(name)
@@ -515,9 +523,7 @@ class Session:
         self._require_open()
         with jax.ensure_compile_time_eval():
             raw = self._backend.initial_handles(self._resolve_binding(binding))
-        handles = {k: self._bind_handle(h) for k, h in raw.items()}
-        self._owned_handles.update(h.id for h in handles.values())
-        return handles
+        return {k: self._attach(h, initial=True) for k, h in raw.items()}
 
     def metadata(self, binding: str | None = None) -> dict[str, Any]:
         return self._backend.metadata(self._resolve_binding(binding))
@@ -525,7 +531,7 @@ class Session:
     def put(self, pytree: Any) -> Any:
         self._require_open()
         self._check_handles_owned(pytree)
-        return _upload_tree(pytree, self._backend, record=self._record_owned_id, bind=self._bind_handle)
+        return _upload_tree(pytree, self._backend, on_put=self._attach)
 
     def fetch(self, pytree_of_handles: Any) -> Any:
         self._require_open()
@@ -544,6 +550,8 @@ class Session:
         ids = _collect_handle_ids(handles_or_pytrees)
         released = self._backend.release(ids)
         self._owned_handles.difference_update(ids)
+        self._pending_releases.difference_update(ids)
+        self._initial_handle_ids.difference_update(ids)
         return released
 
     def trace(
@@ -586,11 +594,17 @@ class Session:
             target, all_args = _bind_kwargs(fn, args, kwargs)
             self._check_handles_owned(all_args)
             temp_ids: list[str] = []
-            prepared_args = tuple(_upload_tree(a, self._backend, record=temp_ids.append) for a in all_args)
-            all_release = (*user_release, *temp_ids)
+
+            def _record_temp(h: Handle) -> Handle:
+                temp_ids.append(h.id)
+                return h
+
+            prepared_args = tuple(_upload_tree(a, self._backend, on_put=_record_temp) for a in all_args)
+            base_release = (*user_release, *temp_ids)
 
             traced: TracedDag | None = None
             res: BackendDagResult | None = None
+            auto_rel: list[str] = []
             try:
                 for attempt in range(2):
                     with _tracing_session(self._self_ref):
@@ -598,11 +612,20 @@ class Session:
                             target,
                             prepared_args,
                             fetch=fetch,
-                            release=all_release,
+                            release=base_release,
                             known_fn_ids=self._fn_ids_by_digest,
                         )
+                    referenced_hids = _collect_dag_handle_refs(traced.dag_ir)
+                    auto_rel = sorted(self._pending_releases - referenced_hids)
+                    dag_ir = (
+                        traced.dag_ir.model_copy(
+                            update={"release": tuple(dict.fromkeys((*traced.dag_ir.release, *auto_rel)))}
+                        )
+                        if auto_rel
+                        else traced.dag_ir
+                    )
                     try:
-                        res = self._backend.run_dag(traced.dag_ir, on_event=on_event)
+                        res = self._backend.run_dag(dag_ir, on_event=on_event)
                         break
                     except MissingFunctionsError as err:
                         if attempt == 1:
@@ -622,11 +645,13 @@ class Session:
                     self._fn_ids_by_digest[fn_ir.skeleton.digest()] = fid
 
             self._owned_handles.difference_update(res.released)
+            self._owned_handles.difference_update(auto_rel)
+            self._pending_releases.difference_update(res.released)
+            self._pending_releases.difference_update(auto_rel)
+            self._initial_handle_ids.difference_update(res.released)
             if fetch:
                 return traced.out_treedef.unflatten([res.fetched[v] for v in traced.out_vars])
-            bound_outputs = {v: self._bind_handle(h) for v, h in res.outputs.items()}
-            for h in bound_outputs.values():
-                self._record_owned_id(h.id)
+            bound_outputs = {v: self._attach(h) for v, h in res.outputs.items()}
             return traced.out_treedef.unflatten([bound_outputs[v] for v in traced.out_vars])
 
         return runner

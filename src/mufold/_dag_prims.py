@@ -20,7 +20,7 @@ from mufold.ir.schema import DagIR, StageCallParams
 from mufold.stages import StageSpec
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class Handle:
     """Reference to a session-resident tensor or opaque server handle."""
 

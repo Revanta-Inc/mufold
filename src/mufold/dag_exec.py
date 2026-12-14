@@ -1,7 +1,7 @@
 """Task-agnostic DAG, ``grad``, ``loop``, ``map``, and active-path ``2F + 1B`` VJP execution engine."""
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -888,6 +888,7 @@ def execute_dag(
     stage_cache: StageExecutorCache,
     max_saved_vjp_stages: int | None = None,
     on_event: Callable[[LoopEvent], None] | None = None,
+    on_release: Callable[[Sequence[str]], Any] | None = None,
 ) -> DagResult:
     """Execute a ``DagIR`` with active-path ``2F + 1B`` AD, ``grad``, ``loop``, and microbatched ``map``."""
     if isinstance(dag, DagIR):
@@ -907,6 +908,21 @@ def execute_dag(
     ctx = _resolve_dag(parsed, bindings, fn_cache, stage_cache, on_event, max_saved_vjp_stages)
     env: dict[str, Any] = {var: to_jax_arrays(inputs[hid]) for var, hid in parsed.inputs.items()}
     keep_out = set(parsed.outputs) | set(parsed.fetch)
+
+    referenced = set(parsed.inputs.values())
+    pre_release = tuple(hid for hid in parsed.release if hid not in referenced)
+    post_release = tuple(hid for hid in parsed.release if hid in referenced)
+
+    def _do_release(ids: tuple[str, ...]) -> None:
+        if not ids:
+            return
+        if on_release is not None:
+            on_release(ids)
+        elif isinstance(inputs, MutableMapping):
+            for hid in ids:
+                inputs.pop(hid, None)
+
+    _do_release(pre_release)
 
     if parsed.grad_wrt:
         kept, grads = _run_ad_block(
@@ -932,4 +948,5 @@ def execute_dag(
             raise ValueError(f"cannot host-fetch OpaqueHandle variable {v!r}")
         fetched[v] = to_host_numpy(kept[v])
 
+    _do_release(post_release)
     return DagResult(outputs, fetched, grads, ctx.cached_fns, tuple(parsed.release))

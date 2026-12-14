@@ -1,5 +1,6 @@
 """Phase 5 end-to-end workflow parity & SDK tests for ``mufold.dag`` (fixture-free synthetic Boltz-2)."""
 
+import gc
 import math
 import subprocess
 import sys
@@ -14,13 +15,15 @@ import pytest
 
 import mufold.dag as dag
 from mufold.dag import Handle, LocalBackend, LoopEvent, Session
+from mufold.dag_exec import execute_dag
 from mufold.design.structure import BinderTargetContact, PairContacts, StructureOutput, structure_output_from_metadata
 from mufold.distributions import DistanceDistribution
+from mufold.ir.decode import FunctionCache
 from mufold.ir.schema import CallStageOp, DagIR
 from mufold.models.boltz2.design import BoltzDesignLoss
 from mufold.models.boltz2.stages import Boltz2Stages
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
-from mufold.stages import OpaqueHandle, PortSpec, StageSpec, unwrap_opaque
+from mufold.stages import OpaqueHandle, PortSpec, StageExecutorCache, StageSpec, unwrap_opaque
 from mufold.steering import (
     _init_params,
     _jsd_distogram,
@@ -660,7 +663,7 @@ class _DummyGenericStages:
 
 
 def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
-    """Verify ``default_initial``, ``options``, closure handles, ``scope``, ``Handle.fetch/item``, ``@session.fn``."""
+    """Verify eager/traced ``StageBinding``, ``with_options``, GC piggyback release, pre-op reclamation, and guards."""
     dummy = _DummyGenericStages()
     assert dummy.stages()["apply"].arg_map["ctx"].document()["default_initial"] is True
     assert LocalBackend(dummy)._max_saved_vjp_stages == 1
@@ -677,34 +680,42 @@ def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
         assert backend._max_saved_vjp_stages == 1
         mdl = session.stage_proxy
 
-        # 2. PortSpec(default_initial=True) fills omitted opaque + tensor initial handles; explicit overrides win.
+        # 2. Eager vs traced StageBinding + PortSpec(default_initial=True) + session.binding(**opts) / with_options().
         x0 = jnp.array([2.0, 1.0, 0.0, -1.0], dtype=jnp.float32)
-        y_default = session.run(lambda x: mdl.apply(x=x)["y"], fetch=True)(x0)
-        np.testing.assert_allclose(y_default, (x0 + dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0]), atol=1e-6)
+        exp_default = (x0 + dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0])
+        y_traced = session.run(lambda x: mdl.apply(x=x)["y"], fetch=True)(x0)
+        y_eager = mdl.apply(x=x0)["y"]
+        assert isinstance(y_eager, Handle)
+        np.testing.assert_allclose(y_eager.fetch(), exp_default, atol=1e-6)
+        np.testing.assert_allclose(y_traced, exp_default, atol=1e-6)
+        # Explicit override wins over default_initial in both eager and traced calls.
         override_gain = jnp.ones((4,), dtype=jnp.float32)
-        y_override = session.run(lambda x, g: mdl.apply(x=x, gain=g)["y"], fetch=True)(x0, override_gain)
-        np.testing.assert_allclose(y_override, x0 + dummy._init_bias, atol=1e-6)
+        np.testing.assert_allclose(mdl.apply(x=x0, gain=override_gain)["y"].fetch(), x0 + dummy._init_bias, atol=1e-6)
 
-        # 3. StageBinding.options(): nesting, stage-param filtering, explicit override, typo rejection, exception reset.
-        with mdl.options(alpha=2.0, mode="mul"):
-            # scale_only accepts alpha (ignores mode cleanly because mode is not in scale_only's params).
-            y_sc = session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0)
-            np.testing.assert_allclose(y_sc, x0 * 2.0, atol=1e-6)
-            y_mul = session.run(lambda x: mdl.apply(x=x)["y"], fetch=True)(x0)
-            exp_mul = (x0 * dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0]) * 2.0
-            np.testing.assert_allclose(y_mul, exp_mul, atol=1e-6)
-            with mdl.options(alpha=3.0):
-                y_nested = session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0)
-                np.testing.assert_allclose(y_nested, x0 * 3.0, atol=1e-6)
-                y_explicit = session.run(lambda x: mdl.scale_only(x=x, alpha=5.0)["y"], fetch=True)(x0)
-                np.testing.assert_allclose(y_explicit, x0 * 5.0, atol=1e-6)
-            # Outer options restored after inner exit.
-            np.testing.assert_allclose(session.run(lambda x: mdl.scale_only(x=x)["y"], fetch=True)(x0), x0 * 2.0)
+        # session.binding(name, **default_options) and StageBinding.with_options(**defaults) compose immutably.
+        mdl_mul = session.binding("mdl", alpha=2.0, mode="mul")
+        mdl_chained = mdl_mul.with_options(alpha=3.0)
+        exp_mul = (x0 * dummy._init_bias) * jnp.array([0.5, 1.0, 1.5, 2.0]) * 2.0
+        np.testing.assert_allclose(mdl_mul.scale_only(x=x0)["y"].fetch(), x0 * 2.0, atol=1e-6)
+        np.testing.assert_allclose(mdl_mul.apply(x=x0)["y"].fetch(), exp_mul, atol=1e-6)
+        np.testing.assert_allclose(mdl_chained.scale_only(x=x0)["y"].fetch(), x0 * 3.0, atol=1e-6)
+        np.testing.assert_allclose(mdl_chained.scale_only(x=x0, alpha=5.0)["y"].fetch(), x0 * 5.0, atol=1e-6)
+        # Base binding unaffected by derived with_options bindings.
+        np.testing.assert_allclose(mdl.scale_only(x=x0)["y"].fetch(), x0, atol=1e-6)
+        with mdl.options(alpha=4.0):
+            np.testing.assert_allclose(mdl.scale_only(x=x0)["y"].fetch(), x0 * 4.0, atol=1e-6)
+        with pytest.raises(ValueError, match="no stage parameter"):
+            session.binding("mdl", nonexistent_param=1)
+        with pytest.raises(ValueError, match="no stage parameter"):
+            mdl.with_options(nonexistent_param=1)
 
-        with pytest.raises(ValueError, match="no stage parameter"), mdl.options(nonexistent_param=1):
-            pass
+        # Raw jax.jit / jax.grad outside session.run raises actionable RuntimeError.
+        with pytest.raises(RuntimeError, match=r"must be traced via session\.run or @session\.fn"):
+            jax.jit(lambda x: mdl.scale_only(x=x)["y"])(x0)
+        with pytest.raises(RuntimeError, match=r"must be traced via session\.run or @session\.fn"):
+            jax.grad(lambda x: jnp.sum(mdl.scale_only(x=x)["y"]))(x0)
 
-        # 4. Closure-captured Handles (direct, container, nested helper) across value_and_grad, loop, and map.
+        # 3. Closure-captured Handles (direct, container, nested helper) across value_and_grad, loop, and map.
         shift_h = session.put(jnp.array([0.25, -0.5, 1.0, 0.5], dtype=jnp.float32))
         box = {"scale": session.put(jnp.float32(2.0))}
         assert hash(shift_h) == hash(Handle(id=shift_h.id, shape=(4,), dtype="f32"))
@@ -743,50 +754,69 @@ def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
             atol=1e-5,
         )
 
-        # 5. session.scope(): auto-release un-kept, nested keep transfers to outer scope, exception cleanup.
-        outside_h = session.put(jnp.float32(9.0))
-        base_ids = set(backend.handle_ids)
-        with session.scope():
-            outer_tmp = session.put(jnp.float32(1.0))
-            with session.scope() as inner_sc:
-                inner_tmp = session.put(jnp.float32(2.0))
-                inner_kept = inner_sc.keep(session.put(jnp.float32(3.0)))
-                inner_sc.keep(outside_h)  # outside handle must NOT be adopted by outer scope
-            assert inner_tmp.id not in backend.handle_ids
-            assert inner_kept.id in backend.handle_ids
-            assert outer_tmp.id in backend.handle_ids
-            # Not kept in outer scope -> inner_kept & outer_tmp both released when outer scope exits!
-        assert set(backend.handle_ids) == base_ids
-        assert outside_h.item() == pytest.approx(9.0)
+        # 4. GC-backed automatic piggyback release (0 extra RPCs), flush_releases(), and initial handles stay alive.
+        init_a = session.initial_handles()
+        init_b = session.initial_handles()
+        assert init_a["ctx"] is init_b["ctx"]  # canonical Handle identity in _live_handles
+        init_ids = {h.id for h in init_a.values()}
+        del init_a, init_b
+        gc.collect()
+        session.flush_releases()
+        assert init_ids <= set(backend.handle_ids)  # initial handles never auto-released until close()
 
-        def _fail_inside_scope() -> None:
-            with session.scope():
-                leaked_h = session.put(jnp.float32(7.0))
-                assert leaked_h.id in backend.handle_ids
-                raise RuntimeError("boom")
+        keep_h = session.put(jnp.float32(9.0))
+        tmp_h = session.put(jnp.float32(1.0))
+        tmp_id = tmp_h.id
+        assert tmp_id in backend.handle_ids
+        del tmp_h
+        gc.collect()
+        # Next eager call piggybacks tmp_id onto DagIR.release with 0 extra backend.release() RPCs!
+        seen_releases: list[tuple[str, ...]] = []
+        orig_run_dag = backend.run_dag
 
-        with pytest.raises(RuntimeError, match="boom"):
-            _fail_inside_scope()
-        assert set(backend.handle_ids) == base_ids
+        def _spy_run_dag(dag_ir: DagIR, **kw: Any) -> Any:
+            seen_releases.append(dag_ir.release)
+            return orig_run_dag(dag_ir, **kw)
 
-    # Closed session rejects handle fetch and all session operations.
+        backend.run_dag = _spy_run_dag  # type: ignore[method-assign]
+        try:
+            _ = mdl.scale_only(x=x0)
+        finally:
+            backend.run_dag = orig_run_dag  # type: ignore[method-assign]
+        assert tmp_id in seen_releases[-1]
+        assert tmp_id not in backend.handle_ids
+        assert keep_h.id in backend.handle_ids
+
+        # flush_releases() drains remaining GC'd temps immediately.
+        tmp2_h = session.put(jnp.float32(2.0))
+        tmp2_id = tmp2_h.id
+        del tmp2_h
+        gc.collect()
+        assert tmp2_id in session.flush_releases()
+        assert tmp2_id not in backend.handle_ids
+        assert keep_h.item() == pytest.approx(9.0)
+
+    # Closed session rejects handle fetch, eager binding calls, and all session operations.
     with pytest.raises(RuntimeError, match="closed"):
-        outside_h.fetch()
+        keep_h.fetch()
+    with pytest.raises(RuntimeError, match="closed"):
+        mdl.scale_only(x=x0)
     with pytest.raises(RuntimeError, match="closed"):
         session.put(jnp.float32(1.0))
     with pytest.raises(RuntimeError, match="closed"):
-        session.fetch(outside_h)
+        session.fetch(keep_h)
     with pytest.raises(RuntimeError, match="closed"):
         session.run(lambda x: x)(x0)
     with pytest.raises(RuntimeError, match="closed"):
         closure_map(batch)
     with pytest.raises(RuntimeError, match="closed"):
-        session.scope()
+        session.flush_releases()
 
-    # 6. Cross-session guards, HandleScope non-reentry, dead-dict-entry OpaqueToken grad, supports_fast_inference.
+    # 5. Cross-session guards (handles + stage proxies), dead-dict-entry OpaqueToken grad, supports_fast_inference.
     with Session.local(dummy) as s1, Session.local(dummy) as s2:
         h1 = s1.put(jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32))
         _ = s2.put(jnp.array([9.0, 9.0, 9.0, 9.0], dtype=jnp.float32))  # collides on handle ID "h_0"
+        mdl1, mdl2 = s1.stage_proxy, s2.stage_proxy
         with pytest.raises(ValueError, match="different Session"):
             s2.fetch(h1)
         with pytest.raises(ValueError, match="different Session"):
@@ -795,16 +825,15 @@ def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
             s2.run(lambda x: x + 1.0, fetch=True)(h1)
         with pytest.raises(ValueError, match="different Session"):
             s2.run(lambda x: x + h1, fetch=True)(x0)
-
-        used_scope = s1.scope()
-        with used_scope:
-            _ = s1.put(jnp.float32(1.0))
-        with pytest.raises(RuntimeError, match="re-entered"), used_scope:
-            pass
+        with pytest.raises(ValueError, match="different Session"):
+            mdl2.scale_only(x=h1)
+        with pytest.raises(ValueError, match="different Session"):
+            s2.run(lambda x: mdl1.scale_only(x=x)["y"], fetch=True)(x0)
+        with pytest.raises(ValueError, match="different Session"):
+            s2.trace(lambda x: mdl1.scale_only(x=x)["y"])(x0)
 
         # Closing over `init = s1.initial_handles()` inside grad w.r.t. OpaqueToken: unused dict key must not alias.
         init_d = s1.initial_handles()
-        mdl1 = s1.stage_proxy
 
         def grad_over_opaque(ctx_in: Any) -> Any:
             def loss_fn(c: Any) -> jax.Array:
@@ -817,7 +846,50 @@ def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
         assert np.isfinite(val_h.item())
         assert g_ctx_h.is_opaque
 
-    # supports_fast_inference=False rejects fast_inference in StageBinding.options().
+    # Pre-op VRAM reclamation in execute_dag: unreferenced release IDs freed BEFORE ops; referenced freed AFTER ops.
+    seen_during_op: dict[str, bool] = {}
+    store: dict[str, Any] = {
+        "h_used": jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32),
+        "h_dead": jnp.array([5.0, 6.0, 7.0, 8.0], dtype=jnp.float32),
+    }
+
+    class _SpyPreReleaseStages(_DummyGenericStages):
+        def stage_callable(
+            self, name: str, *, params: Mapping[str, Any] | None = None
+        ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+            base_fn = super().stage_callable(name, params=params)
+
+            def run(args: dict[str, Any]) -> dict[str, Any]:
+                seen_during_op["h_dead_present"] = "h_dead" in store
+                seen_during_op["h_used_present"] = "h_used" in store
+                return base_fn(args)
+
+            return run
+
+    pre_dag = DagIR.model_validate(
+        {
+            "ir_version": 1,
+            "inputs": {"x": "h_used"},
+            "ops": [
+                {"op": "call_stage", "binding": "mdl", "stage": "scale_only", "args": {"x": "x"}, "out": {"y": "y"}}
+            ],
+            "outputs": ["y"],
+            "release": ["h_dead", "h_used"],
+        }
+    )
+    res_pre = execute_dag(
+        pre_dag,
+        inputs=store,
+        bindings={"mdl": _SpyPreReleaseStages()},
+        fn_cache=FunctionCache(),
+        stage_cache=StageExecutorCache(),
+    )
+    assert res_pre.released == ("h_dead", "h_used")
+    assert seen_during_op == {"h_dead_present": False, "h_used_present": True}
+    assert "h_dead" not in store
+    assert "h_used" not in store
+
+    # supports_fast_inference=False rejects fast_inference in StageBinding.with_options() and options().
     class _NoFastStages(_DummyGenericStages):
         def stages(self) -> dict[str, StageSpec]:
             return {
@@ -829,14 +901,13 @@ def test_model_agnostic_dag_ergonomics(boltz2_stages: Boltz2Stages) -> None:
                 )
             }
 
-    with (
-        Session.local(_NoFastStages()) as s_nf,
-        pytest.raises(ValueError, match="no stage parameter"),
-        s_nf.stage_proxy.options(fast_inference=False),
-    ):
-        pass
+    with Session.local(_NoFastStages()) as s_nf:
+        with pytest.raises(ValueError, match="no stage parameter"):
+            s_nf.binding(fast_inference=False)
+        with pytest.raises(ValueError, match="no stage parameter"), s_nf.stage_proxy.options(fast_inference=False):
+            pass
 
-    # 7. Domain helpers: DistanceDistribution.from_metadata & structure_output_from_metadata.
+    # 6. Domain helpers: DistanceDistribution.from_metadata & structure_output_from_metadata.
     meta = boltz2_stages.metadata()
     logits = np.zeros((8, 8, 64), dtype=np.float32)
     dist = DistanceDistribution.from_metadata(meta, logits)
