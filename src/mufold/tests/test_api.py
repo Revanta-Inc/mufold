@@ -28,12 +28,12 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
                 {"kind": "dna", "sequence": "ACGT", "modifications": None},
                 {"kind": "rna", "sequence": "ACGU"},
                 {"kind": "ligand", "ccd_codes": ["ATP"]},
-                {"kind": "ligand", "smiles": "CCO"},
+                {"kind": "ligand", "smiles": "[CH3:1]CO"},
             ],
             "bonds": [
                 {
                     "atom1": {"chain_id": "A", "residue": 1, "atom_name": "SG"},
-                    "atom2": {"chain_id": "F", "residue": 1, "atom_name": "C1"},
+                    "atom2": {"chain_id": "F", "residue": 1, "atom_map": 1},
                 }
             ],
         },
@@ -54,7 +54,7 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
     assert [type(entry) for entry in prepared.job.sequences] == [Protein, DNA, RNA, Ligand, Ligand]
     assert resolved_chain_ids(prepared.job) == [tuple(ids) for ids in resolved]
     assert prepared.job.sequences[0].unpaired_msa == ">query\nMKV\n"
-    assert len(prepared.job.bonds) == 1
+    assert prepared.job.bonds[0].atom2 == ("F", 1, 1)
     # Server-resolved options win over the input's.
     assert (prepared.seed, prepared.sampling_steps, prepared.num_samples) == (7, 20, None)
     assert prepared.soft_inputs is not None

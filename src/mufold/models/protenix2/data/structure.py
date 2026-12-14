@@ -20,7 +20,7 @@ from mufold.models.protenix2.data.constants import (
     RNA_STD_RESIDUES,
     STD_RESIDUES,
 )
-from mufold.requests import InputCapabilities, collect_components, used_component_codes
+from mufold.requests import InputCapabilities, NamedBond, collect_components, used_component_codes
 
 __all__ = [
     "CAPABILITIES",
@@ -443,7 +443,13 @@ def build_atom_array_and_components(
     cyclic_period = np.concatenate(cyclic_periods)
 
     if job.bonds:
-        atoms, kept = _add_covalent_bonds(job, atoms, chain_id, conformer_namespace, custom, smiles_codes)
+        smiles_atom_names = {
+            chain.chain_id: per_entity[chain.entity_id].atom_name.tolist()
+            for chain in chains
+            if isinstance(entity := job.sequences[chain.entity_id], Ligand) and entity.smiles is not None
+        }
+        bonds = job.named_bonds(smiles_atom_names)
+        atoms, kept = _add_covalent_bonds(bonds, atoms, chain_id, conformer_namespace, custom, smiles_codes)
         chain_id, entity_id, copy_id, is_hetero = chain_id[kept], entity_id[kept], copy_id[kept], is_hetero[kept]
         entity_mol_type = entity_mol_type[kept]
         cyclic_period = cyclic_period[kept]
@@ -487,7 +493,7 @@ def build_atom_array(job: Job, *, conformer_namespace: str = "protenix2") -> Ato
 
 
 def _add_covalent_bonds(
-    job: Job,
+    bonds: Sequence[NamedBond],
     atoms: _Atoms,
     chain_id: np.ndarray,
     namespace: str,
@@ -497,9 +503,9 @@ def _add_covalent_bonds(
     existing = {(min(int(i), int(j)), max(int(i), int(j))) for i, j in atoms.bonds}
     bond_count: dict[int, int] = {}
     new = []
-    for bond in job.bonds:
+    for atom1, atom2 in bonds:
         ends = []
-        for c_id, position, atom in (bond.atom1, bond.atom2):
+        for c_id, position, atom in (atom1, atom2):
             found = np.flatnonzero((chain_id == c_id) & (atoms.res_id == position) & (atoms.atom_name == atom))
             if not len(found):
                 raise ValueError(f"no atom {atom} in chain {c_id} at position {position}")

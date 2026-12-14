@@ -90,6 +90,51 @@ def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
         np.testing.assert_allclose(first[name].features["ref_pos"], again[name].features["ref_pos"], err_msg=name)
 
 
+@pytest.mark.parametrize(
+    ("prepare", "name"),
+    [
+        (lambda job: boltz2_features(job, seed=0, augment=False), "C12"),
+        (lambda job: boltz2_features(job, seed=0, augment=False, affinity="L"), "C12"),
+        (lambda job: protenix_features(job, ref_pos_augment=False), "C9"),
+        (lambda job: mol1_features(job, ref_pos_augment=False), "C9"),
+        (lambda job: opendde_features(job, rng=np.random.default_rng(0)), "C9"),
+        (lambda job: promera_features(job, rng=np.random.RandomState(0)), "C9"),
+        (esmfold2_features, "C9"),
+    ],
+    ids=["boltz2", "boltz2-affinity", "protenix2", "mol1", "opendde", "promera", "esmfold2"],
+)
+def test_atom_map_bond_prepares_like_a_bond_to_the_atom_the_port_names(prepare, name):
+    def acrylamide_on_cysteine(smiles, atom):
+        return Job(
+            "cov",
+            [Protein("GCG", ids="A"), Ligand(smiles=smiles, ids="L")],
+            bonds=[Bond(("A", 2, "SG"), ("L", 1, atom))],
+        )
+
+    marked = prepare(acrylamide_on_cysteine("O=C(Nc1ccccc1)C=[CH2:1]", 1)).features
+    named = prepare(acrylamide_on_cysteine("O=C(Nc1ccccc1)C=C", name)).features
+    assert marked.keys() == named.keys()
+    for key in named:
+        np.testing.assert_array_equal(marked[key], named[key], err_msg=key)
+
+
+def test_boltz2_affinity_follows_atom_maps_past_dropped_fragments():
+    def features(smiles, atom):
+        job = Job(
+            "cov",
+            [Protein("GCG", ids="A"), Ligand(smiles=smiles, ids="L")],
+            bonds=[Bond(("A", 2, "SG"), ("L", 1, atom))],
+        )
+        return boltz2_features(job, seed=0, augment=False, affinity="L").features
+
+    marked = features("Cl.O=C(Nc1ccccc1)C=[CH2:1]", 1)
+    named = features("Cl.O=C(Nc1ccccc1)C=C", "C12")
+    for key in named:
+        np.testing.assert_array_equal(marked[key], named[key], err_msg=key)
+    with pytest.raises(ValueError, match="drops the atom"):
+        features("[ClH:1].O=C(Nc1ccccc1)C=C", 1)
+
+
 def test_custom_cif_component_displaces_leaving_atoms_on_covalent_bond():
     a = Component.from_cif(CUSTOM_CIF)
     b = Component.from_smiles("CC", code="ETH", seed=0)

@@ -96,6 +96,7 @@ def build_structure(job: Job) -> Structure:
     used = used_component_codes(job.sequences)
     assigned_ids = resolved_chain_ids(job)
     chains = []
+    smiles_atom_names = {}
     for entity_id, (entry, entry_ids) in enumerate(zip(job.sequences, assigned_ids, strict=True), start=1):
         mol_type = ENTITY_TYPES[entry.entity_type]
         keep_leaving = not mol_type.startswith("polymer")
@@ -104,6 +105,7 @@ def build_structure(job: Job) -> Structure:
             used.add(code)
             comp = Component.from_smiles(entry.smiles, code=code, seed=entry.seed)
             components[code] = comp
+            smiles_atom_names.update(dict.fromkeys(entry_ids, comp.atom_name.tolist()))
             residues = (Residue(code, 1, residue_template_from_component(comp, keep_leaving)),)
         else:
             residues = tuple(
@@ -118,10 +120,7 @@ def build_structure(job: Job) -> Structure:
             )
         is_cyclic = not isinstance(entry, Ligand) and entry.cyclic
         chains.extend(Chain(chain_id, entity_id, mol_type, residues, cyclic=is_cyclic) for chain_id in entry_ids)
-    connections = tuple(
-        Connection(bond.atom1[0], bond.atom1[1], bond.atom1[2], bond.atom2[0], bond.atom2[1], bond.atom2[2])
-        for bond in job.bonds
-    )
+    connections = tuple(Connection(*atom1, *atom2) for atom1, atom2 in job.named_bonds(smiles_atom_names))
     return Structure(tuple(chains), connections, components)
 
 

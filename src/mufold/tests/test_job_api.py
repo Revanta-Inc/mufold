@@ -112,6 +112,14 @@ def test_job_chain_ids_normalization_and_validation():
         Job("bad_bond", [Protein(_PROT_A, ids="A")], bonds=[Bond(("A", 1, "CA"), ("Z", 1, "CA"))])
     with pytest.raises(ValueError, match="chainbreaks"):
         Job("cb_bond", [Protein("ACD:EFG", ids="A")], bonds=[Bond(("A", 1, "CA"), ("A", 2, "CA"))])
+    assert Ligand(smiles="c1cc[nH:1]c1").smiles == "c1cc[nH]c1"
+    with pytest.raises(ValueError, match="more than one atom"):
+        Ligand(smiles="[CH3:1][CH2:1]O")
+    cys = Protein("GCG", ids="A")
+    with pytest.raises(ValueError, match="not a SMILES ligand"):
+        Job("map_ccd", [cys, Ligand("ATP", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 1))])
+    with pytest.raises(ValueError, match="has atom map 2"):
+        Job("map_missing", [cys, Ligand(smiles="[CH3:1]CO", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 2))])
     with pytest.raises(ValueError, match="exactly one"):
         Ligand()
     with pytest.raises(ValueError, match="exactly one"):

@@ -108,9 +108,14 @@ def features_for_job(
     CAPABILITIES.validate(job.sequences, bonds=job.bonds)
     chains = chains_for_job(job)
     components = resolve_components(job)
+    smiles_atom_names = {
+        chain.chain_id: components[chain.residues[0]].atom_name.tolist()
+        for chain in chains
+        if isinstance(entity := job.sequences[chain.entity_id], Ligand) and entity.smiles is not None
+    }
     atom_array = apply_covalent_bonds(
         build_atom_array(chains, components=components),
-        job.bonds,
+        job.named_bonds(smiles_atom_names),
         components=components,
     )
     if sanitize_unknown:
