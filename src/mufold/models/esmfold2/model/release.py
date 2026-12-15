@@ -14,6 +14,7 @@ from mufold.models.esmfold2.model.msa import MSAEncoder
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, scan_loops, starting_pair
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
+from mufold.nn.host_stash import host_residual, host_stash_needed
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -231,35 +232,44 @@ class ESMFold2(ESMFold2Common):
 
         fuse_lm_dropout = recompute_lm_z and large_n and draws.lm_dropout_keep is None
 
-        def _parcae_inject_row_chunked(
-            z_carry: Array,
-            extra: Array | None,
-            extra2: Array | None = None,
-            *,
-            include_z_init: bool,
-        ) -> Array:
-            """In-place row-chunked ``a * z + parcae_input_norm(inject) @ b_mat.T``."""
-            n, _, c = z_carry.shape
-            a_dt = a.astype(z_carry.dtype)
-            b_t = b_mat.astype(z_carry.dtype).T
-            rc = min(n, 128) if z_carry.dtype == jnp.bfloat16 else row_chunk_size(n, n * (3 * c) * 4, budget=64 << 20)
+        # The z_init term is recomputed per row slab when the per-step loop has no MSA to feed with it.
+        z_init_rows = recompute_z_init and loop is None
+        chunked = recompute_z_init or recompute_lm_z
+        rc = (
+            min(n_tokens, 128)
+            if use_bf16_z
+            else row_chunk_size(n_tokens, n_tokens * 3 * cfg.pairwise_hidden_size * 4, budget=64 << 20)
+        )
+        # While the step builds its inject terms (MSA pair, LM encoder output) the carry waits on the host when keeping
+        # it would not fit beside them, the loop-invariant pairs and a triangle update's workspace; so does the MSA
+        # inject term while the LM encoder runs, when that alone would not fit.
+        has_extra = not z_init_rows
+        invariant_pairs = sum(x is not None for x in (z_init, lm_z, pre_msa))
 
-            def slab(z_sl: Array, i0: Array | int, size: int) -> Array:
-                if include_z_init:
-                    assert z1_1d is not None
-                    assert z2_1d is not None
-                    inj_sl = self.embed_pair_init_slab(z1_1d, z2_1d, f, i0, size, out_dtype=work_dtype)
-                    if extra is not None:
-                        inj_sl = inj_sl + jax.lax.dynamic_slice_in_dim(extra, i0, size, axis=0).astype(inj_sl.dtype)
-                else:
-                    assert extra is not None
-                    inj_sl = jax.lax.dynamic_slice_in_dim(extra, i0, size, axis=0)
-                if extra2 is not None:
-                    inj_sl = inj_sl + jax.lax.dynamic_slice_in_dim(extra2, i0, size, axis=0).astype(inj_sl.dtype)
-                injected_sl = self.parcae_input_norm(inj_sl).astype(z_carry.dtype)
-                return a_dt * z_sl + injected_sl @ b_t
+        def needs_stash(live_pairs: int) -> bool:
+            return lm_in_loop and not remat and host_stash_needed(start, live_pairs=live_pairs, weights=self)
 
-            return update_rows_inplace(z_carry, slab, chunk_size=rc, remat=False)
+        stash = needs_stash(2 + has_extra + invariant_pairs)
+        stash_extra = stash and has_extra and needs_stash(2 + invariant_pairs)
+
+        def rows_of(arr: Array | None, i0: Array | int, size: int) -> Array | None:
+            return None if arr is None else jax.lax.dynamic_slice_in_dim(arr, i0, size, axis=0)
+
+        def injection(extra_rows: Array | None, refined_rows: Array | None, i0: Array | int, size: int) -> Array:
+            """Rows ``[i0, i0 + size)`` of ``parcae_input_norm(inject) @ b_mat.T`` in the carry's dtype."""
+            inj = None
+            if z_init_rows:
+                assert z1_1d is not None
+                assert z2_1d is not None
+                inj = self.embed_pair_init_slab(z1_1d, z2_1d, f, i0, size, out_dtype=work_dtype)
+            for part in (extra_rows, refined_rows):
+                if part is not None:
+                    inj = part if inj is None else inj + part.astype(inj.dtype)
+            assert inj is not None
+            return self.parcae_input_norm(inj).astype(start.dtype) @ b_mat.astype(start.dtype).T
+
+        def parcae(z_rows: Array, injected_rows: Array, *_: Any) -> Array:
+            return a.astype(z_rows.dtype) * z_rows + injected_rows
 
         def _compute_lm_z(lm_h: Array, drop: Array | None) -> Array | None:
             if lm_z is not None or not recompute_lm_z:
@@ -280,54 +290,76 @@ class ESMFold2(ESMFold2Common):
                     out = out * (keep.astype(out.dtype) / (1.0 - rate))
             return out.astype(work_dtype)
 
-        def step(z: Array, xs: Any) -> tuple[Array, None]:
-            rows, drop = xs
-            pre_inject: Array | None = None
-            if recompute_z_init and loop is not None and self.lm_encoder is not None:
-                # Run MSAEncoder before lm_encoder so z_init + msa_pair do not coexist with refined.
-                inj0 = self.embed_pair_init(inputs.s_inputs, f, out_dtype=work_dtype)
+        def refine(lm_h: Array, drop: Array | None) -> Array:
+            assert self.lm_encoder is not None
+            lm_z_i = _compute_lm_z(lm_h, drop)
+            assert lm_z_i is not None
+            return self.lm_encoder(
+                lm_z_i.astype(work_dtype),
+                pair_mask,
+                kernel=kernel,
+                remat=remat,
+                prepared=q_lm,
+                progress_offset=0,
+                progress_total=total_blocks,
+            )
+
+        def extra_inject(rows: Any, inputs: EmbeddedInputs, drop: Array | None) -> Array | None:
+            """Every inject term but the LM encoder output, built first so none coexists with `refined`."""
+            extra = None
+            if lm_hidden_states is not None and self.lm_encoder is None:
+                extra = _compute_lm_z(lm_hidden_states, drop)
+            if z_init_rows:
+                return extra
+            inject = self.embed_pair_init(inputs.s_inputs, f, out_dtype=work_dtype) if recompute_z_init else z_init
+            assert inject is not None
+            if extra is not None:
+                inject = inject + extra.astype(inject.dtype)
+            if loop is not None:
                 msa_pair = (
                     pre_msa
                     if pre_msa is not None
-                    else loop.encode(rows, inj0, inputs, kernel, remat=remat, prepared=q_msa)
+                    else loop.encode(rows, inject, inputs, kernel, remat=remat, prepared=q_msa)
                 )
-                pre_inject = msa_pair if cfg.msa_encoder.overwrite else inj0 + msa_pair
-            lm_z_i = _compute_lm_z(lm_hidden_states, drop) if lm_hidden_states is not None else None
-            refined = pre_lm
-            if refined is None and lm_z_i is not None and self.lm_encoder is not None:
-                refined = self.lm_encoder(
-                    lm_z_i.astype(work_dtype),
-                    pair_mask,
-                    kernel=kernel,
-                    remat=remat,
-                    prepared=q_lm,
-                    progress_offset=0,
-                    progress_total=total_blocks,
+                inject = msa_pair if cfg.msa_encoder.overwrite else inject + msa_pair
+            return inject
+
+        def injected(lm_h: Array, drop: Array | None, rows: Any, inputs: EmbeddedInputs) -> Array:
+            """``parcae_input_norm(inject) @ b_mat.T`` for the whole pair, written into the LM encoder's output."""
+            extra = extra_inject(rows, inputs, drop)
+            if stash_extra:
+                return host_residual(extra, refine, injection, lm_h, drop, chunk_size=rc)
+            return update_rows_inplace(
+                refine(lm_h, drop),
+                lambda r, i0, size: injection(rows_of(extra, i0, size), r, i0, size),
+                chunk_size=rc,
+                remat=False,
+            )
+
+        def step(z: Array, xs: Any) -> tuple[Array, None]:
+            rows, drop = xs
+            if stash:
+                z = host_residual(
+                    z,
+                    injected,
+                    parcae,
+                    lm_hidden_states,
+                    drop,
+                    rows,
+                    inputs,
+                    chunk_size=rc,
                 )
-            if recompute_z_init and loop is None:
-                extra = refined if self.lm_encoder is not None else lm_z_i
-                z = _parcae_inject_row_chunked(z, extra, include_z_init=True)
-            elif pre_inject is not None:
-                z = _parcae_inject_row_chunked(z, pre_inject, refined, include_z_init=False)
             else:
-                inject = self.embed_pair_init(inputs.s_inputs, f, out_dtype=work_dtype) if recompute_z_init else z_init
-                assert inject is not None
-                if lm_z_i is not None and self.lm_encoder is None:
-                    inject = inject + lm_z_i.astype(inject.dtype)
-                if loop is not None:
-                    msa_pair = (
-                        pre_msa
-                        if pre_msa is not None
-                        else loop.encode(rows, inject, inputs, kernel, remat=remat, prepared=q_msa)
-                    )
-                    inject = msa_pair if cfg.msa_encoder.overwrite else inject + msa_pair
-                if recompute_lm_z or recompute_z_init:
-                    z = _parcae_inject_row_chunked(z, inject, refined, include_z_init=False)
-                else:
-                    if refined is not None:
-                        inject = inject + refined.astype(inject.dtype)
-                    injected = self.parcae_input_norm(inject)
-                    z = a.astype(z.dtype) * z + injected.astype(z.dtype) @ b_mat.astype(z.dtype).T
+                extra = extra_inject(rows, inputs, drop)
+                refined = refine(lm_hidden_states, drop) if lm_in_loop and lm_hidden_states is not None else pre_lm
+                z = update_rows_inplace(
+                    z,
+                    lambda z_rows, i0, size: parcae(
+                        z_rows, injection(rows_of(extra, i0, size), rows_of(refined, i0, size), i0, size)
+                    ),
+                    chunk_size=rc if chunked else n_tokens,
+                    remat=False,
+                )
             return self.folding_trunk(
                 z,
                 pair_mask,

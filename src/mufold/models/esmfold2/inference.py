@@ -52,6 +52,7 @@ from mufold.models.esmfold2.summary import (
     summarize_confidence,
 )
 from mufold.nn.atoms import token_atom_table
+from mufold.nn.host_stash import host_stash_scope
 from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
@@ -464,15 +465,16 @@ def _predict(
         _executables(shape, arrays, statics)  # while the weights arrive
     network = model.result() if loading else model
     pad_to = options.get("pad_to")
-    coords, confidence, distogram, report = _forward(
-        network,
-        arrays,
-        statics,
-        n_real_token=None if pad_to is None else job.n_allocated_token,
-        n_real_atom=None if pad_to is None else job.n_allocated_atom,
-        objective=objective,
-        config=config,
-    )
+    with host_stash_scope():
+        coords, confidence, distogram, report = _forward(
+            network,
+            arrays,
+            statics,
+            n_real_token=None if pad_to is None else job.n_allocated_token,
+            n_real_atom=None if pad_to is None else job.n_allocated_atom,
+            objective=objective,
+            config=config,
+        )
     summaries = _summarize(shape, job, coords, confidence)
     if not bool(job.token_mask.all()):
         idx = np.flatnonzero(job.token_mask)
@@ -585,7 +587,10 @@ def embed(
     )
     loaded_esmc = esmc.result() if loading else esmc
     params, _ = partition_params(loaded_esmc)
-    return to_host_numpy(run_stage("esmc", lm_fn, params, *lm_args))
+    states = to_host_numpy(run_stage("esmc", lm_fn, params, *lm_args))
+    # As in `predict`: a live `esmc` must not keep its weights resident while the trunk folds.
+    release_device_weights(params, n_tokens=resolved_job.n_allocated_token)
+    return states
 
 
 def _prepare(

@@ -11,6 +11,7 @@ from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
+from mufold.nn.host_stash import host_residual, host_stash_needed
 from mufold.nn.kernels import TriangleKernel, is_differentiating
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -391,9 +392,16 @@ class _ConfidenceHeadBase(eqx.Module):
         else:
             pair = self._add_distance_embedding(initial_pair, x_pred, distogram_atom_idx)
         pmask = _pair_mask(token_attention_mask)
-        with autocast(trunk_dtype):
-            delta = self.folding_trunk(pair, pmask, kernel=kernel, remat=remat, prepared=prepared)
-        pair = pair + delta.astype(pair.dtype)  # the trunk's output already contains `pair`
+
+        def trunk(p: Array) -> Array:
+            with autocast(trunk_dtype):
+                return self.folding_trunk(p, pmask, kernel=kernel, remat=remat, prepared=prepared).astype(p.dtype)
+
+        # The trunk's output already contains `pair`, which waits on the host when it and the trunk's stream don't fit.
+        if not remat and host_stash_needed(pair, live_pairs=2, weights=self.folding_trunk):
+            pair = host_residual(pair, trunk, lambda p_rows, d_rows, _i0, _size: p_rows + d_rows, pair)
+        else:
+            pair = pair + trunk(pair)
         single_at_atoms = self.row_attention_pooling(pair, token_attention_mask)[atom_to_token]
         plddt_logits = self.plddt_logits(single_at_atoms, intra_token_idx)
         out: dict[str, Array] = {
