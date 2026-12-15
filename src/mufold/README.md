@@ -36,7 +36,7 @@ bit for bit anyway.
 | `nn/recycling.py` | `RecyclingState`, a trunk's recycled carry, with its start; `recycle`, the recycling loop, which under `stop_gradient` differentiates only the last pass so the earlier ones store no residuals |
 | `nn/precision.py` | `autocast`, mixed precision the way torch's does it, at trace time; `Precision`, the named `"fp32"`/`"bf16"` option |
 | `nn/stages.py` | A forward pass as a few separately compiled stages, compiled concurrently and cached by signature |
-| `nn/host_stash.py` | `host_residual`: a residual whose input waits in host memory while its branch runs; `host_stash_needed`: whether the step would overflow the device otherwise |
+| `nn/host_stash.py` | `host_stash_needed`: whether a step's live pairs would overflow the device, so one should wait in host memory (`highpairformer.jax.host_residual`) |
 | `geometry.py` | Rigid-body geometry for AF3-style diffusion samplers |
 
 OpenDDE, Protenix, ESMFold2, Boltz-2, Promera and Nesso use `nn/stages.py` for

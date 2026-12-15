@@ -6,12 +6,13 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer.jax import host_residual
 from jaxtyping import Array, DTypeLike, Float, Int, PRNGKeyArray
 
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.host_stash import host_residual, host_stash_needed
+from mufold.nn.host_stash import host_stash_needed
 from mufold.nn.kernels import TriangleKernel, is_differentiating
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
