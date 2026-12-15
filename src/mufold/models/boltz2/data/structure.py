@@ -339,6 +339,7 @@ def standardize(smiles: str) -> str:
     mol = Chem.MolFromSmiles(smiles, sanitize=False)
     if exclude_flag(mol, includeRDKitSanitization=False):
         raise ValueError("Molecule is excluded")
+    mol.UpdatePropertyCache(strict=False)  # The fragment chooser reads implicit valences, which sanitize=False skips.
     mol = rdMolStandardize.LargestFragmentChooser().choose(mol)
     mol = standardize_mol(mol)
     smiles = Chem.MolToSmiles(mol)
