@@ -4,7 +4,15 @@ import httpx
 import pytest
 
 from mufold import Job, Protein
-from mufold.sequences import RCSB_GRAPHQL_URL, fetch_pdb, fetch_uniprot, resolve_sequence, slice_sequence
+from mufold.sequences import (
+    RCSB_GRAPHQL_URL,
+    ResolvedInput,
+    fetch_pdb,
+    fetch_uniprot,
+    resolve_component,
+    resolve_sequence,
+    slice_sequence,
+)
 
 UBQ = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
 
@@ -121,3 +129,27 @@ def test_resolve_sequence_and_constructors():
         (("A",), "VLSPA"),
         (("B",), "VHLTP"),
     ]
+
+
+def test_resolve_component():
+    client = _mock_client()
+
+    assert resolve_component(" acde ", client=client) == [ResolvedInput(kind="protein", sequence="ACDE")]
+    assert resolve_component("protein:acde", client=client) == [ResolvedInput(kind="protein", sequence="ACDE")]
+    assert resolve_component("dna: atcg ", client=client) == [ResolvedInput(kind="dna", sequence="ATCG")]
+    assert resolve_component("rna: aucg ", client=client) == [ResolvedInput(kind="rna", sequence="AUCG")]
+    assert resolve_component("smiles: CC(=O)O ", client=client) == [ResolvedInput(kind="ligand", smiles="CC(=O)O")]
+    assert resolve_component("ccd: atp, mg ", client=client) == [
+        ResolvedInput(kind="ligand", ccd_codes=("ATP", "MG"))
+    ]
+    assert resolve_component("pdb:1UBQ:1-4", client=client) == [
+        ResolvedInput(kind="protein", sequence=UBQ[:4], source="pdb:1UBQ:A:1-4")
+    ]
+    with pytest.raises(ValueError, match="unsupported DNA characters"):
+        resolve_component("dna:AUCG", client=client)
+    with pytest.raises(ValueError, match="unsupported RNA characters"):
+        resolve_component("rna:ATCG", client=client)
+    with pytest.raises(ValueError, match="smiles: specifier must not be empty"):
+        resolve_component("smiles:", client=client)
+    with pytest.raises(ValueError, match="ccd: specifier must include at least one CCD code"):
+        resolve_component("ccd: , ", client=client)

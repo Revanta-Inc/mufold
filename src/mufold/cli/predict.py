@@ -29,8 +29,11 @@ from mufold.cli.progress import RichProgress, create_progress
 from mufold.cli.schema import (
     MAX_METADATA_ENTRIES,
     Assembly,
+    AssemblyComponent,
+    DnaComponent,
     JobError,
     JobFile,
+    LigandComponent,
     PredictionJob,
     PredictionJobInput,
     PredictionOptions,
@@ -41,13 +44,14 @@ from mufold.cli.schema import (
     ProteinMsa,
     ResolvedChainGroup,
     ResolvedOptions,
+    RnaComponent,
 )
 from mufold.job import Job, resolved_chain_ids
 from mufold.msa_server import DEFAULT_HOST_URL, fetch_alignments, fetch_msas, msa_keys, resolve_msa_cache
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold.progress import Aborted, AbortSignal, active_signal, track_progress
-from mufold.sequences import resolve_sequence
+from mufold.sequences import ResolvedInput, resolve_component
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
 _CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
@@ -101,13 +105,20 @@ def parse_chains(raw: Sequence[str]) -> tuple[str, ...]:
     return tuple(parts)
 
 
-def resolve_chains(raw: Sequence[str], *, client: httpx.Client | None = None) -> list[tuple[str, str | None]]:
-    """Resolve raw sequences and ``uniprot:`` / ``pdb:`` specs into ``(sequence, source)`` pairs."""
+def resolve_chains(raw: Sequence[str], *, client: httpx.Client | None = None) -> list[ResolvedInput]:
+    """Resolve raw sequences, ``uniprot:`` / ``pdb:``, and ``dna:`` / ``rna:`` / ``smiles:`` / ``ccd:`` specs."""
     if isinstance(raw, str):
         raw = (raw,)
     if not raw:
-        raise ValueError("sequences must contain at least one non-empty amino-acid sequence")
-    return [item for spec in raw for item in resolve_sequence(spec, client=client)]
+        raise ValueError("sequences must contain at least one non-empty component")
+    return [item for spec in raw for item in resolve_component(spec, client=client)]
+
+
+def _normalize_inputs(items: Sequence[ResolvedInput | tuple[str, str | None]]) -> list[ResolvedInput]:
+    return [
+        item if isinstance(item, ResolvedInput) else ResolvedInput(kind="protein", sequence=item[0], source=item[1])
+        for item in items
+    ]
 
 
 def resolve_run_dir(out: str, name: str | None) -> tuple[Path, str]:
@@ -141,9 +152,12 @@ def _source_metadata(sources: Sequence[str | None]) -> dict[str, str] | None:
 
 
 def _with_msas(job_input: PredictionJobInput, job: Job, run_dir: Path) -> PredictionJobInput:
-    """Write each component's fetched MSAs into ``run_dir/msa`` and reference them from the job input."""
-    components = []
+    """Write each polymer's fetched MSAs into ``run_dir/msa`` and reference them from the job input."""
+    components: list[AssemblyComponent] = []
     for index, (component, entry) in enumerate(zip(job_input.assembly.components, job.sequences, strict=True)):
+        if not isinstance(component, (ProteinComponent, RnaComponent)):
+            components.append(component)
+            continue
         refs: dict[str, str] = {}
         for kind in ("unpaired", "paired"):
             if text := getattr(entry, f"{kind}_msa", None):
@@ -170,7 +184,14 @@ def _with_remote_msas(
     each chain's unpaired key to its paired MSA's file ID. Paired MSAs are used only through that file, so a job never
     paired_ids the rows of different searches.
     """
-    sequences = [component.sequence for component in job_input.assembly.components]
+    sequences = [
+        component.sequence
+        for component in job_input.assembly.components
+        if isinstance(component, ProteinComponent)
+    ]
+    if not sequences:
+        progress.on_msa_complete(skipped=True)
+        return job_input
     keys = msa_keys(sequences, pairing="paired" in kinds, host_url=request.msa_server)
     unpaired_paths = {seq: f"{unpaired[:2]}/{unpaired}.a3m" for seq, (unpaired, _) in keys.items()}
     paired_key = next(iter(keys.values()))[1]
@@ -200,8 +221,11 @@ def _with_remote_msas(
                 else _paired_msa_ids(files.read(manifest_path), keys) or ours
             )
     progress.on_msa_ready(found=found_in_files, uploaded=len(a3ms))
-    components = []
+    components: list[AssemblyComponent] = []
     for component in job_input.assembly.components:
+        if not isinstance(component, ProteinComponent):
+            components.append(component)
+            continue
         refs = {
             "unpaired": ids[unpaired_paths[component.sequence]],
             "paired": (paired_ids or {}).get(component.sequence),
@@ -221,12 +245,25 @@ def _paired_msa_ids(text: str | None, keys: Mapping[str, tuple[str, str | None]]
     return ids if ids and all(isinstance(file_id, str) for file_id in ids.values()) else None
 
 
-def _job_input(
-    model: str, resolved_inputs: Sequence[tuple[str, str | None]], request: PredictRequest
-) -> PredictionJobInput:
+def _to_component(item: ResolvedInput) -> AssemblyComponent:
+    if item.kind == "protein":
+        assert item.sequence is not None
+        return ProteinComponent(sequence=item.sequence)
+    if item.kind == "dna":
+        assert item.sequence is not None
+        return DnaComponent(sequence=item.sequence)
+    if item.kind == "rna":
+        assert item.sequence is not None
+        return RnaComponent(sequence=item.sequence)
+    if item.smiles is not None:
+        return LigandComponent(smiles=item.smiles)
+    return LigandComponent(ccd_codes=list(item.ccd_codes))
+
+
+def _job_input(model: str, resolved_inputs: Sequence[ResolvedInput], request: PredictRequest) -> PredictionJobInput:
     return PredictionJobInput(
         model=model,
-        assembly=Assembly(components=[ProteinComponent(sequence=seq) for seq, _ in resolved_inputs]),
+        assembly=Assembly(components=[_to_component(item) for item in resolved_inputs]),
         options=PredictionOptions(
             seed=request.seed,
             recycling_steps=request.recycling_steps,
@@ -234,13 +271,20 @@ def _job_input(
             num_samples=request.num_samples,
         ),
         output=PredictionOutputOptions(structure_format="bcif"),
-        metadata=_source_metadata([source for _, source in resolved_inputs]),
+        metadata=_source_metadata([item.source for item in resolved_inputs]),
     )
 
 
-def _header(model: str, chains: Sequence[str], run_name: str) -> str:
-    chain_note = f"{len(chains)} chains · " if len(chains) > 1 else ""
-    return f"mufold predict · {model} · {chain_note}{sum(map(len, chains))} residues · {run_name}"
+def _header(model: str, resolved_inputs: Sequence[ResolvedInput], run_name: str) -> str:
+    chain_note = f"{len(resolved_inputs)} chains · " if len(resolved_inputs) > 1 else ""
+    n_res = sum(len(item.sequence) for item in resolved_inputs if item.sequence is not None)
+    n_lig = sum(1 for item in resolved_inputs if item.kind == "ligand")
+    size_parts = []
+    if n_res:
+        size_parts.append(f"{n_res} residues")
+    if n_lig:
+        size_parts.append(f"{n_lig} ligand{'s' if n_lig > 1 else ''}")
+    return f"mufold predict · {model} · {chain_note}{' + '.join(size_parts)} · {run_name}"
 
 
 def _local_path(file: JobFile | None, downloaded: Mapping[str, Path], run_dir: Path) -> str:
@@ -347,8 +391,7 @@ def run_predict_command(
     out_console = console or Console(stderr=True)
     if request.remote:
         return _run_remote_command(request, out_console)
-    resolved_inputs = resolve_chains(request.sequences)
-    chains = tuple(seq for seq, _ in resolved_inputs)
+    resolved_inputs = _normalize_inputs(resolve_chains(request.sequences))
     spec = resolve_model(request.model)
     if request.msa and not spec.supports_msa:
         raise ValueError(f"model {spec.spec!r} does not use MSA features; omit --msa")
@@ -375,8 +418,10 @@ def run_predict_command(
         created_at=now,
         started_at=now,
         resolved_chains=[
-            ResolvedChainGroup(component_index=i, kind="protein", chain_ids=list(cids))
-            for i, cids in enumerate(resolved_chain_ids(prepared.job))
+            ResolvedChainGroup(component_index=i, kind=comp.kind, chain_ids=list(cids))
+            for i, (comp, cids) in enumerate(
+                zip(job_input.assembly.components, resolved_chain_ids(prepared.job), strict=True)
+            )
         ],
         resolved_options=ResolvedOptions.model_validate(job_input.options.document()),
     )
@@ -388,7 +433,7 @@ def run_predict_command(
 
     save_result("running")
 
-    header = _header(spec.spec, chains, run_name)
+    header = _header(spec.spec, resolved_inputs, run_name)
     started = perf_counter()
 
     with (
@@ -458,12 +503,12 @@ def _run_remote_command(request: PredictRequest, console: Console) -> Prediction
     api_url = resolve_api_url(request.api_url)
     with remote.new_client() as client:
         access_token(client, api_url)  # Fail before searching MSAs or creating the run folder when not signed in.
-        resolved_inputs = resolve_chains(request.sequences)
+        resolved_inputs = _normalize_inputs(resolve_chains(request.sequences))
         # The API checks the model against its own catalog, which can differ from this machine's.
         job_input = _job_input(request.model.strip().lower(), resolved_inputs, request)
         msa_kinds = remote.msa_kinds(client, api_url, job_input.model) if request.msa else []
         run_dir, run_name = resolve_run_dir(request.out, request.name)
-        header = _header(job_input.model, [seq for seq, _ in resolved_inputs], run_name)
+        header = _header(job_input.model, resolved_inputs, run_name)
         started = perf_counter()
         with (
             create_progress(

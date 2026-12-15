@@ -68,15 +68,12 @@ class ProteinMsa(_Schema):
         return self
 
 
-class ProteinComponent(_Schema):
-    kind: Literal["protein"] = "protein"
-    sequence: str = Field(pattern=r"^[ARNDCQEGHILKMFPSTWYVX]+$")
+class _Component(_Schema):
     chain_ids: list[ChainId] | None = Field(default=None, min_length=1)
     copies: int | None = Field(default=None, ge=1)
-    msa: ProteinMsa | None = None
 
     @model_validator(mode="after")
-    def _validate_chains(self) -> "ProteinComponent":
+    def _validate_chains(self) -> "_Component":
         if self.chain_ids is not None:
             if len(set(self.chain_ids)) != len(self.chain_ids):
                 raise ValueError("chain_ids must be unique")
@@ -85,8 +82,46 @@ class ProteinComponent(_Schema):
         return self
 
 
+class ProteinComponent(_Component):
+    kind: Literal["protein"] = "protein"
+    sequence: str = Field(pattern=r"^[ARNDCQEGHILKMFPSTWYVX]+$")
+    msa: ProteinMsa | None = None
+
+
+class DnaComponent(_Component):
+    kind: Literal["dna"] = "dna"
+    sequence: str = Field(pattern=r"^[ATCGN]+$")
+
+
+class RnaComponent(_Component):
+    kind: Literal["rna"] = "rna"
+    sequence: str = Field(pattern=r"^[AUCGN]+$")
+    msa: ProteinMsa | None = None
+
+
+class LigandComponent(_Component):
+    kind: Literal["ligand"] = "ligand"
+    smiles: str | None = Field(default=None, min_length=1)
+    ccd_codes: list[str] | None = Field(default=None, min_length=1)
+    branched: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_ligand(self) -> "LigandComponent":
+        if (self.smiles is None) == (self.ccd_codes is None):
+            raise ValueError("ligand must specify exactly one of 'smiles' or 'ccd_codes'")
+        if self.branched and self.smiles is not None:
+            raise ValueError("branched ligands require ccd_codes, not smiles")
+        return self
+
+
+type AssemblyComponent = Annotated[
+    ProteinComponent | DnaComponent | RnaComponent | LigandComponent,
+    Field(discriminator="kind"),
+]
+
+
 class Assembly(_Schema):
-    components: list[ProteinComponent] = Field(min_length=1)
+    components: list[AssemblyComponent] = Field(min_length=1)
 
 
 class PredictionOptions(_Schema):

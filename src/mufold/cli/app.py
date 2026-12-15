@@ -48,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     predict = subparsers.add_parser(
         "predict",
-        help="Fold an amino-acid sequence and write .bcif structure and _pae.npz confidence files.",
+        help="Fold proteins, DNA, RNA, and ligands and write .bcif structure and _pae.npz confidence files.",
         epilog=_format_models_help(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -57,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SEQUENCE",
         nargs="+",
         help=(
-            "Protein sequence(s), 'uniprot:<id>[:<range>]', or 'pdb:<id>[:<chains>][:<range>]' "
+            "Component(s): protein sequence, 'uniprot:<id>[:<range>]', 'pdb:<id>[:<chains>][:<range>]', "
+            "'dna:<seq>', 'rna:<seq>', 'smiles:<smiles>', or 'ccd:<code[,code...]>' "
             "(pass multiple args for a complex)."
         ),
     )
