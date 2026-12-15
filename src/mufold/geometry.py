@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.kernels import cuda_dt_op, is_differentiating, mlx_available
@@ -271,14 +272,17 @@ def weighted_rigid_align(
             pred_centroid = jax.lax.stop_gradient(pred_centroid)
         return jnp.einsum("...ni,...ji->...nj", true_c, rot, precision=precision) + pred_centroid
 
-    if (
+    fused = (
         precision in (None, jax.lax.Precision.HIGHEST)
         and not is_differentiating()
         and true_coords.ndim >= 2
         and true_coords.shape[-1] == 3
         and true_coords.shape == pred_coords.shape
-        and (align_fn := cuda_dt_op("supports_weighted_rigid_align", "weighted_rigid_align")) is not None
-    ):
+    )
+    if fused and (align_fn := cuda_dt_op("supports_weighted_rigid_align", "weighted_rigid_align")) is not None:
         out = align_fn(true_coords, pred_coords, weights, mask, min_weight=min_weight, fallback=_ref)
+        return out.astype(true_coords.dtype)
+    if fused and mlx_available():
+        out = hpf_jax.weighted_rigid_align(true_coords, pred_coords, weights * mask, min_weight=min_weight)
         return out.astype(true_coords.dtype)
     return _ref(true_coords, pred_coords, weights, mask)
