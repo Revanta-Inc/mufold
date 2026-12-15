@@ -1,8 +1,8 @@
 # mufold
 
-Biomolecular structure prediction, co-folding, protein design, affinity scoring, and biophysical relaxation normally live in separate PyTorch repositories with incompatible inputs, outputs, and dependency trees. mufold ports sixteen of those models to [JAX](https://docs.jax.dev) behind one input and output contract. Every port has been verified numerically against its upstream reference. At runtime, mufold loads the released safetensors weights directly with no PyTorch dependency.
+mufold puts 15 biomolecular ML models and the `tmol` physics engine into one [JAX](https://docs.jax.dev) codebase. Weights load straight from safetensors, stream on demand through [tensorferry](https://github.com/Revanta-Inc/tensorferry) while XLA compiles, and cache to disk automatically.
 
-Because the ports share the same JAX layers, one installation runs on NVIDIA CUDA 13 GPUs (with cuEquivariance triangle kernels), Apple Silicon GPUs (via MLX and [highpairformer](https://pypi.org/project/highpairformer/)), and CPU. Checkpoints stream on demand through [tensorferry](https://github.com/Revanta-Inc/tensorferry) while XLA compiles, with local disk caching enabled by default. Differentiable folding ports expose standard JAX gradients for pair-state steering and sequence design.
+One install runs on NVIDIA CUDA 13 GPUs (with cuEquivariance triangle kernels), Apple Silicon GPUs (via MLX and [highpairformer](https://pypi.org/project/highpairformer/)), and CPU. The folding models share one `Job` input and `Prediction` output format, and expose standard JAX gradients for pair-state steering and sequence design.
 
 ![mufold architecture](docs/architecture.svg)
 
@@ -11,7 +11,7 @@ Because the ports share the same JAX layers, one installation runs on NVIDIA CUD
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Models & deep dives](#models--deep-dives)
-- [Co-folding, affinity & batch sweeps](#co-folding-affinity--batch-sweeps)
+- [Batch sweeps & custom ligands](#batch-sweeps--custom-ligands)
 - [Pair-state distance steering](#pair-state-distance-steering)
 - [De novo protein design](#de-novo-protein-design)
 - [All-atom scoring & FastRelax](#all-atom-scoring--fastrelax)
@@ -22,7 +22,7 @@ Because the ports share the same JAX layers, one installation runs on NVIDIA CUD
 
 ## Install
 
-mufold requires **Python 3.12+** and installs cleanly with [uv](https://docs.astral.sh/uv/). On Apple Silicon Macs, start with the `mlx` extra to run folding, steering, and design natively on the Apple GPU:
+Requires **Python 3.12+** and [uv](https://docs.astral.sh/uv/). On Apple Silicon, use the `mlx` extra to run on the Metal GPU:
 
 ```bash
 # Install the `mufold` CLI globally
@@ -32,60 +32,65 @@ uv tool install "mufold[mlx,cli]"
 uv add "mufold[mlx]"
 ```
 
-Pick the extra for your architecture (use `uv tool install "mufold[<extra>,cli]"` for the CLI, or `uv add "mufold[<extra>]"` for the Python library):
+Pick the extra for your machine (use `mufold[<extra>,cli]` for the CLI, or `mufold[<extra>]` for the library):
 
-- **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs staged folding, ensembles, steering, and design on Metal (`bf16` default; `precision="fp32"` supported; stages compile lazily on first call). On 16 GB Macs, start with Boltz-2 (~1.4 GB) rather than ESMFold2 (~13 GB with ESM-C 6B). `mufold.tmol`, `mpnn`, `proton_potts`, `esm2`, and `esmc` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere.
-- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles current JAX with `highpairformer[cuda]` (cuEquivariance fused triangle kernels and Triton; CUDA 13 / PTX 9.x required, and ARM64 NVIDIA hosts fall back to XLA).
-- **CPU only**: `uv tool install "mufold[cli]"` (or `uv add mufold` for the Python library).
+- **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs folding, ESM-C, ensembles, steering, design, and `tmol` Metal stages on MLX (`bf16` default, `precision="fp32"` supported; stages compile lazily on first call). `mpnn`, `proton_potts`, and `esm2` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere. On 16 GB Macs, ESMFold2.1-Fast is tight because ESM-C 6B alone is ~11.8 GiB, so either start with Boltz-2 (~1.4 GB) or use the embed-then-unload pattern in the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md).
+- **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles JAX with `highpairformer[cuda]` (cuEquivariance fused triangle kernels and Triton; requires CUDA 13 / PTX 9.x; ARM64 NVIDIA hosts fall back to XLA).
+- **CPU only**: `uv tool install "mufold[cli]"` (or `uv add mufold` for the library).
 
 ## Quick start
 
-### Protein folding from the command line
+### Folding from the command line
 
-`mufold predict` folds inline canonical protein sequences as well as `pdb:` and `uniprot:` references with optional 1-based canonical ranges (pass multiple arguments for complexes). Use the Python API below for ligands, DNA/RNA, templates, local `.a3m` MSAs, mmCIF output, or batch bucketing.
+`mufold predict` folds protein sequences (`pdb:`, `uniprot:`, or raw amino acids) as well as `dna:`, `rna:`, `smiles:`, and `ccd:` ligands (pass multiple arguments for complexes). For templates, covalent bonds, local `.a3m` MSAs, mmCIF output, or batch bucketing, use the Python API below.
 
-To fold human ubiquitin (76 residues) from the terminal, pass its sequence or a PDB/UniProt reference directly. On first run, checkpoints stream in parallel with stage compilation and are cached in `~/.cache/tensorferry`:
+We recommend starting with **ESMFold2.1-Fast** (`-m esmfold2:fast`), which folds proteins and complexes in single-sequence mode with no MSA search needed. Checkpoints stream in parallel with compilation on first run and cache in `~/.cache/tensorferry`:
 
 ```bash
-# Fold ubiquitin with Boltz-2 (default, single-sequence mode)
-mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG
+# Fold human ubiquitin (76 residues) with ESMFold2.1-Fast (no MSA needed)
+mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG -m esmfold2:fast
 
-# Or fetch directly from PDB / UniProt (with optional 1-based canonical residue ranges)
-mufold predict pdb:1UBQ:A
-mufold predict uniprot:P0CG48:1-76 --msa
-
-# Fast single-sequence folding with ESMFold2.1 Fast (~13 GB weights including ESM-C 6B)
+# Or fetch directly from PDB / UniProt (with optional 1-based canonical ranges)
 mufold predict pdb:1UBQ:A -m esmfold2:fast
+mufold predict uniprot:P0CG48:1-76 -m esmfold2:fast
 
-# Fold a multi-chain complex (mix raw sequences, PDB chains/ranges, and UniProt entries freely)
-mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 -m opendde2:co --msa --num-samples 3 -o out --name complex
+# Fold a multi-chain complex (mix raw sequences, PDB chains/ranges, UniProt, DNA/RNA, and ligands)
+mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 ccd:HEM -m esmfold2:fast --num-samples 3 --name complex
+
+# Need an MSA-backed co-folder? Drop -m (defaults to boltz2) or pick opendde2:co with --msa
+mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 -m opendde2:co --msa --num-samples 3 --name complex_msa
 ```
 
-> **Data privacy:** `--msa` (and `fetch_msas` in Python) sends protein sequences to `https://api.colabfold.com`. For proprietary sequences, point `--msa-server` or `MMSEQS_SERVICE_HOST_URL` at an internal MMseqs2 server, or pass local `.a3m` files in Python.
+> **Data privacy:** `--msa` (and `fetch_msas` in Python) sends protein sequences to `https://api.colabfold.com`. With `esmfold2:fast`, nothing leaves your machine. For proprietary sequences with MSA-based models, point `--msa-server` or `MMSEQS_SERVICE_HOST_URL` at an internal MMseqs2 server, or pass local `.a3m` files in Python.
 
-Each CLI run writes a self-contained folder (`r-<ulid>/` by default, or `<out>/<name>/`):
+Each CLI run writes a folder (`mufold/r-<ulid>/` by default, or `<out>/<name>/`):
 
 ```text
-out/complex/
+mufold/complex/
   run.yaml               # Validated run inputs and cached MSA paths
   result.yaml            # Status, UTC timestamps, chain summary, and ranked metrics
   a0001.bcif ... a0003.bcif          # Ranked structures (BinaryCIF; B-factors hold 0-100 pLDDT)
   a0001_pae.npz ... a0003_pae.npz    # PAE, PDE, token/atom pLDDT ([0, 1]), and token-to-chain mappings
 ```
 
-Supported `--model` specs cover `boltz2` (default), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, `esmfold2`, `esmfold2:fast`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
+Supported `--model` specs include `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI default if `-m` is omitted), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
 
 ### Co-folding in Python
 
-Every folding port accepts the same `Job` description (`Protein`, `DNA`, `RNA`, `Ligand`, `Bond`, `Modification`, `Template`) and returns ranked predictions with uniform confidence metrics. Calling `load_model()` on any model package returns a `Pending` handle immediately, so checkpoints stream in the background while MSAs fetch and XLA compiles. Every prediction, generation, sampling, and design entry point accepts that `Pending` handle directly (or call `.result()` if you need to inspect the loaded module):
+Every folding port takes the same `Job` (`Protein`, `DNA`, `RNA`, `Ligand`, `Bond`, `Modification`, `Template`) and returns ranked predictions with the same confidence fields. Calling `load_model()` returns a `Pending` handle right away so checkpoints stream in the background while XLA compiles.
+
+Here is ubiquitin + aspirin folded with `esmfold2_fast`. Because ESMFold2 shares a frozen ESM-C 6B backbone, you load `esmc` once and pass it in:
 
 ```python
-from pathlib import Path
-from mufold import Job, Ligand, Protein, fetch_msas
-from mufold.models import boltz2
+import jax.numpy as jnp
+from mufold import Job, Ligand, Protein
+from mufold.models import esmfold2
+from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.output import write_prediction
+from mufold.weights import path as weights_path
 
-model = boltz2.load_model()  # streams weights in the background
+esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
+model = esmfold2.load_model("esmfold2_fast", esmc=esmc)  # streams weights in the background
 
 job = Job(
     name="ubiquitin_aspirin",
@@ -93,29 +98,28 @@ job = Job(
         Protein(
             "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
             ids="A",
-            # Or pass a local alignment string instead of calling fetch_msas:
-            # unpaired_msa=Path("ubiquitin.a3m").read_text(),
         ),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],
 )
-job = fetch_msas(job, cache=True)  # optional: fetch from ColabFold MMseqs2 and cache locally
 
-result = boltz2.predict(model, job, num_samples=5, key=0)
+result = esmfold2.predict(model, job, num_samples=5, key=0)
 best = result.samples()[result.best]
 print(best.ptm, best.iptm, best.ranking_score, best.chain_plddt)
 
 write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
 ```
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top-ranked `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files; pass `binary=True` for `.bcif` instead. You can also construct entries directly from UniProt or RCSB PDB with 1-based canonical ranges: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
+To save ~11.8 GiB of VRAM/unified memory during folding, embed first inside `with load_esmc(...) as lm:`, then fold with `esmc=None` and `lm_hidden_states=...` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)).
 
-To run the same complex through another co-folding model, swap `boltz2` for `opendde`, `mol1`, or `promera`. `esmfold2` follows the same contract but takes an explicit `esmc=` backbone so multiple variants can share one ESM-C 6B instance (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)). `alphafold2` is protein-only and requires `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
 
-Shared prediction options across diffusion folding ports:
+To run the same complex through an MSA-backed co-folder, swap in `boltz2`, `opendde`, `mol1`, or `promera` (and call `fetch_msas(job, cache=True)` or pass `unpaired_msa=...`). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
-- `recycling_steps`: additional trunk passes (`0` runs a single pass; omit to use the model's preset, 10 for ESMFold2).
-- `sampling_steps`: diffusion denoising steps.
+Shared prediction options across the diffusion folding ports:
+
+- `recycling_steps`: extra trunk passes (`0` runs a single pass; omit to use the model's preset — `10` for ESMFold2).
+- `sampling_steps`: diffusion denoising steps (default `200`).
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
 - `precision`: `"bf16"` (GPU/MLX only), `"fp32"`, or `None` for the backend/model default.
@@ -124,14 +128,14 @@ Shared prediction options across diffusion folding ports:
 
 ## Models & deep dives
 
-Each model package has its own README with full capability matrices, checkpoint variants, and model-specific APIs (templates, constraints, conditioning, and trajectories).
+Each model package has its own README with capability matrices, checkpoint variants, and model-specific APIs.
 
 ### Structure prediction & co-folding
 
 | Model & guide | Molecules & highlights | Weight license | Upstream |
 | --- | --- | --- | --- |
-| [`mufold.models.boltz2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/boltz2/README.md) | Proteins, DNA/RNA, ligands, covalent bonds, templates, binding affinity, B-factors, pocket/contact constraints, FK potentials, steering, design (~1.4 GB) | MIT | [jwohlwend/boltz](https://github.com/jwohlwend/boltz) |
-| [`mufold.models.esmfold2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) | Proteins, DNA/RNA, ligands, covalent bonds on frozen ESM-C 6B; release, no-MSA Fast, and experimental checkpoints; steering, design (~13 GB w/ ESM-C 6B) | MIT | [Biohub/esm](https://github.com/Biohub/esm) |
+| [`mufold.models.esmfold2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) | Proteins, DNA/RNA, ligands, covalent bonds on frozen ESM-C 6B; release, no-MSA Fast (`esmfold2_fast`), and experimental checkpoints; steering, design (~12.5 GiB w/ ESM-C 6B) | MIT | [Biohub/esm](https://github.com/Biohub/esm) |
+| [`mufold.models.boltz2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/boltz2/README.md) | Proteins, DNA/RNA, ligands, covalent bonds, templates, B-factors, pocket/contact constraints, FK potentials, steering, design (~1.4 GB) | MIT | [jwohlwend/boltz](https://github.com/jwohlwend/boltz) |
 | [`mufold.models.opendde`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/opendde/README.md) | Proteins, DNA/RNA, ligands, templates, RNA MSAs, Ab/Ag & v2 co-folding checkpoints, distance constraints, TFG guidance, steering, design | Apache-2.0 (v1) / OpenDDE-v2 Community (v2) | [aurekaresearch/OpenDDE](https://github.com/aurekaresearch/OpenDDE) |
 | [`mufold.models.mol1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/mol1/README.md) | Proteins, DNA/RNA, ligands, templates, RNA MSAs, PairMixer architecture, steering, design | Apache-2.0 | [molence/Mol-1](https://github.com/molence/Mol-1) |
 | [`mufold.models.promera`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/promera/README.md) | Proteins, DNA/RNA, ligands, RNA MSAs, taxonomy/epitope/distance conditioning, steering, design | MIT | [bjing2016/promera](https://github.com/bjing2016/promera) |
@@ -160,105 +164,65 @@ Each model package has its own README with full capability matrices, checkpoint 
 
 | Module & guide | Capabilities | Parameter license | Upstream |
 | --- | --- | --- | --- |
-| [`mufold.tmol`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) | Differentiable 20-term `beta2016` scoring, hydrogen/oxygen completion, rotamer packing, and Cartesian FastRelax for canonical proteins (pure JAX/NumPy/SciPy) | Apache-2.0 | [RosettaCommons/tmol](https://github.com/RosettaCommons/tmol) |
+| [`mufold.tmol`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) | Differentiable 20-term `beta2016` scoring, hydrogen/oxygen completion, rotamer packing, and Cartesian FastRelax for canonical proteins (pure JAX/NumPy/SciPy + MLX Metal stages) | Apache-2.0 | [RosettaCommons/tmol](https://github.com/RosettaCommons/tmol) |
 
-## Co-folding, affinity & batch sweeps
-
-### Binding affinity and custom ligands
-
-Boltz-2 scores binding affinity for a single-copy, single-residue ligand (up to 128 heavy atoms; highest accuracy ≤56 heavy atoms) when you load the affinity head alongside the structure checkpoint. For SDF/MOL2 inputs with explicit stereochemistry or protonation states, build ligands via `mufold.Component.from_mol(rdkit_mol)`:
-
-```python
-from mufold.models import boltz2
-
-model = boltz2.load_model()
-aff_model = boltz2.load_model(affinity=True)
-
-result = boltz2.predict(model, job, affinity="B", affinity_model=aff_model, key=0)
-print(result.affinity)  # affinity_pred_value (log10 IC50 uM), affinity_probability_binary
-```
-
-Passing `affinity="B"` requires `affinity_model=aff_model`. See the [Boltz-2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/boltz2/README.md) for pocket and contact constraints, covalent `Bond` syntax, and templates, or the [Nesso-1 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/nesso1/README.md) for sequence-differentiable affinity scoring. Note that `mufold.Template` expects an explicit `residue_map` when PDB residue numbers do not match `1..L`, whereas Boltz-2's native `Template` aligns sequences with BLOSUM62.
+## Batch sweeps & custom ligands
 
 ### Batch screening without recompiling (`PadTo`)
 
 XLA compiles one executable per input tensor shape. When screening a library of complexes of varying lengths, fit a shared `PadTo` bucket once so every target reuses the same compiled executable. Set `JAX_COMPILATION_CACHE_DIR` to persist those executables across processes:
 
 ```python
+import jax.numpy as jnp
 from mufold import PadTo
-from mufold.models import boltz2
+from mufold.models import esmfold2
+from mufold.models.esmc.loading import load_model as load_esmc
+from mufold.weights import path as weights_path
 
-model = boltz2.load_model()
-bucket = PadTo.fit(jobs, featurize=boltz2.features_for_job)
+esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
+model = esmfold2.load_model("esmfold2_fast", esmc=esmc)
+bucket = PadTo.fit(jobs, featurize=esmfold2.features_for_job)
 
-results = [boltz2.predict(model, job, pad_to=bucket, key=0) for job in jobs]
+results = [esmfold2.predict(model, job, pad_to=bucket, key=0) for job in jobs]
 ```
 
-## Pair-state distance steering
+### Custom ligands and templates
 
-When you have experimental distance restraints from crosslinking MS, NMR, or mutagenesis, `steered_predict` guides a folding model without changing its weights. Start with `features_for_job` so `resolve_pairs` can map 1-based `(chain, residue)` positions onto the model's token axis, which expands when ligands or multiple copies are present. `steered_predict` then optimizes a regularized perturbation to the recycled pair state against your objective, releases it, and runs the normal sampler and confidence head:
-
-```python
-import jax
-from mufold import Job, Protein
-from mufold.design import PairContacts
-from mufold.models import promera
-from mufold.steering import SteeringConfig
-
-job = Job("contacts", [Protein("ACAGKLEAGKLEAGKLEAGKLEAGKLEACA", ids="A")])
-prepared = promera.features_for_job(job)
-
-objective = PairContacts(
-    prepared.resolve_pairs([(("A", 2), ("A", 29)), (("A", 8), ("A", 21))]),
-    cutoff=6.0,
-    contact=[True, False],
-)
-prediction, report = promera.steered_predict(
-    promera.load_model(),
-    prepared,
-    objective=objective,
-    key=jax.random.key(0),
-    config=SteeringConfig(),
-)
-print(report.probabilities_after, report.sampled_pair_satisfied)
-```
-
-`report.probabilities_after` reports each pair's released distogram probability for the requested event (`contact=True` for within 6 Å, `False` for farther), and `report.sampled_pair_satisfied` checks whether the sampled coordinates actually met each cutoff.
-
-Three practical details matter for real XL-MS and NMR restraints:
-
-- **Distance definition & ceilings:** Protein pairs measure **Cβ–Cβ** (Cα for Gly) distances. Distogram cutoffs cap at each model's maximum finite bin: ~22 Å on Boltz-2, Promera, and Protenix-v2, versus 25+ Å on OpenDDE (prefer OpenDDE for 25–30 Å crosslinks). Use `PairDistanceRange` for interval or upper-bound restraints.
-- **Compute budget:** Default `SteeringConfig()` runs up to 60 forward+backward trunk passes; reduce `steps` (e.g., `SteeringConfig(steps=10)`) for fast laptop exploration.
-- **Confidence caveat:** Steering can inflate pLDDT even for incompatible restraints, so inspect per-pair satisfaction and never use steered confidence to pick between competing target hypotheses.
-
-Supported on Boltz-2, ESMFold2, Promera, OpenDDE, Protenix-v2, and Mol-1.
+For SDF/MOL2 inputs with explicit stereochemistry or protonation states, build ligands via `mufold.Component.from_mol(rdkit_mol)`. For sequence-differentiable binding affinity scoring, see [`mufold.models.nesso1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/nesso1/README.md); for pocket/contact constraints, covalent `Bond` syntax, and templates, see the individual model guides (note that `mufold.Template` expects an explicit `residue_map` when PDB residue numbers do not match `1..L`, whereas Boltz-2's native `Template` aligns sequences with BLOSUM62).
 
 ## De novo protein design
 
 ### Differentiable binder design (Mosaic recipe)
 
-To design a binder against a fixed target, hold the folding model's weights fixed and optimize a batch of continuous amino-acid distributions on the simplex. Contact-only hallucination often collapses when rounded to discrete amino acids. Combining hotspot-targeted `BinderTargetContact`, `WithinBinderContact`, and `InverseFoldingSequenceRecovery` (with SolubleMPNN, ProteinMPNN, or LigandMPNN) in [Mosaic](https://github.com/escalante-bio/mosaic)'s **2 : 1 : 5** weighting produces sequences that hold up on native refolding (see [Performance & hardware notes](#performance--hardware-notes)):
+To design a binder against a fixed target, hold the folding model's weights fixed and optimize a batch of continuous amino-acid distributions on the simplex. Contact-only hallucination often collapses when rounded to discrete amino acids. Combining hotspot-targeted `BinderTargetContact`, `WithinBinderContact`, and `InverseFoldingSequenceRecovery` (with SolubleMPNN, ProteinMPNN, or LigandMPNN) in [Mosaic](https://github.com/escalante-bio/mosaic)'s **2 : 1 : 5** weighting produces sequences that hold up on native refolding:
 
 ```python
 import jax
+import jax.numpy as jnp
 import numpy as np
-from mufold import Job, Protein, fetch_msas
+from mufold import Job, Protein
 from mufold.design import AMINO_ACIDS, BinderTargetContact, WithinBinderContact, optimize_then_sharpen
-from mufold.models import boltz2, mpnn, opendde
-from mufold.models.boltz2.design import BoltzDesignLoss
+from mufold.models import esmfold2, mpnn, opendde
+from mufold.models.esmc.loading import load_model as load_esmc
+from mufold.models.esmfold2.design import ESMFold2DesignLoss
+from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures
 from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
+from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
-job = fetch_msas(Job("ubq_binder", [Protein(target, ids="A"), Protein("A" * 40, ids="B")]), cache=True)
-prepared = boltz2.features_for_job(job)
+job = Job("ubq_binder", [Protein(target, ids="A"), Protein("A" * 40, ids="B")])
+prepared = esmfold2.features_for_job(job)
 binder_rows = np.flatnonzero(prepared.token_chain_id == "B")
+
+esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
+model = esmfold2.load_model("esmfold2_fast", esmc=esmc)
 
 objective = (
     2.0 * BinderTargetContact(epitope_idx=[7, 43, 69])  # target hotspot residues (0-based on target)
     + 1.0 * WithinBinderContact()
     + 5.0 * InverseFoldingSequenceRecovery(mpnn.load_model("soluble_mpnn"))
 )
-loss = BoltzDesignLoss(boltz2.load_model(), prepared.features, binder_rows, output_loss=objective)
+loss = ESMFold2DesignLoss(model, ESMFold2DesignFeatures(prepared, binder_rows), output_loss=objective)
 
 key = jax.random.key(0)
 init = jax.nn.softmax(jax.random.normal(key, (4, len(binder_rows), 20)), axis=-1)
@@ -277,11 +241,11 @@ best = refold.samples()[refold.best]
 print(best.iptm, best.chain_plddt)
 ```
 
-`optimize_then_sharpen` runs 75 soft APGM steps followed by up to 50 sharpening steps across all 4 designs. Expect roughly 1 minute of compilation plus 5 minutes of optimization on a GPU; avoid running this loop on CPU. Always rebuild native features and refold rounded candidates independently, because continuous mixtures can outscore concrete sequences.
+`optimize_then_sharpen` runs 75 soft APGM steps followed by up to 50 sharpening steps across all 4 designs. Run this loop on a GPU rather than CPU. Always rebuild native features and refold rounded candidates independently, because continuous mixtures can outscore concrete sequences.
 
-Additional design building blocks in `mufold.design`:
+More building blocks in `mufold.design`:
 
-- **Multi-model & negative design:** Combine Boltz-2, OpenDDE, Promera, ESMFold2, Mol-1, Protenix-v2, or BioEmu2 adapters via `PooledDistogramLoss` to suppress single-model hallucination exploits. Add `OffTargetIPTM(ceiling=...)` against an off-target complex for specificity. *(OpenDDE, Promera, ESMFold2, and BioEmu2 wrap prepared inputs in a port-specific `*DesignFeatures` helper; see each model's README.)*
+- **Multi-model & negative design:** Combine ESMFold2, Boltz-2, OpenDDE, Promera, Mol-1, Protenix-v2, or BioEmu2 adapters via `PooledDistogramLoss` to suppress single-model hallucination exploits. Add `OffTargetIPTM(ceiling=...)` against an off-target complex for specificity. *(See each model's README for its `*DesignFeatures` / `*DesignLoss` helper.)*
 - **Confidence & geometry terms:** Compose `PLDDTLoss`, `IPTMLoss`, `BinderTargetIPTM`, `IPSAE`, `BinderTargetPAE`, `WithinBinderPAE`, `pTMEnergy`, `ConfidenceScoredDesignLoss`, `HelixLoss`, `StrandLoss`, and `DistogramRadiusOfGyration`.
 - **Standalone differentiable signals:** Optimize directly against binding affinity in [`mufold.models.nesso1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/nesso1/README.md) (`affinity_of_sequence`), ESM-C sparse autoencoder features in `mufold.models.esmc` (`EsmcDesigner`), or pH-switch electrostatics in [`mufold.models.proton_potts`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/proton_potts/README.md) (`AcidOnLoss`).
 
@@ -304,7 +268,7 @@ redesigned = mpnn.sample(mpnn.load_model("soluble_mpnn"), inp, key=jax.random.ke
 print(redesigned.strings(RESTYPE_ALPHABET))
 ```
 
-For deeper workflows, see the model guides:
+See the individual guides for full workflows:
 
 - [RFD4 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/rfd4/README.md) — `rfd4.trajectory`, `beam_search`, `Refolded`, inverse folding, and partial diffusion.
 - [MPNN guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/mpnn/README.md) — LigandMPNN context and side-chain packing.
@@ -313,9 +277,9 @@ For deeper workflows, see the model guides:
 
 ## All-atom scoring & FastRelax
 
-`mufold.tmol` implements Rosetta/Tmol's 20-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step. It supports canonical, disulfide-free proteins only; ligands, ions, metals, disulfides, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
+`mufold.tmol` implements Rosetta/Tmol's 20-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step (plus MLX Metal stages on Apple Silicon). It supports canonical, disulfide-free proteins only; ligands, ions, metals, disulfides, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
 
-Because structure predictors output heavy atoms only, `complete_atoms` first places missing hydrogens and terminal oxygens and returns a differentiable coordinate map (`completed.builder`). For proteins with neutral histidines, such as His68 in ubiquitin, pass `residue_types` or a `tmol_residue_type` annotation to select `"HIS"` or `"HIS_D"` explicitly so protonation states are never guessed:
+Because structure predictors output heavy atoms only, `complete_atoms` first places missing hydrogens and terminal oxygens and returns a differentiable coordinate map (`completed.builder`). For proteins with neutral histidines (such as His68 in ubiquitin), pass `residue_types` or a `tmol_residue_type` annotation to select `"HIS"` or `"HIS_D"` explicitly so protonation states are never guessed:
 
 ```python
 import equinox as eqx
@@ -345,35 +309,33 @@ energy, grad = energy_and_grad(system.scorer, completed.builder, jnp.asarray(hea
 
 ## Performance & hardware notes
 
-Representative warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell** using the `cuda13` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time cold XLA compile):
+Warm GPU runtimes measured on an **NVIDIA RTX PRO 6000 Blackwell** using `cuda13` (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time cold XLA compile):
 
 | Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) | Hemoglobin (`N=746`) |
 | --- | ---: | ---: | ---: |
-| `esmfold2_fast` (20, 200, 5) | 0.41 s | 1.27 s | 12.05 s |
-| `esmfold2` (20, 200, 5) | 0.53 s | 2.25 s | 22.80 s |
+| `esmfold2_fast` (10, 200, 5) | 0.41 s | 1.27 s | 12.05 s |
+| `esmfold2` (10, 200, 5) | 0.53 s | 2.25 s | 22.80 s |
 | `promera` (3, 200, 5) | 0.75 s | 1.35 s | 7.25 s |
 | `boltz2` (3, 200, 5) | 0.87 s | 1.87 s | 13.01 s |
 | `opendde` (9, 200, 5) | 1.00 s | 3.84 s | 33.70 s |
 | `opendde2` (9, 200, 5) | 1.09 s | 5.14 s | 45.21 s |
 | `mol1` (19, 200, 5) | 1.76 s | 7.25 s | 63.03 s |
 
-Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using the `mlx` extra (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
+Warm runtimes on an **Apple M1 Max (32c, 64 GB)** using `mlx` (`precision="bf16"`, real ColabFold MSAs except single-sequence `esmfold2_fast`, 5 diffusion samples, excluding one-time lazy compile):
 
-| Model (recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
+| Model (default recycles, steps, samples) | Ubiquitin (`N=76`) | Trypsin+Zn (`N=227`) |
 | --- | ---: | ---: |
-| `esmfold2_fast` (20, 200, 5) | 8.44 s | 38.16 s |
+| `esmfold2_fast` (10, 200, 5) | 8.44 s | 38.16 s |
 | `promera` (3, 200, 5) | 12.00 s | 32.64 s |
 | `boltz2` (3, 200, 5) | 12.27 s | 38.97 s |
-| `esmfold2` (20, 200, 5) | 14.14 s | 63.37 s |
+| `esmfold2` (10, 200, 5) | 14.14 s | 63.37 s |
 | `opendde` (9, 200, 5) | 21.21 s | 114.12 s |
 | `opendde2` (9, 200, 5) | 28.40 s | 152.11 s |
 | `mol1` (19, 200, 5) | 36.97 s | 181.51 s |
 
-For differentiable binder design, we compared contact-only NLL against the Mosaic 2:1:5 recipe with MPNN recovery on TrkA (101-aa target + 50-aa binder, 75+50 steps, ~318 s on CUDA excluding compile). The Mosaic recipe reached a native Boltz-2 refold **ipTM of 0.719**, binder mean Cα **pLDDT of 67.5**, and **0 interface clashes (<2 Å)**. On the same budget, contact-only NLL reached ipTM 0.386, pLDDT 35.9, and 3 clashes.
-
 ## Weights, caching & offline use
 
-Public checkpoints and Tmol scoring tables stream on demand from `https://mufold.revanta.bio/v1/weights/` through [tensorferry](https://github.com/Revanta-Inc/tensorferry). **Local disk caching is enabled by default** in `$XDG_CACHE_HOME/tensorferry` (`~/.cache/tensorferry`) so subsequent runs load locally without re-downloading. In ephemeral containers with limited disk space, set `TENSORFERRY_CACHE_MAX_BYTES` to cap cache size or `TENSORFERRY_CACHE=0` to stream without writing to disk.
+Public checkpoints and Tmol scoring tables stream on demand from `https://mufold.revanta.bio/v1/weights/` through [tensorferry](https://github.com/Revanta-Inc/tensorferry). **Local disk caching is enabled by default** in `$XDG_CACHE_HOME/tensorferry` (`~/.cache/tensorferry`) so later runs load locally. In ephemeral containers with tight disk limits, set `TENSORFERRY_CACHE_MAX_BYTES` to cap cache size or `TENSORFERRY_CACHE=0` to stream without writing to disk.
 
 | Environment variable | Purpose |
 | --- | --- |
@@ -389,10 +351,10 @@ Public checkpoints and Tmol scoring tables stream on demand from `https://mufold
 
 ## Attributions
 
-mufold is heavily inspired by [Mosaic](https://github.com/escalante-bio/mosaic) by [Escalante Bio](https://github.com/escalante-bio), whose pure JAX/Equinox architecture enabled mufold's composable design stack—including its loss algebra, simplex APGM optimization, soft-to-sharpened binder recipes (MIT License; [MOSAIC_LICENSE.txt](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/design/MOSAIC_LICENSE.txt).
+mufold's design stack (loss algebra, simplex APGM, and soft-to-sharpened binder recipes) is based on [Mosaic](https://github.com/escalante-bio/mosaic) by [Escalante Bio](https://github.com/escalante-bio) (MIT License; [MOSAIC_LICENSE.txt](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/design/MOSAIC_LICENSE.txt)).
 
 ## License & upstream models
 
 mufold's source code is licensed under the **Apache License 2.0** ([LICENSE](https://github.com/Revanta-Inc/mufold/blob/main/LICENSE)).
 
-Ported models, parameter tables, design assets, and published checkpoints remain subject to their respective upstream licenses. Check the **Weight license** column in [Models & deep dives](#models--deep-dives) and each module's `NOTICE` and `LICENSE` files before using its assets in commercial or production workflows.
+Ported models, parameter tables, design assets, and published checkpoints remain subject to their respective upstream licenses. Check the **Weight license** column in [Models & deep dives](#models--deep-dives) and each module's `NOTICE` and `LICENSE` files before using them commercially.

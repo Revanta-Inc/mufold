@@ -550,3 +550,70 @@ def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
     assert calls["embed"] is soft_inputs
     assert calls["predict"]["soft_inputs"] is soft_inputs
     assert calls["predict"]["lm_hidden_states"] == "hidden"
+
+
+def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
+    import mufold.cli.predict as predict_mod
+    from mufold.cli.schema import DnaComponent, LigandComponent, RnaComponent
+    from mufold.job import DNA, RNA, Ligand, Protein
+
+    seen: dict[str, Any] = {}
+
+    def fake_start_load(spec, *, weights=None, precision=None, cache=None):
+        return LoadedModel(spec=spec, pending=Pending(lambda _: object(), shape=object()))
+
+    def fake_fetch_msas(job, **kw):
+        seen["msa_types"] = [type(s) for s in job.sequences]
+        return replace(
+            job,
+            sequences=[
+                replace(e, unpaired_msa=f">query\n{e.sequence}\n") if isinstance(e, (Protein, RNA)) else e
+                for e in job.sequences
+            ],
+        )
+
+    def fake_run_predict(loaded, job, **kwargs):
+        seen["job"] = job
+        return _dummy_prediction(n_samples=1)
+
+    monkeypatch.setattr(predict_mod, "start_load", fake_start_load)
+    monkeypatch.setattr(predict_mod, "fetch_msas", fake_fetch_msas)
+    monkeypatch.setattr(predict_mod, "run_predict", fake_run_predict)
+
+    code = main(
+        [
+            "predict",
+            "ACDE",
+            "dna:atcg",
+            "rna:aucg",
+            "smiles:CC(=O)O",
+            "ccd:atp,mg",
+            "--msa",
+            "-o",
+            str(tmp_path),
+            "--name",
+            "mixed",
+            "-q",
+        ]
+    )
+    assert code == 0
+    assert [type(s) for s in seen["job"].sequences] == [Protein, DNA, RNA, Ligand, Ligand]
+    assert seen["job"].sequences[3].smiles == "CC(=O)O"
+    assert seen["job"].sequences[4].ccd == ("ATP", "MG")
+
+    run_doc = PredictionJobInput.model_validate(yaml.safe_load((tmp_path / "mixed" / "run.yaml").read_text()))
+    assert [type(c) for c in run_doc.assembly.components] == [
+        ProteinComponent,
+        DnaComponent,
+        RnaComponent,
+        LigandComponent,
+        LigandComponent,
+    ]
+    result_doc = PredictionJob.model_validate(yaml.safe_load((tmp_path / "mixed" / "result.yaml").read_text()))
+    assert [(g.component_index, g.kind) for g in result_doc.resolved_chains] == [
+        (0, "protein"),
+        (1, "dna"),
+        (2, "rna"),
+        (3, "ligand"),
+        (4, "ligand"),
+    ]

@@ -3,6 +3,8 @@
 import re
 from collections.abc import Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Literal
 
 import httpx
 
@@ -12,8 +14,10 @@ __all__ = [
     "RCSB_GRAPHQL_URL",
     "UNIPROT_URL",
     "ResiduesLike",
+    "ResolvedInput",
     "fetch_pdb",
     "fetch_uniprot",
+    "resolve_component",
     "resolve_sequence",
     "slice_sequence",
 ]
@@ -24,6 +28,8 @@ RCSB_GRAPHQL_URL = "https://data.rcsb.org/graphql"
 type ResiduesLike = str | tuple[int | None, int | None]
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
+_VALID_DNA = frozenset("ATCGN")
+_VALID_RNA = frozenset("AUCGN")
 _SPAN_RE = re.compile(r"^(\d+)?-(\d+)?$")
 _RCSB_QUERY = """
 query($id: String!) {
@@ -37,13 +43,23 @@ query($id: String!) {
 """
 
 
-def _clean_aa(seq: str, label: str) -> str:
+def _clean_nucleic(seq: str, valid: frozenset[str], kind: str, label: str) -> str:
     cleaned = "".join(seq.split()).upper()
     if not cleaned:
         raise ValueError(f"{label} is empty")
-    if bad := sorted(set(cleaned) - _VALID_AA):
-        raise ValueError(f"{label} contains unsupported amino-acid characters {''.join(bad)!r}; use A-Y or X")
+    if bad := sorted(set(cleaned) - valid):
+        allowed = "".join(sorted(valid))
+        raise ValueError(f"{label} contains unsupported {kind} characters {''.join(bad)!r}; use {allowed}")
     return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedInput:
+    kind: Literal["protein", "dna", "rna", "ligand"]
+    sequence: str | None = None
+    smiles: str | None = None
+    ccd_codes: tuple[str, ...] = ()
+    source: str | None = None
 
 
 def slice_sequence(sequence: str, residues: ResiduesLike, *, label: str = "sequence") -> str:
@@ -158,6 +174,49 @@ def fetch_pdb(
         seq = _clean_aa(raw_seq, f"pdb:{code}:{auth}")
         out[auth] = slice_sequence(seq, residues, label=f"pdb:{code}:{auth}") if residues is not None else seq
     return out
+
+
+def _clean_aa(seq: str, label: str) -> str:
+    cleaned = "".join(seq.split()).upper()
+    if not cleaned:
+        raise ValueError(f"{label} is empty")
+    if bad := sorted(set(cleaned) - _VALID_AA):
+        raise ValueError(f"{label} contains unsupported amino-acid characters {''.join(bad)!r}; use A-Y or X")
+    return cleaned
+
+
+def resolve_component(spec: str, *, client: httpx.Client | None = None) -> list[ResolvedInput]:
+    """Resolve a protein, DNA, RNA, SMILES, or CCD CLI specifier into ``ResolvedInput`` items."""
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("input specifier must not be empty")
+    if ":" not in raw:
+        return [ResolvedInput(kind="protein", sequence=_clean_aa(raw, "sequence"))]
+
+    scheme_raw, rest = raw.split(":", 1)
+    scheme = scheme_raw.strip().lower()
+    value = rest.strip()
+
+    if scheme == "protein":
+        return [ResolvedInput(kind="protein", sequence=_clean_aa(value, "protein"))]
+    if scheme == "dna":
+        return [ResolvedInput(kind="dna", sequence=_clean_nucleic(value, _VALID_DNA, "DNA", "dna"))]
+    if scheme == "rna":
+        return [ResolvedInput(kind="rna", sequence=_clean_nucleic(value, _VALID_RNA, "RNA", "rna"))]
+    if scheme == "smiles":
+        if not value:
+            raise ValueError("smiles: specifier must not be empty")
+        return [ResolvedInput(kind="ligand", smiles=value)]
+    if scheme == "ccd":
+        codes = tuple(part.strip().upper() for part in value.split(",") if part.strip())
+        if not codes:
+            raise ValueError("ccd: specifier must include at least one CCD code")
+        return [ResolvedInput(kind="ligand", ccd_codes=codes)]
+
+    return [
+        ResolvedInput(kind="protein", sequence=seq, source=source)
+        for seq, source in resolve_sequence(raw, client=client)
+    ]
 
 
 def resolve_sequence(spec: str, *, client: httpx.Client | None = None) -> list[tuple[str, str | None]]:

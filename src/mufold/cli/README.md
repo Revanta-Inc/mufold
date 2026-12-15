@@ -27,10 +27,11 @@ Also runnable as `python -m mufold.cli`.
 mufold predict SEQUENCE [SEQUENCE ...] [OPTIONS]
 ```
 
-Each `SEQUENCE` is a protein: an amino-acid sequence,
-`uniprot:<accession>[:<range>]` or `pdb:<id>[:<chains>][:<range>]`. Ranges are
-1-based and inclusive (`1-76`, `25-`, `1-50,80-150`). Several sequences fold as
-a complex.
+Each `SEQUENCE` is a component: a protein (`<seq>`, `protein:<seq>`,
+`uniprot:<accession>[:<range>]`, or `pdb:<id>[:<chains>][:<range>]`),
+`dna:<seq>`, `rna:<seq>`, `smiles:<smiles>`, or `ccd:<code[,code...]>`.
+Ranges are 1-based and inclusive (`1-76`, `25-`, `1-50,80-150`). Several arguments
+fold as a complex.
 
 | Option | Default | Description |
 | --- | --- | --- |
