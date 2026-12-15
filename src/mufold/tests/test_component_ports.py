@@ -191,6 +191,13 @@ def test_custom_cif_component_works_as_polymer_modification_across_all_six_ports
     assert "OXT" in esmfold2.atom_array.atom_name.tolist()
 
 
+def test_boltz2_affinity_scores_a_salt_as_its_parent():
+    salt = Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)[O-].[Na+]", ids="L")
+    target = boltz2_build_target(Job("a", [salt]), affinity=Boltz2Affinity("L"))
+    assert target.affinity is not None
+    assert target.affinity.mw == pytest.approx(206.285, abs=0.05)
+
+
 def test_boltz2_affinity_mw_includes_hydrogens_and_validates_modifications_and_coords():
     comp = Component.from_smiles(IBUPROFEN, code="IBU", seed=0)
     t_comp = boltz2_build_target(Job("a", [Ligand(comp, ids="L")]), affinity=Boltz2Affinity("L"))
