@@ -3,6 +3,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from highpairformer.jax import host_residual
 from jaxtyping import Array, DTypeLike, Float, PRNGKeyArray
 
 from mufold.models.esmc.model import EsmcModel
@@ -14,7 +15,7 @@ from mufold.models.esmfold2.model.msa import MSAEncoder
 from mufold.models.esmfold2.model.pair import FoldingTrunk
 from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, scan_loops, starting_pair
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.host_stash import host_residual, host_stash_needed
+from mufold.nn.host_stash import host_stash_needed
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
