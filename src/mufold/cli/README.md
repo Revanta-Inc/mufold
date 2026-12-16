@@ -96,6 +96,7 @@ token instead.
 | `--model` | Model | MSA |
 | --- | --- | --- |
 | `boltz2` *(default)* | Boltz-2 | yes |
+| `bioemu2` | BioEmu-2 protein ensembles, without confidence scores | yes |
 | `opendde` | OpenDDE v1 | yes |
 | `opendde:abag` | OpenDDE v1 (Ab/Ag) | yes |
 | `opendde2` | OpenDDE v2 | yes |
@@ -103,7 +104,7 @@ token instead.
 | `mol1` | Mol-1 | yes |
 | `promera` | Promera | yes |
 | `esmfold2` | ESMFold2.1 | yes |
-| `esmfold2:fast` | ESMFold2 Fast2.1 | no |
+| `esmfold2:fast` | ESMFold2.1 Fast | no |
 | `esmfold2:experimental` | ESMFold2 Experimental | yes |
 | `esmfold2:experimental-fast` | ESMFold2 Experimental Fast | no |
 | `esmfold2:experimental-cutoff2025` | ESMFold2 Experimental (2025) | yes |
@@ -131,7 +132,7 @@ of git.
 Each sample in `result.yaml` has the scores its model gives:
 
 ```yaml
-ranking_score: 0.86   # the model's own; orders the samples
+rank: 0               # best sample
 plddt: 91.2
 ptm: 0.88
 iptm: 0.81
@@ -139,9 +140,9 @@ min_ipsae: 0.66       # the lower direction; two polymer chains only
 chains:
   A: {plddt: 92.1, ptm: 0.90}
   B: {plddt: 88.0, ptm: 0.85}
-chain_pairs:          # [aligned chain][scored chain]
-  A: {B: {ipsae: 0.74, iptm: 0.81, min_pae: 1.9}}
-  B: {A: {ipsae: 0.66, iptm: 0.79, min_pae: 2.1}}
+chain_pairs:
+  - {aligned: A, scored: B, ipsae: 0.74, iptm: 0.81, min_pae: 1.9}
+  - {aligned: B, scored: A, ipsae: 0.66, iptm: 0.79, min_pae: 2.1}
 ```
 
 ipSAE (Dunbrack 2025) is computed from the PAE with a 10 Å cutoff. The summary

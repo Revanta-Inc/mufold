@@ -60,7 +60,7 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
         assert {"plddt_atom", "plddt_token", "pae"}.isdisjoint(arrays.files)
         np.testing.assert_array_equal(arrays["atom_token"], samples[0].atom_token)
     summary = json.loads(first.summary.read_text())
-    assert summary["mean_plddt"] is None
+    assert "plddt" not in summary
     metadata = json.loads(manifest.path.read_text())["metadata"]
     assert metadata["ranking_policy"] == "sampling_order"
     assert metadata["distogram_grid"] == DISTOGRAM_GRID

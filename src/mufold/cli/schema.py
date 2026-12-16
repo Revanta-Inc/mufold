@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ChainId = Annotated[str, Field(min_length=1, max_length=16, pattern=r"^[A-Za-z0-9]+$")]
 MAX_METADATA_ENTRIES = 16
@@ -69,7 +69,7 @@ class ProteinMsa(_Schema):
 
 
 class _Component(_Schema):
-    ids: list[ChainId] | None = Field(default=None, min_length=1, validation_alias=AliasChoices("ids", "chain_ids"))
+    ids: list[ChainId] | None = Field(default=None, min_length=1)
     copies: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
@@ -163,7 +163,7 @@ class ResolvedOptions(_Response):
 class ResolvedChainGroup(_Response):
     component_index: int = Field(ge=0)
     kind: Literal["protein", "dna", "rna", "ligand"]
-    ids: list[ChainId] = Field(min_length=1, validation_alias=AliasChoices("ids", "chain_ids"))
+    ids: list[ChainId] = Field(min_length=1)
 
 
 class JobFile(_Response):
@@ -177,6 +177,8 @@ class ChainScores(_Response):
 
 
 class ChainPairScores(_Response):
+    aligned: ChainId
+    scored: ChainId
     ipsae: float | None = Field(default=None, ge=0.0, le=1.0)
     iptm: float | None = Field(default=None, ge=0.0, le=1.0)
     min_pae: float | None = Field(default=None, ge=0.0)
@@ -184,15 +186,12 @@ class ChainPairScores(_Response):
 
 class PredictionSample(_Response):
     rank: int = Field(ge=0)
-    ranking_score: float | None = None
-    plddt: float | None = Field(default=None, ge=0.0, le=100.0, validation_alias=AliasChoices("mean_plddt", "plddt"))
-    chain_plddt: dict[ChainId, float] | None = None
-    chain_pair_min_pae: dict[ChainId, dict[ChainId, float]] | None = None
+    plddt: float | None = Field(default=None, ge=0.0, le=100.0)
     ptm: float | None = Field(default=None, ge=0.0, le=1.0)
     iptm: float | None = Field(default=None, ge=0.0, le=1.0)
     min_ipsae: float | None = Field(default=None, ge=0.0, le=1.0)
-    chains: dict[str, ChainScores] | None = None
-    chain_pairs: dict[str, dict[str, ChainPairScores]] | None = None
+    chains: dict[ChainId, ChainScores] | None = None
+    chain_pairs: list[ChainPairScores] | None = None
     structure: JobFile
     confidence: JobFile | None = None
 

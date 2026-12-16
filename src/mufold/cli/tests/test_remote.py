@@ -33,7 +33,7 @@ def _job(status: str, **extra: Any) -> dict[str, Any]:
         "model_revision": "2026-11-01",
         "created_by": "u-1",
         "created_at": "2026-12-09T10:00:00Z",
-        "resolved_chains": [{"component_index": 0, "kind": "protein", "chain_ids": ["A"]}],
+        "resolved_chains": [{"component_index": 0, "kind": "protein", "ids": ["A", "B"]}],
         "resolved_options": {"seed": 0, "num_samples": 1},
         **extra,
     }
@@ -47,11 +47,13 @@ SUCCEEDED = _job(
         "samples": [
             {
                 "rank": 0,
-                "mean_plddt": 91.5,
-                "chain_plddt": {"A": 91.5},
-                "chain_pair_min_pae": {"A": {"A": 0.2}},
+                "plddt": 91.5,
+                "chains": {"A": {"plddt": 92.0}, "B": {"plddt": 91.0}},
+                "chain_pairs": [
+                    {"aligned": "A", "scored": "B", "ipsae": 0.74},
+                    {"aligned": "B", "scored": "A", "ipsae": 0.66},
+                ],
                 "ptm": 0.9,
-                "native": {"ranking_score": 0.9},
                 "structure": {"id": "f-1", "url": f"{FILES}/files/f-1/download"},
                 "confidence": {"id": "f-2", "url": f"{FILES}/files/f-2/download"},
             }
@@ -168,11 +170,11 @@ def test_remote_predict_stores_api_documents_and_downloads_samples(monkeypatch, 
     assert (run_dir / "a0001_pae.npz").read_bytes() == b"contents of /files/f-2/download"
     assert not list(run_dir.glob("*.part"))
     assert job.status == "succeeded"
-    assert job.resolved_chains[0].ids == ["A"]
+    assert job.resolved_chains[0].ids == ["A", "B"]
     sample = job.result.samples[0]
     assert sample.plddt == 91.5
-    assert sample.chain_plddt == {"A": 91.5}
-    assert sample.chain_pair_min_pae == {"A": {"A": 0.2}}
+    assert sample.chains["A"].plddt == 92.0
+    assert [(p.aligned, p.scored, p.ipsae) for p in sample.chain_pairs] == [("A", "B", 0.74), ("B", "A", 0.66)]
     assert f"Job {JOB_ID} on mu.test" in output
     assert str(run_dir / "a0001.bcif") in output
 

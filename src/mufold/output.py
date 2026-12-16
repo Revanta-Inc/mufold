@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ __all__ = [
     "SampleArtifacts",
     "prediction_artifacts",
     "sample_mean_plddt",
+    "sample_scores",
     "sample_summary",
     "write_confidence",
     "write_distogram",
@@ -138,13 +140,18 @@ def _as_numpy(value: Any) -> np.ndarray:
     return arr.astype(np.float32) if arr.dtype.kind == "V" else arr
 
 
-def write_distogram(distogram: DistanceDistribution, dest: str | Path | IO[bytes]) -> None:
-    """Write a ``DistanceDistribution`` as a compressed ``.npz`` archive."""
+def write_distogram(
+    distogram: DistanceDistribution, dest: str | Path | IO[bytes], *, probabilities: bool = False
+) -> None:
+    """Write a compressed NPZ with distance-bin logits by default or probabilities when requested."""
     arrays: dict[str, np.ndarray] = {
-        "logits": _as_numpy(distogram.logits),
         "token_mask": np.asarray(distogram.token_mask, dtype=bool),
         "token_index": np.asarray(distogram.token_index),
     }
+    if probabilities:
+        arrays["probabilities"] = np.asarray(distogram.probabilities)
+    else:
+        arrays["logits"] = _as_numpy(distogram.logits)
     arrays.update(
         {
             key: _as_numpy(value)
@@ -166,17 +173,49 @@ def sample_mean_plddt(sample: Sample) -> float | None:
     return None if source is None else float(100.0 * source.mean())
 
 
+def _bounded(value: Any, upper: float) -> float | None:
+    if value is None or not math.isfinite(f := float(value)):
+        return None
+    return max(0.0, min(upper, f))
+
+
+def sample_scores(sample: Sample) -> dict[str, Any]:
+    """Available sample, chain and directed chain-pair scores in the Jobs API format."""
+    scores: dict[str, Any] = {}
+    for name, value, upper in (
+        ("plddt", sample_mean_plddt(sample), 100.0),
+        ("ptm", sample.ptm, 1.0),
+        ("iptm", sample.iptm, 1.0),
+        ("min_ipsae", sample.min_ipsae, 1.0),
+    ):
+        if (bounded := _bounded(value, upper)) is not None:
+            scores[name] = bounded
+
+    chains: dict[str, dict[str, float]] = {}
+    chain_plddt = {chain: 100.0 * value for chain, value in (sample.chain_plddt or {}).items()}
+    for name, table, upper in (("plddt", chain_plddt, 100.0), ("ptm", sample.chain_ptm, 1.0)):
+        for chain, value in (table or {}).items():
+            if (bounded := _bounded(value, upper)) is not None:
+                chains.setdefault(str(chain), {})[name] = bounded
+    pairs: dict[tuple[str, str], dict[str, float]] = {}
+    for name, table, upper in (
+        ("ipsae", sample.chain_pair_ipsae, 1.0),
+        ("iptm", sample.chain_pair_iptm, 1.0),
+        ("min_pae", sample.chain_pair_min_pae, math.inf),
+    ):
+        for aligned, row in (table or {}).items():
+            for scored, value in row.items():
+                if aligned != scored and (bounded := _bounded(value, upper)) is not None:
+                    pairs.setdefault((str(aligned), str(scored)), {})[name] = bounded
+    if chains:
+        scores["chains"] = chains
+    if pairs:
+        scores["chain_pairs"] = [
+            {"aligned": aligned, "scored": scored, **metrics} for (aligned, scored), metrics in pairs.items()
+        ]
+    return scores
+
+
 def sample_summary(sample: Sample, rank: int) -> dict[str, Any]:
     """Return shared and native confidence values for one ranked sample."""
-    chain_plddt = sample.chain_plddt
-    return {
-        "sample_index": sample.index,
-        "rank": rank,
-        "ranking_score": sample.ranking_score,
-        "mean_plddt": sample_mean_plddt(sample),
-        "ptm": sample.ptm,
-        "iptm": sample.iptm,
-        "chain_plddt": None if chain_plddt is None else {chain: 100.0 * value for chain, value in chain_plddt.items()},
-        "chain_pair_min_pae": sample.chain_pair_min_pae,
-        "native": sample.summary or {},
-    }
+    return {"sample_index": sample.index, "rank": rank, **sample_scores(sample), "native": sample.summary or {}}

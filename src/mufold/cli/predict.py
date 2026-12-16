@@ -21,10 +21,19 @@ from rich.table import Table
 from tensorferry import track_downloads
 
 from mufold.alphabet import AMINO_ACIDS_WITH_X
-from mufold.api import file_path, file_uri, prepare_prediction, sample_prefix, write_result
+from mufold.api import (
+    DEFAULT_MODEL,
+    file_path,
+    file_uri,
+    prepare_prediction,
+    resolve_model,
+    run_predict,
+    sample_prefix,
+    start_load,
+    write_result,
+)
 from mufold.auth import access_token, resolve_api_url
 from mufold.cli import remote
-from mufold.cli.models import resolve_model, run_predict, start_load
 from mufold.cli.progress import RichProgress, create_progress
 from mufold.cli.schema import (
     MAX_METADATA_ENTRIES,
@@ -36,7 +45,6 @@ from mufold.cli.schema import (
     PredictionJob,
     PredictionJobInput,
     PredictionOptions,
-    PredictionOutputOptions,
     PredictionResult,
     PredictionSample,
     ProteinComponent,
@@ -74,7 +82,7 @@ def new_ulid(*, timestamp_ms: int | None = None, randomness: bytes | None = None
 @dataclass(frozen=True, slots=True)
 class PredictRequest:
     sequences: Sequence[str]
-    model: str = "boltz2"
+    model: str = DEFAULT_MODEL
     out: str = "mufold"
     name: str | None = None
     weights: str | None = None
@@ -270,7 +278,6 @@ def _job_input(model: str, resolved_inputs: Sequence[ResolvedInput], request: Pr
             sampling_steps=request.sampling_steps,
             num_samples=request.num_samples,
         ),
-        output=PredictionOutputOptions(structure_format="bcif"),
         metadata=_source_metadata([item.source for item in resolved_inputs]),
     )
 
@@ -312,7 +319,6 @@ def _print_summary(
     scores = [
         (label, value, digits)
         for label, value, digits in (
-            ("Ranking", lambda s: s.ranking_score, 2),
             ("pLDDT", lambda s: s.plddt, 1),
             ("pTM", lambda s: s.ptm, 3),
             ("ipTM", lambda s: s.iptm, 3),
@@ -347,8 +353,8 @@ def _score(value: float | None, digits: int) -> str:
 
 def _ipsae_table(sample: PredictionSample) -> Table | None:
     """ipSAE between every two chains of ``sample``, when more than two have it (two show it as min ipSAE)."""
-    pairs = sample.chain_pairs or {}
-    chains = [chain for chain, row in pairs.items() if any(scores.ipsae is not None for scores in row.values())]
+    values = {(p.aligned, p.scored): p.ipsae for p in sample.chain_pairs or () if p.ipsae is not None}
+    chains = list(dict.fromkeys(chain for pair in values for chain in pair))
     if len(chains) < 3:
         return None
     table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
@@ -356,13 +362,9 @@ def _ipsae_table(sample: PredictionSample) -> Table | None:
     for chain in chains:
         table.add_column(chain, justify="right")
     for aligned in chains:
-        row = pairs[aligned]
         table.add_row(
             aligned,
-            *(
-                "·" if scored == aligned else _score(row[scored].ipsae if scored in row else None, 2)
-                for scored in chains
-            ),
+            *("·" if scored == aligned else _score(values.get((aligned, scored)), 2) for scored in chains),
         )
     return table
 
@@ -461,12 +463,7 @@ def run_predict_command(
                     progress.on_msa_complete(skipped=True)
                 prediction = run_predict(
                     loaded,
-                    prepared.job,
-                    key=prepared.seed,
-                    recycling_steps=prepared.recycling_steps,
-                    sampling_steps=prepared.sampling_steps,
-                    num_samples=prepared.num_samples,
-                    soft_inputs=prepared.soft_inputs,
+                    prepared,
                     kernel=request.kernel,
                     precision=request.precision,
                     unload_esmc=True,
