@@ -18,7 +18,7 @@ from mufold.msa import parse_fasta
 from mufold.progress import ProgressObserver, active_progress, active_signal, check_aborted, progress_observer
 
 if TYPE_CHECKING:
-    from mufold.job import Assembly
+    from mufold.job import Job
 
 __all__ = [
     "DEFAULT_HOST_URL",
@@ -456,18 +456,18 @@ def fetch_alignments(
 
 
 def fetch_msas(
-    job: "Assembly",
+    job: "Job",
     *,
     pairing: bool = True,
     host_url: str | None = None,
     client: httpx.Client | None = None,
     sleep: Callable[[float], None] = time.sleep,
     cache: MsaCacheLike = None,
-) -> "Assembly":
+) -> "Job":
     """Search the ColabFold MSA server for all protein entries in `job` without alignments."""
     from mufold.job import Protein, has_chain_break
 
-    todo = [entry for entry in job.components if isinstance(entry, Protein) and not entry.has_msa()]
+    todo = [entry for entry in job.sequences if isinstance(entry, Protein) and not entry.has_msa()]
     if not todo:
         return job
     broken = [entry.sequence for entry in todo if has_chain_break(entry)]
@@ -490,6 +490,6 @@ def fetch_msas(
             replace(entry, unpaired_msa=found[entry.sequence].unpaired, paired_msa=found[entry.sequence].paired)
             if isinstance(entry, Protein) and not entry.has_msa()
             else entry
-            for entry in job.components
+            for entry in job.sequences
         ),
     )

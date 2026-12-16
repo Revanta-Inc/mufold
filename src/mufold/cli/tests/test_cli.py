@@ -332,7 +332,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert result_doc.status == "succeeded"
     assert result_doc.model == "opendde2:co"
     assert result_doc.completed_at is not None
-    assert [(g.component_index, g.kind, g.chain_ids) for g in result_doc.resolved_chains] == [(0, "protein", ["A"])]
+    assert [(g.component_index, g.kind, g.ids) for g in result_doc.resolved_chains] == [(0, "protein", ["A"])]
     assert result_doc.result is not None
     [sample] = result_doc.result.samples
     assert sample.rank == 0
@@ -381,7 +381,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert msa_refs == [f"msa/{i}_unpaired.a3m" for i in range(2)]
     assert (multi_dir / "msa" / "1_unpaired.a3m").read_text() == ">query\nGG\n"
     multi_result = PredictionJob.model_validate(yaml.safe_load((multi_dir / "result.yaml").read_text()))
-    assert [(g.component_index, g.kind, g.chain_ids) for g in multi_result.resolved_chains] == [
+    assert [(g.component_index, g.kind, g.ids) for g in multi_result.resolved_chains] == [
         (0, "protein", ["A"]),
         (1, "protein", ["B"]),
     ]
@@ -452,11 +452,13 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
             console=console,
         )
 
-    # Pydantic schema enforces OpenAPI constraints.
+    # Accept earlier run files while writing the same field as the Python API.
+    component = ProteinComponent.model_validate({"sequence": "AA", "chain_ids": ["A"]})
+    assert component.document()["ids"] == ["A"]
     with pytest.raises(ValidationError):
-        ProteinComponent(sequence="AA", chain_ids=["A", "A"])
+        ProteinComponent(sequence="AA", ids=["A", "A"])
     with pytest.raises(ValidationError):
-        ProteinComponent(sequence="AA", chain_ids=["A"], copies=2)
+        ProteinComponent(sequence="AA", ids=["A"], copies=2)
 
 
 def test_rich_progress_renders_all_stages():

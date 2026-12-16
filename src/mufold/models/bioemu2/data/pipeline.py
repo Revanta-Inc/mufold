@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 from biotite.structure import AtomArray, connect_via_residue_names
 
-from mufold.job import Assembly as MuFoldJob
+from mufold.job import Job as MuFoldJob
 from mufold.models.bioemu2.data.job import Job, Protein, chains_for_job, coerce_job
 from mufold.msa import parse_fasta, split_insertions
 from mufold.padding import PadTo

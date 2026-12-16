@@ -1,11 +1,11 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import ClassVar, Unpack, overload
+from typing import ClassVar, overload
 
 from mufold.alphabet import AMINO_ACIDS_WITH_X
-from mufold.job import Assembly as MuFoldJob
+from mufold.job import Job as MuFoldJob
 from mufold.job import Protein as MuFoldProtein
-from mufold.requests import ChainOptions, Entity, InputCapabilities, expand_chain_ids
+from mufold.requests import Entity, InputCapabilities, expand_chain_ids
 
 CAPABILITIES = InputCapabilities(
     molecule_types=frozenset(("protein",)),
@@ -19,24 +19,15 @@ CAPABILITIES = InputCapabilities(
 )
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class Protein(Entity):
     sequence: str
     unpaired_msa: str | None = None
     paired_msa: str | None = None
     mol_type: ClassVar[str] = "protein"
 
-    def __init__(
-        self,
-        sequence: str,
-        unpaired_msa: str | None = None,
-        paired_msa: str | None = None,
-        **chains: Unpack[ChainOptions],
-    ) -> None:
-        super(Protein, self).__init__(**chains)
-        object.__setattr__(self, "sequence", sequence)
-        object.__setattr__(self, "unpaired_msa", unpaired_msa)
-        object.__setattr__(self, "paired_msa", paired_msa)
+    def __post_init__(self) -> None:
+        super(Protein, self).__post_init__()
         if not self.sequence or any(letter not in AMINO_ACIDS_WITH_X for letter in self.sequence):
             raise ValueError("BioEmu2 protein preparation requires canonical uppercase amino acids or 'X'")
 
@@ -53,36 +44,36 @@ class Job:
 
 
 def coerce_job(job: Job | MuFoldJob) -> Job:
-    """Validate and convert a shared :class:`mufold.Assembly` (or native BioEmu2 ``Job``) to BioEmu2's ``Job``."""
+    """Validate and convert a shared :class:`mufold.Job` (or native BioEmu2 ``Job``) to BioEmu2's ``Job``."""
     if isinstance(job, Job):
         return job
     if not isinstance(job, MuFoldJob):
-        raise TypeError(f"expected mufold.models.bioemu2.data.Job or mufold.Assembly, not {type(job).__name__}")
-    CAPABILITIES.validate(job.components, bonds=job.bonds)
+        raise TypeError(f"expected mufold.models.bioemu2.data.Job or mufold.Job, not {type(job).__name__}")
+    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
     proteins = tuple(
         Protein(
             entry.sequence,
             unpaired_msa=entry.unpaired_msa,
             paired_msa=entry.paired_msa,
-            chain_ids=entry.chain_ids,
+            ids=entry.ids,
             copies=entry.copies,
         )
-        for entry in job.components
+        for entry in job.sequences
         if isinstance(entry, MuFoldProtein)
     )
     return Job(job.name, proteins)
 
 
 def to_mufold_job(job: Job | MuFoldJob) -> MuFoldJob:
-    """Convert a native BioEmu2 ``Job`` (or shared :class:`mufold.Assembly`) into a :class:`mufold.Assembly`."""
+    """Convert a native BioEmu2 ``Job`` (or shared :class:`mufold.Job`) into a :class:`mufold.Job`."""
     if isinstance(job, MuFoldJob):
         return job
     return MuFoldJob(
-        name=job.name,
-        components=tuple(
+        job.name,
+        tuple(
             MuFoldProtein(
                 p.sequence,
-                chain_ids=p.chain_ids,
+                ids=p.ids,
                 copies=p.copies,
                 unpaired_msa=p.unpaired_msa,
                 paired_msa=p.paired_msa,

@@ -10,7 +10,7 @@ from mufold.models.promera.data.ccd import PROTEIN, STD_AA, rname_to_letter
 from mufold.templates import place_residues
 
 if TYPE_CHECKING:
-    from mufold.job import Assembly
+    from mufold.job import Job
 
 __all__ = ["DistanceConditioning", "align_residues"]
 
@@ -48,7 +48,7 @@ class DistanceConditioning:
     @classmethod
     def from_atoms(
         cls,
-        job: "Assembly",
+        job: "Job",
         atoms: AtomArray,
         *,
         chains: Mapping[str, str] | None = None,

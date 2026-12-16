@@ -10,7 +10,7 @@ import numpy as np
 from biotite.structure import AtomArrayStack, connect_via_residue_names, filter_amino_acids
 from tensorferry import Pending
 
-from mufold.job import Assembly as MuFoldJob
+from mufold.job import Job as MuFoldJob
 from mufold.models.bioemu2._structure import Frames, atom_stack, frame_arrays
 from mufold.models.bioemu2.data import Job, JobFeatures
 from mufold.models.bioemu2.model import BioEmu2

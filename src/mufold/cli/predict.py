@@ -26,13 +26,7 @@ from mufold.auth import access_token, resolve_api_url
 from mufold.cli import remote
 from mufold.cli.models import resolve_model, run_predict, start_load
 from mufold.cli.progress import RichProgress, create_progress
-from mufold.job import Assembly as LocalAssembly
-from mufold.job import resolved_chain_ids
-from mufold.msa_server import DEFAULT_HOST_URL, fetch_alignments, fetch_msas, msa_keys, resolve_msa_cache
-from mufold.nn.kernels import TriangleKernel
-from mufold.nn.precision import Precision
-from mufold.progress import Aborted, AbortSignal, active_signal, track_progress
-from mufold.schema import (
+from mufold.cli.schema import (
     MAX_METADATA_ENTRIES,
     Assembly,
     AssemblyComponent,
@@ -51,8 +45,12 @@ from mufold.schema import (
     ResolvedChainGroup,
     ResolvedOptions,
     RnaComponent,
-    RnaMsa,
 )
+from mufold.job import Job, resolved_chain_ids
+from mufold.msa_server import DEFAULT_HOST_URL, fetch_alignments, fetch_msas, msa_keys, resolve_msa_cache
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.precision import Precision
+from mufold.progress import Aborted, AbortSignal, active_signal, track_progress
 from mufold.sequences import ResolvedInput, resolve_component
 
 _VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
@@ -153,10 +151,10 @@ def _source_metadata(sources: Sequence[str | None]) -> dict[str, str] | None:
     return labels if 0 < len(labels) <= MAX_METADATA_ENTRIES else None
 
 
-def _with_msas(job_input: PredictionJobInput, job: LocalAssembly, run_dir: Path) -> PredictionJobInput:
+def _with_msas(job_input: PredictionJobInput, job: Job, run_dir: Path) -> PredictionJobInput:
     """Write each polymer's fetched MSAs into ``run_dir/msa`` and reference them from the job input."""
     components: list[AssemblyComponent] = []
-    for index, (component, entry) in enumerate(zip(job_input.assembly.components, job.components, strict=True)):
+    for index, (component, entry) in enumerate(zip(job_input.assembly.components, job.sequences, strict=True)):
         if not isinstance(component, (ProteinComponent, RnaComponent)):
             components.append(component)
             continue
@@ -167,9 +165,8 @@ def _with_msas(job_input: PredictionJobInput, job: LocalAssembly, run_dir: Path)
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(text, encoding="utf-8")
                 refs[kind] = file_uri(path, run_dir)
-        msa_type = RnaMsa if isinstance(component, RnaComponent) else ProteinMsa
-        components.append(component.model_copy(update={"msa": msa_type(**refs) if refs else None}))
-    return job_input.model_copy(update={"assembly": job_input.assembly.model_copy(update={"components": components})})
+        components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
+    return job_input.model_copy(update={"assembly": Assembly(components=components)})
 
 
 def _with_remote_msas(
@@ -188,7 +185,9 @@ def _with_remote_msas(
     paired_ids the rows of different searches.
     """
     sequences = [
-        component.sequence for component in job_input.assembly.components if isinstance(component, ProteinComponent)
+        component.sequence
+        for component in job_input.assembly.components
+        if isinstance(component, ProteinComponent)
     ]
     if not sequences:
         progress.on_msa_complete(skipped=True)
@@ -233,7 +232,7 @@ def _with_remote_msas(
         }
         refs = {kind: file_id for kind, file_id in refs.items() if file_id}
         components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
-    return job_input.model_copy(update={"assembly": job_input.assembly.model_copy(update={"components": components})})
+    return job_input.model_copy(update={"assembly": Assembly(components=components)})
 
 
 def _paired_msa_ids(text: str | None, keys: Mapping[str, tuple[str, str | None]]) -> dict[str, str] | None:
@@ -271,7 +270,7 @@ def _job_input(model: str, resolved_inputs: Sequence[ResolvedInput], request: Pr
             sampling_steps=request.sampling_steps,
             num_samples=request.num_samples,
         ),
-        output=PredictionOutputOptions(structure_format="bcif", include_confidence_arrays=True),
+        output=PredictionOutputOptions(structure_format="bcif"),
         metadata=_source_metadata([item.source for item in resolved_inputs]),
     )
 
@@ -314,7 +313,7 @@ def _print_summary(
         (label, value, digits)
         for label, value, digits in (
             ("Ranking", lambda s: s.ranking_score, 2),
-            ("pLDDT", lambda s: s.mean_plddt, 1),
+            ("pLDDT", lambda s: s.plddt, 1),
             ("pTM", lambda s: s.ptm, 3),
             ("ipTM", lambda s: s.iptm, 3),
             ("ipSAE", lambda s: s.min_ipsae, 3),
@@ -403,7 +402,7 @@ def run_predict_command(
 
     # run.yaml is written once, as soon as its inputs are final: after fetching MSAs when --msa is set.
     resolve_file = partial(file_path, base=run_dir)
-    prepared = prepare_prediction(job_input, name=run_name, resolve_file=resolve_file)
+    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
     make_run_dir(run_dir)
     run_yaml, result_yaml = run_dir / "run.yaml", run_dir / "result.yaml"
     run_yaml_written = not request.msa
@@ -419,9 +418,9 @@ def run_predict_command(
         created_at=now,
         started_at=now,
         resolved_chains=[
-            ResolvedChainGroup(component_index=i, kind=comp.kind, chain_ids=list(cids))
+            ResolvedChainGroup(component_index=i, kind=comp.kind, ids=list(cids))
             for i, (comp, cids) in enumerate(
-                zip(job_input.assembly.components, resolved_chain_ids(prepared.assembly), strict=True)
+                zip(job_input.assembly.components, resolved_chain_ids(prepared.job), strict=True)
             )
         ],
         resolved_options=ResolvedOptions.model_validate(job_input.options.document()),
@@ -453,16 +452,16 @@ def run_predict_command(
                 progress.track_weights(loaded.all_pendings, downloads)
                 if request.msa:
                     cache = resolve_msa_cache(None, default=True)
-                    fetched = fetch_msas(prepared.assembly, host_url=request.msa_server, cache=cache)
+                    fetched = fetch_msas(prepared.job, host_url=request.msa_server, cache=cache)
                     job_input = _with_msas(job_input, fetched, run_dir)
                     job_input.write_yaml(run_yaml)
                     run_yaml_written = True
-                    prepared = prepare_prediction(job_input, name=run_name, resolve_file=resolve_file)
+                    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
                 else:
                     progress.on_msa_complete(skipped=True)
                 prediction = run_predict(
                     loaded,
-                    prepared.assembly,
+                    prepared.job,
                     key=prepared.seed,
                     recycling_steps=prepared.recycling_steps,
                     sampling_steps=prepared.sampling_steps,

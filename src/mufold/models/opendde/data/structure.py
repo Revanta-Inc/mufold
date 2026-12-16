@@ -7,7 +7,7 @@ import numpy as np
 from biotite.structure import AtomArray, BondList, BondType
 
 from mufold.ccd import Component as CustomComponent
-from mufold.job import Assembly, Ligand, MolType, resolved_chain_ids
+from mufold.job import Job, Ligand, MolType, resolved_chain_ids
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups
 from mufold.models.opendde.data.constants import (
     DNA_ONE_TO_CCD,
@@ -227,11 +227,11 @@ def build_atom_array(
     return _annotate(atom_array)
 
 
-def _smiles_codes(job: Assembly) -> dict[int, str]:
+def _smiles_codes(job: Job) -> dict[int, str]:
     """Assign deterministic, collision-free residue codes (``LIG1``, ``LIG2``, ...) to SMILES ligands."""
-    used = used_component_codes(job.components)
+    used = used_component_codes(job.sequences)
     assigned: dict[int, str] = {}
-    for entity_id, entity in enumerate(job.components):
+    for entity_id, entity in enumerate(job.sequences):
         if isinstance(entity, Ligand) and entity.smiles is not None:
             code = auto_ligand_code(used, prefix="LIG")
             used.add(code)
@@ -239,22 +239,22 @@ def _smiles_codes(job: Assembly) -> dict[int, str]:
     return assigned
 
 
-def resolve_components(job: Assembly) -> dict[str, CustomComponent]:
-    components = collect_components(job.components)
+def resolve_components(job: Job) -> dict[str, CustomComponent]:
+    components = collect_components(job.sequences)
     for entity_id, code in _smiles_codes(job).items():
-        entity = job.components[entity_id]
+        entity = job.sequences[entity_id]
         assert isinstance(entity, Ligand)
         assert entity.smiles is not None
         components[code] = CustomComponent.from_smiles(entity.smiles, code=code, seed=entity.seed)
     return components
 
 
-def chains_for_job(job: Assembly) -> list[Chain]:
+def chains_for_job(job: Job) -> list[Chain]:
     """Expand entities to chains, preserving shared entity IDs for copies."""
     ids = resolved_chain_ids(job)
     smiles_codes = _smiles_codes(job)
     chains: list[Chain] = []
-    for entity_id, entity in enumerate(job.components):
+    for entity_id, entity in enumerate(job.sequences):
         if isinstance(entity, Ligand):
             mol_type: MolType = "ligand"
             residues = (smiles_codes[entity_id],) if entity_id in smiles_codes else entity.residues

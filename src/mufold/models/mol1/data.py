@@ -1,4 +1,4 @@
-from mufold.job import Assembly
+from mufold.job import Job
 from mufold.models.protenix2.data import (
     Chain,
     JobFeatures,
@@ -20,7 +20,7 @@ __all__ = [
 
 
 def features_for_job(
-    job: Assembly,
+    job: Job,
     *,
     rng: Rng | None = None,
     msa_pair_as_unpair: bool = True,
