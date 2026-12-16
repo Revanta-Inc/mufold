@@ -156,8 +156,10 @@ Pass `binary=True` to `write_prediction` to write the ranked structures as `samp
 
 All folding ports use this exporter. Each rank gets a CIF, a compressed NPZ
 with atom/token pLDDT ([0, 1]), token identity/mapping and available PAE/PDE in
-Angstroms, and a JSON summary (whose `mean_plddt` and `chain_plddt` use 0-100). Native confidence tables stay under `native`;
-job-wide metadata includes Boltz affinity results. The manifest records ranks,
+Angstroms, and a JSON summary with the same scores as `result.yaml`. Both
+`plddt` and `chains[id].plddt` use 0–100. Each entry in `chain_pairs` names
+the `aligned` and `scored` chains. Native confidence tables stay under
+`native`. Job-wide metadata includes Boltz affinity results. The manifest records ranks,
 original sample indices and relative artifact paths. NPZ arrays require no
 pickle. Coordinates include each port's native repairs, and CIFs retain bonds.
 
@@ -187,7 +189,7 @@ output. See [structure.py](structure.py) for geometry and annotation rules.
 
 Models without confidence heads return `None` for atom/token pLDDT and omit
 those arrays from exported NPZs. The shared sample builder leaves the B-factor
-annotation absent and the summary's `mean_plddt` is null. BioEmu2 retains
+annotation absent and the summary omits missing scores. BioEmu2 retains
 sampling order instead of inventing a confidence ranking.
 
 ## Design

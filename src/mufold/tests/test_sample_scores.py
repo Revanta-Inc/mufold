@@ -126,7 +126,6 @@ def test_sample_scores_group_chains_and_directed_chain_pairs():
     )
     scores = sample_scores(sample)
     assert scores == {
-        "ranking_score": pytest.approx(-99.3),
         "plddt": pytest.approx(80.0),
         "ptm": pytest.approx(0.8),
         "iptm": pytest.approx(0.7),
@@ -136,16 +135,13 @@ def test_sample_scores_group_chains_and_directed_chain_pairs():
             "B": {"plddt": pytest.approx(90.0), "ptm": 1.0},
             "C": {"plddt": pytest.approx(70.0)},
         },
-        "chain_pairs": {
-            "A": {
-                "B": {"ipsae": pytest.approx(_tm(2.0)), "iptm": pytest.approx(0.6), "min_pae": pytest.approx(2.0)},
-                "C": {"iptm": pytest.approx(0.5), "min_pae": pytest.approx(5.0)},
-            },
-            "B": {
-                "A": {"ipsae": pytest.approx(_tm(4.0)), "iptm": pytest.approx(0.55), "min_pae": pytest.approx(4.0)},
-                "C": {"min_pae": pytest.approx(6.0)},
-            },
-            "C": {"A": {"min_pae": pytest.approx(7.0)}, "B": {"min_pae": pytest.approx(8.0)}},
-        },
+        "chain_pairs": [
+            {"aligned": "A", "scored": "B", "ipsae": pytest.approx(_tm(2.0)), "iptm": 0.6, "min_pae": 2.0},
+            {"aligned": "B", "scored": "A", "ipsae": pytest.approx(_tm(4.0)), "iptm": 0.55, "min_pae": 4.0},
+            {"aligned": "A", "scored": "C", "iptm": 0.5, "min_pae": 5.0},
+            {"aligned": "B", "scored": "C", "min_pae": 6.0},
+            {"aligned": "C", "scored": "A", "min_pae": 7.0},
+            {"aligned": "C", "scored": "B", "min_pae": 8.0},
+        ],
     }
     assert sample_scores(_sample(["A"], [1], ["protein"])) == {}

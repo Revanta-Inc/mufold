@@ -17,8 +17,8 @@ from pydantic import ValidationError
 from rich.console import Console
 from tensorferry import DownloadProgress, Pending
 
+from mufold.api import MODELS, LoadedModel, prepare_prediction, resolve_model, run_predict
 from mufold.cli import main
-from mufold.cli.models import MODELS, LoadedModel, resolve_model
 from mufold.cli.predict import (
     PredictRequest,
     make_run_dir,
@@ -280,7 +280,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
             obs.on_msa_complete(num_sequences=12, cached=True)
         return replace(job, components=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.components])
 
-    def fake_run_predict(loaded, job, *, num_samples=1, **kwargs):
+    def fake_run_predict(loaded, prepared, **kwargs):
         obs = active_progress()
         if obs is not None:
             obs.on_compile_start(("trunk", "sample", "confidence"))
@@ -292,7 +292,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
                 obs.on_stage_start(stage, total=total, unit=unit)
                 obs.on_stage_step(stage, total, total)
                 obs.on_stage_done(stage)
-        return _dummy_prediction(n_samples=num_samples or 1)
+        return _dummy_prediction(n_samples=prepared.num_samples or 1)
 
     monkeypatch.setattr(predict_mod, "start_load", fake_start_load)
     monkeypatch.setattr(predict_mod, "fetch_msas", fake_fetch_msas)
@@ -302,7 +302,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     buf = StringIO()
     console = Console(file=buf, force_terminal=True, width=100)
     returned = run_predict_command(
-        PredictRequest(sequences=("AAAAAAAA",), model="opendde2:co", out=str(tmp_path), num_samples=1),
+        PredictRequest(sequences=("AAAAAAAA",), model="opendde2:co", out=str(tmp_path)),
         console=console,
     )
     assert msa_calls == []
@@ -452,9 +452,6 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
             console=console,
         )
 
-    # Accept earlier run files while writing the same field as the Python API.
-    component = ProteinComponent.model_validate({"sequence": "AA", "chain_ids": ["A"]})
-    assert component.document()["ids"] == ["A"]
     with pytest.raises(ValidationError):
         ProteinComponent(sequence="AA", ids=["A", "A"])
     with pytest.raises(ValidationError):
@@ -532,11 +529,18 @@ def test_predict_command_abort_cancels_pending_and_writes_canceled_result(
 def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
     from types import SimpleNamespace
 
-    import mufold.cli.models as models_mod
-    from mufold.cli.models import run_predict
+    import mufold.registry as registry
 
     calls: dict[str, Any] = {}
-    soft_inputs = object()
+    prepared = prepare_prediction(
+        {
+            "model": "esmfold2",
+            "assembly": {
+                "components": [{"kind": "protein", "sequence": "A", "soft_sequence": {"probabilities": [{"A": 1.0}]}}]
+            },
+            "options": {"seed": 7, "recycling_steps": 0},
+        }
+    )
 
     def embed(lm, job, *, precision=None, soft_inputs=None):
         calls["embed"] = soft_inputs
@@ -546,12 +550,14 @@ def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
         calls["predict"] = kwargs
         return "prediction"
 
-    monkeypatch.setattr(models_mod, "import_module", lambda name: SimpleNamespace(embed=embed, predict=predict))
-    loaded = SimpleNamespace(spec=SimpleNamespace(family="esmfold2"), aux_pendings=[object()], pending=object())
-    assert run_predict(loaded, object(), key=0, soft_inputs=soft_inputs) == "prediction"  # ty: ignore[invalid-argument-type]
-    assert calls["embed"] is soft_inputs
-    assert calls["predict"]["soft_inputs"] is soft_inputs
+    monkeypatch.setattr(registry, "import_module", lambda name: SimpleNamespace(embed=embed, predict=predict))
+    loaded = SimpleNamespace(spec=resolve_model("esmfold2"), aux_pendings=[object()], pending=object())
+    assert run_predict(loaded, prepared) == "prediction"
+    assert calls["embed"] is prepared.soft_inputs
+    assert calls["predict"]["soft_inputs"] is prepared.soft_inputs
     assert calls["predict"]["lm_hidden_states"] == "hidden"
+    assert calls["predict"]["key"] == 7
+    assert calls["predict"]["recycling_steps"] == 0
 
 
 def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
@@ -574,8 +580,8 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
             ],
         )
 
-    def fake_run_predict(loaded, job, **kwargs):
-        seen["job"] = job
+    def fake_run_predict(loaded, prepared, **kwargs):
+        seen["job"] = prepared.job
         return _dummy_prediction(n_samples=1)
 
     monkeypatch.setattr(predict_mod, "start_load", fake_start_load)

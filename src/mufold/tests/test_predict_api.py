@@ -50,7 +50,7 @@ def _assert_written_chem_comp(prediction, out_dir, expected_code: str, expected_
         assert expected_code in s.components
     manifest = write_prediction(prediction, out_dir, name="test")
     summary = json.loads(manifest.samples[0].summary.read_text())
-    assert summary["ranking_score"] == pytest.approx(samples[int(prediction.ranking[0])].ranking_score)
+    assert summary["sample_index"] == samples[int(prediction.ranking[0])].index
     cif = pdbx.CIFFile.read(manifest.samples[0].structure)
     chem_comp = cif.block["chem_comp"]
     formulas = dict(zip(chem_comp["id"].as_array(), chem_comp["formula"].as_array(), strict=True))

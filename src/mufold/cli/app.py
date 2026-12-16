@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, cast
 
-from mufold.cli.models import DEFAULT_MODEL, MODELS
+from mufold.registry import DEFAULT_MODEL, MODELS
 
 if TYPE_CHECKING:
     from rich.console import Console

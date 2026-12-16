@@ -1,4 +1,4 @@
-"""Manual registry mapping CLI ``--model`` specs to folding ports and weight tokens."""
+"""Model registry and loading shared by the prediction API and CLI."""
 
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -10,11 +10,10 @@ if TYPE_CHECKING:
     from tensorferry import Pending
     from tensorferry.cache import CacheLike
 
-    from mufold.job import Assembly
+    from mufold.api import PreparedPrediction
     from mufold.nn.kernels import TriangleKernel
     from mufold.nn.precision import Precision
     from mufold.prediction import StructurePrediction
-    from mufold.soft import SoftInputs
 
 DEFAULT_MODEL = "boltz2"
 
@@ -60,7 +59,7 @@ _SPECS = (
         False,
         "ESMFold2 Experimental Fast Cutoff2025",
     ),
-    # ModelSpec("protenix2", "protenix2", "protenix-v2", True, "Protenix-v2"),
+    ModelSpec("bioemu2", "bioemu2", description="BioEmu-2 protein ensembles without confidence scores"),
 )
 MODELS: dict[str, ModelSpec] = {m.spec: m for m in _SPECS}
 
@@ -128,30 +127,30 @@ def start_load(
 
 def run_predict(
     loaded: LoadedModel,
-    job: "Assembly",
+    prepared: "PreparedPrediction",
     *,
-    key: int = 0,
-    recycling_steps: int | None = None,
-    sampling_steps: int | None = None,
-    num_samples: int | None = None,
-    soft_inputs: "SoftInputs | None" = None,
     kernel: "TriangleKernel" = "auto",
     precision: "Precision | None" = None,
     unload_esmc: bool = False,
 ) -> "StructurePrediction":
+    """Run a prepared prediction, optionally releasing ESM-C after embedding."""
     module = import_module(f"mufold.models.{loaded.spec.family}")
-    overrides: dict[str, Any] = {
-        k: v
-        for k, v in (
-            ("recycling_steps", recycling_steps),
-            ("sampling_steps", sampling_steps),
-            ("num_samples", num_samples),
-            ("soft_inputs", soft_inputs),
+    options: dict[str, Any] = {
+        name: value
+        for name, value in (
+            ("recycling_steps", prepared.recycling_steps),
+            ("sampling_steps", prepared.sampling_steps),
+            ("num_samples", prepared.num_samples),
+            ("soft_inputs", prepared.soft_inputs),
         )
-        if v is not None
+        if value is not None
     }
     if loaded.spec.family == "esmfold2" and loaded.aux_pendings:
-        esmc_pending = loaded.aux_pendings[0]
-        with esmc_pending if unload_esmc else nullcontext(esmc_pending) as lm:
-            overrides["lm_hidden_states"] = module.embed(lm, job, precision=precision, soft_inputs=soft_inputs)
-    return module.predict(loaded.pending, job, key=key, kernel=kernel, precision=precision, **overrides)
+        esmc = loaded.aux_pendings[0]
+        with esmc if unload_esmc else nullcontext(esmc) as lm:
+            options["lm_hidden_states"] = module.embed(
+                lm, prepared.job, precision=precision, soft_inputs=prepared.soft_inputs
+            )
+    return module.predict(
+        loaded.pending, prepared.job, key=prepared.seed, kernel=kernel, precision=precision, **options
+    )

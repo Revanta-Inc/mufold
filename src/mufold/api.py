@@ -1,11 +1,9 @@
-"""Mu jobs API documents: build a mufold job from a ``PredictionJobInput`` and write its ``PredictionResult``.
+"""Prepare, run and write predictions for the Mu Jobs API and the CLI.
 
-The fold worker and ``mufold predict`` both go through this module, so a job is read and its files are written the
-same way wherever it runs. File references in documents are artifact file IDs, which the caller resolves to local
-paths, or ``file://`` URIs.
+The worker and ``mufold predict`` share the same model registry and result format. A file reference can be
+an artifact ID resolved by the caller, a relative URL or a ``file://`` URI.
 """
 
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -18,19 +16,27 @@ import numpy as np
 from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
 from mufold.job import DNA, RNA, Assembly, AtomRef, Bond, Ligand, Modification, Protein, resolved_chain_ids
-from mufold.output import sample_mean_plddt, write_confidence, write_distogram
-from mufold.prediction import Sample, StructurePrediction
+from mufold.output import sample_scores, write_confidence, write_distogram
+from mufold.prediction import StructurePrediction
+from mufold.registry import DEFAULT_MODEL, MODELS, LoadedModel, ModelSpec, resolve_model, run_predict, start_load
 from mufold.soft import SoftInputs, SoftSequence
 from mufold.templates import Template
 
 __all__ = [
+    "DEFAULT_MODEL",
+    "MODELS",
     "FileResolver",
+    "LoadedModel",
+    "ModelSpec",
     "PreparedPrediction",
     "file_path",
     "file_uri",
     "prepare_prediction",
+    "resolve_model",
+    "run_predict",
     "sample_prefix",
     "sample_scores",
+    "start_load",
     "write_result",
 ]
 
@@ -86,7 +92,7 @@ def prepare_prediction(
     resolved_options: Mapping[str, Any] | None = None,
     resolved_soft_inputs: Mapping[str, Any] | None = None,
 ) -> PreparedPrediction:
-    """Build the mufold job for a ``PredictionJobInput``.
+    """Resolve a ``PredictionJobInput`` into an assembly and prediction options.
 
     The fold service resolves chain IDs, options, and soft inputs when it accepts a job and passes them as
     ``resolved_*``. Without them, chain IDs come from the input or mufold's defaults, and options from the input.
@@ -97,10 +103,7 @@ def prepare_prediction(
     options = _without_nulls(resolved_options) if resolved_options is not None else job_input.get("options", {})
     resolved_ids: dict[int, Any] | None = None
     if resolved_chains is not None:
-        resolved_ids = {
-            int(group["component_index"]): group["ids"] if "ids" in group else group["chain_ids"]
-            for group in resolved_chains
-        }
+        resolved_ids = {int(group["component_index"]): group["ids"] for group in resolved_chains}
         if len(resolved_chains) != len(components) or set(resolved_ids) != set(range(len(components))):
             raise ValueError(f"{name}: resolved_chains must list each assembly component exactly once")
 
@@ -121,7 +124,7 @@ def prepare_prediction(
         if resolved_ids is not None:
             chains: dict[str, Any] = {"ids": resolved_ids[index]}
         else:
-            chains = {"ids": comp.get("ids", comp.get("chain_ids")), "copies": comp.get("copies")}
+            chains = {"ids": comp.get("ids"), "copies": comp.get("copies")}
         kind = comp["kind"]
         mods = [
             Modification(m["position"], custom_by_code.get(m["ccd_code"], m["ccd_code"]))
@@ -205,11 +208,11 @@ def write_result(
     """Write ranked samples to ``directory`` and return the ``PredictionResult`` with ``file://`` URLs, or URLs
     relative to the folder ``base``.
 
-    Files are named by rank: ``a0001.cif`` (or ``.bcif``), ``a0001_pae.npz``, …, and ``distogram.npz``. ``output``
-    is the job input's ``output`` options.
+    Structures default to BinaryCIF (``a0001.bcif``), with ``a0001_pae.npz`` for confidence arrays.
+    The optional ``distogram.npz`` stores distance-bin probabilities.
     """
     output = _without_nulls(output or {})
-    binary = output.get("structure_format", "mmcif") == "bcif"
+    binary = output.get("structure_format", "bcif") == "bcif"
     write_structure = write_bcif if binary else write_cif
     include_confidence = output.get("include_confidence_arrays", True)
 
@@ -231,50 +234,9 @@ def write_result(
     result: dict[str, Any] = {"samples": samples}
     if output.get("include_distogram", False) and (dist := prediction.distogram_distribution) is not None:
         path = directory / "distogram.npz"
-        write_distogram(dist, path)
+        write_distogram(dist, path, probabilities=True)
         result["distogram"] = {"url": file_uri(path, base)}
     return result
-
-
-def sample_scores(sample: Sample) -> dict[str, Any]:
-    """The scores of a result document's sample: ``ranking_score``, ``plddt``, ``ptm``, ``iptm``, ``min_ipsae``,
-    ``chains`` (``plddt``, ``ptm``) and ``chain_pairs[aligned][scored]`` (``ipsae``, ``iptm``, ``min_pae``).
-
-    Scores the model does not give are left out. ``ranking_score`` is the model's own and orders the samples.
-    """
-    scores: dict[str, Any] = {}
-    if sample.ranking_score is not None and math.isfinite(sample.ranking_score):
-        scores["ranking_score"] = sample.ranking_score
-    for name, value, upper in (
-        ("plddt", sample_mean_plddt(sample), 100.0),
-        ("ptm", sample.ptm, 1.0),
-        ("iptm", sample.iptm, 1.0),
-        ("min_ipsae", sample.min_ipsae, 1.0),
-    ):
-        if (bounded := _bounded(value, upper)) is not None:
-            scores[name] = bounded
-
-    chains: dict[str, dict[str, float]] = {}
-    chain_plddt = {chain: 100.0 * value for chain, value in (sample.chain_plddt or {}).items()}
-    for name, table, upper in (("plddt", chain_plddt, 100.0), ("ptm", sample.chain_ptm, 1.0)):
-        for chain, value in (table or {}).items():
-            if (bounded := _bounded(value, upper)) is not None:
-                chains.setdefault(str(chain), {})[name] = bounded
-    pairs: dict[str, dict[str, dict[str, float]]] = {}
-    for name, table, upper in (
-        ("ipsae", sample.chain_pair_ipsae, 1.0),
-        ("iptm", sample.chain_pair_iptm, 1.0),
-        ("min_pae", sample.chain_pair_min_pae, math.inf),
-    ):
-        for aligned, row in (table or {}).items():
-            for scored, value in row.items():
-                if aligned != scored and (bounded := _bounded(value, upper)) is not None:
-                    pairs.setdefault(str(aligned), {}).setdefault(str(scored), {})[name] = bounded
-    if chains:
-        scores["chains"] = chains
-    if pairs:
-        scores["chain_pairs"] = pairs
-    return scores
 
 
 def _template(spec: Mapping[str, Any], resolve_file: FileResolver) -> Template:
@@ -320,9 +282,3 @@ def _without_nulls(value: Any) -> Any:
 
 def _optional_int(value: Any) -> int | None:
     return None if value is None else int(value)
-
-
-def _bounded(value: Any, upper: float) -> float | None:
-    if value is None or not math.isfinite(f := float(value)):
-        return None
-    return max(0.0, min(upper, f))

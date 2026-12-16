@@ -10,6 +10,7 @@ from biotite.structure import AtomArray, BondList
 from biotite.structure.io import pdbx
 
 from mufold import ConfidenceOutputs
+from mufold.api import write_result
 from mufold.distributions import DistanceDistribution
 from mufold.output import write_distogram, write_prediction
 from mufold.prediction import Sample, StructurePrediction, make_sample
@@ -72,7 +73,7 @@ def test_binary_export_can_omit_npz(tmp_path):
     assert record["confidence"] is None
     assert record["structure"] == files.structure.name == "sample_0.bcif"
     assert pdbx.BinaryCIFFile.read(files.structure).block["atom_site"].row_count == s.n_atom
-    assert json.loads(files.summary.read_text())["ranking_score"] == pytest.approx(0.85)
+    assert "ranking_score" not in json.loads(files.summary.read_text())
 
 
 def test_the_atoms_are_a_copy_at_the_samples_coordinates_with_plddt_as_b_factor():
@@ -159,9 +160,9 @@ def test_export_preserves_ranked_samples_arrays_and_native_metadata(tmp_path):
                     np.testing.assert_array_equal(arrays[name], getattr(original, name))
         summary = json.loads(files.summary.read_text())
         assert (summary["sample_index"], summary["rank"]) == (files.index, files.rank)
-        assert summary["mean_plddt"] == pytest.approx(100.0 * float(original.plddt_atom.mean()))
-        assert summary["chain_plddt"] == {
-            chain: pytest.approx(100.0 * value) for chain, value in (original.chain_plddt or {}).items()
+        assert summary["plddt"] == pytest.approx(100.0 * float(original.plddt_atom.mean()))
+        assert summary["chains"] == {
+            chain: {"plddt": pytest.approx(100.0 * value)} for chain, value in (original.chain_plddt or {}).items()
         }
         if files.index == 0:
             np.testing.assert_allclose(summary["native"]["chain_ptm"], [0.7, 0.6])
@@ -203,3 +204,12 @@ def test_write_distogram_roundtrips_path_buffer_and_bfloat16(tmp_path):
         np.testing.assert_allclose(loaded["logits"], minimal.logits)
         for absent in ("bins", "boundaries", "atom_token", "asym_id"):
             assert absent not in loaded
+
+
+def test_write_result_exports_distogram_probabilities(tmp_path):
+    dist = DistanceDistribution(np.log(np.array([[[1.0, 3.0]]])))
+    prediction = SimpleNamespace(samples=list, ranking=[], distogram_distribution=dist)
+    result = write_result(prediction, tmp_path, name="test", output={"include_distogram": True}, base=tmp_path)
+    with np.load(tmp_path / result["distogram"]["url"]) as arrays:
+        np.testing.assert_allclose(arrays["probabilities"], [[[0.25, 0.75]]], rtol=1e-6)
+        assert "logits" not in arrays

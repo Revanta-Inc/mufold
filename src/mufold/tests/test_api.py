@@ -13,9 +13,8 @@ from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
 def test_assembly_component_ids():
     component = Protein("AA", ids="X")
     assembly = Assembly(components=[component])
-    for key in ("ids", "chain_ids"):
-        data = {"components": [{"kind": "protein", "sequence": "AA", key: ["X"]}]}
-        assert prepare_prediction({"model": "boltz2", "assembly": data}).job == assembly
+    data = {"components": [{"kind": "protein", "sequence": "AA", "ids": ["X"]}]}
+    assert prepare_prediction({"model": "boltz2", "assembly": data}).job == assembly
 
 
 def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Path):
@@ -54,7 +53,7 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
     prepared = prepare_prediction(
         job_input,
         resolve_file=lambda ref: tmp_path / files[ref],
-        resolved_chains=[{"component_index": i, "chain_ids": ids} for i, ids in reversed(list(enumerate(resolved)))],
+        resolved_chains=[{"component_index": i, "ids": ids} for i, ids in reversed(list(enumerate(resolved)))],
         resolved_options={"seed": 7, "sampling_steps": 20, "num_samples": None},
         resolved_soft_inputs={"atom_topology": "base_sequence"},
     )
@@ -74,7 +73,7 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
         prepare_prediction(job_input, resolve_file=lambda ref: tmp_path / files[ref])
 
     with pytest.raises(ValueError, match="each assembly component exactly once"):
-        prepare_prediction(job_input, name="job_1", resolved_chains=[{"component_index": 0, "chain_ids": ["A"]}])
+        prepare_prediction(job_input, name="job_1", resolved_chains=[{"component_index": 0, "ids": ["A"]}])
 
 
 def test_prepare_prediction_assigns_chains_and_reads_file_uris_without_server_resolution(tmp_path: Path):

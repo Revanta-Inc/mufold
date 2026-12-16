@@ -125,8 +125,11 @@ def test_sample_chain_plddt_and_chain_pair_min_pae_in_summary() -> None:
         "B": {"A": pytest.approx(3.5), "B": pytest.approx(0.4)},
     }
     summary = sample_summary(sample, rank=0)
-    assert summary["chain_plddt"] == {"A": pytest.approx(85.0), "B": pytest.approx(60.0)}
-    assert summary["chain_pair_min_pae"] == sample.chain_pair_min_pae
+    assert summary["chains"] == {"A": {"plddt": pytest.approx(85.0)}, "B": {"plddt": pytest.approx(60.0)}}
+    assert summary["chain_pairs"] == [
+        {"aligned": "A", "scored": "B", "min_pae": 4.0},
+        {"aligned": "B", "scored": "A", "min_pae": 3.5},
+    ]
 
     no_conf = make_sample(
         index=0,
