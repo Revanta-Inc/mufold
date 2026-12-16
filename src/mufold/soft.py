@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.job import Job, Protein, has_chain_break, resolved_chain_ids
+from mufold.job import MSA, Assembly, Protein, has_chain_break, resolved_chain_ids
 from mufold.prepared import PreparedJob
 
 __all__ = [
@@ -216,12 +216,18 @@ def _update_a3m_query(a3m: str | None, sequence: str) -> str | None:
     return "".join(out)
 
 
+def _update_msa(msa: MSA | None, sequence: str) -> MSA | None:
+    if msa is None:
+        return None
+    return MSA(_update_a3m_query(msa.unpaired, sequence), _update_a3m_query(msa.paired, sequence))
+
+
 def materialize_soft_job(
-    job: Job, soft: SoftInputs
-) -> tuple[Job, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
+    job: Assembly, soft: SoftInputs
+) -> tuple[Assembly, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
     assigned = resolved_chain_ids(job)
     chain_owner: dict[str, tuple[int, object]] = {}
-    for entry_idx, (entry, cids) in enumerate(zip(job.sequences, assigned, strict=True)):
+    for entry_idx, (entry, cids) in enumerate(zip(job.components, assigned, strict=True)):
         if has_chain_break(entry):
             raise ValueError(
                 "soft_inputs cannot be used with chain-break separators (':'/'|'); pass separate Protein entries"
@@ -270,7 +276,7 @@ def materialize_soft_job(
         return job, tuple(rounded), probs_by_pos
 
     new_entries = []
-    for entry, cids in zip(job.sequences, assigned, strict=True):
+    for entry, cids in zip(job.components, assigned, strict=True):
         if not isinstance(entry, Protein) or not any(cid in overrides_by_chain for cid in cids):
             new_entries.append(entry)
             continue
@@ -287,8 +293,7 @@ def materialize_soft_job(
                 replace(
                     entry,
                     sequence=seq,
-                    unpaired_msa=_update_a3m_query(entry.unpaired_msa, seq),
-                    paired_msa=_update_a3m_query(entry.paired_msa, seq),
+                    msa=_update_msa(entry.msa, seq),
                 )
             )
         else:
@@ -296,24 +301,23 @@ def materialize_soft_job(
                 new_entries.append(
                     replace(
                         entry,
-                        ids=(cid,),
+                        chain_ids=(cid,),
                         copies=None,
                         sequence=seq,
-                        unpaired_msa=_update_a3m_query(entry.unpaired_msa, seq),
-                        paired_msa=_update_a3m_query(entry.paired_msa, seq),
+                        msa=_update_msa(entry.msa, seq),
                     )
                 )
-    return replace(job, sequences=tuple(new_entries)), tuple(rounded), probs_by_pos
+    return replace(job, components=tuple(new_entries)), tuple(rounded), probs_by_pos
 
 
 def prepare_soft_inputs[P: PreparedJob](
-    job: Job | P,
+    job: Assembly | P,
     soft: SoftInputs,
-    featurize: Callable[[Job], P],
+    featurize: Callable[[Assembly], P],
 ) -> tuple[P, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
     if isinstance(job, PreparedJob):
         if soft.atom_topology == "argmax":
-            raise ValueError("soft_inputs with atom_topology='argmax' requires a Job, not a prebuilt JobFeatures")
+            raise ValueError("soft_inputs with atom_topology='argmax' requires an Assembly, not a prebuilt JobFeatures")
         probs_by_pos: dict[tuple[str, int], np.ndarray] = {}
         rounded: list[RoundedResidue] = []
         for item in soft.sequence:

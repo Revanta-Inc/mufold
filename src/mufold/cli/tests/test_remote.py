@@ -47,7 +47,9 @@ SUCCEEDED = _job(
         "samples": [
             {
                 "rank": 0,
-                "plddt": 91.5,
+                "mean_plddt": 91.5,
+                "chain_plddt": {"A": 91.5},
+                "chain_pair_min_pae": {"A": {"A": 0.2}},
                 "ptm": 0.9,
                 "native": {"ranking_score": 0.9},
                 "structure": {"id": "f-1", "url": f"{FILES}/files/f-1/download"},
@@ -166,6 +168,12 @@ def test_remote_predict_stores_api_documents_and_downloads_samples(monkeypatch, 
     assert (run_dir / "a0001_pae.npz").read_bytes() == b"contents of /files/f-2/download"
     assert not list(run_dir.glob("*.part"))
     assert job.status == "succeeded"
+    assert job.model_revision == "2026-11-01"
+    sample = job.result.samples[0]
+    assert sample.mean_plddt == 91.5
+    assert sample.chain_plddt == {"A": 91.5}
+    assert sample.chain_pair_min_pae == {"A": {"A": 0.2}}
+    assert "91.5" in output
     assert f"Job {JOB_ID} on mu.test" in output
     assert str(run_dir / "a0001.bcif") in output
 

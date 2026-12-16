@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from mufold.job import Job, Protein
+from mufold.job import Assembly, Protein
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.data import msa_pairing
 from mufold.models.alphafold2.data.features import (
@@ -165,9 +165,7 @@ def _all_seq_features(msa: Msa, pairing: Pairing, max_hits: int) -> FeatureDict:
     features = make_msa_features([msa])
     if pairing == "rows":
         msa = _deduplicate(msa)
-        species = [b""] + [
-            _row_species(d, s) for d, s in zip(msa.descriptions[1:], msa.sequences[1:], strict=True)
-        ]
+        species = [b""] + [_row_species(d, s) for d, s in zip(msa.descriptions[1:], msa.sequences[1:], strict=True)]
         has_non_gap_hit = any(s and not (set(s) <= {"-"}) for s in msa.sequences[1:])
         if has_non_gap_hit and not any(species[1:]):
             raise ValueError(
@@ -226,27 +224,27 @@ def chains_from_alignments(sequences: Sequence[str], alignments: Mapping[str, "C
 
 
 def validate_job(
-    job: Job,
+    job: Assembly,
     *,
     multimer: bool,
     model_name: str = "monomer",
     colabfold_ptm: bool = False,
 ) -> None:
     """Validate `job` against AlphaFold2 capabilities and preset constraints before any network/MSA work."""
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
-    total_chains = sum(entry.copy_count for entry in job.sequences)
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    total_chains = sum(entry.copy_count for entry in job.components)
     if not multimer and total_chains != 1:
         raise ValueError(f"{model_name} is a monomer model; fold complexes with a multimer preset")
-    if colabfold_ptm and any(isinstance(entry, Protein) and entry.templates for entry in job.sequences):
+    if colabfold_ptm and any(isinstance(entry, Protein) and entry.templates for entry in job.components):
         raise NotImplementedError("ColabFold ptm templates are not supported")
 
 
-def chains_from_job(job: Job) -> tuple[list[ChainInput], Pairing]:
-    """Expand a protein-only `mufold.job.Job` into AlphaFold2 `ChainInput` s and a pairing mode."""
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
+def chains_from_job(job: Assembly) -> tuple[list[ChainInput], Pairing]:
+    """Expand a protein-only `mufold.job.Assembly` into AlphaFold2 `ChainInput` s and a pairing mode."""
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
     raw_chains: list[ChainInput] = []
     paired_headers: list[str] = []
-    for entry in job.sequences:
+    for entry in job.components:
         assert isinstance(entry, Protein)
         unpaired = (entry.unpaired_msa,) if entry.unpaired_msa and parse_fasta(entry.unpaired_msa)[0] else ()
         paired: str | None = None

@@ -25,17 +25,17 @@ private root or pass an explicit path to `load_model`).
 ## Quick start
 
 ```python
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models import protenix2
 from mufold.output import write_prediction
 
 model = protenix2.load_model("/path/to/protenix-v2.safetensors.index.json")
 
-job = Job(
+job = Assembly(
     name="example",
-    sequences=[
-        Protein("MKLVRQ...", ids="A"),
-        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
+    components=[
+        Protein("MKLVRQ...", chain_ids="A"),
+        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", chain_ids="B"),
     ],
 )
 

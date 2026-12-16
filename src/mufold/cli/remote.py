@@ -18,7 +18,7 @@ from rich.console import Console
 from mufold.api import sample_prefix
 from mufold.auth import TOKEN_ENV, AuthError, access_token, token_from_env
 from mufold.cli.progress import RichProgress
-from mufold.cli.schema import PredictionJob, PredictionJobInput, write_document
+from mufold.schema import PredictionJob, PredictionJobInput, write_document
 
 __all__ = ["MsaFiles", "RemoteJobError", "msa_kinds", "new_client", "run_remote_job"]
 

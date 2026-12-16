@@ -2,7 +2,7 @@ import gzip
 import io
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -55,13 +55,21 @@ def _read_structure_bytes(
 @dataclass(frozen=True, slots=True, eq=False)
 class Template:
     atoms: AtomArray
-    chain_id: str
+    chain_id: str = ""
     residue_map: Mapping[int, int] | None = None
     force: bool = False
     threshold: float | None = None
     name: str | None = None
 
+    template_chain_id: str | None = field(default=None, kw_only=True)
+    numbering: Literal["author", "label"] = field(default="author", kw_only=True)
+
     def __post_init__(self) -> None:
+        if self.template_chain_id is not None:
+            if self.chain_id and self.template_chain_id != self.chain_id:
+                raise ValueError("conflicting chain_id and template_chain_id")
+            object.__setattr__(self, "chain_id", self.template_chain_id)
+        object.__setattr__(self, "template_chain_id", self.chain_id)
         if not isinstance(self.atoms, AtomArray):
             raise TypeError(f"template atoms must be a biotite AtomArray, not {type(self.atoms).__name__}")
         if not isinstance(self.chain_id, str) or not self.chain_id:
@@ -98,6 +106,7 @@ class Template:
         return cls(
             atoms=atoms,
             chain_id=chain_id,
+            numbering="author" if use_author_fields else "label",
             residue_map=residue_map,
             force=force,
             threshold=threshold,
@@ -108,8 +117,9 @@ class Template:
     def from_file(
         cls,
         path: str | Path,
-        chain_id: str,
+        chain_id: str = "",
         *,
+        template_chain_id: str | None = None,
         residue_map: Mapping[int, int] | None = None,
         altloc: Literal["first", "occupancy", "all"] = "occupancy",
         use_author_fields: bool = True,
@@ -117,6 +127,10 @@ class Template:
         threshold: float | None = None,
         name: str | None = None,
     ) -> "Template":
+        if template_chain_id is not None:
+            if chain_id and chain_id != template_chain_id:
+                raise ValueError("conflicting chain_id and template_chain_id")
+            chain_id = template_chain_id
         file_path = Path(path)
         suffixes = [s.lower() for s in file_path.suffixes]
         gzipped = bool(suffixes and suffixes[-1] == ".gz")

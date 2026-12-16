@@ -4,7 +4,7 @@ from typing import Any
 
 import numpy as np
 
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.constraints import Affinity, Constraint
 from mufold.models.boltz2.data.mols import CCDMol, MolStore, mol_store
@@ -748,7 +748,7 @@ class JobFeatures(PreparedJob):
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     constraints: Sequence[Constraint] = (),
     templates: Sequence[BoltzTemplate] = (),

@@ -5,9 +5,9 @@ import numpy as np
 from biotite.structure import AtomArray
 
 from mufold.ccd import Component
-from mufold.requests import AtomRef
+from mufold.requests import AtomTuple
 
-type TokenRef = tuple[str, int] | AtomRef
+type TokenRef = tuple[str, int] | AtomTuple
 
 __all__ = ["PreparedJob", "TokenRef", "compact_token_pair", "is_prefix_mask"]
 

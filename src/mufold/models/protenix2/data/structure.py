@@ -8,7 +8,7 @@ import numpy as np
 from biotite.structure import AtomArray, BondList
 
 from mufold.ccd import Component as CustomComponent
-from mufold.job import DNA, RNA, Job, Ligand, MolType, Polymer, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, Assembly, Ligand, MolType, Polymer, Protein, resolved_chain_ids
 from mufold.models.protenix2.data import ccd
 from mufold.models.protenix2.data.constants import (
     DNA_ONE_TO_CCD,
@@ -56,10 +56,10 @@ class Chain:
     mol_type: MolType
 
 
-def chains_for_job(job: Job) -> list[Chain]:
+def chains_for_job(job: Assembly) -> list[Chain]:
     ids = resolved_chain_ids(job)
     chains: list[Chain] = []
-    for entity_id, entity in enumerate(job.sequences):
+    for entity_id, entity in enumerate(job.components):
         for copy_index, chain_id in enumerate(ids[entity_id]):
             chains.append(Chain(chain_id, entity_id, copy_index, entity.mol_type))
     return chains
@@ -380,7 +380,7 @@ def _smiles_ligand(smiles: str, seed: int, res_name: str) -> tuple[_Atoms, Custo
 
 
 def _entity_atoms(
-    job: Job,
+    job: Assembly,
     namespace: str,
     custom: Mapping[str, CustomComponent],
     used_codes: set[str],
@@ -389,7 +389,7 @@ def _entity_atoms(
     smiles_codes: set[str] = set()
     components: dict[str, CustomComponent] = dict(custom)
     smiles_count = 0
-    for entity in job.sequences:
+    for entity in job.components:
         if isinstance(entity, Protein | DNA | RNA):
             out.append(
                 _polymer(polymer_residues(entity), namespace, custom, mol_type=entity.mol_type, cyclic=entity.cyclic)
@@ -413,18 +413,18 @@ def _entity_atoms(
 
 
 def build_atom_array_and_components(
-    job: Job, *, conformer_namespace: str = "protenix2"
+    job: Assembly, *, conformer_namespace: str = "protenix2"
 ) -> tuple[AtomArray, dict[str, CustomComponent]]:
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
-    custom = collect_components(job.sequences)
-    used_codes = used_component_codes(job.sequences)
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    custom = collect_components(job.components)
+    used_codes = used_component_codes(job.components)
     chains = chains_for_job(job)
     per_entity, smiles_codes, components = _entity_atoms(job, conformer_namespace, custom, used_codes)
 
     parts, chain_ids, entity_ids, copy_ids, hetero, kinds, cyclic_periods = [], [], [], [], [], [], []
     for chain in chains:
         atoms = per_entity[chain.entity_id]
-        entity = job.sequences[chain.entity_id]
+        entity = job.components[chain.entity_id]
         period = len(entity.sequence) if isinstance(entity, Polymer) and entity.cyclic else 0
         n = len(atoms)
         parts.append(atoms)
@@ -446,7 +446,7 @@ def build_atom_array_and_components(
         smiles_atom_names = {
             chain.chain_id: per_entity[chain.entity_id].atom_name.tolist()
             for chain in chains
-            if isinstance(entity := job.sequences[chain.entity_id], Ligand) and entity.smiles is not None
+            if isinstance(entity := job.components[chain.entity_id], Ligand) and entity.smiles is not None
         }
         bonds = job.named_bonds(smiles_atom_names)
         atoms, kept = _add_covalent_bonds(bonds, atoms, chain_id, conformer_namespace, custom, smiles_codes)
@@ -488,7 +488,7 @@ def build_atom_array_and_components(
     return _annotate(array, conformer_namespace, custom, smiles_codes), components
 
 
-def build_atom_array(job: Job, *, conformer_namespace: str = "protenix2") -> AtomArray:
+def build_atom_array(job: Assembly, *, conformer_namespace: str = "protenix2") -> AtomArray:
     return build_atom_array_and_components(job, conformer_namespace=conformer_namespace)[0]
 
 
