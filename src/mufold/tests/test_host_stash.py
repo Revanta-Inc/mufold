@@ -18,14 +18,14 @@ def test_host_stash_is_needed_once_the_live_pairs_and_trimul_workspace_exceed_th
 
 
 def test_esmfold2_large_n_stash_is_bit_identical_to_the_device_path(monkeypatch):
-    from mufold import Job, Protein
+    from mufold import Assembly, Protein
     from mufold.models.esmfold2._inference_stages import compilation_cache
     from mufold.models.esmfold2.data import features_for_job
     from mufold.models.esmfold2.inference import SamplerConfig, predict
     from mufold.models.esmfold2.model import heads, release
     from mufold.models.esmfold2.tests._fixtures import tiny_model
 
-    job = features_for_job(Job("pair", [Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")]))
+    job = features_for_job(Assembly([Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")]))
     model = tiny_model("release", esmc=True)
     monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")
     stashes = []
