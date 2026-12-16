@@ -12,7 +12,6 @@ One install runs on NVIDIA CUDA 13 GPUs (with cuEquivariance triangle kernels), 
 - [Quick start](#quick-start)
 - [Models & deep dives](#models--deep-dives)
 - [Batch sweeps & custom ligands](#batch-sweeps--custom-ligands)
-- [Pair-state distance steering](#pair-state-distance-steering)
 - [De novo protein design](#de-novo-protein-design)
 - [All-atom scoring & FastRelax](#all-atom-scoring--fastrelax)
 - [Performance & hardware notes](#performance--hardware-notes)
@@ -42,26 +41,24 @@ Pick the extra for your machine (use `mufold[<extra>,cli]` for the CLI, or `mufo
 
 ### Folding from the command line
 
-`mufold predict` folds protein sequences (`pdb:`, `uniprot:`, or raw amino acids) as well as `dna:`, `rna:`, `smiles:`, and `ccd:` ligands (pass multiple arguments for complexes). For templates, covalent bonds, local `.a3m` MSAs, mmCIF output, or batch bucketing, use the Python API below.
-
-We recommend starting with **ESMFold2.1-Fast** (`-m esmfold2:fast`), which folds proteins and complexes in single-sequence mode with no MSA search needed. Checkpoints stream in parallel with compilation on first run and cache in `~/.cache/tensorferry`:
+`mufold predict` folds protein sequences (`pdb:`, `uniprot:`, or raw amino acids) as well as `dna:`, `rna:`, `smiles:`, and `ccd:` ligands (pass multiple arguments for complexes). For templates, covalent bonds, local `.a3m` MSAs, mmCIF output, or batch bucketing, use the Python API below. Checkpoints stream in parallel with compilation on first run and cache in `~/.cache/tensorferry`:
 
 ```bash
-# Fold human ubiquitin (76 residues) with ESMFold2.1-Fast (no MSA needed)
-mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG -m esmfold2:fast
+# Fold human ubiquitin (76 residues) with Boltz2 (no MSA needed)
+mufold predict MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG
 
 # Or fetch directly from PDB / UniProt (with optional 1-based canonical ranges)
-mufold predict pdb:1UBQ:A -m esmfold2:fast
-mufold predict uniprot:P0CG48:1-76 -m esmfold2:fast
+mufold predict pdb:1UBQ:A
+mufold predict uniprot:P0CG48:1-76
 
 # Fold a multi-chain complex (mix raw sequences, PDB chains/ranges, UniProt, DNA/RNA, and ligands)
-mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 ccd:HEM -m esmfold2:fast --num-samples 3 --name complex
+mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 ccd:HEM
 
 # Need an MSA-backed co-folder? Drop -m (defaults to boltz2) or pick opendde2:co with --msa
-mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 -m opendde2:co --msa --num-samples 3 --name complex_msa
+mufold predict pdb:4HHB:A:1-80 pdb:4HHB:B:10-90 -m opendde2:co --msa
 ```
 
-> **Data privacy:** `--msa` (and `fetch_msas` in Python) sends protein sequences to `https://api.colabfold.com`. With `esmfold2:fast`, nothing leaves your machine. For proprietary sequences with MSA-based models, point `--msa-server` or `MMSEQS_SERVICE_HOST_URL` at an internal MMseqs2 server, or pass local `.a3m` files in Python.
+> **Data privacy:** `--msa` (and `fetch_msas` in Python) sends protein sequences to `https://api.colabfold.com`. For proprietary sequences with MSA-based models, point `--msa-server` or `MMSEQS_SERVICE_HOST_URL` at an internal MMseqs2 server, or pass local `.a3m` files in Python.
 
 Each CLI run writes a folder (`mufold/r-<ulid>/` by default, or `<out>/<name>/`):
 
@@ -79,45 +76,37 @@ Supported `--model` specs include `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI
 
 Every folding port takes the same `Assembly` (`Protein`, `DNA`, `RNA`, `Ligand`, `Bond`, `Modification`, `Template`) and returns ranked predictions with the same confidence fields. Calling `load_model()` returns a `Pending` handle right away so checkpoints stream in the background while XLA compiles.
 
-Here is ubiquitin + aspirin folded with `esmfold2_fast`. Because ESMFold2 shares a frozen ESM-C 6B backbone, you load `esmc` once and pass it in:
+Here is ubiquitin + aspirin folded with Mol-1:
 
 ```python
-import jax.numpy as jnp
 from mufold import Assembly, Ligand, Protein
-from mufold.models import esmfold2
-from mufold.models.esmc.loading import load_model as load_esmc
+from mufold.models import mol1
 from mufold.output import write_prediction
-from mufold.weights import path as weights_path
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
-model = esmfold2.load_model("esmfold2_fast", esmc=esmc)  # streams weights in the background
+job = Assembly([
+    # or Protein.from_pdb("1UBQ")
+    Protein("MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"),
+    Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O"),
+])
 
-job = Assembly(
-    components=[
-        Protein(
-            "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
-            ids="A",
-        ),
-        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
-    ],
-)
+with mol1.load_model() as model:
+    result = mol1.predict(model, job)
 
-result = esmfold2.predict(model, job, num_samples=5, key=0)
 best = result.samples()[result.best]
 print(best.ptm, best.iptm, best.ranking_score, best.chain_plddt)
 
-write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
+write_prediction(result, "out/ubiquitin_aspirin")
 ```
 
-To save ~11.8 GiB of VRAM/unified memory during folding, embed first inside `with load_esmc(...) as lm:`, then fold with `esmc=None` and `lm_hidden_states=...` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)).
+Exiting the `with` block unloads the model weights and frees device memory automatically (omit `with` to keep `model` loaded across repeated calls).
 
 `result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
 
-To run the same complex through an MSA-backed co-folder, swap in `boltz2`, `opendde`, `mol1`, or `promera` (and call `fetch_msas(job, cache=True)` or pass `unpaired_msa=...`). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
+To add MSAs, call `fetch_msas(job, cache=True)` (or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for loading its ESM-C 6B backbone). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
 Shared prediction options across the diffusion folding ports:
 
-- `recycling_steps`: extra trunk passes (`0` runs a single pass; omit to use the model's preset — `10` for ESMFold2).
+- `recycling_steps`: extra trunk passes (`0` runs a single pass; omit to use the model's preset).
 - `sampling_steps`: diffusion denoising steps (default `200`).
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
@@ -172,17 +161,17 @@ Each model package has its own README with capability matrices, checkpoint varia
 XLA compiles one executable per input tensor shape. When screening a library of complexes of varying lengths, fit a shared `PadTo` bucket once so every target reuses the same compiled executable. Set `JAX_COMPILATION_CACHE_DIR` to persist those executables across processes:
 
 ```python
-import jax.numpy as jnp
 from mufold import PadTo
 from mufold.models import esmfold2
 from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.weights import path as weights_path
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
-model = esmfold2.load_model("esmfold2_fast", esmc=esmc)
-bucket = PadTo.fit(jobs, featurize=esmfold2.features_for_job)
-
-results = [esmfold2.predict(model, job, pad_to=bucket, key=0) for job in jobs]
+with (
+    load_esmc(weights_path("esmc", "esmc-6b-bf16")) as esmc,
+    esmfold2.load_model("esmfold2_fast", esmc=esmc) as model,
+):
+    bucket = PadTo.fit(jobs, featurize=esmfold2.features_for_job)
+    results = [esmfold2.predict(model, job, pad_to=bucket) for job in jobs]
 ```
 
 ### Custom ligands and templates
@@ -197,7 +186,6 @@ To design a binder against a fixed target, hold the folding model's weights fixe
 
 ```python
 import jax
-import jax.numpy as jnp
 import numpy as np
 from mufold import Assembly, Protein
 from mufold.design import AMINO_ACIDS, BinderTargetContact, WithinBinderContact, optimize_then_sharpen
@@ -209,11 +197,11 @@ from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
 from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
-job = Assembly([Protein(target, ids="A"), Protein("A" * 40, ids="B")])
+job = Assembly([Protein(target), Protein("A" * 40)])
 prepared = esmfold2.features_for_job(job)
-binder_rows = np.flatnonzero(prepared.token_chain_id == "B")
+binder_rows = np.flatnonzero(prepared.token_chain_id == "B")  # second chain
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
+esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"))
 model = esmfold2.load_model("esmfold2_fast", esmc=esmc)
 
 objective = (
@@ -224,17 +212,15 @@ objective = (
 loss = ESMFold2DesignLoss(model, ESMFold2DesignFeatures(prepared, binder_rows), output_loss=objective)
 
 key = jax.random.key(0)
-init = jax.nn.softmax(jax.random.normal(key, (4, len(binder_rows), 20)), axis=-1)
-no_cys = np.array([aa == "C" for aa in AMINO_ACIDS])  # exclude cysteines
+init = jax.nn.softmax(jax.random.normal(key, (4, len(binder_rows), 20)))
 
-design = optimize_then_sharpen(loss, init, key=key, letter_mask=no_cys)
+design = optimize_then_sharpen(loss, init, key=key)
 sequences = ["".join(AMINO_ACIDS[i] for i in row) for row in np.asarray(design.final.argmax(-1))]
 
-# Independently refold the top candidate with a different model and fresh seed
+# Independently refold the top candidate with a different model
 refold = opendde.predict(
     opendde.load_model("opendde-v2-co"),
-    Assembly([Protein(target, ids="A"), Protein(sequences[0], ids="B")]),
-    key=42,
+    Assembly([Protein(target), Protein(sequences[0])]),
 )
 best = refold.samples()[refold.best]
 print(best.iptm, best.chain_plddt)
@@ -262,7 +248,7 @@ condition = BinderDesign(target_atoms, binder_length=Range(50, 70), interface=(S
 sample = rfd4.generate(rfd4.load_model(scan=True), condition, key=jax.random.key(0))
 atoms = rfd4.to_atom_array(sample)  # generated binder is chain A; target follows on chain B
 
-inp = mpnn.from_atom_array(atoms, mpnn.DesignSettings(design_chains=("A",), temperature=0.1))
+inp = mpnn.from_atom_array(atoms, mpnn.DesignSettings(("A",)))
 redesigned = mpnn.sample(mpnn.load_model("soluble_mpnn"), inp, key=jax.random.key(1), num_sequences=8)
 print(redesigned.strings(RESTYPE_ALPHABET))
 ```

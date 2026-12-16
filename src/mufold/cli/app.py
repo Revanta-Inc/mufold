@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Diffusion denoising steps (omitted keeps the model preset).",
     )
     predict.add_argument(
-        "--num-samples", type=_int_range(1), default=1, help="Number of structures to sample, ranked best-first."
+        "--samples", type=_int_range(1), default=1, help="Number of structures to sample, ranked best-first."
     )
     predict.add_argument(
         "--seed", type=_int_range(0, 4_294_967_295), default=0, help="Integer random seed (0..4294967295). Default: 0."
@@ -142,7 +142,7 @@ def _run_predict(args: argparse.Namespace, console: "Console") -> None:
         msa_server=args.msa_server,
         recycling_steps=args.recycling_steps,
         sampling_steps=args.sampling_steps,
-        num_samples=args.num_samples,
+        num_samples=args.samples,
         seed=args.seed,
         precision=None if args.precision == "auto" else cast("Precision", args.precision),
         kernel=cast("TriangleKernel", args.kernel),

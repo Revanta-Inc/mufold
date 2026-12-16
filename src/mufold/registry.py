@@ -105,15 +105,13 @@ def start_load(
 ) -> LoadedModel:
     module = import_module(f"mufold.models.{spec.family}")
     if spec.family == "esmfold2":
-        import jax.numpy as jnp
-
         from mufold.models.esmc.loading import load_model as load_esmc
         from mufold.models.esmfold2.catalog import CATALOG, DEFAULT_ESMC
         from mufold.weights import path as weights_path
 
         token = spec.weight_name or "esmfold2"
         esmc_name = CATALOG[token].esmc if token in CATALOG else DEFAULT_ESMC
-        esmc = load_esmc(weights_path("esmc", esmc_name), dtype=jnp.bfloat16, stacked=True, cache=cache)
+        esmc = load_esmc(weights_path("esmc", esmc_name), stacked=True, cache=cache)
         return LoadedModel(
             spec,
             module.load_model(token if weights is None else weights, esmc=None, precision=precision, cache=cache),

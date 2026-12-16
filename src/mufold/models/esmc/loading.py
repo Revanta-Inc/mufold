@@ -9,6 +9,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import tensorferry.jax as tfj
+from jaxtyping import DTypeLike
 from tensorferry import Index, Part, Pending, Stack, exists, index, join, resolve
 from tensorferry.cache import CacheLike, resolve_cache
 
@@ -101,7 +102,7 @@ def load_model(
     location: str | Path,
     cls: type | None = None,
     *,
-    dtype: Any = jnp.float32,
+    dtype: DTypeLike = jnp.bfloat16,
     stacked: bool = False,
     cache: CacheLike = None,
     **config_overrides: Any,

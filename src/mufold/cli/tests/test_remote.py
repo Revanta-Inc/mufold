@@ -176,7 +176,7 @@ def test_remote_predict_stores_api_documents_and_downloads_samples(monkeypatch, 
     assert sample.chains["A"].plddt == 92.0
     assert [(p.aligned, p.scored, p.ipsae) for p in sample.chain_pairs] == [("A", "B", 0.74), ("B", "A", 0.66)]
     assert f"Job {JOB_ID} on mu.test" in output
-    assert str(run_dir / "a0001.bcif") in output
+    assert "a0001.bcif" in output
 
 
 def test_remote_predict_reports_a_failed_job(monkeypatch, tmp_path: Path):

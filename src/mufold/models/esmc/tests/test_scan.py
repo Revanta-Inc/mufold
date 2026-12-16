@@ -81,7 +81,7 @@ def test_one_traced_block_body_whatever_the_depth():
 def test_a_stacked_checkpoint_loads_and_runs_like_the_plain_one(models, tmp_path):
     plain, _ = models
     plain.save_pretrained(tmp_path)
-    loaded = load_model(tmp_path, stacked=True).result()
+    loaded = load_model(tmp_path, dtype=jnp.float32, stacked=True).result()
 
     def hidden(model):
         return model(IDS, sequence_id=SEQUENCE_ID).last_hidden_state

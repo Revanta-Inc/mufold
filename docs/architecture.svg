@@ -66,7 +66,7 @@
   <!-- Top-left: Co-Folding (7) -->
   <text x="268" y="221" class="sans h3">Co-Folding (7)</text>
   <text x="268" y="240" class="sans body">Boltz-2 · ESMFold2 · OpenDDE · Mol-1</text>
-  <text x="268" y="257" class="sans body">ProMera · AlphaFold2 · Protenix-v2</text>
+  <text x="268" y="257" class="sans body">Promera · AlphaFold2 · Protenix-v2</text>
 
   <!-- Top-right: Ensembles & Generation (3) -->
   <text x="516" y="221" class="sans h3">Ensembles &amp; Generation (3)</text>

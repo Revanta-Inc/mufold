@@ -357,7 +357,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
             "-m",
             "boltz2",
             "--msa",
-            "--num-samples",
+            "--samples",
             "2",
             "-o",
             str(tmp_path),
