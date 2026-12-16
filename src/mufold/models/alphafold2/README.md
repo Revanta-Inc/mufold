@@ -28,15 +28,14 @@ stopping and automatic MMseqs2 MSA fetching via `fetch_msas=True`).
 ## Quick start
 
 ```python
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models import alphafold2
 from mufold.output import write_prediction
 
 model = alphafold2.load_model("model_1_multimer_v3")  # loads in the background
 
-job = Job(
-    name="example",
-    sequences=[
+job = Assembly(
+    components=[
         Protein("MKLVRQ...", ids="A"),
         Protein("GSSYKL...", ids="B"),
     ],

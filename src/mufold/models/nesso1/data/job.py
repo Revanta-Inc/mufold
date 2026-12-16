@@ -8,7 +8,7 @@ import numpy as np
 
 from mufold.requests import InputCapabilities, chain_ids, expand_chain_ids
 
-__all__ = ["Entry", "Job", "Ligand", "Protein", "entity_key"]
+__all__ = ["Assembly", "Entry", "Ligand", "Protein", "entity_key"]
 
 
 def _esm_array(esm: Any) -> np.ndarray | None:
@@ -79,20 +79,19 @@ type Entry = Protein | Ligand
 
 
 @dataclass(frozen=True)
-class Job:
-    sequences: Sequence[Entry]
-    name: str = "record"
+class Assembly:
+    components: Sequence[Entry]
     affinity_binder: str | None = None
 
     capabilities: ClassVar[InputCapabilities] = InputCapabilities(frozenset(("protein", "ligand")), smiles=True)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sequences", tuple(self.sequences))
-        self.capabilities.validate(self.sequences)
-        assigned = expand_chain_ids((entry.chain_ids, len(entry.chain_ids)) for entry in self.sequences)
+        object.__setattr__(self, "components", tuple(self.components))
+        self.capabilities.validate(self.components)
+        assigned = expand_chain_ids((entry.chain_ids, len(entry.chain_ids)) for entry in self.components)
         seen = {name for ids in assigned for name in ids}
         if self.affinity_binder is not None:
-            ligand_ids = {c for e in self.sequences if e.entity_type == "ligand" for c in e.chain_ids}
+            ligand_ids = {c for e in self.components if e.entity_type == "ligand" for c in e.chain_ids}
             if self.affinity_binder not in seen:
                 raise ValueError(
                     f"affinity_binder {self.affinity_binder!r} does not match any chain id "

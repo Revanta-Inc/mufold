@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.esmfold2 import inference as predict_module
 from mufold.models.esmfold2.data import features_for_job, pad_features
 from mufold.models.esmfold2.inference import FoldOptions, PadTo, SamplerConfig, precompile, predict
@@ -44,14 +44,12 @@ MODEL_KEYS = [
 
 @pytest.fixture(scope="module")
 def small():
-    return features_for_job(Job("small", [Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
+    return features_for_job(Assembly([Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
 
 
 @pytest.fixture(scope="module")
 def large():
-    return features_for_job(
-        Job("large", [Protein("MKTAYIAKQRQISF"), Protein("GSHMKTAYIAK"), Ligand("ATP")]), ccd=CCD_STORE
-    )
+    return features_for_job(Assembly([Protein("MKTAYIAKQRQISF"), Protein("GSHMKTAYIAK"), Ligand("ATP")]), ccd=CCD_STORE)
 
 
 def awake(model):

@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.inference import PadTo, SamplerConfig, precompile, predict
 from mufold.models.esmfold2.tests._fixtures import CCD_STORE, needs_ccd_store, random_lm_states, tiny_model
@@ -18,7 +18,7 @@ pytestmark = needs_ccd_store
 
 @pytest.fixture(scope="module")
 def job():
-    return features_for_job(Job("pair", [Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
+    return features_for_job(Assembly([Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
 
 
 @pytest.fixture(scope="module")
@@ -103,7 +103,7 @@ def test_pair_steering_uses_the_recurrence_carry(kind):
     from mufold.models.esmfold2.inference import steered_predict
     from mufold.tests._steering import check_prediction
 
-    job = features_for_job(Job("steering", [Protein("ACDE")]), ccd=CCD_STORE)
+    job = features_for_job(Assembly([Protein("ACDE")]), ccd=CCD_STORE)
     check_prediction(
         predict,
         steered_predict,
@@ -169,8 +169,8 @@ def test_real_alignments_reach_the_trunk(kind):
         )
 
     pair = [("alpha", "A"), ("beta", "B")]
-    with_msa = features_for_job(Job("hb", [entry(n, c, aligned=True) for n, c in pair]), ccd=CCD_STORE)
-    without = features_for_job(Job("hb", [entry(n, c, aligned=False) for n, c in pair]), ccd=CCD_STORE)
+    with_msa = features_for_job(Assembly([entry(n, c, aligned=True) for n, c in pair]), ccd=CCD_STORE)
+    without = features_for_job(Assembly([entry(n, c, aligned=False) for n, c in pair]), ccd=CCD_STORE)
     assert with_msa.features["msa"].shape[0] > 8 > without.features["msa"].shape[0]
     model = tiny_model(kind)
     kwargs: dict[str, Any] = {"sampler": SamplerConfig(num_steps=3, num_samples=1), "recycling_steps": 1}
@@ -202,7 +202,7 @@ def test_non_prefix_padded_job_steering_samples_and_design_rejection():
     from mufold.models.esmfold2.inference import steered_predict
     from mufold.steering import SteeringConfig
 
-    base = features_for_job(Job("prep", [Protein("ACDE", ids="A")]), ccd=CCD_STORE)
+    base = features_for_job(Assembly([Protein("ACDE", ids="A")]), ccd=CCD_STORE)
     f = dict(base.features)
     # Prepend one padded token slot (non-prefix token_mask: [False, True, True, True, True]).
     n_tok = base.n_token
@@ -219,7 +219,7 @@ def test_non_prefix_padded_job_steering_samples_and_design_rejection():
             padded[k] = np.pad(arr, ((1, 0), *[(0, 0)] * (arr.ndim - 1)))
         else:
             padded[k] = arr
-    prep = JobFeatures(base.name, padded, base.atom_array, base.chains, base.tokens, components=base.components)
+    prep = JobFeatures(padded, base.atom_array, base.chains, base.tokens, components=base.components)
     assert prep.token_mask.tolist() == [False, True, True, True, True]
 
     with pytest.raises(ValueError, match="unpadded"):

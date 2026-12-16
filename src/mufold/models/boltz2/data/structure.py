@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from mufold.ccd import Component
-from mufold.job import DNA, RNA, Bond, Entry, Job, Ligand, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, Assembly, Bond, Entry, Ligand, Protein, resolved_chain_ids
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.constraints import (
     CONSTRAINT_DTYPES,
@@ -123,7 +123,6 @@ class AffinityInfo:
 
 @dataclass(frozen=True)
 class Target:
-    name: str
     structure: Structure
     residue_constraints: dict[str, np.ndarray]
     chains: tuple[ChainInfo, ...]
@@ -319,7 +318,9 @@ def smiles_to_mol(smiles: str, *, seed: int) -> Any:
     return mol
 
 
-def standardize(smiles: str) -> str:
+def standardize(smiles: str) -> tuple[str, list[int | None]]:
+    """`smiles` standardized as the reference does, and the index each atom of ``Chem.MolFromSmiles(smiles)`` has
+    in the result, None where standardizing drops it."""
     from rdkit import Chem
     from rdkit.Chem.MolStandardize import rdMolStandardize
 
@@ -337,14 +338,20 @@ def standardize(smiles: str) -> str:
         ) from err
 
     mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    for atom in mol.GetAtoms():
+        atom.SetIntProp("origin", atom.GetIdx())
+    source = Chem.RemoveHs(Chem.Mol(mol))
     if exclude_flag(mol, includeRDKitSanitization=False):
         raise ValueError("Molecule is excluded")
+    mol.UpdatePropertyCache(strict=False)  # The fragment chooser reads implicit valences, which sanitize=False skips.
     mol = rdMolStandardize.LargestFragmentChooser().choose(mol)
     mol = standardize_mol(mol)
     smiles = Chem.MolToSmiles(mol)
     if Chem.MolFromSmiles(smiles) is None:
         raise ValueError("Molecule is broken")
-    return smiles
+    written = [mol.GetAtomWithIdx(i) for i in mol.GetPropsAsDict(True, True)["_smilesAtomOutputOrder"]]
+    index = {atom.GetIntProp("origin"): i for i, atom in enumerate(written) if atom.HasProp("origin")}
+    return smiles, [index.get(atom.GetIntProp("origin")) for atom in source.GetAtoms()]
 
 
 def _mol_weight(mol: Any) -> float:
@@ -370,13 +377,13 @@ def _check_affinity_size(num_atoms: int) -> None:
 # The job -----------------------------------------------------------------------------------------
 
 
-def _validate_component(comp: Component, where: str) -> None:
+def _validate_component(comp: Component) -> None:
     if len(comp.code) > 5:
-        raise ValueError(f"{where}: component code {comp.code!r} exceeds Boltz-2's 5-char limit")
+        raise ValueError(f"component code {comp.code!r} exceeds Boltz-2's 5-char limit")
     heavy_names = comp.atom_name[comp.heavy_mask()].tolist()
     too_long = [name for name in heavy_names if len(name) > 4]
     if too_long:
-        raise ValueError(f"{where}: component {comp.code!r} has atom names exceeding 4 chars: {too_long[:3]}")
+        raise ValueError(f"component {comp.code!r} has atom names exceeding 4 chars: {too_long[:3]}")
 
 
 def _group_key(entry: Entry, *, seed_override: int | None = None) -> tuple[Any, ...]:
@@ -390,7 +397,7 @@ def _group_key(entry: Entry, *, seed_override: int | None = None) -> tuple[Any, 
 
 
 def _protein_templates(
-    job: Job,
+    job: Assembly,
     assigned_ids: Sequence[tuple[str, ...]],
     explicit_names: set[str],
 ) -> list[BoltzTemplate]:
@@ -398,7 +405,7 @@ def _protein_templates(
 
     out: list[BoltzTemplate] = []
     taken = set(explicit_names)
-    for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True):
+    for entry, entry_ids in zip(job.components, assigned_ids, strict=True):
         if not isinstance(entry, Protein) or not entry.templates:
             continue
         for idx, tmpl in enumerate(entry.templates):
@@ -430,7 +437,7 @@ def _protein_templates(
 
 
 def build_target(
-    job: Job,
+    job: Assembly,
     *,
     constraints: Sequence[Constraint] = (),
     templates: Sequence[BoltzTemplate] = (),
@@ -444,19 +451,19 @@ def build_target(
     from rdkit.Chem.rdMolDescriptors import CalcNumHeavyAtoms
 
     CAPABILITIES.validate(
-        job.sequences, bonds=job.bonds, templates=templates, conditioning=constraints or method or None
+        job.components, bonds=job.bonds, templates=templates, conditioning=constraints or method or None
     )
     if method is not None and method.lower() not in const.method_types_ids:
         raise ValueError(f"Method {method} not supported. Supported: {list(const.method_types_ids)}")
-    custom = collect_components(job.sequences)
+    custom = collect_components(job.components)
     for comp in custom.values():
-        _validate_component(comp, f"job {job.name!r}")
-    used_codes = used_component_codes(job.sequences)
+        _validate_component(comp)
+    used_codes = used_component_codes(job.components)
     assigned_ids = resolved_chain_ids(job)
     for entry_ids in assigned_ids:
         for cid in entry_ids:
             if len(cid) > 5:
-                raise ValueError(f"job {job.name!r}: chain id {cid!r} exceeds Boltz-2's 5-char limit")
+                raise ValueError(f"chain id {cid!r} exceeds Boltz-2's 5-char limit")
 
     loaded_store: MolStore | None = store
 
@@ -471,7 +478,7 @@ def build_target(
     # Group entries that share type and sequence into entities, in first-seen order.
     groups: dict[tuple[str, Any], list[tuple[Entry, tuple[str, ...]]]] = {}
     chain_type_of: dict[str, str] = {}
-    for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True):
+    for entry, entry_ids in zip(job.components, assigned_ids, strict=True):
         groups.setdefault(_group_key(entry, seed_override=seed), []).append((entry, entry_ids))
         for chain_id in entry_ids:
             chain_type_of[chain_id] = entry.mol_type
@@ -488,6 +495,7 @@ def build_target(
     extra_mols: dict[str, CCDMol] = {}
     components: dict[str, Component] = dict(custom)
     chains: dict[str, _Chain] = {}
+    smiles_atom_names: dict[str, Sequence[str | None]] = {}
     chain_to_msa: dict[str, ChainMSA | None] = {}
     entity_to_seq: dict[int, str] = {}
     species_ids: dict[str, int] = {}
@@ -568,7 +576,7 @@ def build_target(
                 affinity_mw,
             )
         else:
-            smiles = standardize(first.smiles) if is_affinity else first.smiles
+            smiles, moved = standardize(first.smiles) if is_affinity else (first.smiles, None)
             mol = smiles_to_mol(smiles, seed=first.seed if seed is None else seed)
             mol_no_h = _remove_hs(mol)
             if is_affinity:
@@ -578,10 +586,14 @@ def build_target(
             if len(name) > 5:
                 name = auto_ligand_code((*extra_mols, *used_codes), prefix="L", start=1)
             if len(name) > 5:
-                raise ValueError(f"job {job.name!r}: SMILES ligand code {name!r} exceeds Boltz-2's 5-char limit")
+                raise ValueError(f"SMILES ligand code {name!r} exceeds Boltz-2's 5-char limit")
             extra_mols[name] = CCDMol.from_rdkit(name, mol_no_h, keep_binary=False)
             components[name] = Component.from_mol(mol, code=name, name=smiles)
             residue = parse_ccd_residue(name, mol, 0)
+            names: Sequence[str | None] = residue.atom_names
+            if moved is not None:
+                names = [None if index is None else residue.atom_names[index] for index in moved]
+            smiles_atom_names.update(dict.fromkeys(ids, names))
             ligand_id += 1
             parsed = _Chain(
                 entity_id,
@@ -601,14 +613,13 @@ def build_target(
     chain_to_idx = {name: i for i, name in enumerate(chains)}
 
     connections, pockets, contacts = [], [], []
-    for bond in job.bonds:
-        (c1, r1, a1), (c2, r2, a2) = bond.atom1, bond.atom2
+    for (c1, r1, a1), (c2, r2, a2) in job.named_bonds(smiles_atom_names):
         i_c1, i_r1, i_a1 = _lookup(atom_idx_map, (c1, r1 - 1, a1))  # 1-indexed
         i_c2, i_r2, i_a2 = _lookup(atom_idx_map, (c2, r2 - 1, a2))
         connections.append((i_c1, i_c2, i_r1, i_r2, i_a1, i_a2, const.bond_type_ids["COVALENT"]))
     for constraint in constraints:
         if isinstance(constraint, Bond):
-            raise TypeError("pass covalent Bond objects on Job.bonds, not constraints=")
+            raise TypeError("pass covalent Bond objects on Assembly.bonds, not constraints=")
         if isinstance(constraint, Pocket):
             if constraint.binder not in chain_to_idx:
                 raise ValueError(f"pocket binder {constraint.binder} is not a chain of the job")
@@ -656,13 +667,12 @@ def build_target(
             )
     n_protein_templates = sum(
         len(entry.templates) * len(entry_ids)
-        for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True)
+        for entry, entry_ids in zip(job.components, assigned_ids, strict=True)
         if isinstance(entry, Protein)
     )
     explicit_names = {t.resolved_name(i) for i, t in enumerate(templates, start=n_protein_templates)}
     all_templates = (*_protein_templates(job, assigned_ids, explicit_names), *templates)
     return Target(
-        name=job.name,
         structure=structure,
         residue_constraints=residue_cons,
         chains=chain_infos,

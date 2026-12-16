@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from biotite.structure import Atom, AtomArray, array
 
-from mufold import DNA, RNA, Job, Ligand, Protein, Template
+from mufold import DNA, RNA, Assembly, Ligand, Protein, Template
 from mufold.convert import load_weights, tree_keys
 from mufold.design import BinderTargetContact
 from mufold.models.opendde import (
@@ -278,7 +278,7 @@ def _run_tfg_epitope(fx: dict[str, np.ndarray]) -> None:
 def _run_v2_pipeline(fx: dict[str, np.ndarray]) -> None:
     if not _store_available():
         pytest.skip("no converted conformer store")
-    job = Job("v2_pipe", (Protein("ACXXGH", ids="A"), RNA("AN", ids="B"), DNA("CN", ids="C")))
+    job = Assembly((Protein("ACXXGH", ids="A"), RNA("AN", ids="B"), DNA("CN", ids="C")))
     dc = DistanceConstraint.from_dict(
         {
             "pair": [
@@ -406,8 +406,7 @@ def test_distance_constraint_validation_errors() -> None:
 
 @pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 def test_distance_constraint_pad_to_invariance_and_v1_rejection() -> None:
-    job = Job(
-        "constrained",
+    job = Assembly(
         (Protein("ACDEF", ids="A"), Protein("GHIK", ids="B")),
     )
     dc = DistanceConstraint(
@@ -474,7 +473,7 @@ def test_distance_constraint_pad_to_invariance_and_v1_rejection() -> None:
 def test_precompile_is_shape_only_and_reused_by_predict_with_distance_constraint() -> None:
     from mufold.models.opendde.inference import FoldOptions, _prepare
 
-    job = Job("precomp_v2", (Protein("ACDE", ids="A"), Protein("FGHI", ids="B")))
+    job = Assembly((Protein("ACDE", ids="A"), Protein("FGHI", ids="B")))
     dc = DistanceConstraint(
         site=(SiteDistanceConstraint(TokenSelector(chain="B"), TokenSelector(chain="A", positions=[2, 3]), 8.0),)
     )
@@ -510,8 +509,7 @@ def test_masked_backbone_design_pipeline_and_predict() -> None:
         ]
     )
     msa = ">q\nACXXGH\n>h1\nACDEGH\n"
-    job = Job(
-        "masked_vhh",
+    job = Assembly(
         (
             Protein("ACXXGH", ids="A", unpaired_msa=msa, templates=[Template(tmpl_atoms, "A")]),
             RNA("AN", ids="R"),
@@ -537,7 +535,7 @@ def test_masked_backbone_design_pipeline_and_predict() -> None:
 
 @pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 def test_design_loss_carries_v2_distance_constraint_and_gradients() -> None:
-    spec = Job("design_v2", (Protein("DCAA", ids="T"), Protein("AGW", ids="B")))
+    spec = Assembly((Protein("DCAA", ids="T"), Protein("AGW", ids="B")))
     dc = DistanceConstraint(
         site=(SiteDistanceConstraint(TokenSelector(chain="B"), TokenSelector(chain="T", positions=[2, 3]), 8.0),)
     )
@@ -564,7 +562,7 @@ def test_design_loss_carries_v2_distance_constraint_and_gradients() -> None:
 
 @pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 def test_tfg_constraint_builder_and_guided_rollout() -> None:
-    spec = Job("abag", (Protein("ACDEFGH", ids="A"), Protein("IKLMNPQ", ids="H"), Protein("RSTVWYA", ids="L")))
+    spec = Assembly((Protein("ACDEFGH", ids="A"), Protein("IKLMNPQ", ids="H"), Protein("RSTVWYA", ids="L")))
     prepared = features_for_job(spec)
     tfg_spec = TFGConstraint(
         movable_chains=("H", "L"),

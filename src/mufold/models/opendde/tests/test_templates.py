@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from biotite.structure import Atom, AtomArray, array
 
-from mufold import Job, Ligand, Protein, Template
+from mufold import Assembly, Ligand, Protein, Template
 from mufold.models.opendde.data import EncodedTemplate, encode_template, features_for_job
 from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.constants import (
@@ -147,7 +147,7 @@ def side_by_side(*templates: EncodedTemplate) -> EncodedTemplate:
 def test_each_protein_chain_reads_its_own_entitys_templates():
     first = template_of(["SER", "GLY", "TRP", "ALA", "LEU", "ILE"])
     second = [template_of(["ALA"] * 7, shift=shift) for shift in (2.0, 30.0)]
-    job = Job("x", (Protein("MKTAYI", templates=[first]), Protein("GSHMKLV", templates=second)))
+    job = Assembly((Protein("MKTAYI", templates=[first]), Protein("GSHMKLV", templates=second)))
     f = features_for_job(job, msa_depth=0).features
     a, b = np.arange(6), np.arange(6, 13)
 
@@ -172,8 +172,7 @@ def test_each_protein_chain_reads_its_own_entitys_templates():
 @needs_store
 def test_short_chains_proteins_without_templates_and_ligands_read_the_empty_template():
     short = template_of(["ALA"] * 4)
-    job = Job(
-        "x",
+    job = Assembly(
         (
             Protein("MKTAYI", templates=[template_of(["ALA"] * 6)]),
             Protein("GSHM", templates=[short]),
@@ -195,7 +194,7 @@ def test_short_chains_proteins_without_templates_and_ligands_read_the_empty_temp
 def test_copies_share_their_entitys_first_four_templates():
     sequence = "MKTAYIAK"
     templates = [template_of(["ALA", "GLY"] * 4, shift=float(k)) for k in range(MAX_TEMPLATES + 1)]
-    f = features_for_job(Job("x", (Protein(sequence, copies=2, templates=templates),)), msa_depth=0).features
+    f = features_for_job(Assembly((Protein(sequence, copies=2, templates=templates),)), msa_depth=0).features
     encoded = [encode_template(t, sequence) for t in templates[:MAX_TEMPLATES]]
     tiled = [side_by_side(t, t) for t in encoded]
     for key, value in template_features(tiled).items():

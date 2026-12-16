@@ -7,8 +7,8 @@ from typing import Any
 import numpy as np
 from biotite.structure import AtomArray, connect_via_residue_names
 
-from mufold.job import Job as MuFoldJob
-from mufold.models.bioemu2.data.job import Job, Protein, chains_for_job, coerce_job
+from mufold.job import Assembly as MuFoldAssembly
+from mufold.models.bioemu2.data.job import Assembly, Protein, chains_for_job, coerce_job
 from mufold.msa import parse_fasta, split_insertions
 from mufold.padding import PadTo
 from mufold.prepared import PreparedJob
@@ -141,7 +141,7 @@ def msa_features(chains: tuple[tuple[Protein, str, int, int], ...], *, max_rows:
 
 
 def features_for_job(
-    job: Job | MuFoldJob, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
+    job: Assembly | MuFoldAssembly, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
 ) -> JobFeatures:
     if mode not in ("equilibrium", "structure"):
         raise ValueError("mode must be 'equilibrium' or 'structure'")
@@ -226,7 +226,7 @@ def features_for_job(
     atoms.set_annotation("entity_id", np.asarray(atom_entity))
     atoms.set_annotation("mol_type", np.full(n_atoms, "protein"))
     atoms.bonds = connect_via_residue_names(atoms)
-    return JobFeatures(native_job.name, f, atoms, chains)
+    return JobFeatures(f, atoms, chains)
 
 
 def pad_features(prepared: JobFeatures, pad_to: PadTo, *, window_size: int = 32) -> JobFeatures:
@@ -303,4 +303,4 @@ def pad_features(prepared: JobFeatures, pad_to: PadTo, *, window_size: int = 32)
         ("msa_mask", 0),
     ):
         f[key] = pad2(f[key], dmsa, dtok, fill)
-    return JobFeatures(prepared.name, f, prepared.atom_array, prepared.chains)
+    return JobFeatures(f, prepared.atom_array, prepared.chains)

@@ -64,7 +64,7 @@ def case(request: pytest.FixtureRequest, model: PromeraModel) -> tuple:
 @needs_captures
 @pytest.mark.parametrize("tag", TAGS)
 def test_pipeline_matches_reference_features(tag, monkeypatch):
-    from mufold import Job, Ligand, Protein
+    from mufold import Assembly, Ligand, Protein
     from mufold.models.promera.data import features_for_job
 
     monkeypatch.setenv("PROMERA_CCD", str(CCD))
@@ -72,10 +72,8 @@ def test_pipeline_matches_reference_features(tag, monkeypatch):
     ubiquitin = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
     dimer = "GSHMKTAYIAKQRQISFVKSHFSRQ"
     jobs = {
-        "ubiquitin": Job("ubiquitin", (Protein(ubiquitin, ids="A1"),)),
-        "dimer_atp_zn": Job(
-            "dimer_atp_zn", (Protein(dimer, ids=("A1", "A2")), Ligand("ATP", ids="B1"), Ligand("ZN", ids="C1"))
-        ),
+        "ubiquitin": Assembly((Protein(ubiquitin, ids="A1"),)),
+        "dimer_atp_zn": Assembly((Protein(dimer, ids=("A1", "A2")), Ligand("ATP", ids="B1"), Ligand("ZN", ids="C1"))),
     }
     # Seed NumPy before conformer jitter.
     feats = features_for_job(jobs[tag], rng=np.random.RandomState(0)).features

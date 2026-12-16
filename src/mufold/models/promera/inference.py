@@ -14,7 +14,7 @@ from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.promera.config import NUM_TOKENS, InferenceConfig, promera_2606
 from mufold.models.promera.data.ccd import PROTEIN, TOKEN_INDEX, letter_to_rname
 from mufold.models.promera.data.conditioning import DistanceConditioning
@@ -96,7 +96,6 @@ class FoldOptions(PredictionOptions, total=False):
 
 @dataclass
 class Prediction(RankedPrediction):
-    name: str
     coords: np.ndarray  # [samples, n_atoms, 3], unpadded
     confidence: ConfidenceOutputs
     summaries: tuple[Summary, ...]
@@ -343,7 +342,7 @@ def _apply_soft_features(
 
 
 def _prepare_job(
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     k_feat: jax.Array,
     taxonomy: Taxonomy | None,
@@ -358,7 +357,7 @@ def _prepare_job(
             "alongside a pre-featurized JobFeatures"
         )
 
-    def _featurize(j: Job) -> JobFeatures:
+    def _featurize(j: Assembly) -> JobFeatures:
         rng = np.random.RandomState(np.asarray(jax.random.key_data(k_feat), np.uint32).ravel())
         return features_for_job(j, rng=rng, taxonomy=taxonomy, epitopes=epitopes, conditioning=conditioning)
 
@@ -419,7 +418,7 @@ def _parse_options(options: FoldOptions) -> dict[str, Any]:
 
 def precompile(
     model: PromeraModel | Pending[PromeraModel],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -454,7 +453,7 @@ def precompile(
 
 def predict(
     model: PromeraModel | Pending[PromeraModel],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -467,7 +466,7 @@ def predict(
 
 def steered_predict(
     model: PromeraModel | Pending[PromeraModel],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -484,7 +483,7 @@ def steered_predict(
 
 def _predict(
     model: PromeraModel | Pending[PromeraModel],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey,
     options: FoldOptions,
@@ -641,7 +640,6 @@ def _predict(
         chain_pair_iptm=chain_pair_iptm,
     )
     return Prediction(
-        name=built.name,
         coords=coords_np,
         confidence=confidence,
         summaries=summaries,

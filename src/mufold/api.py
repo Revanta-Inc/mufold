@@ -17,7 +17,7 @@ import numpy as np
 
 from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
-from mufold.job import DNA, RNA, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, Assembly, AtomRef, Bond, Ligand, Modification, Protein, resolved_chain_ids
 from mufold.output import sample_mean_plddt, write_confidence, write_distogram
 from mufold.prediction import Sample, StructurePrediction
 from mufold.soft import SoftInputs, SoftSequence
@@ -69,7 +69,7 @@ class PreparedPrediction:
     """A ``PredictionJobInput`` resolved into the arguments of a prediction."""
 
     model: str
-    job: Job
+    job: Assembly
     seed: int
     recycling_steps: int | None
     sampling_steps: int | None
@@ -80,7 +80,7 @@ class PreparedPrediction:
 def prepare_prediction(
     job_input: Mapping[str, Any],
     *,
-    name: str,
+    name: str = "prediction",
     resolve_file: FileResolver = file_path,
     resolved_chains: Sequence[Mapping[str, Any]] | None = None,
     resolved_options: Mapping[str, Any] | None = None,
@@ -97,9 +97,12 @@ def prepare_prediction(
     options = _without_nulls(resolved_options) if resolved_options is not None else job_input.get("options", {})
     resolved_ids: dict[int, Any] | None = None
     if resolved_chains is not None:
-        resolved_ids = {int(group["component_index"]): group["chain_ids"] for group in resolved_chains}
+        resolved_ids = {
+            int(group["component_index"]): group["ids"] if "ids" in group else group["chain_ids"]
+            for group in resolved_chains
+        }
         if len(resolved_chains) != len(components) or set(resolved_ids) != set(range(len(components))):
-            raise ValueError("resolved_chains must list each assembly component exactly once")
+            raise ValueError(f"{name}: resolved_chains must list each assembly component exactly once")
 
     custom_by_code: dict[str, Component] = {}
     for custom in assembly.get("custom_components", []):
@@ -118,7 +121,7 @@ def prepare_prediction(
         if resolved_ids is not None:
             chains: dict[str, Any] = {"ids": resolved_ids[index]}
         else:
-            chains = {"ids": comp.get("chain_ids"), "copies": comp.get("copies")}
+            chains = {"ids": comp.get("ids", comp.get("chain_ids")), "copies": comp.get("copies")}
         kind = comp["kind"]
         mods = [
             Modification(m["position"], custom_by_code.get(m["ccd_code"], m["ccd_code"]))
@@ -165,14 +168,13 @@ def prepare_prediction(
         else:
             raise ValueError(f"unsupported component kind: {kind}")
 
-    bonds = [
-        Bond(
-            (b["atom1"]["chain_id"], int(b["atom1"]["residue"]), b["atom1"]["atom_name"]),
-            (b["atom2"]["chain_id"], int(b["atom2"]["residue"]), b["atom2"]["atom_name"]),
-        )
-        for b in assembly.get("bonds", [])
-    ]
-    job = Job(name=name, sequences=entries, bonds=bonds)
+    def atom(ref: Mapping[str, Any]) -> AtomRef:
+        if ("atom_name" in ref) == ("atom_map" in ref):
+            raise ValueError("supply exactly one of atom_name or atom_map")
+        return ref["chain_id"], int(ref["residue"]), ref["atom_name"] if "atom_name" in ref else int(ref["atom_map"])
+
+    bonds = [Bond(atom(b["atom1"]), atom(b["atom2"])) for b in assembly.get("bonds", [])]
+    job = Assembly(components=entries, bonds=bonds)
     # Soft sequences apply to every chain of their component, including chain IDs mufold assigns.
     chain_ids = resolved_chain_ids(job) if soft_specs else []
     soft_sequences = [

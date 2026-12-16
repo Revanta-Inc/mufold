@@ -1,6 +1,6 @@
 import pytest
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models.promera.data.ccd import component_store
 from mufold.models.promera.inference import predict, steered_predict
 from mufold.models.promera.tests.test_design import model as model
@@ -12,7 +12,7 @@ def test_pair_steering(model):
         component_store()
     except FileNotFoundError:
         pytest.skip("Promera's converted reference CCD store is required")
-    job = Job("steering", [Protein("ACDE", ids="A", unpaired_msa="")])
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa="")])
     check_prediction(
         predict,
         steered_predict,

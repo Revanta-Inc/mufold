@@ -5,7 +5,7 @@ import numpy as np
 
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol
-from mufold.models.nesso1.data.job import Job
+from mufold.models.nesso1.data.job import Assembly
 from mufold.models.nesso1.data.structure import Target, build_structure
 from mufold.models.nesso1.data.tokenize import Tokenized, tokenize_structure
 
@@ -309,7 +309,7 @@ def featurize(
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     esm: Mapping[str, np.ndarray] | None = None,
     ccd: Any = None,

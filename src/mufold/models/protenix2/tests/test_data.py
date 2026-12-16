@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from biotite.structure import AtomArray
 
-from mufold import DNA, RNA, Job, Ligand, Modification, Protein, Template
+from mufold import DNA, RNA, Assembly, Ligand, Modification, Protein, Template
 from mufold.models.protenix2.data import (
     EncodedTemplate,
     encode_template,
@@ -132,7 +132,7 @@ def test_polymer_leaving_atoms():
 @needs_store
 def test_smiles_conformers_are_seeded():
     def ref_pos(seed):
-        job = Job("j", [Ligand(smiles="CC(=O)Nc1ccc(O)cc1", seed=seed)])
+        job = Assembly([Ligand(smiles="CC(=O)Nc1ccc(O)cc1", seed=seed)])
         return features_for_job(job, ref_pos_augment=False).features["ref_pos"]
 
     np.testing.assert_array_equal(ref_pos(3), ref_pos(3))
@@ -141,7 +141,7 @@ def test_smiles_conformers_are_seeded():
 
 @needs_store
 def test_templates_reach_the_features_unless_switched_off():
-    job = Job("j", [Protein(sequence=TEMPLATE_QUERY, templates=nanobody_templates_from_atoms())])
+    job = Assembly([Protein(sequence=TEMPLATE_QUERY, templates=nanobody_templates_from_atoms())])
     on = features_for_job(job, ref_pos_augment=False).features
     off = features_for_job(job, ref_pos_augment=False, use_templates=False).features
     assert on["template_pseudo_beta_mask"][:2].any()
@@ -232,7 +232,7 @@ def test_from_atoms_reads_mse_as_met():
 @needs_store
 def test_from_atoms_templates_land_on_their_chains_tokens():
     template = Template(_structure([(1, "MET"), (2, "LYS"), (4, "GLY"), (5, "ALA")]), "A")
-    job = Job("j", [Protein(sequence="GSWTEH"), Protein(sequence="MKTGAV", templates=[template])])
+    job = Assembly([Protein(sequence="GSWTEH"), Protein(sequence="MKTGAV", templates=[template])])
     features = features_for_job(job, ref_pos_augment=False).features
     assert features["template_aatype"][0].tolist() == [GAP] * 6 + _types("MET", "LYS", "-", "GLY", "ALA", "-")
     assert not features["template_aatype"][1:].any()

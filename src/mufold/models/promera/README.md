@@ -25,15 +25,14 @@ Promera also supports **taxonomy**, **epitope**, and **distance conditioning**
 ## Quick start
 
 ```python
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models import promera
 from mufold.output import write_prediction
 
 model = promera.load_model()  # loads in the background
 
-job = Job(
-    name="example",
-    sequences=[
+job = Assembly(
+    components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],

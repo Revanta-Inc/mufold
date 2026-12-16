@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from biotite.structure import AtomArray
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.protenix2.data import JobFeatures, features_for_job, pad_features
 from mufold.models.protenix2.inference import PadTo, predict
 from mufold.models.protenix2.inputs import model_inputs, representative_atoms
@@ -30,7 +30,7 @@ TOLERANCE = 1e-5
 def job():
     if needs_store.mark.args[0]:
         pytest.skip(needs_store.mark.kwargs["reason"])
-    spec = Job("padded", (Protein("MKTAYIAKQRQ", unpaired_msa=A3M), Protein("GSHMEELL"), Ligand("ATP")))
+    spec = Assembly((Protein("MKTAYIAKQRQ", unpaired_msa=A3M), Protein("GSHMEELL"), Ligand("ATP")))
     return features_for_job(spec, rng=np.random.default_rng(0))
 
 
@@ -212,7 +212,7 @@ def test_fake_cuda_non_prefix_and_9k_scaling(monkeypatch) -> None:
     monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "0")
     out = predict(
         model,
-        JobFeatures("fake", features, AtomArray(3)),
+        JobFeatures(features, AtomArray(3)),
         precision="fp32",
         keep_confidence_logits=True,
         sampler=SamplerConfig(1, 2),

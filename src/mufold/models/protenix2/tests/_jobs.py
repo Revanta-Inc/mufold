@@ -2,7 +2,7 @@ import functools
 
 import pytest
 
-from mufold import DNA, RNA, Bond, Job, Ligand, Modification, Protein
+from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
 
 __all__ = ["COMPLEX", "PEPTIDE", "needs_store", "store_available"]
 
@@ -23,10 +23,9 @@ needs_store = pytest.mark.skipif(
     reason="build $MUFOLD_WEIGHTS/protenix2/conformers.npz with python -m mufold.models.protenix2.convert.conformers",
 )
 
-PEPTIDE = Job("peptide", [Protein(sequence="GSWTEHKSPDGRTYY")])
+PEPTIDE = Assembly([Protein(sequence="GSWTEHKSPDGRTYY")])
 
-COMPLEX = Job(
-    "complex",
+COMPLEX = Assembly(
     [
         Protein(
             sequence="MKTAYIAKQRQISFVKSHFSRQ",

@@ -6,7 +6,7 @@ import numpy as np
 from biotite.structure import AtomArray
 
 from mufold.ccd import Component
-from mufold.job import Entry, Job, Ligand, resolved_chain_ids
+from mufold.job import Assembly, Entry, Ligand, resolved_chain_ids
 from mufold.models.promera.data.ccd import (
     BRANCHED,
     DNA,
@@ -88,15 +88,16 @@ def _residue_names(entry: Entry, mol_type: str) -> list[str]:
     return [mods[i] if i in mods else letter_to_rname(letter, mol_type) for i, letter in enumerate(entry.sequence)]
 
 
-def build_structure(job: Job) -> Structure:
+def build_structure(job: Assembly) -> Structure:
     """The job's chains, entry by entry and copy by copy, with its bonds as connections."""
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
-    custom = collect_components(job.sequences)
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    custom = collect_components(job.components)
     components: dict[str, Component] = dict(custom)
-    used = used_component_codes(job.sequences)
+    used = used_component_codes(job.components)
     assigned_ids = resolved_chain_ids(job)
     chains = []
-    for entity_id, (entry, entry_ids) in enumerate(zip(job.sequences, assigned_ids, strict=True), start=1):
+    smiles_atom_names = {}
+    for entity_id, (entry, entry_ids) in enumerate(zip(job.components, assigned_ids, strict=True), start=1):
         mol_type = ENTITY_TYPES[entry.entity_type]
         keep_leaving = not mol_type.startswith("polymer")
         if isinstance(entry, Ligand) and entry.smiles is not None:
@@ -104,6 +105,7 @@ def build_structure(job: Job) -> Structure:
             used.add(code)
             comp = Component.from_smiles(entry.smiles, code=code, seed=entry.seed)
             components[code] = comp
+            smiles_atom_names.update(dict.fromkeys(entry_ids, comp.atom_name.tolist()))
             residues = (Residue(code, 1, residue_template_from_component(comp, keep_leaving)),)
         else:
             residues = tuple(
@@ -118,10 +120,7 @@ def build_structure(job: Job) -> Structure:
             )
         is_cyclic = not isinstance(entry, Ligand) and entry.cyclic
         chains.extend(Chain(chain_id, entity_id, mol_type, residues, cyclic=is_cyclic) for chain_id in entry_ids)
-    connections = tuple(
-        Connection(bond.atom1[0], bond.atom1[1], bond.atom1[2], bond.atom2[0], bond.atom2[1], bond.atom2[2])
-        for bond in job.bonds
-    )
+    connections = tuple(Connection(*atom1, *atom2) for atom1, atom2 in job.named_bonds(smiles_atom_names))
     return Structure(tuple(chains), connections, components)
 
 

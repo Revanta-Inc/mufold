@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import DNA, RNA, Job, Ligand, Protein
+from mufold import DNA, RNA, Assembly, Ligand, Protein
 from mufold.design import PairContacts
 from mufold.models.boltz2.config import (
     Boltz2Config,
@@ -34,8 +34,7 @@ pytestmark = pytest.mark.skipif(
     reason="no converted molecule store (python -m mufold.models.boltz2.data.mols ~/.boltz/mols ...)",
 )
 
-JOB = Job(
-    "mixed",
+JOB = Assembly(
     [
         Protein("MKTAY", ids=("A", "C")),
         Ligand("EDO", ids=("B",)),
@@ -129,7 +128,7 @@ def test_samples_expose_native_coordinates_and_confidences(result, padding):
 
 def test_pair_steering_preserves_prediction_and_padding(monkeypatch):
     model = toy_model()
-    job = Job("steering", [Protein("ACDE", ids="A")])
+    job = Assembly([Protein("ACDE", ids="A")])
     prepared = features_for_job(job)
     pad = replace(PadTo.fit([prepared]), tokens=prepared.n_token + 3, atoms=prepared.n_allocated_atom + 32)
     check_prediction(

@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.design import (
     AMINO_ACIDS,
     BinderTargetContact,
@@ -33,7 +33,7 @@ TARGET_MSA = ">q\nMKTAYIAKQ\n>a\nMKTAYLAKQ\n>b\nMRTAYIAK-\n"
 
 def job(binder: str = "WWWG", *, with_msa: bool = True):
     target = Protein("MKTAYIAKQ", unpaired_msa=TARGET_MSA if with_msa else None)
-    return features_for_job(Job("design", (target, Protein(binder), Ligand("ATP"))), ref_pos_augment=False)
+    return features_for_job(Assembly((target, Protein(binder), Ligand("ATP"))), ref_pos_augment=False)
 
 
 def probabilities(sequence: str) -> jax.Array:
@@ -153,7 +153,7 @@ def test_confidence_objectives_reach_the_sequence(templates, on_cpu) -> None:
 
 
 def test_binder_homologs_are_rejected(templates) -> None:
-    spec = Job("homolog", (Protein("MKTAYIAKQ"), Protein("WWWGKL", unpaired_msa=">q\nWWWGKL\n>h\nWWWAKL\n")))
+    spec = Assembly((Protein("MKTAYIAKQ"), Protein("WWWGKL", unpaired_msa=">q\nWWWGKL\n>h\nWWWAKL\n")))
     base = features_for_job(spec, ref_pos_augment=False)
     with pytest.raises(ValueError, match="query copies and gaps"):
         ProtenixDesignFeatures(base, binder_rows(base.features), templates=templates)

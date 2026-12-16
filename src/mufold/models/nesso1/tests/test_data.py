@@ -9,7 +9,7 @@ from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol, ccd_store, default_store_path
 from mufold.models.nesso1.data.crop import select_pocket_token_indices
 from mufold.models.nesso1.data.featurizer import features_for_job, random_rotations
-from mufold.models.nesso1.data.job import Job, Ligand, Protein
+from mufold.models.nesso1.data.job import Assembly, Ligand, Protein
 from mufold.models.nesso1.data.structure import build_structure
 from mufold.models.nesso1.data.tokenize import tokenize_structure
 from mufold.models.nesso1.tests import _fixtures as fx
@@ -35,7 +35,7 @@ def store():
     return ccd_store(STORE if exists(STORE) else None)
 
 
-def job_from_schema(schema: dict, esm: dict[str, np.ndarray], name: str) -> Job:
+def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> Assembly:
     entries: list[Protein | Ligand] = []
     for item in schema["sequences"]:
         kind = next(iter(item))
@@ -51,19 +51,19 @@ def job_from_schema(schema: dict, esm: dict[str, np.ndarray], name: str) -> Job:
         affinity = prop.get("affinity")
         if isinstance(affinity, dict) and "binder" in affinity:
             binder = affinity["binder"]
-    return Job(name=name, sequences=entries, affinity_binder=binder)
+    return Assembly(components=entries, affinity_binder=binder)
 
 
-def load_case(case: str) -> tuple[Job, dict[str, np.ndarray]]:
+def load_case(case: str) -> tuple[Assembly, dict[str, np.ndarray]]:
     fixture = fx.load_fixture("pipeline", f"pipeline_{case}")
     meta = json.loads(str(fixture["meta"]))
     esm = {k.removeprefix("in.esm."): v for k, v in fixture.items() if k.startswith("in.esm.")}
-    job = job_from_schema(meta["schema"], esm, meta["case"])
+    job = job_from_schema(meta["schema"], esm)
     reference = {k.removeprefix("out."): v for k, v in fixture.items() if k.startswith("out.")}
     return job, reference
 
 
-def load_end_to_end_case() -> tuple[Job, dict[str, np.ndarray]]:
+def load_end_to_end_case() -> tuple[Assembly, dict[str, np.ndarray]]:
     fixture = fx.load_fixture("end_to_end", "smiles")
     schema = json.loads(str(fixture["meta"]))["yaml"]
     reference = {k.removeprefix("feat:"): v for k, v in fixture.items() if k.startswith("feat:")}
@@ -74,7 +74,7 @@ def load_end_to_end_case() -> tuple[Job, dict[str, np.ndarray]]:
     embedding = np.zeros((len(sequence) + 2, reference["s_esm"].shape[-1]), np.float32)
     embedding[1:-1][reference["residue_index"][protein]] = reference["s_esm"][protein]
     esm = {e["protein"]["id"]: embedding for e in schema["sequences"] if "protein" in e}
-    return job_from_schema(schema, esm, "end_to_end"), reference
+    return job_from_schema(schema, esm), reference
 
 
 @needs_store
@@ -158,8 +158,8 @@ def test_pocket_crop_always_keeps_every_ligand_token() -> None:
 
 @needs_store
 def test_chains_are_ordered_entity_by_entity() -> None:
-    job = Job(
-        sequences=(
+    job = Assembly(
+        components=(
             Protein("A", "MADQL"),
             Ligand("B", ccd="ATP"),
             Protein("C", "MADQL"),
@@ -176,12 +176,12 @@ def test_chains_are_ordered_entity_by_entity() -> None:
 @needs_store
 def test_gap_character_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unsupported or unknown residue token"):
-        build_structure(Job(sequences=(Protein("A", "MA-D"),)), ccd=store())
+        build_structure(Assembly(components=(Protein("A", "MA-D"),)), ccd=store())
 
 
 @needs_store
 def test_s_esm_rejects_a_length_mismatch() -> None:
-    job = Job(sequences=(Protein("A", "MADQL"),))
+    job = Assembly(components=(Protein("A", "MADQL"),))
     target = build_structure(job, ccd=store())
     tokens, _ = tokenize_structure(target.structure)
     from mufold.models.nesso1.data.featurizer import esm_features

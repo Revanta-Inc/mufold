@@ -271,14 +271,14 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         pending: Pending[object] = Pending(lambda _: object(), shape=object())
         return LoadedModel(spec=spec, pending=pending)
 
-    msa_calls: list[str] = []
+    msa_calls: list[int] = []
 
     def fake_fetch_msas(job, *, host_url, cache):
-        msa_calls.append(job.name)
+        msa_calls.append(len(job.components))
         obs = active_progress()
         if obs is not None:
             obs.on_msa_complete(num_sequences=12, cached=True)
-        return replace(job, sequences=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.sequences])
+        return replace(job, components=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.components])
 
     def fake_run_predict(loaded, job, *, num_samples=1, **kwargs):
         obs = active_progress()
@@ -332,7 +332,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert result_doc.status == "succeeded"
     assert result_doc.model == "opendde2:co"
     assert result_doc.completed_at is not None
-    assert [(g.component_index, g.kind, g.chain_ids) for g in result_doc.resolved_chains] == [(0, "protein", ["A"])]
+    assert [(g.component_index, g.kind, g.ids) for g in result_doc.resolved_chains] == [(0, "protein", ["A"])]
     assert result_doc.result is not None
     [sample] = result_doc.result.samples
     assert sample.rank == 0
@@ -367,7 +367,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         ]
     )
     assert code == 0
-    assert msa_calls == ["multi"]
+    assert msa_calls == [2]
     multi_dir = tmp_path / "multi"
     assert (multi_dir / "a0001.bcif").is_file()
     assert (multi_dir / "a0001_pae.npz").is_file()
@@ -381,7 +381,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
     assert msa_refs == [f"msa/{i}_unpaired.a3m" for i in range(2)]
     assert (multi_dir / "msa" / "1_unpaired.a3m").read_text() == ">query\nGG\n"
     multi_result = PredictionJob.model_validate(yaml.safe_load((multi_dir / "result.yaml").read_text()))
-    assert [(g.component_index, g.kind, g.chain_ids) for g in multi_result.resolved_chains] == [
+    assert [(g.component_index, g.kind, g.ids) for g in multi_result.resolved_chains] == [
         (0, "protein", ["A"]),
         (1, "protein", ["B"]),
     ]
@@ -452,11 +452,13 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
             console=console,
         )
 
-    # Pydantic schema enforces OpenAPI constraints.
+    # Accept earlier run files while writing the same field as the Python API.
+    component = ProteinComponent.model_validate({"sequence": "AA", "chain_ids": ["A"]})
+    assert component.document()["ids"] == ["A"]
     with pytest.raises(ValidationError):
-        ProteinComponent(sequence="AA", chain_ids=["A", "A"])
+        ProteinComponent(sequence="AA", ids=["A", "A"])
     with pytest.raises(ValidationError):
-        ProteinComponent(sequence="AA", chain_ids=["A"], copies=2)
+        ProteinComponent(sequence="AA", ids=["A"], copies=2)
 
 
 def test_rich_progress_renders_all_stages():
@@ -563,12 +565,12 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
         return LoadedModel(spec=spec, pending=Pending(lambda _: object(), shape=object()))
 
     def fake_fetch_msas(job, **kw):
-        seen["msa_types"] = [type(s) for s in job.sequences]
+        seen["msa_types"] = [type(s) for s in job.components]
         return replace(
             job,
-            sequences=[
+            components=[
                 replace(e, unpaired_msa=f">query\n{e.sequence}\n") if isinstance(e, (Protein, RNA)) else e
-                for e in job.sequences
+                for e in job.components
             ],
         )
 
@@ -597,9 +599,9 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
         ]
     )
     assert code == 0
-    assert [type(s) for s in seen["job"].sequences] == [Protein, DNA, RNA, Ligand, Ligand]
-    assert seen["job"].sequences[3].smiles == "CC(=O)O"
-    assert seen["job"].sequences[4].ccd == ("ATP", "MG")
+    assert [type(s) for s in seen["job"].components] == [Protein, DNA, RNA, Ligand, Ligand]
+    assert seen["job"].components[3].smiles == "CC(=O)O"
+    assert seen["job"].components[4].ccd == ("ATP", "MG")
 
     run_doc = PredictionJobInput.model_validate(yaml.safe_load((tmp_path / "mixed" / "run.yaml").read_text()))
     assert [type(c) for c in run_doc.assembly.components] == [

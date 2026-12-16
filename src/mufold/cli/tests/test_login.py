@@ -22,6 +22,7 @@ def _credentials(config: Path) -> dict[str, dict[str, object]]:
 
 @pytest.fixture
 def config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    monkeypatch.delenv("MU_TOKEN", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("MU_API_URL", API)
     return tmp_path

@@ -151,7 +151,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
 
     from biotite.structure import Atom, array
 
-    from mufold import Job, Protein, Template
+    from mufold import Assembly, Protein, Template
     from mufold.models.alphafold2.colabfold import config as cf_config
     from mufold.models.alphafold2.config import model_config
     from mufold.models.alphafold2.inference import Model, predict
@@ -198,8 +198,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
 
     monkeypatch.setattr("mufold.models.alphafold2.inference._run_multimer", fake_run_multimer)
     multimer_model = Model("model_1_multimer_v3", model_config("model_1_multimer_v3"), fake_multimer)
-    job_multi = Job(
-        "heteromer",
+    job_multi = Assembly(
         [
             Protein(
                 seq_a,
@@ -243,7 +242,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
         lambda seqs, **_kw: {s: ChainAlignments(unpaired=f">q\n{s}\n>h1\nACDEFGK\n", paired=None) for s in seqs},
     )
     monomer_model = Model("model_1_ptm", model_config("model_1_ptm"), fake_monomer)
-    res_mono = predict(monomer_model, Job("mono", [Protein(seq_a, templates=[Template(atoms, "T")])]), fetch_msas=True)
+    res_mono = predict(monomer_model, Assembly([Protein(seq_a, templates=[Template(atoms, "T")])]), fetch_msas=True)
     assert res_mono.sequences == [seq_a]
     assert res_mono.extra["msa_depth"] == 2
     assert bool(np.asarray(seen_monomer["batch"]["template_all_atom_masks"]).any())
@@ -299,8 +298,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
     with pytest.raises(TypeError, match="on Protein entries"):
         predict(cf_model, job_multi, msas=[])
 
-    job_reordered = Job(
-        "cf_align",
+    job_reordered = Assembly(
         [
             Protein(
                 seq_a,
@@ -323,8 +321,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
     assert int(cf_msa[2, len(seq_a) - 1]) == aa_idx["R"]
     assert int(cf_msa[2, len(seq_a) + len(seq_b) - 1]) == aa_idx["R"]
 
-    job_unequal_unkeyed = Job(
-        "cf_unequal_raw",
+    job_unequal_unkeyed = Assembly(
         [
             Protein(seq_a, ids="A", paired_msa=f">q\n{seq_a}\n>r1\nACDEFGK\n>r2\nACDEFGR\n"),
             Protein(seq_b, ids="B", paired_msa=f">q\n{seq_b}\n>r1\nIKLMNPE\n"),
@@ -342,9 +339,9 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
         lambda *_a, **_kw: pytest.fail("fetch_alignments should not be called for invalid jobs"),
     )
     with pytest.raises(ValueError, match="ligand"):
-        predict(multimer_model, Job("lig", [Protein(seq_a), Ligand("ATP")]), fetch_msas=True)
+        predict(multimer_model, Assembly([Protein(seq_a), Ligand("ATP")]), fetch_msas=True)
     with pytest.raises(ValueError, match="monomer model"):
-        predict(monomer_model, Job("two", [Protein(seq_a), Protein(seq_b)]), fetch_msas=True)
+        predict(monomer_model, Assembly([Protein(seq_a), Protein(seq_b)]), fetch_msas=True)
     cf_ptm_model = Model(
         "model_1_ptm",
         cf_config.model_config("model_1_ptm", recycling_steps=1),
@@ -353,7 +350,7 @@ def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypat
         options=cf_model.options,
     )
     with pytest.raises(NotImplementedError, match="ColabFold ptm templates"):
-        predict(cf_ptm_model, Job("ptm_t", [Protein(seq_a, templates=[Template(atoms, "T")])]), fetch_msas=True)
+        predict(cf_ptm_model, Assembly([Protein(seq_a, templates=[Template(atoms, "T")])]), fetch_msas=True)
 
 
 @pytest.mark.slow

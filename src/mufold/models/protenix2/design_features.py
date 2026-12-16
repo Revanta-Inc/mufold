@@ -7,7 +7,7 @@ import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.inputs import token_rows
-from mufold.job import Job, Protein
+from mufold.job import Assembly, Protein
 from mufold.models.protenix2.data import features_for_job
 from mufold.models.protenix2.data.constants import PROTEIN_ONE_TO_CCD, STD_RESIDUES
 from mufold.models.protenix2.data.pipeline import JobFeatures
@@ -67,7 +67,9 @@ def build_atom_templates(*, conformer_namespace: str = "protenix2") -> AtomTempl
         for aa, letter in enumerate(AMINO_ACIDS):
             sequence, row = ("GG" + letter, 2) if terminal else ("G" + letter + "G", 1)
             job = features_for_job(
-                Job("residue", (Protein(sequence),)), ref_pos_augment=False, conformer_namespace=conformer_namespace
+                Assembly((Protein(sequence),)),
+                ref_pos_augment=False,
+                conformer_namespace=conformer_namespace,
             )
             f = job.features
             indices = np.flatnonzero(f["atom_to_token_idx"] == row)

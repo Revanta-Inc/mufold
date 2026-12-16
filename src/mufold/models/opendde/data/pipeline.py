@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mufold.job import DNA, RNA, Job, Ligand, Protein
+from mufold.job import DNA, RNA, Assembly, Ligand, Protein
 from mufold.models.opendde.data.constants import STD_RESIDUES
 from mufold.models.opendde.data.constraints import DistanceConstraintLike, resolve_distance_constraint
 from mufold.models.opendde.data.design import sanitize_masked_external_features, sanitize_unknown_residue_atoms
@@ -49,7 +49,7 @@ class JobFeatures(PreparedJob):
 
 
 def _chain_msas(
-    job: Job,
+    job: Assembly,
     chains: Sequence[Chain],
     asym_id: np.ndarray,
     *,
@@ -58,7 +58,7 @@ def _chain_msas(
     """One alignment input per chain copy, in asym order."""
     out: list[ChainMsa] = []
     for index, chain in enumerate(chains):
-        entity = job.sequences[chain.entity_id]
+        entity = job.components[chain.entity_id]
         if isinstance(entity, Ligand):
             out.append(ChainMsa("ligand", "X" * int(np.count_nonzero(asym_id == index))))
             continue
@@ -75,11 +75,11 @@ def _chain_msas(
     return out
 
 
-def _chain_templates(job: Job, chains: Sequence[Chain], chain_msas: Sequence[ChainMsa]) -> list[ChainTemplates]:
+def _chain_templates(job: Assembly, chains: Sequence[Chain], chain_msas: Sequence[ChainMsa]) -> list[ChainTemplates]:
     encoded: dict[int, tuple[EncodedTemplate, ...]] = {}
     out: list[ChainTemplates] = []
     for chain, msa in zip(chains, chain_msas, strict=True):
-        entity = job.sequences[chain.entity_id]
+        entity = job.components[chain.entity_id]
         if isinstance(entity, Protein) and entity.templates:
             if chain.entity_id not in encoded:
                 encoded[chain.entity_id] = tuple(encode_template(t, entity.sequence) for t in entity.templates)
@@ -91,7 +91,7 @@ def _chain_templates(job: Job, chains: Sequence[Chain], chain_msas: Sequence[Cha
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     n_queries: int = 32,
     n_keys: int = 128,
@@ -104,13 +104,20 @@ def features_for_job(
 ) -> JobFeatures:
     """Chains without alignments use their query sequence alone."""
     if use_rna_msa is None:
-        use_rna_msa = any(isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.sequences)
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
+        use_rna_msa = any(
+            isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.components
+        )
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
     chains = chains_for_job(job)
     components = resolve_components(job)
+    smiles_atom_names = {
+        chain.chain_id: components[chain.residues[0]].atom_name.tolist()
+        for chain in chains
+        if isinstance(entity := job.components[chain.entity_id], Ligand) and entity.smiles is not None
+    }
     atom_array = apply_covalent_bonds(
         build_atom_array(chains, components=components),
-        job.bonds,
+        job.named_bonds(smiles_atom_names),
         components=components,
     )
     if sanitize_unknown:
@@ -143,4 +150,4 @@ def features_for_job(
             len(features["token_index"]),
         )
 
-    return JobFeatures(name=job.name, features=features, atom_array=atom_array, components=components)
+    return JobFeatures(features=features, atom_array=atom_array, components=components)

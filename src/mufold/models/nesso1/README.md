@@ -20,13 +20,12 @@ differentiable with respect to the protein sequence, based on
 
 ```python
 from mufold.models import nesso1
-from mufold.models.nesso1 import Job, Ligand, Protein
+from mufold.models.nesso1 import Assembly, Ligand, Protein
 
 model = nesso1.load_model()  # loads Nesso-1 and ESM-2 in the background
 
-job = Job(
-    name="example",
-    sequences=[
+job = Assembly(
+    components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],

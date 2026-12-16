@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.sequences import (
     RCSB_GRAPHQL_URL,
     ResolvedInput,
@@ -106,9 +106,7 @@ def test_resolve_sequence_and_constructors():
     client = _mock_client()
 
     assert resolve_sequence(" acde ", client=client) == [("ACDE", None)]
-    assert resolve_sequence("uniprot:P0CG48:1-5,72-", client=client) == [
-        (UBQ[:5] + UBQ[71:], "uniprot:P0CG48:1-5,72-")
-    ]
+    assert resolve_sequence("uniprot:P0CG48:1-5,72-", client=client) == [(UBQ[:5] + UBQ[71:], "uniprot:P0CG48:1-5,72-")]
     assert resolve_sequence("pdb:1UBQ:1-6", client=client) == [(UBQ[:6], "pdb:1UBQ:A:1-6")]
     assert resolve_sequence("pdb:4HHB:A,B:2-4", client=client) == [
         ("LSP", "pdb:4HHB:A:2-4"),
@@ -123,9 +121,8 @@ def test_resolve_sequence_and_constructors():
     with pytest.raises(ValueError, match="multiple protein chains"):
         Protein.from_pdb("4HHB", client=client)
 
-    job = Job.from_pdb("4HHB", chains=("A", "B"), residues="1-5", client=client)
-    assert job.name == "4HHB"
-    assert [(p.ids, p.sequence) for p in job.sequences if isinstance(p, Protein)] == [
+    job = Assembly.from_pdb("4HHB", chains=("A", "B"), residues="1-5", client=client)
+    assert [(p.ids, p.sequence) for p in job.components if isinstance(p, Protein)] == [
         (("A",), "VLSPA"),
         (("B",), "VHLTP"),
     ]
@@ -139,9 +136,7 @@ def test_resolve_component():
     assert resolve_component("dna: atcg ", client=client) == [ResolvedInput(kind="dna", sequence="ATCG")]
     assert resolve_component("rna: aucg ", client=client) == [ResolvedInput(kind="rna", sequence="AUCG")]
     assert resolve_component("smiles: CC(=O)O ", client=client) == [ResolvedInput(kind="ligand", smiles="CC(=O)O")]
-    assert resolve_component("ccd: atp, mg ", client=client) == [
-        ResolvedInput(kind="ligand", ccd_codes=("ATP", "MG"))
-    ]
+    assert resolve_component("ccd: atp, mg ", client=client) == [ResolvedInput(kind="ligand", ccd_codes=("ATP", "MG"))]
     assert resolve_component("pdb:1UBQ:1-4", client=client) == [
         ResolvedInput(kind="protein", sequence=UBQ[:4], source="pdb:1UBQ:A:1-4")
     ]

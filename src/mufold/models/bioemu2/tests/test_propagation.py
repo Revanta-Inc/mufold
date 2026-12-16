@@ -13,7 +13,7 @@ import mufold.models.bioemu2.propagation as propagation
 from mufold.convert import load_weights
 from mufold.models.bioemu2._structure import atom_stack
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Job, Protein, features_for_job
+from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.predict import compilation_cache, embed, predict
 from mufold.models.bioemu2.sampler import sampler_from_preset
@@ -30,7 +30,7 @@ def model():
 
 @pytest.fixture
 def prepared():
-    return features_for_job(Job("rollout", [Protein("GW", ids="A")]), window_size=4)
+    return features_for_job(Assembly([Protein("GW", ids="A")]), window_size=4)
 
 
 @pytest.fixture

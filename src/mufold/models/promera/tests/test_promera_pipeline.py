@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import DNA, RNA, Bond, Job, Ligand, Modification, Protein
+from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
 from mufold.models.promera.data.features import features_for_job
 from mufold.models.promera.data.msa import MSA, pair_msas
 from mufold.models.promera.tests._fixtures import fixture_path, needs
@@ -32,8 +32,7 @@ def a3m(sequence):
 
 def jobs():
     return {
-        "complex": Job(
-            "complex",
+        "complex": Assembly(
             (
                 Protein(PROT, ids=("A1", "A2"), unpaired_msa=a3m(PROT)),
                 Protein("GSXWEDLN", ids="B1", modifications=(Modification(3, "SEP"),), unpaired_msa=a3m("GSXWEDLN")),
@@ -51,8 +50,7 @@ def jobs():
                 Bond(("A1", 1, "XX"), ("E1", 1, "PG")),
             ),
         ),
-        "paired": Job(
-            "paired",
+        "paired": Assembly(
             (
                 Protein(PROT, ids="A1", unpaired_msa=a3m(PROT)),
                 Protein("GSXWEDLN", ids="B1", modifications=(Modification(3, "SEP"),), unpaired_msa=a3m("GSXWEDLN")),

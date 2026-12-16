@@ -8,7 +8,7 @@ import numpy as np
 
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol, CCDStore, ccd_store
-from mufold.models.nesso1.data.job import Entry, Job, Ligand, Protein, entity_key
+from mufold.models.nesso1.data.job import Assembly, Entry, Ligand, Protein, entity_key
 
 __all__ = [
     "CONFORMER_SEED",
@@ -83,7 +83,6 @@ class ChainInfo:
 
 @dataclass(frozen=True)
 class Record:
-    id: str
     chains: list[ChainInfo]
     binder_asym_id: int | None = None
 
@@ -345,10 +344,10 @@ class _ChainData:
     residues: list[dict[str, Any]]
 
 
-def _group_entities(job: Job) -> list[tuple[Entry, list[Entry]]]:
+def _group_entities(job: Assembly) -> list[tuple[Entry, list[Entry]]]:
     """``parse_schema``'s ``defaultdict`` grouping: entity order is first-appearance order."""
     groups: dict[tuple, list[Entry]] = {}
-    for entry in job.sequences:
+    for entry in job.components:
         groups.setdefault(entity_key(entry), []).append(entry)
     return [(entries[0], entries) for entries in groups.values()]
 
@@ -426,7 +425,7 @@ def _structure_from_chains(chains_map: dict[str, _ChainData], chain_order: list[
 
 
 def build_structure(
-    job: Job,
+    job: Assembly,
     *,
     ccd: CCDStore | None = None,
     esm: Mapping[str, np.ndarray] | None = None,
@@ -470,7 +469,7 @@ def build_structure(
 
     structure = _structure_from_chains(chains_map, chain_order)
     binder_asym_id = chain_order.index(job.affinity_binder) if job.affinity_binder is not None else None
-    record = _record(structure, entity_to_seq, job.name, binder_asym_id)
+    record = _record(structure, entity_to_seq, binder_asym_id)
 
     # ``InferenceDataset.__getitem__``, in order: drop invalid chains (which
     # zeroes `coords`), then name the single protein-ligand interface.
@@ -496,7 +495,6 @@ def build_structure(
 def _record(
     structure: Structure,
     entity_to_seq: dict[int, str],
-    name: str,
     binder_asym_id: int | None,
 ) -> Record:
     protein = const.chain_type_ids["PROTEIN"]
@@ -510,12 +508,12 @@ def _record(
         if mol_type == protein and entity_id in entity_to_seq:
             msa_id = hashlib.md5(entity_to_seq[entity_id].encode("utf-8")).hexdigest()
         chains.append(ChainInfo(chain_name=str(chain["name"]).strip(), msa_id=msa_id))
-    return Record(id=name, chains=chains, binder_asym_id=binder_asym_id)
+    return Record(chains=chains, binder_asym_id=binder_asym_id)
 
 
-def sequences_by_msa_id(job: Job) -> dict[str, str]:
+def sequences_by_msa_id(job: Assembly) -> dict[str, str]:
     out: dict[str, str] = {}
-    for entry in job.sequences:
+    for entry in job.components:
         if isinstance(entry, Protein):
             out[hashlib.md5(entry.sequence.encode("utf-8")).hexdigest()] = entry.sequence
     return out

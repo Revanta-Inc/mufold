@@ -18,7 +18,7 @@ from tensorferry.cache import CacheLike
 from mufold.cif import cif_file
 from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job, resolved_chain_ids
+from mufold.job import Assembly, resolved_chain_ids
 from mufold.models.alphafold2._inference_batch import (
     _EXECUTABLES as _EXECUTABLES,
 )
@@ -175,7 +175,7 @@ class JobFeatures(PreparedJob):
 
 
 def _af2_atom_array(sequences: Sequence[str], chain_ids: Sequence[str]) -> tuple[AtomArray, np.ndarray]:
-    """Construct a Biotite AtomArray (heavy atoms in AF2 order) and atom_to_token map for a Job."""
+    """Construct a Biotite AtomArray (heavy atoms in AF2 order) and atom_to_token map for an Assembly."""
     chain_col: list[str] = []
     res_ids: list[int] = []
     res_names: list[str] = []
@@ -207,7 +207,7 @@ def _af2_atom_array(sequences: Sequence[str], chain_ids: Sequence[str]) -> tuple
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     multimer: bool | None = None,
     model_name: str | None = None,
@@ -218,7 +218,7 @@ def features_for_job(
     tf_threads: int = 1,
     recycling_steps: int | None = None,
 ) -> JobFeatures:
-    """Prepare a protein-only :class:`mufold.Job` into AlphaFold2 features (monomer or multimer)."""
+    """Prepare a protein-only :class:`mufold.Assembly` into AlphaFold2 features (monomer or multimer)."""
     if model_name is not None:
         inferred_multimer = is_multimer(model_name)
         if multimer is not None and multimer != inferred_multimer:
@@ -258,7 +258,6 @@ def features_for_job(
     meta_features["atom_to_token"] = atom_to_token
     meta_features["atom_mask"] = np.ones(len(atoms), bool)
     return JobFeatures(
-        name=job.name,
         features=meta_features,
         atom_array=atoms,
         sequences=seqs,
@@ -649,7 +648,7 @@ def _predict_multimer(
 @with_precision
 def predict(
     model: Model | Pending[Model],
-    sequences: Job | JobFeatures | str | Sequence[str],
+    sequences: Assembly | JobFeatures | str | Sequence[str],
     *,
     seed: int | None = None,
     key: RandomKey | None = None,
@@ -675,7 +674,7 @@ def predict(
         if pad_to is not None or soft_inputs is not None:
             raise NotImplementedError("pad_to and soft_inputs are supported on profile='deepmind' models")
         if isinstance(sequences, JobFeatures):
-            raise TypeError("ColabFold predict expects a Job or sequence strings, not JobFeatures")
+            raise TypeError("ColabFold predict expects an Assembly or sequence strings, not JobFeatures")
         from mufold.models.alphafold2.colabfold.model import predict as predict_colabfold
 
         return predict_colabfold(
@@ -751,9 +750,9 @@ def predict(
             rows, probs = resolve_soft_rows(sequences, probs_by_pos)
             soft_rows = (rows, probs, soft_inputs)
         return _dispatch_prepared(sequences, soft_rows=soft_rows, rounded=rounded)
-    if isinstance(sequences, Job):
+    if isinstance(sequences, Assembly):
         if msas is not None or templates is not None:
-            raise TypeError("pass MSAs and templates on Protein entries when folding a Job")
+            raise TypeError("pass MSAs and templates on Protein entries when folding an Assembly")
         validate_job(sequences, multimer=shape.multimer, model_name=shape.name)
         job = fetch_job_msas(sequences) if fetch_msas else sequences
         if soft_inputs is not None:
@@ -803,7 +802,7 @@ def predict(
             job=job,
         )
     if soft_inputs is not None:
-        raise TypeError("soft_inputs requires a mufold.Job or JobFeatures")
+        raise TypeError("soft_inputs requires a mufold.Assembly or JobFeatures")
     seqs = [sequences] if isinstance(sequences, str) else list(sequences)
     if shape.multimer:
         if isinstance(msas, ChainAlignments) or (isinstance(msas, Sequence) and msas and isinstance(msas[0], str)):

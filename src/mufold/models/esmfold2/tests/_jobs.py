@@ -1,12 +1,12 @@
 import pytest
 
-from mufold import DNA, RNA, Bond, Entry, Job, Ligand, Modification, Protein
+from mufold import DNA, RNA, Assembly, Bond, Entry, Ligand, Modification, Protein
 from mufold.ccd import ConformerStore
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.tests import _fixtures as fx_
 
 
-def job_from_spec(spec: dict) -> Job:
+def job_from_spec(spec: dict) -> Assembly:
     entries: list[Entry] = []
     for entry in spec["sequences"]:
         kind = entry["type"]
@@ -35,7 +35,7 @@ def job_from_spec(spec: dict) -> Job:
             )
         else:
             entries.append(DNA(entry["sequence"], ids=entry["ids"], modifications=mods))
-    return Job(spec["name"], entries, [Bond(tuple(a), tuple(b)) for a, b in spec.get("bonds", [])])
+    return Assembly(entries, [Bond(tuple(a), tuple(b)) for a, b in spec.get("bonds", [])])
 
 
 @pytest.fixture(name="ccd", scope="module")

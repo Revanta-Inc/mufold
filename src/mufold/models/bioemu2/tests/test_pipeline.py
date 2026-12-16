@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mufold.models.bioemu2.data import Job, Protein, features_for_job
+from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -15,8 +15,7 @@ def test_pipeline(name):
     expected = dict(np.load(FIXTURES / f"pipeline_{name}.npz"))
     chains = json.loads(str(expected.pop("chains")))
     unpaired, paired = json.loads(str(expected.pop("unpaired"))), json.loads(str(expected.pop("paired")))
-    job = Job(
-        name,
+    job = Assembly(
         [
             Protein(seq, ids=chain, unpaired_msa=unpaired[chain], paired_msa=None if paired is None else paired[chain])
             for chain, seq in chains
@@ -47,7 +46,7 @@ def test_duplicate_paired_rows_keep_cross_chain_partners_and_row_budget(max_rows
         unpaired_msa=">q\nGW\n>u1\nG-\n>u2\nGG\n",
         paired_msa=">q\nGW\n>p1\nAW\n>p2\nFW\n>p3\nGW\n",
     )
-    features = features_for_job(Job("duplicates", [a, b]), msa_max_rows=max_rows).features
+    features = features_for_job(Assembly([a, b]), msa_max_rows=max_rows).features
     expected_rows = ["ACDGW", "ACDAW", "ACDFW", "WCDGW", "TTTG-", "---GG"][:max_rows]
     expected = np.asarray([[1 if letter == "-" else TOKEN_IDS[letter] for letter in row] for row in expected_rows])
     np.testing.assert_array_equal(features["msa"].argmax(-1), expected)
@@ -76,17 +75,17 @@ def test_fetch_msas_preserves_explicit_alignments_for_repeated_sequences(monkeyp
         return {seq: ChainAlignments(f">fetched\n{seq}\n", f">fetched-pair\n{seq}\n") for seq in sequences}
 
     monkeypatch.setattr(msa_server, "fetch_alignments", fetch)
-    job = Job("fetch", [supplied, missing, other])
+    job = Assembly([supplied, missing, other])
     result = fetch_msas(job, pairing=False, host_url="https://example.test/msa")
     assert calls == [(["ACD", "GW"], {"pairing": False, "host_url": "https://example.test/msa"})]
-    assert result.sequences[0] is supplied
-    assert result.sequences[0].unpaired_msa == unpaired
-    assert result.sequences[0].paired_msa == paired
-    assert result.sequences[1].unpaired_msa == ">fetched\nACD\n"
-    assert result.sequences[2].paired_msa == ">fetched-pair\nGW\n"
-    assert job.sequences[1] is missing
+    assert result.components[0] is supplied
+    assert result.components[0].unpaired_msa == unpaired
+    assert result.components[0].paired_msa == paired
+    assert result.components[1].unpaired_msa == ">fetched\nACD\n"
+    assert result.components[2].paired_msa == ">fetched-pair\nGW\n"
+    assert job.components[1] is missing
     assert missing.unpaired_msa is None
-    explicit = Job("explicit", [supplied])
+    explicit = Assembly([supplied])
     assert fetch_msas(explicit) is explicit
     assert len(calls) == 1
 
@@ -94,7 +93,7 @@ def test_fetch_msas_preserves_explicit_alignments_for_repeated_sequences(monkeyp
 def test_unknown_residue_x_uses_unk_template_and_rejects_other_noncanonical_letters():
     from mufold.models.bioemu2.data.pipeline import TOKEN_IDS
 
-    prep = features_for_job(Job("unk", [Protein("GXW", ids="A")]), window_size=4)
+    prep = features_for_job(Assembly([Protein("GXW", ids="A")]), window_size=4)
     assert prep.features["res_type"].tolist() == [TOKEN_IDS["G"], 22, TOKEN_IDS["W"]]
     assert prep.features["msa"][0].argmax(-1).tolist() == [TOKEN_IDS["G"], 22, TOKEN_IDS["W"]]
     x_atoms = prep.atom_array[prep.atom_array.res_id == 2]

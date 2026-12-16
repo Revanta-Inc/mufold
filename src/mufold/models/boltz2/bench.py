@@ -98,7 +98,7 @@ def random_model(config: Any, key: Any) -> Any:
 def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     import jax
 
-    from mufold import Job, Protein
+    from mufold import Assembly, Protein
     from mufold.alphabet import AMINO_ACIDS
     from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
     from mufold.models.boltz2.config import boltz2_conf
@@ -110,7 +110,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     model = random_model(tiny_config() if args.tiny else boltz2_conf(), k_model)
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = Job("bench", [Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")])
+    job = Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")])
     feats = features_for_job(job).features
     feats = feats | token_atom_features(feats)
     asym = np.asarray(feats["asym_id"])

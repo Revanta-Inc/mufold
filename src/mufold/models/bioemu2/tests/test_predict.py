@@ -6,7 +6,7 @@ import pytest
 from safetensors.numpy import save_file
 
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Job, JobFeatures, Protein, features_for_job, pad_features
+from mufold.models.bioemu2.data import Assembly, JobFeatures, Protein, features_for_job, pad_features
 from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_centers, distogram_boundaries
 from mufold.models.bioemu2.predict import compilation_cache, load_model, precompile, predict
 from mufold.output import write_prediction
@@ -31,7 +31,7 @@ def model(checkpoint):
 
 
 def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path):
-    job = Job("complex", [Protein("GW", ids="B"), Protein("DC", ids="T")])
+    job = Assembly([Protein("GW", ids="B"), Protein("DC", ids="T")])
     result = predict(model, job, key=4, sampling_steps=2, num_samples=2, kernel="xla")
     assert result.n_sample == 2
     assert result.best == 0
@@ -52,7 +52,7 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
     assert distogram.logits.shape == (4, 4, 5)
     np.testing.assert_array_equal(distogram.token_index, np.arange(4))
     np.testing.assert_array_equal(distogram.asym_id, [0, 0, 1, 1])
-    manifest = write_prediction(result, tmp_path, name=job.name)
+    manifest = write_prediction(result, tmp_path, name="complex")
     assert len(manifest.samples) == 2
     first = manifest.samples[0]
     assert first.confidence is not None
@@ -68,7 +68,7 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
 
 
 def test_pending_loading_and_precompilation_share_cached_executables(checkpoint):
-    job = Job("precompile", [Protein("GW")])
+    job = Assembly([Protein("GW")])
     pending = load_model(checkpoint, config=tiny_config())
     compilation_cache.clear()
     precompile(pending, job, sampling_steps=2, kernel="xla")
@@ -79,7 +79,7 @@ def test_pending_loading_and_precompilation_share_cached_executables(checkpoint)
 
 
 def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
-    job = features_for_job(Job("propagate", [Protein("GW", ids="A")]), window_size=4)
+    job = features_for_job(Assembly([Protein("GW", ids="A")]), window_size=4)
     x0 = np.random.default_rng(5).normal(size=(job.n_atom, 3)).astype(np.float32)
     result = predict(model, job, key=7, starting_coordinates=x0, lag_time_ns=1, sampling_steps=2, kernel="xla")
     assert result.metadata["lag_time_ns"] == 1
@@ -99,7 +99,7 @@ def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
     features["token_idx_at_atom"] = np.where(features["token_idx_at_atom"] == 1, 2, features["token_idx_at_atom"])
     gapped = predict(
         model,
-        JobFeatures("g", features, job.atom_array, job.chains),
+        JobFeatures(features, job.atom_array, job.chains),
         sampling_steps=2,
         num_samples=1,
         kernel="xla",

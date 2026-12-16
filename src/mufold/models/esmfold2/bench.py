@@ -89,7 +89,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
 
     from mufold.alphabet import AMINO_ACIDS
     from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
-    from mufold.job import Job, Protein
+    from mufold.job import Assembly, Protein
     from mufold.models.esmfold2.catalog import CATALOG
     from mufold.models.esmfold2.data import features_for_job
     from mufold.models.esmfold2.design import ESMFold2DesignLoss
@@ -120,9 +120,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
 
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = features_for_job(
-        Job("bench", [Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]), ccd=ccd
-    )
+    job = features_for_job(Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]), ccd=ccd)
     rows = np.flatnonzero(np.asarray(job.features["asym_id"]) == 0)
     features = ESMFold2DesignFeatures(job, rows, templates=build_atom_templates(ccd), ccd=ccd)
     objective = (
@@ -201,7 +199,7 @@ def run_predict(args: argparse.Namespace) -> dict[str, Any]:
     import jax
 
     from mufold.alphabet import AMINO_ACIDS
-    from mufold.job import Job, Protein
+    from mufold.job import Assembly, Protein
     from mufold.models.esmfold2.data import features_for_job
     from mufold.models.esmfold2.inference import (
         FoldOptions,
@@ -217,7 +215,7 @@ def run_predict(args: argparse.Namespace) -> dict[str, Any]:
     model = build_model(args)
     rng = np.random.default_rng(args.seed)
     sequence = "".join(rng.choice(list(AMINO_ACIDS), args.length))
-    job = features_for_job(Job("bench", [Protein(sequence)]), ccd=args.ccd)
+    job = features_for_job(Assembly([Protein(sequence)]), ccd=args.ccd)
     jax.block_until_ready(model)
     build_s = time.perf_counter() - t0
     options: FoldOptions = {"kernel": args.kernel}

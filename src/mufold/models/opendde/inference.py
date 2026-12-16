@@ -14,7 +14,7 @@ from tensorferry.cache import CacheLike
 from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.opendde._inference_features import (
     FoldOptions as FoldOptions,
 )
@@ -155,7 +155,6 @@ def prepare(model: OpenDDE, *, dtype: Any = None) -> OpenDDE:
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    name: str
     coords: np.ndarray | Float[Array, "n_sample n_atom 3"]
     confidence: ConfidenceOutputs
     distogram_logits: np.ndarray | Float[Array, "n_token n_token K"]
@@ -232,7 +231,7 @@ class Prediction(RankedPrediction):
 
 def predict(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -246,7 +245,7 @@ def predict(
 
 def steered_predict(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -309,7 +308,6 @@ def _predict(
     )
     summaries = _summarize(job, coords, confidence, distogram_logits, statics["n_cycle"])
     return Prediction(
-        name=job.name,
         coords=coords,
         confidence=build_af3_confidence_outputs(summaries, job.compact_atom_token, job.n_token, confidence),
         distogram_logits=distogram_logits,
@@ -321,7 +319,7 @@ def _predict(
 
 def precompile(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],

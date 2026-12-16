@@ -5,8 +5,17 @@ import numpy as np
 import pytest
 from biotite.structure.io.pdb import PDBFile
 
+from mufold import Assembly
 from mufold.api import file_path, file_uri, prepare_prediction
 from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
+
+
+def test_assembly_component_ids():
+    component = Protein("AA", ids="X")
+    assembly = Assembly(components=[component])
+    for key in ("ids", "chain_ids"):
+        data = {"components": [{"kind": "protein", "sequence": "AA", key: ["X"]}]}
+        assert prepare_prediction({"model": "boltz2", "assembly": data}).job == assembly
 
 
 def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Path):
@@ -28,12 +37,12 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
                 {"kind": "dna", "sequence": "ACGT", "modifications": None},
                 {"kind": "rna", "sequence": "ACGU"},
                 {"kind": "ligand", "ccd_codes": ["ATP"]},
-                {"kind": "ligand", "smiles": "CCO"},
+                {"kind": "ligand", "smiles": "[CH3:1]CO"},
             ],
             "bonds": [
                 {
                     "atom1": {"chain_id": "A", "residue": 1, "atom_name": "SG"},
-                    "atom2": {"chain_id": "F", "residue": 1, "atom_name": "C1"},
+                    "atom2": {"chain_id": "F", "residue": 1, "atom_map": 1},
                 }
             ],
         },
@@ -44,22 +53,25 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
 
     prepared = prepare_prediction(
         job_input,
-        name="job_1",
         resolve_file=lambda ref: tmp_path / files[ref],
         resolved_chains=[{"component_index": i, "chain_ids": ids} for i, ids in reversed(list(enumerate(resolved)))],
         resolved_options={"seed": 7, "sampling_steps": 20, "num_samples": None},
         resolved_soft_inputs={"atom_topology": "base_sequence"},
     )
 
-    assert [type(entry) for entry in prepared.job.sequences] == [Protein, DNA, RNA, Ligand, Ligand]
+    assert [type(entry) for entry in prepared.job.components] == [Protein, DNA, RNA, Ligand, Ligand]
     assert resolved_chain_ids(prepared.job) == [tuple(ids) for ids in resolved]
-    assert prepared.job.sequences[0].unpaired_msa == ">query\nMKV\n"
-    assert len(prepared.job.bonds) == 1
+    assert prepared.job.components[0].unpaired_msa == ">query\nMKV\n"
+    assert prepared.job.bonds[0].atom2 == ("F", 1, 1)
     # Server-resolved options win over the input's.
     assert (prepared.seed, prepared.sampling_steps, prepared.num_samples) == (7, 20, None)
     assert prepared.soft_inputs is not None
     assert prepared.soft_inputs.atom_topology == "base_sequence"
     assert [s.chain_id for s in prepared.soft_inputs.sequence] == ["A", "B"]
+
+    job_input["assembly"]["bonds"][0]["atom2"]["atom_name"] = "C1"
+    with pytest.raises(ValueError, match="exactly one"):
+        prepare_prediction(job_input, resolve_file=lambda ref: tmp_path / files[ref])
 
     with pytest.raises(ValueError, match="each assembly component exactly once"):
         prepare_prediction(job_input, name="job_1", resolved_chains=[{"component_index": 0, "chain_ids": ["A"]}])
@@ -95,10 +107,10 @@ def test_prepare_prediction_assigns_chains_and_reads_file_uris_without_server_re
         },
     }
 
-    prepared = prepare_prediction(job_input, name="r-local")
+    prepared = prepare_prediction(job_input)
 
     assert resolved_chain_ids(prepared.job) == [("A",), ("B", "C")]
-    assert prepared.job.sequences[1].paired_msa == ">query\nMKV\n"
+    assert prepared.job.components[1].paired_msa == ">query\nMKV\n"
     assert prepared.seed == 0
     assert prepared.soft_inputs is not None
     # Soft sequences follow the chain IDs mufold assigns to their component.
@@ -111,7 +123,6 @@ def test_prepare_prediction_requires_template_file_extensions(tmp_path: Path):
     with pytest.raises(ValueError, match="'upload-1' must be named"):
         prepare_prediction(
             {"model": "boltz2", "assembly": {"components": [component]}},
-            name="job_1",
             resolve_file=lambda ref: tmp_path / ref,
         )
 
@@ -137,9 +148,9 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
             "assembly": {"components": [{"kind": "protein", "sequence": "GG", "templates": [template]}]},
         }
 
-    prepared = prepare_prediction(job_input("model.pdb"), name="job_1", resolve_file=lambda ref: tmp_path / ref)
-    entry = prepared.job.sequences[0]
+    prepared = prepare_prediction(job_input("model.pdb"), resolve_file=lambda ref: tmp_path / ref)
+    entry = prepared.job.components[0]
     assert isinstance(entry, Protein)
     assert dict(entry.templates[0].residue_map or {}) == {10: 0, 11: 1}
     with pytest.raises(ValueError, match=r"'model\.pdb\.tmp' must be named"):
-        prepare_prediction(job_input("model.pdb.tmp"), name="job_1", resolve_file=lambda ref: tmp_path / ref)
+        prepare_prediction(job_input("model.pdb.tmp"), resolve_file=lambda ref: tmp_path / ref)

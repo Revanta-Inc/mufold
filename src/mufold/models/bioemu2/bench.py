@@ -70,7 +70,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     from mufold.alphabet import AMINO_ACIDS
     from mufold.design import BinderTargetContact, SampledBinderTargetContact, WithinBinderContact
     from mufold.design.evaluation import Unset
-    from mufold.models.bioemu2.data import Job, Protein, features_for_job
+    from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
     from mufold.models.bioemu2.design import BioEmu2DesignLoss
     from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures, binder_rows_of_chain
 
@@ -81,7 +81,8 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
     job = features_for_job(
-        Job("bench", [Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]), window_size=window
+        Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]),
+        window_size=window,
     )
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"), window_size=window)
     sampled = args.objective == "sampled"

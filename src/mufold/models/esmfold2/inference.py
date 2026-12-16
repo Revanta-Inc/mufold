@@ -14,7 +14,7 @@ from tensorferry.cache import CacheLike
 from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2._inference_stages import (
     _SUMMARY_KEYS,
@@ -211,7 +211,6 @@ def prepare(model: Model, *, dtype: Any = None) -> Model:
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    name: str
     coords: Float[Array, "num_samples n_atom 3"]
     confidence: ConfidenceOutputs
     distogram_logits: Float[Array, "n_token n_token n_bins"]
@@ -315,11 +314,11 @@ class FoldOptions(PredictionOptions, total=False):
 
 
 def _resolve_job(
-    job: Job | JobFeatures, soft_inputs: SoftInputs | None = None
+    job: Assembly | JobFeatures, soft_inputs: SoftInputs | None = None
 ) -> tuple[JobFeatures, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
     if soft_inputs is not None:
         return prepare_soft_inputs(job, soft_inputs, features_for_job)
-    return (features_for_job(job) if isinstance(job, Job) else job), (), None
+    return (features_for_job(job) if isinstance(job, Assembly) else job), (), None
 
 
 def _apply_soft_features(
@@ -354,7 +353,7 @@ def _apply_soft_features(
 
 
 def predict(
-    model: Model | Pending[Model], job: Job | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
+    model: Model | Pending[Model], job: Assembly | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
 ) -> Prediction:
     """Input preparation and compilation can overlap pending weights. Zero recycling steps runs one trunk pass."""
     prepared, rounded, probs_by_pos = _resolve_job(job, options.get("soft_inputs"))
@@ -382,7 +381,7 @@ def _bypass_distribution(prediction: Prediction, job: JobFeatures) -> DistanceDi
 
 def steered_predict(
     model: Model | Pending[Model],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -479,7 +478,6 @@ def _predict(
         idx = np.flatnonzero(job.token_mask)
         distogram = distogram[idx][:, idx]
     return Prediction(
-        name=job.name,
         coords=coords,
         confidence=_confidence_outputs(job, confidence, summaries),
         distogram_logits=distogram,
@@ -493,7 +491,7 @@ def _predict(
 
 def precompile(
     model: Model | Pending[Model],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -536,7 +534,7 @@ def _prepare_lm_args(
 
 def embed(
     esmc: Pending[EsmcModel] | EsmcModel,
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     pad_to: PadTo | None = None,
     precision: Precision | None = None,

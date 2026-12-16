@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from biotite.structure import Atom, array
 
-from mufold import DNA, Bond, Job, Ligand, Modification, Protein, Template
+from mufold import DNA, Assembly, Bond, Ligand, Modification, Protein, Template
 from mufold.design import (
     AMINO_ACIDS,
     BinderTargetContact,
@@ -43,8 +43,7 @@ def job(
     binder_templates=(),
     sanitize_unknown=True,
 ):
-    spec = Job(
-        "design",
+    spec = Assembly(
         (
             Protein(target, unpaired_msa=target_msa, templates=target_templates),
             Protein(binder, templates=binder_templates),
@@ -326,7 +325,7 @@ def test_invalid_rows_and_binder_homologs(templates):
 
 
 def _prepared(sequence, *extra, bonds=()):
-    spec = Job("ligand", (Protein("C"), Protein(sequence), *extra), bonds=bonds)
+    spec = Assembly((Protein("C"), Protein(sequence), *extra), bonds=bonds)
     return features_for_job(spec)
 
 
@@ -429,11 +428,11 @@ def test_multipart_ligand_has_no_polymer_neighbors(model, templates):
 
 
 def test_design_rejects_nucleic_acids_modified_residues_and_binder_bonds(templates):
-    nucleic = features_for_job(Job("x", (Protein("A"), DNA("A"))))
+    nucleic = features_for_job(Assembly((Protein("A"), DNA("A"))))
     with pytest.raises(ValueError, match="nucleic-acid"):
         OpenDDEDesignFeatures(nucleic, np.array([0]), templates=templates)
     modified = features_for_job(
-        Job("x", (Protein("A", modifications=(Modification(1, "CCD_SEP"),)), Protein("G"))),
+        Assembly((Protein("A", modifications=(Modification(1, "CCD_SEP"),)), Protein("G"))),
     )
     glycine = np.flatnonzero(modified.features["entity_id"] == 1)
     with pytest.raises(ValueError, match="canonical amino acids or ligand atoms"):

@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mufold.job import Bond
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.data.constants import (
     CHARGED_ATOMS,
@@ -27,6 +26,7 @@ from mufold.models.esmfold2.data.constants import (
     RNA_UNK_RES_TYPE,
 )
 from mufold.models.esmfold2.data.structure import MOL_TYPE_NAMES, Chain
+from mufold.requests import NamedBond
 
 __all__ = [
     "Atom",
@@ -211,9 +211,9 @@ def _tokenize_ligand(out: _ChainTokens, ccd: Ccd, *, covalent: bool) -> None:
         out.residue_per_atom(res_idx, code, PROTEIN_UNK_RES_TYPE, kept)
 
 
-def tokenize_chains(chains: Sequence[Chain], ccd: Ccd, bonds: Sequence[Bond] = ()) -> Tokenization:
+def tokenize_chains(chains: Sequence[Chain], ccd: Ccd, bonds: Sequence[NamedBond] = ()) -> Tokenization:
     """Tokenize every chain in order, numbering tokens, atoms and residues."""
-    covalent_chains = {ref[0] for bond in bonds for ref in (bond.atom1, bond.atom2)}
+    covalent_chains = {ref[0] for bond in bonds for ref in bond}
     tokens: list[Token] = []
     atoms: list[Atom] = []
     ranges: list[tuple[int, int]] = []
@@ -283,7 +283,7 @@ def _peptide_bonds(tokenization: Tokenization) -> list[tuple[int, int]]:
     return pairs
 
 
-def token_bonds(tokenization: Tokenization, bonds: Sequence[Bond], ccd: Ccd) -> np.ndarray:
+def token_bonds(tokenization: Tokenization, bonds: Sequence[NamedBond], ccd: Ccd) -> np.ndarray:
     """The dense `[L, L, 1]` bond matrix."""
     atoms = tokenization.atoms
     pairs = _ccd_bonds(tokenization, ccd)
@@ -297,7 +297,7 @@ def token_bonds(tokenization: Tokenization, bonds: Sequence[Bond], ccd: Ccd) -> 
     return matrix
 
 
-def resolve_bonds(tokenization: Tokenization, bonds: Sequence[Bond]) -> list[tuple[int, int]]:
+def resolve_bonds(tokenization: Tokenization, bonds: Sequence[NamedBond]) -> list[tuple[int, int]]:
     """The job's covalent bonds as pairs of atom indices (`resolve_bond_atom` in `compute_token_bonds`)."""
     tokens, atoms, chains = tokenization.tokens, tokenization.atoms, tokenization.chains
     chain_by_id = {c.chain_id: asym for asym, c in enumerate(chains)}
@@ -331,7 +331,7 @@ def resolve_bonds(tokenization: Tokenization, bonds: Sequence[Bond]) -> list[tup
             )
         return res_atoms[names.index(atom)]
 
-    return [(resolve(bond.atom1), resolve(bond.atom2)) for bond in bonds]
+    return [(resolve(atom1), resolve(atom2)) for atom1, atom2 in bonds]
 
 
 def _representative_names(token: Token) -> tuple[str, ...]:

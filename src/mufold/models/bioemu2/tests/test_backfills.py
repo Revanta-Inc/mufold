@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from mufold import Job, Ligand, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
+from mufold import Assembly, Ligand, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold.alphabet import AMINO_ACIDS
 from mufold.models.bioemu2.config import tiny_config
 from mufold.models.bioemu2.data import features_for_job
@@ -31,7 +31,7 @@ def _one_hot(seq: str) -> np.ndarray:
 
 
 def test_mufold_job_acceptance_and_capability_rejection(model) -> None:
-    job = Job("fj_complex", [Protein("GW", ids="B"), Protein("DC", ids="T")])
+    job = Assembly([Protein("GW", ids="B"), Protein("DC", ids="T")])
     result = predict(model, job, key=3, sampling_steps=2, num_samples=1, trimul_kernel="xla", triattn_kernel="xla")
     assert result.n_sample == 1
     assert result.job.token_chain_id.tolist() == ["B", "B", "T", "T"]
@@ -39,12 +39,12 @@ def test_mufold_job_acceptance_and_capability_rejection(model) -> None:
     assert np.isfinite(result.coordinates).all()
 
     with pytest.raises(ValueError, match="ligand"):
-        features_for_job(Job("lig", [Protein("GW", ids="A"), Ligand("ATP", ids="B")]))
+        features_for_job(Assembly([Protein("GW", ids="A"), Ligand("ATP", ids="B")]))
 
 
 def test_pad_to_matches_unpadded_and_reuses_compiled_cache(model) -> None:
-    short_job = Job("short", [Protein("GW", ids="A")])
-    long_job = Job("long", [Protein("GWDC", ids="A")])
+    short_job = Assembly([Protein("GW", ids="A")])
+    long_job = Assembly([Protein("GWDC", ids="A")])
     short_prep = features_for_job(short_job, window_size=4)
     long_prep = features_for_job(long_job, window_size=4)
     pad = PadTo.fit([short_prep, long_prep], atom_multiple=4)
@@ -68,7 +68,7 @@ def test_pad_to_matches_unpadded_and_reuses_compiled_cache(model) -> None:
 
 
 def test_soft_inputs_one_hot_parity_and_continuous_perturbation(model) -> None:
-    job = Job("soft_bioemu", [Protein("GW", ids="A"), Protein("DC", ids="B")])
+    job = Assembly([Protein("GW", ids="A"), Protein("DC", ids="B")])
     hard = predict(model, job, key=11, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
 
     one_hot = SoftInputs(SoftSequence("A", _one_hot("GW")))
@@ -97,7 +97,7 @@ def test_soft_inputs_one_hot_parity_and_continuous_perturbation(model) -> None:
 
 
 def test_embed_pad_to_and_propagate_with_embeddings(model) -> None:
-    job = Job("prop_pad", [Protein("GW", ids="A")])
+    job = Assembly([Protein("GW", ids="A")])
     prep = features_for_job(job, window_size=4)
     pad = PadTo(tokens=6, atoms=64)
     emb = embed(model, job, recycling_steps=0, kernel="xla", mode="equilibrium", pad_to=pad)
@@ -109,7 +109,7 @@ def test_embed_pad_to_and_propagate_with_embeddings(model) -> None:
 
 
 def test_unknown_residue_x_predict_and_base_sequence_soft_inputs(model) -> None:
-    x_job = Job("bioemu_x", [Protein("XX", ids="A"), Protein("GX", ids="B")])
+    x_job = Assembly([Protein("XX", ids="A"), Protein("GX", ids="B")])
     hard = predict(model, x_job, key=5, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
     assert np.isfinite(hard.coordinates).all()
     assert hard.job.atom_array.res_name[hard.job.atom_array.chain_id == "A"].tolist() == ["UNK"] * 10

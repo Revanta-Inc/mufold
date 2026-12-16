@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mufold import Bond, Component, Job, Ligand, Modification, Protein
+from mufold import Assembly, Bond, Component, Ligand, Modification, Protein
 from mufold.models.boltz2.data import Affinity as Boltz2Affinity
 from mufold.models.boltz2.data.features import features_for_job as boltz2_features
 from mufold.models.boltz2.data.structure import build_target as boltz2_build_target
@@ -45,7 +45,7 @@ def test_shared_component_featurizes_consistently_across_all_six_ports():
     n_heavy = len(expected_heavy)
     assert n_heavy == 15
 
-    job = Job("ibu", [Ligand(comp, ids="L")])
+    job = Assembly([Ligand(comp, ids="L")])
     prepared_by_port = {
         "boltz2": boltz2_features(job, seed=0, augment=False),
         "protenix2": protenix_features(job, ref_pos_augment=False),
@@ -68,7 +68,7 @@ def test_shared_component_featurizes_consistently_across_all_six_ports():
 
 
 def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
-    job5 = Job("s", [Ligand(smiles=IBUPROFEN, ids="L", seed=5)])
+    job5 = Assembly([Ligand(smiles=IBUPROFEN, ids="L", seed=5)])
     first = {
         "boltz2": boltz2_features(job5, augment=False),
         "protenix2": protenix_features(job5, ref_pos_augment=False),
@@ -90,10 +90,53 @@ def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
         np.testing.assert_allclose(first[name].features["ref_pos"], again[name].features["ref_pos"], err_msg=name)
 
 
+@pytest.mark.parametrize(
+    ("prepare", "name"),
+    [
+        (lambda job: boltz2_features(job, seed=0, augment=False), "C12"),
+        (lambda job: boltz2_features(job, seed=0, augment=False, affinity="L"), "C12"),
+        (lambda job: protenix_features(job, ref_pos_augment=False), "C9"),
+        (lambda job: mol1_features(job, ref_pos_augment=False), "C9"),
+        (lambda job: opendde_features(job, rng=np.random.default_rng(0)), "C9"),
+        (lambda job: promera_features(job, rng=np.random.RandomState(0)), "C9"),
+        (esmfold2_features, "C9"),
+    ],
+    ids=["boltz2", "boltz2-affinity", "protenix2", "mol1", "opendde", "promera", "esmfold2"],
+)
+def test_atom_map_bond_prepares_like_a_bond_to_the_atom_the_port_names(prepare, name):
+    def acrylamide_on_cysteine(smiles, atom):
+        return Assembly(
+            [Protein("GCG", ids="A"), Ligand(smiles=smiles, ids="L")],
+            bonds=[Bond(("A", 2, "SG"), ("L", 1, atom))],
+        )
+
+    marked = prepare(acrylamide_on_cysteine("O=C(Nc1ccccc1)C=[CH2:1]", 1)).features
+    named = prepare(acrylamide_on_cysteine("O=C(Nc1ccccc1)C=C", name)).features
+    assert marked.keys() == named.keys()
+    for key in named:
+        np.testing.assert_array_equal(marked[key], named[key], err_msg=key)
+
+
+def test_boltz2_affinity_follows_atom_maps_past_dropped_fragments():
+    def features(smiles, atom):
+        job = Assembly(
+            [Protein("GCG", ids="A"), Ligand(smiles=smiles, ids="L")],
+            bonds=[Bond(("A", 2, "SG"), ("L", 1, atom))],
+        )
+        return boltz2_features(job, seed=0, augment=False, affinity="L").features
+
+    marked = features("Cl.O=C(Nc1ccccc1)C=[CH2:1]", 1)
+    named = features("Cl.O=C(Nc1ccccc1)C=C", "C12")
+    for key in named:
+        np.testing.assert_array_equal(marked[key], named[key], err_msg=key)
+    with pytest.raises(ValueError, match="drops the atom"):
+        features("[ClH:1].O=C(Nc1ccccc1)C=C", 1)
+
+
 def test_custom_cif_component_displaces_leaving_atoms_on_covalent_bond():
     a = Component.from_cif(CUSTOM_CIF)
     b = Component.from_smiles("CC", code="ETH", seed=0)
-    job = Job("cov", [Ligand(a, ids="A"), Ligand(b, ids="B")], bonds=[Bond(("A", 1, "C2"), ("B", 1, "C1"))])
+    job = Assembly([Ligand(a, ids="A"), Ligand(b, ids="B")], bonds=[Bond(("A", 1, "C2"), ("B", 1, "C1"))])
 
     for name, feats in (
         ("protenix2", protenix_features(job, ref_pos_augment=False)),
@@ -107,7 +150,7 @@ def test_custom_cif_component_displaces_leaving_atoms_on_covalent_bond():
 def test_single_atom_ion_and_multi_component_ligands_work_across_ports():
     ion = Component.from_smiles("[Zn+2]", code="XZN", seed=0)
     eth = Component.from_smiles("CCO", code="XET", seed=0)
-    job = Job("m", [Ligand((ion, eth), ids="L")])
+    job = Assembly([Ligand((ion, eth), ids="L")])
 
     for name, prepared in (
         ("boltz2", boltz2_features(job, seed=0, augment=False)),
@@ -125,11 +168,11 @@ def test_ports_reject_conflicting_component_codes_and_oversized_boltz_codes():
     c1 = Component.from_smiles("CCO", code="LIG", seed=0)
     c2 = Component.from_smiles("CCC", code="LIG", seed=0)
     with pytest.raises(ValueError, match="conflicting custom components"):
-        Job("x", [Ligand(c1, ids="A"), Ligand(c2, ids="B")])
+        Assembly([Ligand(c1, ids="A"), Ligand(c2, ids="B")])
 
     long_code = Component.from_smiles("CCO", code="TOOLONG", seed=0)
     with pytest.raises(ValueError, match="5-char limit"):
-        boltz2_build_target(Job("x", [Ligand(long_code, ids="A")]))
+        boltz2_build_target(Assembly([Ligand(long_code, ids="A")]))
 
 
 CUSTOM_AA_CIF = """data_XAA
@@ -165,7 +208,7 @@ C OXT SING
 def test_custom_cif_component_works_as_polymer_modification_across_all_six_ports():
     aa = Component.from_cif(CUSTOM_AA_CIF)
     assert aa.mol_type() == "protein"
-    job = Job("m", [Protein("X", ids="A", modifications=[Modification(1, aa)])])
+    job = Assembly([Protein("X", ids="A", modifications=[Modification(1, aa)])])
 
     boltz = boltz2_features(job, seed=0, augment=False)
     protenix = protenix_features(job, ref_pos_augment=False)
@@ -191,10 +234,17 @@ def test_custom_cif_component_works_as_polymer_modification_across_all_six_ports
     assert "OXT" in esmfold2.atom_array.atom_name.tolist()
 
 
+def test_boltz2_affinity_scores_a_salt_as_its_parent():
+    salt = Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)[O-].[Na+]", ids="L")
+    target = boltz2_build_target(Assembly([salt]), affinity=Boltz2Affinity("L"))
+    assert target.affinity is not None
+    assert target.affinity.mw == pytest.approx(206.285, abs=0.05)
+
+
 def test_boltz2_affinity_mw_includes_hydrogens_and_validates_modifications_and_coords():
     comp = Component.from_smiles(IBUPROFEN, code="IBU", seed=0)
-    t_comp = boltz2_build_target(Job("a", [Ligand(comp, ids="L")]), affinity=Boltz2Affinity("L"))
-    t_smi = boltz2_build_target(Job("a", [Ligand(smiles=IBUPROFEN, ids="L")]), affinity=Boltz2Affinity("L"))
+    t_comp = boltz2_build_target(Assembly([Ligand(comp, ids="L")]), affinity=Boltz2Affinity("L"))
+    t_smi = boltz2_build_target(Assembly([Ligand(smiles=IBUPROFEN, ids="L")]), affinity=Boltz2Affinity("L"))
     assert t_comp.affinity is not None
     assert t_smi.affinity is not None
     assert t_comp.affinity.mw == pytest.approx(206.285, abs=0.05)
@@ -202,7 +252,7 @@ def test_boltz2_affinity_mw_includes_hydrogens_and_validates_modifications_and_c
 
     long_mod = Component.from_smiles("CCO", code="TOOLONG", seed=0)
     with pytest.raises(ValueError, match="5-char limit"):
-        boltz2_build_target(Job("x", [Protein("X", ids="A", modifications=[Modification(1, long_mod)])]))
+        boltz2_build_target(Assembly([Protein("X", ids="A", modifications=[Modification(1, long_mod)])]))
 
     long_atom = Component(
         code="LA",
@@ -215,7 +265,7 @@ def test_boltz2_affinity_mw_includes_hydrogens_and_validates_modifications_and_c
         bonds=np.zeros((0, 2), np.int32),
     )
     with pytest.raises(ValueError, match="4 chars"):
-        boltz2_build_target(Job("x", [Ligand(long_atom, ids="L")]))
+        boltz2_build_target(Assembly([Ligand(long_atom, ids="L")]))
     with pytest.raises(ValueError, match="non-empty"):
         Ligand(smiles="   ", ids="L")
     with pytest.raises(ValueError, match="invalid ligand CCD"):
@@ -235,7 +285,7 @@ C2 C 0 N ? ? ?
 """
     no_coords = Component.from_cif(no_coords_cif, generate_conformer=False)
     with pytest.raises(ValueError, match="without coordinates"):
-        boltz2_build_target(Job("nc", [Ligand(no_coords, ids="L")]))
+        boltz2_build_target(Assembly([Ligand(no_coords, ids="L")]))
 
 
 def test_custom_and_smiles_only_jobs_never_load_disk_stores(monkeypatch):
@@ -248,23 +298,23 @@ def test_custom_and_smiles_only_jobs_never_load_disk_stores(monkeypatch):
 
     comp = Component.from_smiles("CCO", code="ETH", seed=0)
     aa = Component.from_cif(CUSTOM_AA_CIF)
-    assert boltz2_features(Job("c", [Ligand(comp, ids="L")]), augment=False).n_atom == 3
-    assert boltz2_features(Job("s", [Ligand(smiles="CCO", ids="L")]), augment=False).n_atom == 3
+    assert boltz2_features(Assembly([Ligand(comp, ids="L")]), augment=False).n_atom == 3
+    assert boltz2_features(Assembly([Ligand(smiles="CCO", ids="L")]), augment=False).n_atom == 3
     assert (
-        boltz2_features(Job("m", [Protein("X", ids="A", modifications=[Modification(1, aa)])]), augment=False).n_atom
+        boltz2_features(Assembly([Protein("X", ids="A", modifications=[Modification(1, aa)])]), augment=False).n_atom
         == 5
     )
-    assert protenix_features(Job("s", [Ligand(smiles="CCO")]), ref_pos_augment=False).n_atom == 3
+    assert protenix_features(Assembly([Ligand(smiles="CCO")]), ref_pos_augment=False).n_atom == 3
 
 
 def test_deuterated_water_and_all_hydrogen_components_behave_consistently():
     d2o = Component.from_smiles("[2H]O[2H]", code="D2O", seed=0)
-    b = boltz2_features(Job("d", [Ligand(d2o, ids="L")]), augment=False)
+    b = boltz2_features(Assembly([Ligand(d2o, ids="L")]), augment=False)
     assert b.atom_array.atom_name.tolist() == ["O1"]
     assert b.atom_array.element.tolist() == ["O"]
 
     h2 = Component.from_smiles("[H][H]", code="H2", seed=0)
-    job = Job("h", [Ligand(h2, ids="L")])
+    job = Assembly([Ligand(h2, ids="L")])
     for run in (
         lambda: boltz2_features(job, augment=False),
         lambda: protenix_features(job, ref_pos_augment=False),
@@ -279,7 +329,7 @@ def test_deuterated_water_and_all_hydrogen_components_behave_consistently():
 
 def test_entity_grouping_smiles_collision_avoidance_branched_and_chain_breaks():
     comp = Component.from_smiles("CCO", code="LIG1", seed=0)
-    job = Job("g", [Ligand(comp, ids="A"), Ligand("LIG1", ids="B"), Ligand(smiles="CCC", ids="C")])
+    job = Assembly([Ligand(comp, ids="A"), Ligand("LIG1", ids="B"), Ligand(smiles="CCC", ids="C")])
 
     b_target = boltz2_build_target(job)
     by_name = {c.name: c.entity_id for c in b_target.chains}
@@ -291,18 +341,18 @@ def test_entity_grouping_smiles_collision_avoidance_branched_and_chain_breaks():
     assert e_chains[2].residues == ("LIG2",)
 
     l01 = Component.from_smiles("CCO", code="l01", seed=0)
-    p_feats = protenix_features(Job("c", [Ligand(l01), Ligand(smiles="CCC")]), ref_pos_augment=False)
+    p_feats = protenix_features(Assembly([Ligand(l01), Ligand(smiles="CCC")]), ref_pos_augment=False)
     assert set(p_feats.atom_array.res_name.tolist()) == {"l01", "l02"}
 
     gly = Component.from_smiles("CCO", code="GLY1", seed=0)
-    pm = promera_features(Job("b", [Ligand((gly, gly), ids="G", branched=True)]), rng=np.random.RandomState(0))
+    pm = promera_features(Assembly([Ligand((gly, gly), ids="G", branched=True)]), rng=np.random.RandomState(0))
     assert pm.n_atom == 6
     with pytest.raises(ValueError, match="branched ligands require CCD codes or Components"):
         Ligand(smiles="CCO", ids="G", branched=True)
 
     aa = Component.from_cif(CUSTOM_AA_CIF)
     cb = esmfold2_features(
-        Job("cb", [Protein("X:X", ids="P", modifications=[Modification(1, aa), Modification(3, aa)])])
+        Assembly([Protein("X:X", ids="P", modifications=[Modification(1, aa), Modification(3, aa)])])
     )
     assert sorted(set(cb.atom_array.chain_id.tolist())) == ["P_0", "P_1"]
     assert set(cb.atom_array.res_name.tolist()) == {"XAA"}
@@ -310,7 +360,7 @@ def test_entity_grouping_smiles_collision_avoidance_branched_and_chain_breaks():
 
 def test_non_terminal_custom_polymer_modification_links_backbone_and_drops_internal_oxt():
     aa = Component.from_cif(CUSTOM_AA_CIF)
-    job = Job("p", [Protein("XX", modifications=[Modification(1, aa), Modification(2, aa)])])
+    job = Assembly([Protein("XX", modifications=[Modification(1, aa), Modification(2, aa)])])
     p = protenix_features(job, ref_pos_augment=False)
     o = opendde_features(job, rng=np.random.default_rng(0))
     for name, prepared in (("protenix2", p), ("opendde", o)):

@@ -3,7 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models.mol1.inference import predict, steered_predict
 from mufold.models.mol1.model import Mol
 from mufold.models.mol1.tests._fixtures import TINY
@@ -21,7 +21,7 @@ def test_pair_steering_at_the_resident_width():
         lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x,
         shape,
     )
-    job = features_for_job(Job("steering", (Protein("ACDE"),)), rng=np.random.default_rng(0))
+    job = features_for_job(Assembly((Protein("ACDE"),)), rng=np.random.default_rng(0))
     check_prediction(
         predict,
         steered_predict,

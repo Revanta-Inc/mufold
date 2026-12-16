@@ -3,7 +3,7 @@ import pytest
 from biotite.structure import AtomArray
 from tensorferry import exists
 
-from mufold import RNA, Job, Ligand, Modification, Protein, RoundedResidue, SoftInputs, SoftSequence
+from mufold import RNA, Assembly, Ligand, Modification, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold.alphabet import AMINO_ACIDS
 from mufold.output import sample_summary
 from mufold.prediction import make_sample
@@ -26,10 +26,10 @@ def test_soft_sequence_dense_sparse_and_validation() -> None:
 
     tied = SoftSequence("A", [{"R": 0.5002, "A": 0.5002}], positions=[1])
     np.testing.assert_allclose(tied.probabilities.sum(axis=-1), [1.0], atol=1e-6)
-    job = Job("tie", [Protein("G", ids="A")])
+    job = Assembly([Protein("G", ids="A")])
     mat, rounded, _ = materialize_soft_job(job, SoftInputs(tied))
-    assert isinstance(mat.sequences[0], Protein)
-    assert mat.sequences[0].sequence == "A"
+    assert isinstance(mat.components[0], Protein)
+    assert mat.components[0].sequence == "A"
     assert rounded == (RoundedResidue("A", 1, "A"),)
 
     with pytest.raises(ValueError, match="sum to 1"):
@@ -39,8 +39,7 @@ def test_soft_sequence_dense_sparse_and_validation() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         SoftSequence("A", [{"A": 1.0}, {"C": 1.0}], positions=[2, 2])
 
-    mod_job = Job(
-        "mod",
+    mod_job = Assembly(
         [
             Protein("ACDE", ids="A", modifications=(Modification(2, "SEP"),)),
             Ligand("ATP", ids="B"),
@@ -58,7 +57,7 @@ def test_soft_sequence_dense_sparse_and_validation() -> None:
 
 def test_materialize_soft_job_splits_homomers_updates_a3m_and_preserves_base_topology() -> None:
     a3m = ">query\nAAA\n>homolog1\nAAG\n"
-    job = Job("homomer", [Protein("AAA", ids=("A", "B"), unpaired_msa=a3m)])
+    job = Assembly([Protein("AAA", ids=("A", "B"), unpaired_msa=a3m)])
     soft = SoftInputs(
         [
             SoftSequence("A", [{"W": 0.8, "Y": 0.2}], positions=[2]),
@@ -66,8 +65,8 @@ def test_materialize_soft_job_splits_homomers_updates_a3m_and_preserves_base_top
         ]
     )
     mat, rounded, probs = materialize_soft_job(job, soft)
-    assert len(mat.sequences) == 2
-    p_a, p_b = mat.sequences
+    assert len(mat.components) == 2
+    p_a, p_b = mat.components
     assert isinstance(p_a, Protein)
     assert isinstance(p_b, Protein)
     assert p_a.ids == ("A",)
@@ -79,16 +78,16 @@ def test_materialize_soft_job_splits_homomers_updates_a3m_and_preserves_base_top
     assert rounded == (RoundedResidue("A", 2, "W"), RoundedResidue("B", 3, "G"))
     assert set(probs) == {("A", 2), ("B", 3)}
 
-    wrapped = Job("wrap", [Protein("ACDE", ids="A", unpaired_msa=">query\nAC\nDE\n>h1\nA-DE\n")])
+    wrapped = Assembly([Protein("ACDE", ids="A", unpaired_msa=">query\nAC\nDE\n>h1\nA-DE\n")])
     mat_wrap, _, _ = materialize_soft_job(wrapped, SoftInputs(SoftSequence("A", [{"W": 1.0}], positions=[1])))
-    assert isinstance(mat_wrap.sequences[0], Protein)
-    assert mat_wrap.sequences[0].unpaired_msa == ">query\nWCDE\n>h1\nA-DE\n"
+    assert isinstance(mat_wrap.components[0], Protein)
+    assert mat_wrap.components[0].unpaired_msa == ">query\nWCDE\n>h1\nA-DE\n"
 
-    x_job = Job("x", [Protein("XXX", ids="A")])
+    x_job = Assembly([Protein("XXX", ids="A")])
     soft_base = SoftInputs(SoftSequence("A", [{"M": 1.0}, {"K": 1.0}, {"T": 1.0}]), atom_topology="base_sequence")
     mat_base, rounded_base, _ = materialize_soft_job(x_job, soft_base)
-    assert isinstance(mat_base.sequences[0], Protein)
-    assert mat_base.sequences[0].sequence == "XXX"
+    assert isinstance(mat_base.components[0], Protein)
+    assert mat_base.components[0].sequence == "XXX"
     assert [r.amino_acid for r in rounded_base] == ["M", "K", "T"]
 
 
@@ -166,7 +165,7 @@ def test_prepared_job_residue_atom_names_and_prebuilt_argmax_rejection() -> None
         def token_mol_type(self) -> np.ndarray:
             return np.array(["protein", "ligand", "ligand", "ligand"])
 
-    prep = _DummyPrepared(name="dummy", features={"token_index": np.arange(5)}, atom_array=atoms)
+    prep = _DummyPrepared(features={"token_index": np.arange(5)}, atom_array=atoms)
     assert prep.residue_atom_names() == {("A", 1): ("N", "CA"), ("B", 1): ("C1", "C2", "O1")}
     assert prep.residue_atom_names(ligands_and_modified_only=True) == {("B", 1): ("C1", "C2", "O1")}
 
@@ -209,7 +208,6 @@ def test_apply_af3_soft_msa_handles_gapped_and_conserved_homologs() -> None:
     u_oh = np.eye(32, dtype=np.float32)[msa_int[1:]]
     profile = u_oh.mean(axis=0)
     prep = _Mono(
-        name="m",
         features={"asym_id": np.zeros(3, dtype=np.int32), "entity_id": np.zeros(3, dtype=np.int32)},
         atom_array=atoms,
     )
@@ -258,7 +256,7 @@ def test_inject_soft_sequence_query_entries_preserves_gap_row0_and_profile_range
 
 def test_rna_msa_auto_enabled_across_supported_ports() -> None:
     rna_a3m = ">q\nACGUACGU\n>h1\nACGAACGU\n>h2\nCCGUACGA\n"
-    job = Job("rna_msa", [RNA("ACGUACGU", ids="R", unpaired_msa=rna_a3m)])
+    job = Assembly([RNA("ACGUACGU", ids="R", unpaired_msa=rna_a3m)])
 
     if exists(repo_path("protenix2", "conformers.npz")):
         from mufold.models.protenix2.data import features_for_job as px_features
