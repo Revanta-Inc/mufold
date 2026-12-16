@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 from biotite.structure import AtomArray
 
-from mufold.job import DNA, RNA, Assembly, Entry, Protein
+from mufold.job import DNA, RNA, Entry, Job, Protein
 from mufold.models.protenix2.data.features import Rng, build_features
 from mufold.models.protenix2.data.msa import ChainMsa, assemble_msa, chain_msa, map_to_standard
 from mufold.models.protenix2.data.structure import build_atom_array_and_components
@@ -38,11 +38,11 @@ class _Slot:
     chain_id: str
 
 
-def _metadata(job: Assembly, array: AtomArray) -> list[_Slot]:
+def _metadata(job: Job, array: AtomArray) -> list[_Slot]:
     asym, chain_ids = array.get_annotation("asym_id_int"), array.chain_id
     slots: list[_Slot] = []
     current = 0
-    for entity_id, entity in enumerate(job.components):
+    for entity_id, entity in enumerate(job.sequences):
         if isinstance(entity, Protein | DNA | RNA):
             sequence = entity.sequence
         else:
@@ -95,7 +95,7 @@ def _chain_templates(slots: list[_Slot], *, use_templates: bool) -> list[ChainTe
 
 
 def features_for_job(
-    job: Assembly,
+    job: Job,
     *,
     rng: Rng | None = None,
     msa_pair_as_unpair: bool = True,
@@ -106,9 +106,7 @@ def features_for_job(
 ) -> JobFeatures:
     """Missing alignments use the query alone. The RNG controls per-residue conformer rotation and translation."""
     if use_rna_msa is None:
-        use_rna_msa = any(
-            isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.components
-        )
+        use_rna_msa = any(isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.sequences)
     array, components = build_atom_array_and_components(job, conformer_namespace=conformer_namespace)
     tokens = tokenize(array)
     features = build_features(array, tokens, ref_pos_augment=ref_pos_augment, rng=rng)

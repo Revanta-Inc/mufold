@@ -14,7 +14,7 @@ from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Assembly
+from mufold.job import Job
 from mufold.models.boltz2._inference_stages import (
     _bfactor,
     _compact_index_matrices,
@@ -290,7 +290,7 @@ def _apply_soft_to_affinity(
 
 
 def _prepare_job(
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     constraints: Sequence[Constraint],
     templates: Sequence[BoltzTemplate],
@@ -312,7 +312,7 @@ def _prepare_job(
             "cannot be passed alongside a pre-featurized JobFeatures"
         )
 
-    def _featurize(j: Assembly) -> JobFeatures:
+    def _featurize(j: Job) -> JobFeatures:
         return features_for_job(
             j,
             constraints=constraints,
@@ -580,7 +580,7 @@ def _parse_options(
 
 def precompile(
     model: Boltz2 | Pending[Boltz2],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -621,7 +621,7 @@ def precompile(
 
 def predict(
     model: Boltz2 | Pending[Boltz2],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -642,7 +642,7 @@ def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistributio
 
 def steered_predict(
     model: Boltz2 | Pending[Boltz2],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -659,7 +659,7 @@ def steered_predict(
 
 def _predict(
     model: Boltz2 | Pending[Boltz2],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
     objective: OutputLoss | None = None,

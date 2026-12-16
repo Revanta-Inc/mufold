@@ -8,7 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.distributions import DistanceDistribution
-from mufold.job import Assembly
+from mufold.job import Job
 from mufold.models.opendde.data.constants import GAP_RESTYPE, PROTEIN_ONE_TO_CCD, STD_RESIDUES
 from mufold.models.opendde.data.constraints import DistanceConstraintLike, resolve_distance_constraint
 from mufold.models.opendde.data.features import pad_features
@@ -199,14 +199,14 @@ def _distogram_distribution(values: Any, **metadata: Any) -> DistanceDistributio
 
 
 def _resolve_job(
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     key: RandomKey,
     soft_inputs: SoftInputs | None = None,
     distance_constraint: DistanceConstraintLike | None = None,
 ) -> tuple[JobFeatures, PRNGKeyArray, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
     resolved = random_key(key)
     if soft_inputs is not None:
-        if isinstance(job, Assembly):
+        if isinstance(job, Job):
             k_feat, k_run = jax.random.split(resolved)
             rng = np.random.default_rng(random_seed(k_feat))
             prepared, rounded, probs_by_pos = prepare_soft_inputs(
@@ -219,7 +219,7 @@ def _resolve_job(
         if distance_constraint is not None:
             prepared = _attach_distance_constraint(prepared, distance_constraint)
         return prepared, resolved, rounded, probs_by_pos
-    if isinstance(job, Assembly):
+    if isinstance(job, Job):
         k_feat, k_run = jax.random.split(resolved)
         prepared = features_for_job(
             job,

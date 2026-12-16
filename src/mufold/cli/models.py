@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from tensorferry import Pending
     from tensorferry.cache import CacheLike
 
-    from mufold.job import Assembly
+    from mufold.job import Job
     from mufold.nn.kernels import TriangleKernel
     from mufold.nn.precision import Precision
     from mufold.prediction import StructurePrediction
@@ -29,7 +29,6 @@ class ModelSpec:
 
 
 _SPECS = (
-    ModelSpec("bioemu2", "bioemu2", description="BioEmu2 ensembles"),
     ModelSpec("boltz2", "boltz2", None, True, "Boltz-2 structure and confidence"),
     ModelSpec("opendde", "opendde", "opendde-v1", True, "OpenDDE v1"),
     ModelSpec("opendde:abag", "opendde", "opendde-v1-abag", True, "OpenDDE v1 (antibody-antigen)"),
@@ -129,7 +128,7 @@ def start_load(
 
 def run_predict(
     loaded: LoadedModel,
-    job: "Assembly",
+    job: "Job",
     *,
     key: int = 0,
     recycling_steps: int | None = None,

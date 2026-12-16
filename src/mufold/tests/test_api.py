@@ -5,8 +5,18 @@ import numpy as np
 import pytest
 from biotite.structure.io.pdb import PDBFile
 
+from mufold import Assembly, Job
 from mufold.api import file_path, file_uri, prepare_prediction
 from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
+
+
+def test_assembly_component_ids():
+    component = Protein("AA", ids="X")
+    assembly = Assembly(components=[component])
+    assert assembly == Job("assembly", sequences=[component])
+    for key in ("ids", "chain_ids"):
+        data = {"components": [{"kind": "protein", "sequence": "AA", key: ["X"]}]}
+        assert prepare_prediction({"model": "boltz2", "assembly": data}, name="assembly").job == assembly
 
 
 def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Path):
@@ -60,6 +70,10 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
     assert prepared.soft_inputs is not None
     assert prepared.soft_inputs.atom_topology == "base_sequence"
     assert [s.chain_id for s in prepared.soft_inputs.sequence] == ["A", "B"]
+
+    job_input["assembly"]["bonds"][0]["atom2"]["atom_name"] = "C1"
+    with pytest.raises(ValueError, match="exactly one"):
+        prepare_prediction(job_input, name="job_1", resolve_file=lambda ref: tmp_path / files[ref])
 
     with pytest.raises(ValueError, match="each assembly component exactly once"):
         prepare_prediction(job_input, name="job_1", resolved_chains=[{"component_index": 0, "chain_ids": ["A"]}])
@@ -141,7 +155,5 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
     entry = prepared.job.sequences[0]
     assert isinstance(entry, Protein)
     assert dict(entry.templates[0].residue_map or {}) == {10: 0, 11: 1}
-    exported = prepared.assembly.document(file_ref=lambda _: "model.pdb")
-    assert exported["components"][0]["templates"][0]["residue_map"] == residue_map
     with pytest.raises(ValueError, match=r"'model\.pdb\.tmp' must be named"):
         prepare_prediction(job_input("model.pdb.tmp"), name="job_1", resolve_file=lambda ref: tmp_path / ref)

@@ -14,7 +14,7 @@ from tensorferry.cache import CacheLike
 from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Assembly
+from mufold.job import Job
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2._inference_stages import (
     _SUMMARY_KEYS,
@@ -315,11 +315,11 @@ class FoldOptions(PredictionOptions, total=False):
 
 
 def _resolve_job(
-    job: Assembly | JobFeatures, soft_inputs: SoftInputs | None = None
+    job: Job | JobFeatures, soft_inputs: SoftInputs | None = None
 ) -> tuple[JobFeatures, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
     if soft_inputs is not None:
         return prepare_soft_inputs(job, soft_inputs, features_for_job)
-    return (features_for_job(job) if isinstance(job, Assembly) else job), (), None
+    return (features_for_job(job) if isinstance(job, Job) else job), (), None
 
 
 def _apply_soft_features(
@@ -354,7 +354,7 @@ def _apply_soft_features(
 
 
 def predict(
-    model: Model | Pending[Model], job: Assembly | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
+    model: Model | Pending[Model], job: Job | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
 ) -> Prediction:
     """Input preparation and compilation can overlap pending weights. Zero recycling steps runs one trunk pass."""
     prepared, rounded, probs_by_pos = _resolve_job(job, options.get("soft_inputs"))
@@ -382,7 +382,7 @@ def _bypass_distribution(prediction: Prediction, job: JobFeatures) -> DistanceDi
 
 def steered_predict(
     model: Model | Pending[Model],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -493,7 +493,7 @@ def _predict(
 
 def precompile(
     model: Model | Pending[Model],
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -536,7 +536,7 @@ def _prepare_lm_args(
 
 def embed(
     esmc: Pending[EsmcModel] | EsmcModel,
-    job: Assembly | JobFeatures,
+    job: Job | JobFeatures,
     *,
     pad_to: PadTo | None = None,
     precision: Precision | None = None,

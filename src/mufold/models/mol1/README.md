@@ -22,17 +22,17 @@ scoring based on [Mol-1](https://github.com/molence/Mol-1).
 ## Quick start
 
 ```python
-from mufold import Assembly, Ligand, Protein
+from mufold import Job, Ligand, Protein
 from mufold.models import mol1
 from mufold.output import write_prediction
 
 model = mol1.load_model()  # loads mol-1-base in the background
 
-job = Assembly(
+job = Job(
     name="example",
-    components=[
-        Protein("MKLVRQ...", chain_ids="A"),
-        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", chain_ids="B"),
+    sequences=[
+        Protein("MKLVRQ...", ids="A"),
+        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],
 )
 

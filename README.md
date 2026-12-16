@@ -73,47 +73,7 @@ mufold/complex/
   a0001_pae.npz ... a0003_pae.npz    # PAE, PDE, token/atom pLDDT ([0, 1]), and token-to-chain mappings
 ```
 
-Supported `--model` specs include `bioemu2`, `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI default if `-m` is omitted), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
-
-### Assemblies and jobs
-
-An `Assembly` describes the components and their bonds. A `PredictionJobInput` adds
-the model, options, output settings and metadata. Install `mufold[cli]` for the
-Pydantic job schemas. The lower-level assembly and model APIs work with the base install.
-
-```python
-import mufold
-from mufold import Assembly, PredictionJobInput, PredictionOptions, Protein
-
-assembly = Assembly(components=[Protein("MKTAYIAKQRQISFVKSHFSRQ", chain_ids=["A"])])
-request = PredictionJobInput(
-    model="boltz2",
-    assembly=assembly,
-    options=PredictionOptions(seed=0, num_samples=1),
-    metadata={"name": "example"},
-)
-document = request.document()  # JSON-compatible Mu Fold input
-result = mufold.predict(request, directory="out/example")
-```
-
-Use `PredictionJobInput.model_validate(document)` to read a request. The portable
-format defaults to mmCIF and leaves the sample count to the model. The CLI explicitly
-requests BinaryCIF and one sample unless you set `--num-samples`. The hosted service
-checks `model_revision`. Local `predict` rejects a pinned revision it cannot verify.
-
-For in-memory MSAs, templates or custom components, pass
-`assembly.document(file_ref=...)` as the request's assembly. The callback maps each
-A3M string, template or component to a file reference. The service uses artifact IDs.
-Local prediction accepts `file://` URLs or a `resolve_file` callback returning a path.
-Template query positions are 1-based in documents and zero-based in the in-memory
-`Template.residue_map`. Use `TrajectoryJobInput` for a hosted trajectory request
-with a starting file or a previous job and sample rank.
-
-Existing `Job(name, sequences, bonds)` calls continue to work. New code can use
-`Assembly(components=..., bonds=...)`, `chain_ids`, `Ligand(ccd_codes=[...])`
-and `Modification(position, ccd_code=...)`. A bond endpoint accepts
-`AtomRef(chain_id, residue, atom_name=...)` or `AtomRef(chain_id, residue, atom_map=...)`.
-The tuple shorthand accepts a string name or an integer map as its third element.
+Supported `--model` specs include `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI default if `-m` is omitted), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
 
 ### Co-folding in Python
 
@@ -137,9 +97,9 @@ job = Assembly(
     components=[
         Protein(
             "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
-            chain_ids="A",
+            ids="A",
         ),
-        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", chain_ids="B"),
+        Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],
 )
 
@@ -152,7 +112,7 @@ write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
 
 To save ~11.8 GiB of VRAM/unified memory during folding, embed first inside `with load_esmc(...) as lm:`, then fold with `esmc=None` and `lm_hidden_states=...` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)).
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
 
 To run the same complex through an MSA-backed co-folder, swap in `boltz2`, `opendde`, `mol1`, or `promera` (and call `fetch_msas(job, cache=True)` or pass `unpaired_msa=...`). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
@@ -240,7 +200,7 @@ To design a binder against a fixed target, hold the folding model's weights fixe
 import jax
 import jax.numpy as jnp
 import numpy as np
-from mufold import Assembly, Protein
+from mufold import Job, Protein
 from mufold.design import AMINO_ACIDS, BinderTargetContact, WithinBinderContact, optimize_then_sharpen
 from mufold.models import esmfold2, mpnn, opendde
 from mufold.models.esmc.loading import load_model as load_esmc
@@ -250,7 +210,7 @@ from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
 from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
-job = Assembly(name="ubq_binder", components=[Protein(target, chain_ids="A"), Protein("A" * 40, chain_ids="B")])
+job = Job("ubq_binder", [Protein(target, ids="A"), Protein("A" * 40, ids="B")])
 prepared = esmfold2.features_for_job(job)
 binder_rows = np.flatnonzero(prepared.token_chain_id == "B")
 
@@ -274,7 +234,7 @@ sequences = ["".join(AMINO_ACIDS[i] for i in row) for row in np.asarray(design.f
 # Independently refold the top candidate with a different model and fresh seed
 refold = opendde.predict(
     opendde.load_model("opendde-v2-co"),
-    Assembly(name="check", components=[Protein(target, chain_ids="A"), Protein(sequences[0], chain_ids="B")]),
+    Job("check", [Protein(target, ids="A"), Protein(sequences[0], ids="B")]),
     key=42,
 )
 best = refold.samples()[refold.best]

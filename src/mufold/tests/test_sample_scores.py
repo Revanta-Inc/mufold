@@ -126,27 +126,26 @@ def test_sample_scores_group_chains_and_directed_chain_pairs():
     )
     scores = sample_scores(sample)
     assert scores == {
-        "mean_plddt": pytest.approx(80.0),
+        "ranking_score": pytest.approx(-99.3),
+        "plddt": pytest.approx(80.0),
         "ptm": pytest.approx(0.8),
         "iptm": pytest.approx(0.7),
-        "chain_plddt": {"A": pytest.approx(80.0), "B": pytest.approx(90.0), "C": pytest.approx(70.0)},
-        "chain_pair_min_pae": {
-            "A": {"A": pytest.approx(0.3), "B": 2.0, "C": 5.0},
-            "B": {"A": 4.0, "B": pytest.approx(0.3), "C": 6.0},
-            "C": {"A": 7.0, "B": 8.0, "C": pytest.approx(0.2)},
-        },
-    }
-    assert sample_scores(sample, include_local=True) == {
-        **scores,
-        "ranking_score": pytest.approx(-99.3),
         "min_ipsae": pytest.approx(_tm(4.0)),
-        "chains": {"A": {"ptm": pytest.approx(0.9)}, "B": {"ptm": 1.0}},
+        "chains": {
+            "A": {"plddt": pytest.approx(80.0), "ptm": pytest.approx(0.9)},
+            "B": {"plddt": pytest.approx(90.0), "ptm": 1.0},
+            "C": {"plddt": pytest.approx(70.0)},
+        },
         "chain_pairs": {
             "A": {
-                "B": {"ipsae": pytest.approx(_tm(2.0)), "iptm": pytest.approx(0.6)},
-                "C": {"iptm": pytest.approx(0.5)},
+                "B": {"ipsae": pytest.approx(_tm(2.0)), "iptm": pytest.approx(0.6), "min_pae": pytest.approx(2.0)},
+                "C": {"iptm": pytest.approx(0.5), "min_pae": pytest.approx(5.0)},
             },
-            "B": {"A": {"ipsae": pytest.approx(_tm(4.0)), "iptm": pytest.approx(0.55)}},
+            "B": {
+                "A": {"ipsae": pytest.approx(_tm(4.0)), "iptm": pytest.approx(0.55), "min_pae": pytest.approx(4.0)},
+                "C": {"min_pae": pytest.approx(6.0)},
+            },
+            "C": {"A": {"min_pae": pytest.approx(7.0)}, "B": {"min_pae": pytest.approx(8.0)}},
         },
     }
     assert sample_scores(_sample(["A"], [1], ["protein"])) == {}

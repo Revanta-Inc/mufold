@@ -2,7 +2,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import count, product
 from string import ascii_uppercase
-from typing import TypedDict, overload
+from typing import overload
 
 from mufold.ccd import Component
 
@@ -10,14 +10,14 @@ type ComponentRef = str | Component
 
 
 @overload
-def normalize_chain_ids(value: str | Sequence[str]) -> tuple[str, ...]: ...
+def chain_ids(value: str | Sequence[str]) -> tuple[str, ...]: ...
 
 
 @overload
-def normalize_chain_ids(value: None) -> None: ...
+def chain_ids(value: None) -> None: ...
 
 
-def normalize_chain_ids(value: str | Sequence[str] | None) -> tuple[str, ...] | None:
+def chain_ids(value: str | Sequence[str] | None) -> tuple[str, ...] | None:
     if value is None:
         return None
     ids = (value,) if isinstance(value, str) else tuple(value)
@@ -46,76 +46,49 @@ def expand_chain_ids(copies: Iterable[tuple[Sequence[str] | None, int]]) -> list
     return result
 
 
-chain_ids = normalize_chain_ids
-
-
-class ChainOptions(TypedDict, total=False):
-    chain_ids: str | Sequence[str] | None
-    copies: int | None
-    ids: str | Sequence[str] | None
-
-
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Entity:
-    """Optional chain IDs and copy counts shared by in-memory components."""
+    """Optional chain IDs and copy counts, shared by ports that name chains automatically."""
 
-    chain_ids: tuple[str, ...] | None
-    copies: int | None
+    ids: str | Sequence[str] | None = None
+    copies: int | None = None
 
-    def __init__(
-        self,
-        *,
-        chain_ids: str | Sequence[str] | None = None,
-        ids: str | Sequence[str] | None = None,
-        copies: int | None = None,
-    ) -> None:
-        names = normalize_chain_ids(chain_ids)
-        legacy = normalize_chain_ids(ids)
-        if names and legacy and names != legacy:
-            raise ValueError("conflicting chain_ids and ids")
-        names = names or legacy
-        if copies is not None and (type(copies) is not int or copies < 1):
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "ids", chain_ids(self.ids))
+        if self.copies is not None and (
+            not isinstance(self.copies, int) or isinstance(self.copies, bool) or self.copies < 1
+        ):
             raise ValueError("copies must be a positive integer")
-        if names is not None and copies is not None and len(names) != copies:
-            raise ValueError(f"entity lists {len(names)} ids for copies={copies}")
-        object.__setattr__(self, "chain_ids", names)
-        object.__setattr__(self, "copies", copies)
+        if self.ids is not None and self.copies is not None and len(self.ids) != self.copies:
+            raise ValueError(f"entity lists {len(self.ids)} ids for copies={self.copies}")
 
     @property
-    def ids(self) -> tuple[str, ...] | None:
-        return self.chain_ids
+    def chain_ids(self) -> tuple[str, ...] | None:
+        return chain_ids(self.ids)
 
     @property
     def copy_count(self) -> int:
-        return self.copies if self.copies is not None else len(self.chain_ids) if self.chain_ids else 1
+        return self.copies if self.copies is not None else len(self.ids) if self.ids is not None else 1
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class Modification:
     """Replace a 1-based polymer position with a CCD code or in-memory :class:`~mufold.ccd.Component`."""
 
     position: int
     ccd: ComponentRef
 
-    def __init__(self, position: int, ccd: ComponentRef | None = None, *, ccd_code: str | None = None) -> None:
-        if (ccd is None) == (ccd_code is None):
-            raise ValueError("supply exactly one of ccd_code or ccd")
-        object.__setattr__(self, "position", position)
-        object.__setattr__(self, "ccd", ccd if ccd_code is None else ccd_code)
+    def __post_init__(self) -> None:
         if not isinstance(self.position, int) or isinstance(self.position, bool) or self.position < 1:
             raise ValueError("a modification needs a positive position and a CCD code")
         if isinstance(self.ccd, Component):
             return
         if not isinstance(self.ccd, str):
             raise ValueError("a modification needs a positive position and a CCD code")
-        code = ccd_code if ccd_code is not None else self.ccd.removeprefix("CCD_")
+        code = self.ccd.removeprefix("CCD_")
         if not code:
             raise ValueError("a modification needs a positive position and a CCD code")
         object.__setattr__(self, "ccd", code)
-
-    @property
-    def ccd_code(self) -> str:
-        return self.code
 
     @property
     def code(self) -> str:
@@ -132,7 +105,9 @@ def collect_components(sequences: Sequence[object]) -> dict[str, Component]:
     def register(comp: Component) -> None:
         existing = components.get(comp.code)
         if existing is not None and existing != comp:
-            raise ValueError(f"conflicting custom components share CCD code {comp.code!r}; assign distinct codes")
+            raise ValueError(
+                f"conflicting custom components share CCD code {comp.code!r}; assign distinct codes"
+            )
         components[comp.code] = comp
 
     for entry in sequences:
@@ -186,73 +161,40 @@ def polymer_modifications(sequence: str, modifications: Sequence[Modification]) 
 
 
 type AtomName = tuple[str, int, str]
-type AtomTuple = tuple[str, int, str | int]
+type AtomRef = tuple[str, int, str | int]
 type NamedBond = tuple[AtomName, AtomName]
 
 
-class AtomRef(tuple[str, int, str | int]):
-    """A named atom or a SMILES atom map. Remains unpackable as (chain, residue, atom)."""
-
-    __slots__ = ()
-
-    def __new__(
-        cls, chain_id: str, residue: int, *, atom_name: str | None = None, atom_map: int | None = None
-    ) -> "AtomRef":
-        if (atom_name is None) == (atom_map is None):
-            raise ValueError("supply exactly one of atom_name or atom_map")
-        if not isinstance(chain_id, str) or not chain_id or type(residue) is not int or residue < 1:
-            raise ValueError("bond atoms require a chain ID and a positive 1-based residue")
-        if atom_name is not None:
-            if not isinstance(atom_name, str) or not atom_name:
-                raise ValueError("atom_name must be a non-empty string")
-            return tuple.__new__(cls, (chain_id, residue, atom_name))
-        if type(atom_map) is not int or atom_map < 1:
-            raise ValueError("atom_map must be a positive integer")
-        return tuple.__new__(cls, (chain_id, residue, atom_map))
-
-    @property
-    def chain_id(self) -> str:
-        return self[0]
-
-    @property
-    def residue(self) -> int:
-        return self[1]
-
-    @property
-    def atom_name(self) -> str | None:
-        return self[2] if isinstance(self[2], str) else None
-
-    @property
-    def atom_map(self) -> int | None:
-        return self[2] if isinstance(self[2], int) else None
-
-    def document(self) -> dict[str, str | int]:
-        key = "atom_name" if self.atom_name is not None else "atom_map"
-        return {"chain_id": self.chain_id, "residue": self.residue, key: self[2]}
-
-    def __getnewargs_ex__(self) -> tuple[tuple[()], dict[str, str | int]]:
-        return (), self.document()
-
-
-def atom_ref(ref: AtomTuple) -> AtomRef:
-    if isinstance(ref, AtomRef):
-        return ref
+def atom_ref(ref: AtomRef) -> AtomRef:
+    """Validate a chain ID, 1-based residue number, and atom: a CCD atom name, or the atom map number that marks
+    an atom in a SMILES ligand, such as 1 for ``[CH2:1]``."""
     chain, residue, atom = ref
-    if isinstance(atom, str):
-        return AtomRef(chain, residue, atom_name=atom)
-    return AtomRef(chain, residue, atom_map=atom)
+    if not (
+        isinstance(chain, str)
+        and chain
+        and isinstance(residue, int)
+        and not isinstance(residue, bool)
+        and residue >= 1
+        and (
+            (isinstance(atom, str) and bool(atom))
+            or (isinstance(atom, int) and not isinstance(atom, bool) and atom >= 1)
+        )
+    ):
+        raise ValueError(f"bond atoms are (chain id, 1-based residue, atom name or atom map), got {ref!r}")
+    return chain, residue, atom
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class Bond:
-    """A covalent bond with 1-based residues. Accepts AtomRef or (chain, residue, name or map)."""
+    """A covalent bond between two atoms, each named or, in a SMILES ligand, marked by an atom map, with 1-based
+    residue numbers within each chain."""
 
     atom1: AtomRef
     atom2: AtomRef
 
-    def __init__(self, atom1: AtomTuple, atom2: AtomTuple) -> None:
-        object.__setattr__(self, "atom1", atom_ref(atom1))
-        object.__setattr__(self, "atom2", atom_ref(atom2))
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "atom1", atom_ref(self.atom1))
+        object.__setattr__(self, "atom2", atom_ref(self.atom2))
 
 
 @dataclass(frozen=True, slots=True)
