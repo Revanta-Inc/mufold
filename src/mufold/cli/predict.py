@@ -294,13 +294,13 @@ def _header(model: str, resolved_inputs: Sequence[ResolvedInput], run_name: str)
     return f"mufold predict · {model} · {chain_note}{' + '.join(size_parts)} · {run_name}"
 
 
-def _local_path(file: JobFile | None, downloaded: Mapping[str, Path], run_dir: Path) -> str:
+def _file_name(file: JobFile | None, downloaded: Mapping[str, Path], run_dir: Path) -> str:
     if file is None:
         return "(none)"
     if path := downloaded.get(file.url):
-        return str(path)
+        return path.name
     try:
-        return str(file_path(file.url, run_dir))
+        return file_path(file.url, run_dir).name
     except ValueError:
         return file.url
 
@@ -336,7 +336,7 @@ def _print_summary(
         table.add_row(
             sample_prefix(s.rank),
             *(_score(value(s), digits) for _, value, digits in scores),
-            *(_local_path(file, paths, run_dir) for file in (s.structure, s.confidence)),
+            *(_file_name(file, paths, run_dir) for file in (s.structure, s.confidence)),
         )
     console.print()
     console.print(f"[bold green]Done[/] · {result.model} · {elapsed:.1f}s · {run_dir}", highlight=False)

@@ -43,7 +43,7 @@ fold as a complex.
 | `--msa-server URL` | `$MMSEQS_SERVICE_HOST_URL` | MMseqs2 server (default `https://api.colabfold.com`). |
 | `--recycling-steps N` | model preset | Extra trunk passes (`0` runs one). |
 | `--sampling-steps N` | model preset | Diffusion steps. |
-| `--num-samples N` | `1` | Samples to generate, ranked best first. |
+| `--samples N` | `1` | Samples to generate, ranked best first. |
 | `--seed INT` | `0` | Random seed. |
 | `--precision MODE` | `auto` | `auto`, `bf16` or `fp32`. |
 | `--kernel BACKEND` | `auto` | Triangle kernels: `auto`, `highpairformer` or `xla`. |
@@ -54,7 +54,7 @@ fold as a complex.
 
 ```bash
 # A complex with OpenDDE v2 (co), MSAs and 3 samples
-mufold predict MKTAYIAKQRQISFVKSHFSRQ GSLVQKTR -m opendde2:co --msa --num-samples 3
+mufold predict MKTAYIAKQRQISFVKSHFSRQ GSLVQKTR -m opendde2:co --msa --samples 3
 
 # Sequences from PDB and UniProt
 mufold predict pdb:1UBQ:A:1-70 uniprot:P0CG48:1-76 --msa

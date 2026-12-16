@@ -26,15 +26,13 @@ inside a single `Protein` entry.
 ## Quick start
 
 ```python
-import jax.numpy as jnp
-
 from mufold import Assembly, Protein
 from mufold.models import esmfold2
 from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.output import write_prediction
 from mufold.weights import path as weights_path
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
+esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"))
 model = esmfold2.load_model("esmfold2", esmc=esmc)  # loads in the background
 
 job = Assembly(components=[Protein("MKLVRQ...", ids="A")])
@@ -65,8 +63,6 @@ ESM-C 6B accounts for ~11.8 GiB of ESMFold2's ~12.5 GiB weights, while the foldi
 To free those weights before folding without changing numerics, embed your jobs inside a `with load_esmc(...) as lm:` block, then load the folding model with `esmc=None` and pass `lm_hidden_states=`:
 
 ```python
-import jax.numpy as jnp
-
 from mufold import Assembly, Protein
 from mufold.models import esmfold2
 from mufold.models.esmc.loading import load_model as load_esmc
@@ -75,7 +71,7 @@ from mufold.weights import path as weights_path
 jobs = [Assembly(components=[Protein("MKLVRQ...", ids="A")])]
 
 # 1. Embed all jobs (11.8 GiB), then release ESM-C on context exit.
-with load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16, stacked=True) as lm:
+with load_esmc(weights_path("esmc", "esmc-6b-bf16"), stacked=True) as lm:
     embeddings = [esmfold2.embed(lm, job) for job in jobs]
 
 # 2. Fold with only the 0.7 GiB folding weights loaded.

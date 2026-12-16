@@ -48,8 +48,8 @@ def test_local_checkpoint_and_bare_encoder(tmp_path, layout):
         (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     else:
         write_checkpoint(tmp_path, weights)
-    model = load_model(tmp_path, EsmcForMaskedLM).result()
-    encoder = load_model(tmp_path, EsmcModel).result()
+    model = load_model(tmp_path, EsmcForMaskedLM, dtype=jnp.float32).result()
+    encoder = load_model(tmp_path, EsmcModel, dtype=jnp.float32).result()
     data = fixture("masked_lm")
     ids = jnp.asarray(data["in.input_ids"])
     out = eqx.filter_jit(model)(ids)
@@ -90,13 +90,13 @@ def test_remote_sharded_encoder_and_cache(tmp_path, monkeypatch, stacked):
     monkeypatch.setattr(loading, "resolve", lambda source: Blob(store, str(source).removeprefix(base)))
     monkeypatch.setattr(loading, "exists", lambda source: str(source).removeprefix(base) in files)
     cache = tmp_path / "cache"
-    encoder = load_model(base, EsmcModel, stacked=stacked, cache=cache).result()
+    encoder = load_model(base, EsmcModel, dtype=jnp.float32, stacked=stacked, cache=cache).result()
     data = fixture("masked_lm")
     ids = jnp.asarray(data["in.input_ids"])
     expected = masked_lm().esmc(ids).last_hidden_state
     close(encoder(ids).last_hidden_state, expected)
     reads = store.reads
-    again = load_model(base, EsmcModel, stacked=stacked, cache=cache).result()
+    again = load_model(base, EsmcModel, dtype=jnp.float32, stacked=stacked, cache=cache).result()
     close(again(ids).last_hidden_state, expected)
     assert store.reads == reads
 
@@ -104,7 +104,7 @@ def test_remote_sharded_encoder_and_cache(tmp_path, monkeypatch, stacked):
 @pytest.mark.parametrize("stacked", [False, True])
 def test_load_model_returns_a_pending_whose_shape_carries_the_requested_dtype(tmp_path, stacked):
     write_checkpoint(tmp_path)
-    pending = load_model(tmp_path, EsmcModel, dtype=jnp.bfloat16, stacked=stacked)
+    pending = load_model(tmp_path, EsmcModel, stacked=stacked)
     assert isinstance(pending, Pending)
     floats = [x for x in jax.tree.leaves(pending.shape) if jnp.issubdtype(x.dtype, jnp.floating)]
     assert floats
@@ -179,7 +179,7 @@ def test_save_reload(tmp_path, attached):
     if attached:
         model = model.add_sae_models([load(sae_layer(), fixture("sae"))])
     model.save_pretrained(tmp_path)
-    reloaded = load_model(tmp_path, EsmcForMaskedLM).result()
+    reloaded = load_model(tmp_path, EsmcForMaskedLM, dtype=jnp.float32).result()
     before, after = dict(tree_keys(model)), dict(tree_keys(reloaded))
     assert before.keys() == after.keys()
     for key in before:
@@ -198,7 +198,7 @@ def test_save_over_a_sharded_checkpoint_reloads_the_new_weights(tmp_path):
     new.save_pretrained(tmp_path)
     assert not (tmp_path / "model.safetensors.index.json").exists()
     assert not (tmp_path / "model.safetensors.partial").exists()
-    reloaded = dict(tree_keys(load_model(tmp_path, EsmcForMaskedLM).result()))
+    reloaded = dict(tree_keys(load_model(tmp_path, EsmcForMaskedLM, dtype=jnp.float32).result()))
     for key, value in tree_keys(new):
         np.testing.assert_array_equal(reloaded[key], value)
 
