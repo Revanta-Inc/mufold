@@ -233,7 +233,6 @@ class ESMFold2(ESMFold2Common):
 
         fuse_lm_dropout = recompute_lm_z and large_n and draws.lm_dropout_keep is None
 
-        # The z_init term is recomputed per row slab when the per-step loop has no MSA to feed with it.
         z_init_rows = recompute_z_init and loop is None
         chunked = recompute_z_init or recompute_lm_z
         rc = (
@@ -241,9 +240,6 @@ class ESMFold2(ESMFold2Common):
             if use_bf16_z
             else row_chunk_size(n_tokens, n_tokens * 3 * cfg.pairwise_hidden_size * 4, budget=64 << 20)
         )
-        # While the step builds its inject terms (MSA pair, LM encoder output) the carry waits on the host when keeping
-        # it would not fit beside them, the loop-invariant pairs and a triangle update's workspace; so does the MSA
-        # inject term while the LM encoder runs, when that alone would not fit.
         has_extra = not z_init_rows
         invariant_pairs = sum(x is not None for x in (z_init, lm_z, pre_msa))
 
@@ -257,7 +253,6 @@ class ESMFold2(ESMFold2Common):
             return None if arr is None else jax.lax.dynamic_slice_in_dim(arr, i0, size, axis=0)
 
         def injection(extra_rows: Array | None, refined_rows: Array | None, i0: Array | int, size: int) -> Array:
-            """Rows ``[i0, i0 + size)`` of ``parcae_input_norm(inject) @ b_mat.T`` in the carry's dtype."""
             inj = None
             if z_init_rows:
                 assert z1_1d is not None
@@ -306,7 +301,6 @@ class ESMFold2(ESMFold2Common):
             )
 
         def extra_inject(rows: Any, inputs: EmbeddedInputs, drop: Array | None) -> Array | None:
-            """Every inject term but the LM encoder output, built first so none coexists with `refined`."""
             extra = None
             if lm_hidden_states is not None and self.lm_encoder is None:
                 extra = _compute_lm_z(lm_hidden_states, drop)
@@ -326,7 +320,6 @@ class ESMFold2(ESMFold2Common):
             return inject
 
         def injected(lm_h: Array, drop: Array | None, rows: Any, inputs: EmbeddedInputs) -> Array:
-            """``parcae_input_norm(inject) @ b_mat.T`` for the whole pair, written into the LM encoder's output."""
             extra = extra_inject(rows, inputs, drop)
             if stash_extra:
                 return host_residual(extra, refine, injection, lm_h, drop, chunk_size=rc)
@@ -340,16 +333,7 @@ class ESMFold2(ESMFold2Common):
         def step(z: Array, xs: Any) -> tuple[Array, None]:
             rows, drop = xs
             if stash:
-                z = host_residual(
-                    z,
-                    injected,
-                    parcae,
-                    lm_hidden_states,
-                    drop,
-                    rows,
-                    inputs,
-                    chunk_size=rc,
-                )
+                z = host_residual(z, injected, parcae, lm_hidden_states, drop, rows, inputs, chunk_size=rc)
             else:
                 extra = extra_inject(rows, inputs, drop)
                 refined = refine(lm_hidden_states, drop) if lm_in_loop and lm_hidden_states is not None else pre_lm

@@ -586,7 +586,6 @@ def embed(
     loaded_esmc = esmc.result() if loading else esmc
     params, _ = partition_params(loaded_esmc)
     states = to_host_numpy(run_stage("esmc", lm_fn, params, *lm_args))
-    # As in `predict`: a live `esmc` must not keep its weights resident while the trunk folds.
     release_device_weights(params, n_tokens=resolved_job.n_allocated_token)
     return states
 
