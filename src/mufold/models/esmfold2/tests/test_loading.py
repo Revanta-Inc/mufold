@@ -95,12 +95,12 @@ def test_esmc_requires_a_model_or_pending(esmc):
 def test_load_model_without_esmc_and_embed_matches_attached_prediction(checkpoints):
     import numpy as np
 
-    from mufold import Job, Protein
+    from mufold import Assembly, Protein
     from mufold.models.esmfold2.inference import SamplerConfig, embed, predict
 
     folds, encoder = checkpoints
     path, config = folds["experimental"]
-    job = Job("split", [Protein("ACDEFG", ids="A")])
+    job = Assembly([Protein("ACDEFG", ids="A")], name="split")
 
     with Pending(lambda _: encoder, shape=eqx.filter_eval_shape(lambda: encoder)) as lm:
         states = embed(lm, job, precision="fp32")

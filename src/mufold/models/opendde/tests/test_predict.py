@@ -12,7 +12,7 @@ from tensorferry import Pending, exists
 
 import mufold.models.opendde.inference as predict_module
 import mufold.nn.stages as stages_module
-from mufold import Job, Ligand, Protein, Template
+from mufold import Assembly, Ligand, Protein, Template
 from mufold.convert import load_weights
 from mufold.models.opendde.config import ModelConfig, StageConfig, opendde_v1
 from mufold.models.opendde.data.ccd import get_component
@@ -80,7 +80,7 @@ def tiny_model():
 
 @pytest.fixture(scope="module")
 def peptide():
-    job = Job("peptide", (Protein("GAWKLDEF"),))
+    job = Assembly((Protein("GAWKLDEF"),), name="peptide")
     return features_for_job(job, msa_depth=0)
 
 
@@ -88,7 +88,7 @@ def test_pair_steering_before_structural_expansion(tiny_model):
     from mufold.models.opendde.inference import steered_predict
     from mufold.tests._steering import check_prediction
 
-    job = features_for_job(Job("steering", (Protein("ACDE"),)), msa_depth=0)
+    job = features_for_job(Assembly((Protein("ACDE"),), name="steering"), msa_depth=0)
     check_prediction(
         predict,
         steered_predict,
@@ -102,7 +102,7 @@ def test_pair_steering_before_structural_expansion(tiny_model):
 
 
 def test_samples_expose_native_coordinates_and_confidences(tiny_model):
-    job = features_for_job(Job("mixed", (Protein("MKTAYIAKQR"), Protein("GSHM"), Ligand("EDO"))), msa_depth=0)
+    job = features_for_job(Assembly((Protein("MKTAYIAKQR"), Protein("GSHM"), Ligand("EDO")), name="mixed"), msa_depth=0)
     sampler = SamplerConfig(num_steps=2, num_samples=2)
     kernels: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
     result = predict(
@@ -168,7 +168,7 @@ def test_a_job_with_templates_folds(tiny_model):
     kernels: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
     folds = []
     for templates in ((), (_strand(sequence),)):
-        job = Job("templated", (Protein(sequence, templates=templates), Protein("GSHM"), Ligand("EDO")))
+        job = Assembly((Protein(sequence, templates=templates), Protein("GSHM"), Ligand("EDO")), name="templated")
         features = features_for_job(job, msa_depth=0)
         assert features.features["template_pseudo_beta_mask"][0, :10, :10].any() == bool(templates)
         result = predict(

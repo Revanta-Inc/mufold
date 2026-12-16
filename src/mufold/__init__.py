@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .alphabet import AMINO_ACIDS, AMINO_ACIDS_WITH_X
     from .ccd import Component
-    from .job import DNA, RNA, Assembly, Bond, Entry, Job, Ligand, Modification, Polymer, Protein, Template
+    from .job import DNA, RNA, Assembly, Bond, Entry, Ligand, Modification, Polymer, Protein, Template
     from .msa_server import fetch_msas
     from .padding import PadTo
     from .prediction import ConfidenceOutputs
@@ -20,7 +20,6 @@ __all__ = [
     "Component",
     "ConfidenceOutputs",
     "Entry",
-    "Job",
     "Ligand",
     "Modification",
     "PadTo",
@@ -42,7 +41,6 @@ _MODULES = {
     "ConfidenceOutputs": ".prediction",
     "DNA": ".job",
     "Entry": ".job",
-    "Job": ".job",
     "Ligand": ".job",
     "Modification": ".job",
     "PadTo": ".padding",

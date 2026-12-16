@@ -8,7 +8,7 @@ import pytest
 from biotite.structure import Atom, array
 from tensorferry import exists
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.design import BinderTargetContact
 from mufold.models.boltz2.config import (
     Boltz2Config,
@@ -150,7 +150,7 @@ def _template_atoms(sequence: str):
 
 
 def _features(*proteins: Protein, templates=()) -> dict:
-    feats = features_for_job(Job("job", tuple(proteins)), templates=templates).features
+    feats = features_for_job(Assembly(tuple(proteins), name="job"), templates=templates).features
     return feats | token_atom_features(feats)
 
 

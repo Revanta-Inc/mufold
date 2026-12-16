@@ -77,7 +77,7 @@ def random_model(tiny: bool, key: Any) -> Any:
 def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     import jax
 
-    from mufold import Job, Protein
+    from mufold import Assembly, Protein
     from mufold.alphabet import AMINO_ACIDS
     from mufold.design import (
         BinderTargetContact,
@@ -95,12 +95,12 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     model = random_model(args.tiny, k_model)
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = Job(
-        "bench",
+    job = Assembly(
         [
             Protein("G" * args.binder_length, ids="B", unpaired_msa=""),
             Protein(target, ids="T", unpaired_msa=""),
         ],
+        name="bench",
     )
     built = features_for_job(job, rng=np.random.RandomState(args.seed))
     rows = np.flatnonzero(np.asarray(built.features["asym_id"]) == 0)

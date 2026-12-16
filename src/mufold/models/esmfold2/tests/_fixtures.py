@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models.esmc.config import EsmcConfig
 from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.models.esmc.model import EsmcModel
@@ -99,5 +99,7 @@ def released_model(root: str, name: str = "esmfold2_experimental") -> Model:
 
 def released_binder(root: str, binder_length: int, target: str) -> ESMFold2DesignFeatures:
     ccd = converted(root, "ccd.npz")
-    prepared = features_for_job(Job("q", [Protein("G" * binder_length, ids="B"), Protein(target, ids="T")]), ccd=ccd)
+    prepared = features_for_job(
+        Assembly([Protein("G" * binder_length, ids="B"), Protein(target, ids="T")], name="q"), ccd=ccd
+    )
     return ESMFold2DesignFeatures(prepared, np.arange(binder_length), templates=build_atom_templates(ccd), ccd=ccd)

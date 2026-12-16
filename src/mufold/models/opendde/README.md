@@ -27,15 +27,15 @@ diffusion guidance** (`mufold.models.opendde.tfg`).
 ## Quick start
 
 ```python
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models import opendde
 from mufold.output import write_prediction
 
 model = opendde.load_model("opendde-v2-co")  # loads in the background
 
-job = Job(
+job = Assembly(
     name="example",
-    sequences=[
+    components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],

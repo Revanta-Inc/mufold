@@ -28,7 +28,7 @@ inside a single `Protein` entry.
 ```python
 import jax.numpy as jnp
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models import esmfold2
 from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.output import write_prediction
@@ -37,7 +37,7 @@ from mufold.weights import path as weights_path
 esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
 model = esmfold2.load_model("esmfold2", esmc=esmc)  # loads in the background
 
-job = Job(name="example", sequences=[Protein("MKLVRQ...", ids="A")])
+job = Assembly(name="example", components=[Protein("MKLVRQ...", ids="A")])
 
 result = esmfold2.predict(model, job, key=0)
 best = result.samples()[result.best]
@@ -67,12 +67,12 @@ To free those weights before folding without changing numerics, embed your jobs 
 ```python
 import jax.numpy as jnp
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models import esmfold2
 from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.weights import path as weights_path
 
-jobs = [Job(name="long", sequences=[Protein("MKLVRQ...", ids="A")])]
+jobs = [Assembly(name="long", components=[Protein("MKLVRQ...", ids="A")])]
 
 # 1. Embed all jobs (11.8 GiB), then release ESM-C on context exit.
 with load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16, stacked=True) as lm:

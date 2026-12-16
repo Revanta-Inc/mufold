@@ -16,7 +16,7 @@ from mufold.design.structure import OutputLoss
 from mufold.design.validation import check_batch_independence, check_directional_derivatives, tangent_direction
 from mufold.models.bioemu2 import BioEmu2
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Job, Protein, features_for_job
+from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
 from mufold.models.bioemu2.design import BioEmu2DesignLoss
 from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures, binder_rows_of_chain
 from mufold.models.bioemu2.distogram import distogram_bin_centers, distogram_boundaries
@@ -39,7 +39,9 @@ def precision():
 
 
 def prepared(binder="AGW", target="DCH"):
-    return features_for_job(Job("design", [Protein(target, ids="T"), Protein(binder, ids="B")]), window_size=4)
+    return features_for_job(
+        Assembly([Protein(target, ids="T"), Protein(binder, ids="B")], name="design"), window_size=4
+    )
 
 
 def design_features(job):
@@ -279,7 +281,7 @@ def test_released_designer_has_finite_nonzero_coordinate_gradients():
     if path is None:
         pytest.skip("set BIOEMU2_TEST_CHECKPOINT to the converted preview file")
     model = load_model(path).result()
-    job = features_for_job(Job("released_design", [Protein("DH", ids="T"), Protein("GW", ids="B")]))
+    job = features_for_job(Assembly([Protein("DH", ids="T"), Protein("GW", ids="B")], name="released_design"))
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"))
     loss = BioEmu2DesignLoss(
         model,
@@ -301,7 +303,7 @@ def test_released_designer_has_finite_nonzero_coordinate_gradients():
 
 
 def test_design_features_support_unknown_residue_x_on_binder_and_target(model):
-    job = features_for_job(Job("unk_design", [Protein("DX", ids="T"), Protein("XX", ids="B")]), window_size=4)
+    job = features_for_job(Assembly([Protein("DX", ids="T"), Protein("XX", ids="B")], name="unk_design"), window_size=4)
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"), window_size=4)
     seq = jax.nn.one_hot(jnp.asarray([AMINO_ACIDS.index("G"), AMINO_ACIDS.index("W")]), 20)
     feats, full, _ = features(seq)

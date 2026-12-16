@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import DNA, RNA, Job, Ligand, Protein
+from mufold import DNA, RNA, Assembly, Ligand, Protein
 from mufold.convert.load import load_weights
 from mufold.models.mol1.data import features_for_job
 from mufold.models.mol1.inference import load_model, prepare
@@ -34,7 +34,7 @@ def _job(raw):
             entities.append(RNA(fields["sequence"], copies=count))
         else:
             entities.append(Ligand(fields["ligand"].removeprefix("CCD_"), copies=count))
-    return Job(raw["name"], tuple(entities))
+    return Assembly(tuple(entities), name=raw["name"])
 
 
 @FIXTURES.needs("pipeline")
@@ -57,7 +57,7 @@ def test_design_templates_use_the_jobs_ccd():
     from mufold.models.protenix2.data import features_for_job as protenix_features
     from mufold.models.protenix2.data.ccd import component
 
-    job = Job("design", (Protein("MKTAY"),))
+    job = Assembly((Protein("MKTAY"),), name="design")
     mol = features_for_job(job, ref_pos_augment=False)
     protenix = protenix_features(job, ref_pos_augment=False)
     assert (mol.conformer_namespace, protenix.conformer_namespace) == ("mol1", "protenix2")

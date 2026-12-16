@@ -4,7 +4,7 @@ import jax
 import numpy as np
 import pytest
 
-from mufold import DNA, Job, Ligand, Protein
+from mufold import DNA, Assembly, Ligand, Protein
 from mufold.convert import load_weights
 from mufold.models.opendde.model.structural import StructuralTokenExpander
 from mufold.models.opendde.tests._fixtures import fixture_path
@@ -297,9 +297,9 @@ def run_confidence_head(w, x):
 
 
 FEATURE_JOBS = {
-    "features_peptide": Job("peptide", (Protein("ACDEFGHIK"),)),
-    "features_dimer": Job("dimer", (Protein("GAVLIP", copies=2),)),
-    "features_complex": Job("complex", (Protein("MKTAYIAK"), DNA("ACGT"), Ligand("ATP"))),
+    "features_peptide": Assembly((Protein("ACDEFGHIK"),), name="peptide"),
+    "features_dimer": Assembly((Protein("GAVLIP", copies=2),), name="dimer"),
+    "features_complex": Assembly((Protein("MKTAYIAK"), DNA("ACGT"), Ligand("ATP")), name="complex"),
 }
 
 

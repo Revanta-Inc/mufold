@@ -28,7 +28,7 @@
   <rect x="28" y="68" width="196" height="128" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
   <rect x="28" y="68" width="196" height="3" fill="#2563EB"/>
   <text x="40" y="89" class="mono tag" fill="#2563EB">INPUTS</text>
-  <text x="40" y="111" class="sans h3">CLI &amp; Python <tspan class="mono code">Job</tspan></text>
+  <text x="40" y="111" class="sans h3">CLI &amp; Python <tspan class="mono code">Assembly</tspan></text>
   <text x="40" y="132" class="sans body">Protein, DNA, RNA, Ligand</text>
   <text x="40" y="150" class="sans body">Bonds, Mods, Templates</text>
   <text x="40" y="172" class="sans sub">PDB / UniProt · MSA · CCD</text>

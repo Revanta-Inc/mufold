@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mufold import Job, Modification, Protein
+from mufold import Assembly, Modification, Protein
 from mufold.models.promera.data import features_for_job
 from mufold.models.promera.data.ccd import ResidueTemplate
 
@@ -23,7 +23,7 @@ def features(monkeypatch):
     monkeypatch.setattr("mufold.models.promera.data.structure.residue_template", template)
 
     def build(*entries, epitopes=None):
-        return features_for_job(Job("epitope", entries), epitopes=epitopes, rng=np.random.RandomState(7))
+        return features_for_job(Assembly(entries, name="epitope"), epitopes=epitopes, rng=np.random.RandomState(7))
 
     return build
 

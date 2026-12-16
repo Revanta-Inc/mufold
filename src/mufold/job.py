@@ -31,7 +31,6 @@ __all__ = [
     "Bond",
     "ComponentRef",
     "Entry",
-    "Job",
     "Ligand",
     "Modification",
     "MolType",
@@ -130,7 +129,7 @@ class Protein(Polymer):
         from mufold.sequences import fetch_pdb
 
         if chain is not None and "," in chain:
-            raise ValueError("Protein.from_pdb expects a single chain; use Job.from_pdb for multiple chains")
+            raise ValueError("Protein.from_pdb expects a single chain; use Assembly.from_pdb for multiple chains")
         seqs = fetch_pdb(pdb_id, chains=None if chain is None else (chain,), residues=residues, client=client)
         if len(seqs) != 1:
             chains = ", ".join(seqs)
@@ -283,47 +282,37 @@ def has_chain_break(entry: Entry) -> bool:
     return isinstance(entry, Protein) and (":" in entry.sequence or "|" in entry.sequence)
 
 
-@dataclass(frozen=True, slots=True, init=False)
+@dataclass(frozen=True, slots=True)
 class Assembly:
     """Components and covalent bonds shared across the folding ports."""
 
-    name: str
     components: Sequence[Entry]
-    bonds: Sequence[Bond]
+    bonds: Sequence[Bond] = ()
+    name: str = field(default="assembly", kw_only=True)
 
-    def __init__(
-        self,
-        name: str = "assembly",
-        components: Sequence[Entry] = (),
-        bonds: Sequence[Bond] = (),
-        *,
-        sequences: Sequence[Entry] | None = None,
-    ) -> None:
-        if sequences is not None and components:
-            raise ValueError("supply either components or sequences")
-        sequences = tuple(components if sequences is None else sequences)
-        bonds = tuple(bonds)
-        if not sequences:
-            raise ValueError("a job needs at least one sequence")
-        for entry in sequences:
+    def __post_init__(self) -> None:
+        components = tuple(self.components)
+        bonds = tuple(self.bonds)
+        if not components:
+            raise ValueError("an assembly needs at least one component")
+        for entry in components:
             if not isinstance(entry, (Protein, DNA, RNA, Ligand)):
-                raise TypeError(f"job sequences must be Protein, DNA, RNA, or Ligand, not {type(entry).__name__}")
+                raise TypeError(f"assembly components must be Protein, DNA, RNA, or Ligand, not {type(entry).__name__}")
         for bond in bonds:
             if not isinstance(bond, Bond):
-                raise TypeError(f"job bonds must be Bond objects, not {type(bond).__name__}")
-        object.__setattr__(self, "name", name)
-        object.__setattr__(self, "components", sequences)
+                raise TypeError(f"assembly bonds must be Bond objects, not {type(bond).__name__}")
+        object.__setattr__(self, "components", components)
         object.__setattr__(self, "bonds", bonds)
-        collect_components(sequences)
-        assigned = expand_chain_ids((entry.ids, entry.copy_count) for entry in sequences)
-        breaking = any(has_chain_break(entry) for entry in sequences)
+        collect_components(components)
+        assigned = expand_chain_ids((entry.ids, entry.copy_count) for entry in components)
+        breaking = any(has_chain_break(entry) for entry in components)
         if breaking and bonds:
             raise ValueError(
                 "Covalent bonds are not supported when using chainbreaks. "
                 "Chains must be separated into multiple Protein entries."
             )
         if not breaking and bonds:
-            entries = {cid: entry for entry, ids in zip(sequences, assigned, strict=True) for cid in ids}
+            entries = {cid: entry for entry, ids in zip(components, assigned, strict=True) for cid in ids}
             for bond in bonds:
                 for chain_id, residue, atom in (bond.atom1, bond.atom2):
                     entry = entries.get(chain_id)
@@ -339,11 +328,6 @@ class Assembly:
                         raise ValueError(
                             f"atom map {atom} of chain {chain_id!r} needs residue 1, the SMILES ligand's only one"
                         )
-
-    @property
-    def sequences(self) -> Sequence[Entry]:
-        """Legacy spelling for components."""
-        return self.components
 
     def named_bonds(self, atom_names: Mapping[str, Sequence[str | None]]) -> tuple[NamedBond, ...]:
         """The bonds with each atom map replaced by the atom's name, where `atom_names` lists the atom names of each
@@ -386,9 +370,6 @@ class Assembly:
             name=pdb_id.strip().upper() if name is None else name,
             components=tuple(Protein(seq, ids=cid) for cid, seq in seqs.items()),
         )
-
-
-Job = Assembly  # Preserve Job(name, sequences, bonds) and isinstance checks.
 
 
 def resolved_chain_ids(job: Assembly) -> list[tuple[str, ...]]:

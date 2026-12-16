@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from biotite.structure.io.pdb import PDBFile
 
-from mufold import Assembly, Job
+from mufold import Assembly
 from mufold.api import file_path, file_uri, prepare_prediction
 from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
 
@@ -13,7 +13,6 @@ from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
 def test_assembly_component_ids():
     component = Protein("AA", ids="X")
     assembly = Assembly(components=[component])
-    assert assembly == Job("assembly", sequences=[component])
     for key in ("ids", "chain_ids"):
         data = {"components": [{"kind": "protein", "sequence": "AA", key: ["X"]}]}
         assert prepare_prediction({"model": "boltz2", "assembly": data}, name="assembly").job == assembly
@@ -61,9 +60,9 @@ def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Pa
         resolved_soft_inputs={"atom_topology": "base_sequence"},
     )
 
-    assert [type(entry) for entry in prepared.job.sequences] == [Protein, DNA, RNA, Ligand, Ligand]
+    assert [type(entry) for entry in prepared.job.components] == [Protein, DNA, RNA, Ligand, Ligand]
     assert resolved_chain_ids(prepared.job) == [tuple(ids) for ids in resolved]
-    assert prepared.job.sequences[0].unpaired_msa == ">query\nMKV\n"
+    assert prepared.job.components[0].unpaired_msa == ">query\nMKV\n"
     assert prepared.job.bonds[0].atom2 == ("F", 1, 1)
     # Server-resolved options win over the input's.
     assert (prepared.seed, prepared.sampling_steps, prepared.num_samples) == (7, 20, None)
@@ -112,7 +111,7 @@ def test_prepare_prediction_assigns_chains_and_reads_file_uris_without_server_re
     prepared = prepare_prediction(job_input, name="r-local")
 
     assert resolved_chain_ids(prepared.job) == [("A",), ("B", "C")]
-    assert prepared.job.sequences[1].paired_msa == ">query\nMKV\n"
+    assert prepared.job.components[1].paired_msa == ">query\nMKV\n"
     assert prepared.seed == 0
     assert prepared.soft_inputs is not None
     # Soft sequences follow the chain IDs mufold assigns to their component.
@@ -152,7 +151,7 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
         }
 
     prepared = prepare_prediction(job_input("model.pdb"), name="job_1", resolve_file=lambda ref: tmp_path / ref)
-    entry = prepared.job.sequences[0]
+    entry = prepared.job.components[0]
     assert isinstance(entry, Protein)
     assert dict(entry.templates[0].residue_map or {}) == {10: 0, 11: 1}
     with pytest.raises(ValueError, match=r"'model\.pdb\.tmp' must be named"):

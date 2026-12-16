@@ -10,9 +10,9 @@ import numpy as np
 from biotite.structure import AtomArrayStack, connect_via_residue_names, filter_amino_acids
 from tensorferry import Pending
 
-from mufold.job import Job as MuFoldJob
+from mufold.job import Assembly as MuFoldAssembly
 from mufold.models.bioemu2._structure import Frames, atom_stack, frame_arrays
-from mufold.models.bioemu2.data import Job, JobFeatures
+from mufold.models.bioemu2.data import Assembly, JobFeatures
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.physicality import (
     PhysicalityFilterMode,
@@ -214,7 +214,7 @@ def propagate_with_embeddings(
 
 def propagate(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Job | MuFoldJob | JobFeatures,
+    job: Assembly | MuFoldAssembly | JobFeatures,
     *,
     x0: Frames,
     lag_time_ns: float,
@@ -292,7 +292,7 @@ def simulate_trajectory_with_embeddings(
 
 def simulate_trajectory(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     x0: Frames,
     lag_time_ns: float,

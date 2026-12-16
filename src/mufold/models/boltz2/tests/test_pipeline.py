@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import DNA, RNA, Bond, Job, Ligand, Modification, Protein
+from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
 from mufold.models.boltz2.data import Affinity, Contact, Pocket, const
 from mufold.models.boltz2.data.features import (
     CONFORMER_SEED,
@@ -38,7 +38,7 @@ def _has(module: str) -> bool:
     return importlib.util.find_spec(module) is not None
 
 
-def job_from_schema(schema: dict) -> tuple[Job, dict]:
+def job_from_schema(schema: dict) -> tuple[Assembly, dict]:
     sequences = []
     for item in schema["sequences"]:
         kind, e = next(iter(item.items()))
@@ -93,12 +93,12 @@ def job_from_schema(schema: dict) -> tuple[Job, dict]:
                 threshold=t.get("threshold"),
             )
         )
-    job = Job(schema["name"], tuple(sequences), tuple(bonds))
+    job = Assembly(tuple(sequences), tuple(bonds), name=schema["name"])
     extras = {"constraints": tuple(constraints), "templates": tuple(templates), "affinity": affinity}
     return job, extras
 
 
-def load(name: str) -> tuple[dict[str, np.ndarray], Job, dict]:
+def load(name: str) -> tuple[dict[str, np.ndarray], Assembly, dict]:
     with np.load(fixture_path("pipeline", f"{name}.npz")) as fx:
         arrays = dict(fx)
     job, extras = job_from_schema(json.loads(str(arrays["meta.schema"])))
@@ -138,7 +138,7 @@ def compare_features(
 
 
 def _featurize(
-    job: Job,
+    job: Assembly,
     extras: dict | None = None,
     *,
     augment: bool = False,
@@ -251,13 +251,13 @@ def test_head_to_tail_bond_only_detected_on_the_first_chain():
     seq = "GRCTKSIPPICFPD"
 
     def cyclic(first: str) -> np.ndarray:
-        job = Job(
-            "c",
+        job = Assembly(
             (
                 Protein(seq if first == "A" else "MKT", ids="A"),
                 Protein("MKT" if first == "A" else seq, ids="B"),
             ),
             (Bond((first, 1, "N"), (first, len(seq), "C")),),
+            name="c",
         )
         feats = _featurize(job, include_msa=False, include_templates=False)
         return feats["cyclic_period"]
@@ -267,7 +267,7 @@ def test_head_to_tail_bond_only_detected_on_the_first_chain():
 
 
 def test_smiles_conformer_is_seeded():
-    job = Job("lig", (Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O", ids="A"),))
+    job = Assembly((Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O", ids="A"),), name="lig")
     first = build_target(job, seed=5).extra_mols["LIG1"].conformers
     again = build_target(job, seed=5).extra_mols["LIG1"].conformers
     other = build_target(job, seed=6).extra_mols["LIG1"].conformers
@@ -276,7 +276,7 @@ def test_smiles_conformer_is_seeded():
 
 
 def test_provided_alignments_override_query_only_default():
-    job = Job("p", (Protein("MKTAYIAK", ids="A"),))
+    job = Assembly((Protein("MKTAYIAK", ids="A"),), name="p")
     assert features_for_job(job).features["msa"].shape == (1, 8)
     from mufold.models.boltz2.data.msa import ChainMSA
 
@@ -288,17 +288,17 @@ def test_provided_alignments_override_query_only_default():
     ("job", "kwargs", "message"),
     [
         (
-            Job("x", (Protein("MK", ids="A"),)),
+            Assembly((Protein("MK", ids="A"),), name="x"),
             {"affinity": Affinity("A")},
             "not a ligand",
         ),
         (
-            Job("x", (Ligand("ATP", ids=("A", "B")),)),
+            Assembly((Ligand("ATP", ids=("A", "B")),), name="x"),
             {"affinity": Affinity("A")},
             "multiple copies",
         ),
-        (Job("x", (Ligand("NOTACODE", ids="A"),)), {}, "not found"),
-        (Job("x", (Protein("MK", ids="A"),)), {"method": "cryo"}, "not supported"),
+        (Assembly((Ligand("NOTACODE", ids="A"),), name="x"), {}, "not found"),
+        (Assembly((Protein("MK", ids="A"),), name="x"), {"method": "cryo"}, "not supported"),
     ],
 )
 def test_build_target_errors(job, kwargs, message):

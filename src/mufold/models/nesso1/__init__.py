@@ -2,7 +2,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from mufold.models.nesso1.data import Job, Ligand, Protein, features_for_job
+    from mufold.models.nesso1.data import Assembly, Ligand, Protein, features_for_job
     from mufold.models.nesso1.predict import (
         Model,
         Prediction,
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
-    "Job",
+    "Assembly",
     "Ligand",
     "Model",
     "Prediction",
@@ -26,7 +26,7 @@ __all__ = [
 ]
 
 _EXPORTS = {
-    "Job": ("mufold.models.nesso1.data", "Job"),
+    "Assembly": ("mufold.models.nesso1.data", "Assembly"),
     "Ligand": ("mufold.models.nesso1.data", "Ligand"),
     "Model": ("mufold.models.nesso1.predict", "Model"),
     "Prediction": ("mufold.models.nesso1.predict", "Prediction"),

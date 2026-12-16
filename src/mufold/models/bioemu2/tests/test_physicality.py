@@ -8,7 +8,7 @@ from rdkit.Chem import rdForceFieldHelpers
 
 from mufold.models.bioemu2._geometry import uff_geometry
 from mufold.models.bioemu2._structure import atom_stack
-from mufold.models.bioemu2.data import Job, Protein, features_for_job
+from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
 from mufold.models.bioemu2.physicality import (
     PhysicalityCutoffs,
     PhysicalityFilterMode,
@@ -20,7 +20,7 @@ from mufold.models.bioemu2.potentials import BondAnglePotential, BondLengthPoten
 
 
 def glycine():
-    prepared = features_for_job(Job("gly", [Protein("GG", ids="A")]))
+    prepared = features_for_job(Assembly([Protein("GG", ids="A")], name="gly"))
     atoms = prepared.atom_array.copy()
     atoms.coord = np.asarray(
         [
@@ -89,7 +89,7 @@ def test_chemically_invalid_topology_still_reports_physicality(caplog):
 
 
 def test_declared_disulfides_are_checked_without_being_treated_as_extra_topology():
-    prepared = features_for_job(Job("disulfide", [Protein("C", ids=("A", "B"))]))
+    prepared = features_for_job(Assembly([Protein("C", ids=("A", "B"))], name="disulfide"))
     atoms = prepared.atom_array.copy()
     atoms.coord = np.random.default_rng(2).normal(size=(len(atoms), 3)).astype(np.float32)
     sulfur = np.flatnonzero(atoms.atom_name == "SG")
@@ -116,7 +116,7 @@ def test_no_filter_skips_geometry_and_preserves_frames():
 
 
 def test_bond_and_angle_bounds_use_rdkit_uff_and_explicit_margins():
-    atoms = features_for_job(Job("ala", [Protein("A")])).atom_array
+    atoms = features_for_job(Assembly([Protein("A")], name="ala")).atom_array
     names = {name: index for index, name in enumerate(atoms.atom_name)}
     molecule = to_mol(atoms, kekulize=True)
     Chem.SanitizeMol(molecule)
@@ -136,7 +136,7 @@ def test_bond_and_angle_bounds_use_rdkit_uff_and_explicit_margins():
 
 
 def test_uff_covers_all_canonical_residues_and_depends_only_on_topology():
-    atoms = features_for_job(Job("canonical", [Protein("ARNDCQEGHILKMFPSTWYV")])).atom_array
+    atoms = features_for_job(Assembly([Protein("ARNDCQEGHILKMFPSTWYV")], name="canonical")).atom_array
     geometry = uff_geometry(atoms)
     assert geometry.bonds.shape[1] == atoms.bonds.get_bond_count()
     assert geometry.angles.shape[1] > geometry.bonds.shape[1]
@@ -172,7 +172,7 @@ def test_bonded_energies_and_gradients_are_finite_for_coincident_atoms(cls):
 
 
 def test_default_protein_energies_are_rigid_invariant_and_differentiable():
-    prepared = features_for_job(Job("dimer", [Protein("GC", ids=("A", "B"))]))
+    prepared = features_for_job(Assembly([Protein("GC", ids=("A", "B"))], name="dimer"))
     terms = get_default_potentials(prepared)
     coords = jnp.asarray(np.random.default_rng(9).normal(size=(prepared.n_atom, 3)), jnp.float32)
     direction = jax.random.normal(jax.random.key(1), coords.shape)
@@ -191,7 +191,7 @@ def test_default_protein_energies_are_rigid_invariant_and_differentiable():
 
 
 def test_all_unknown_protein_chain_is_recognized_as_protein_in_physicality():
-    prepared = features_for_job(Job("all_x", [Protein("XX", ids="A")]), window_size=4)
+    prepared = features_for_job(Assembly([Protein("XX", ids="A")], name="all_x"), window_size=4)
     atoms = prepared.atom_array.copy()
     atoms.coord = prepared.features["template_coords"][: prepared.n_atom]
     np.testing.assert_array_equal(get_protein_atom_indices(atoms), np.arange(prepared.n_atom))
@@ -200,5 +200,7 @@ def test_all_unknown_protein_chain_is_recognized_as_protein_in_physicality():
     assert len(reasons) == 1
     assert "bad_bonds_backbone" in metrics
 
-    heteromer = features_for_job(Job("x_het", [Protein("XX", ids="A"), Protein("GW", ids="B")]), window_size=4)
+    heteromer = features_for_job(
+        Assembly([Protein("XX", ids="A"), Protein("GW", ids="B")], name="x_het"), window_size=4
+    )
     np.testing.assert_array_equal(get_protein_atom_indices(heteromer.atom_array), np.arange(heteromer.n_atom))

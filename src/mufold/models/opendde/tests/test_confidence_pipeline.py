@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.pipeline import features_for_job
 from mufold.models.opendde.inference import Prediction, _confidence_stage
@@ -26,7 +26,7 @@ from mufold.weights import repo_path
 
 WEIGHTS = repo_path("opendde", "opendde.safetensors.index.json")
 N_SAMPLE = 3
-JOB = Job("pipeline", (Protein("MKTAYIAKQR"), Protein("GSHMLE"), Ligand("EDO")))
+JOB = Assembly((Protein("MKTAYIAKQR"), Protein("GSHMLE"), Ligand("EDO")), name="pipeline")
 
 
 def _store_available() -> bool:

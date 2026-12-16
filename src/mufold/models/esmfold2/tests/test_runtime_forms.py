@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PairContacts, PLDDTLoss, WithinBinderContact
 from mufold.design.optimizers import batch_value_and_grad
 from mufold.models.esmfold2.data import features_for_job
@@ -22,7 +22,7 @@ from mufold.tests.test_stages import FakeCudaArray, patch_fake_stages
 def job():
     if not CCD_STORE.exists():
         pytest.skip("no CCD store")
-    return features_for_job(Job("pair", [Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")]), ccd=CCD_STORE)
+    return features_for_job(Assembly([Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")], name="pair"), ccd=CCD_STORE)
 
 
 @pytest.mark.parametrize("kind", ["experimental", "release"])
@@ -142,7 +142,7 @@ def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(mo
 
     from mufold.models.esmfold2._inference_stages import _bind_stages, _without_esmc
 
-    pair_job = features_for_job(Job("pair", [Protein("MKTAYIAK"), Protein("GSHSAKVL")]))
+    pair_job = features_for_job(Assembly([Protein("MKTAYIAK"), Protein("GSHSAKVL")], name="pair"))
     model = tiny_model("release")
     params, static = eqx.partition(model, eqx.is_array)
     fold_params = _without_esmc(params)
@@ -171,7 +171,7 @@ def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(mo
 
 
 def test_fake_cuda_stage_outputs_and_large_n_steering(monkeypatch):
-    job = features_for_job(Job("p", [Protein("MKTAY")]))
+    job = features_for_job(Assembly([Protein("MKTAY")], name="p"))
     model = tiny_model("release", esmc=True)
     assert model.esmc is not None
 

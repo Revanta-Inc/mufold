@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from tensorferry import Pending
     from tensorferry.cache import CacheLike
 
-    from mufold.job import Job
+    from mufold.job import Assembly
     from mufold.nn.kernels import TriangleKernel
     from mufold.nn.precision import Precision
     from mufold.prediction import StructurePrediction
@@ -128,7 +128,7 @@ def start_load(
 
 def run_predict(
     loaded: LoadedModel,
-    job: "Job",
+    job: "Assembly",
     *,
     key: int = 0,
     recycling_steps: int | None = None,

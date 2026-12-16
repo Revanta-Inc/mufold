@@ -15,7 +15,7 @@ from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.protenix2.catalog import CATALOG, DEFAULT_WEIGHTS
 from mufold.models.protenix2.config import ModelConfig, protenix_v2
 from mufold.models.protenix2.data.constants import PROTEIN_ONE_TO_CCD, STD_RESIDUES
@@ -239,7 +239,7 @@ class FoldOptions(PredictionOptions, total=False):
 
 
 def _resolve_job(
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     key: RandomKey,
     soft_inputs: SoftInputs | None = None,
     *,
@@ -247,14 +247,14 @@ def _resolve_job(
 ) -> tuple[JobFeatures, PRNGKeyArray, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
     resolved = random_key(key)
     if soft_inputs is not None:
-        if isinstance(job, Job):
+        if isinstance(job, Assembly):
             k_feat, k_run = jax.random.split(resolved)
             rng = np.random.default_rng(random_seed(k_feat))
             prepared, rounded, probs_by_pos = prepare_soft_inputs(job, soft_inputs, lambda j: featurize(j, rng=rng))
             return prepared, k_run, rounded, probs_by_pos
         prepared, rounded, probs_by_pos = prepare_soft_inputs(job, soft_inputs, featurize)
         return prepared, resolved, rounded, probs_by_pos
-    if isinstance(job, Job):
+    if isinstance(job, Assembly):
         k_feat, k_run = jax.random.split(resolved)
         return featurize(job, rng=np.random.default_rng(random_seed(k_feat))), k_run, (), None
     return job, resolved, (), None
@@ -293,7 +293,7 @@ def _apply_soft_batch(
 
 
 def predict[M: Protenix](
-    model: M | Pending[M], job: Job | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
+    model: M | Pending[M], job: Assembly | JobFeatures, *, key: RandomKey = 0, **options: Unpack[FoldOptions]
 ) -> Prediction:
     """Input preparation and stage compilation can overlap a pending model load."""
     return _run_predict(model, job, key=key, options=options)
@@ -301,7 +301,7 @@ def predict[M: Protenix](
 
 def _run_predict[M: Protenix](
     model: M | Pending[M],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey,
     options: FoldOptions,
@@ -313,7 +313,7 @@ def _run_predict[M: Protenix](
 
 def _run_steered_predict[M: Protenix](
     model: M | Pending[M],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey,
@@ -341,7 +341,7 @@ def _run_steered_predict[M: Protenix](
 
 def _run_precompile[M: Protenix](
     model: M | Pending[M],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey,
     options: FoldOptions,
@@ -355,7 +355,7 @@ def _run_precompile[M: Protenix](
 
 def steered_predict[M: Protenix](
     model: M | Pending[M],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -408,7 +408,7 @@ def _predict[M: Protenix](
 
 def precompile[M: Protenix](
     model: M | Pending[M],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],

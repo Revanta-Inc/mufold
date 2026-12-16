@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from mufold.ccd import Component
-from mufold.job import DNA, RNA, Bond, Entry, Job, Ligand, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, Assembly, Bond, Entry, Ligand, Protein, resolved_chain_ids
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.constraints import (
     CONSTRAINT_DTYPES,
@@ -398,7 +398,7 @@ def _group_key(entry: Entry, *, seed_override: int | None = None) -> tuple[Any, 
 
 
 def _protein_templates(
-    job: Job,
+    job: Assembly,
     assigned_ids: Sequence[tuple[str, ...]],
     explicit_names: set[str],
 ) -> list[BoltzTemplate]:
@@ -406,7 +406,7 @@ def _protein_templates(
 
     out: list[BoltzTemplate] = []
     taken = set(explicit_names)
-    for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True):
+    for entry, entry_ids in zip(job.components, assigned_ids, strict=True):
         if not isinstance(entry, Protein) or not entry.templates:
             continue
         for idx, tmpl in enumerate(entry.templates):
@@ -438,7 +438,7 @@ def _protein_templates(
 
 
 def build_target(
-    job: Job,
+    job: Assembly,
     *,
     constraints: Sequence[Constraint] = (),
     templates: Sequence[BoltzTemplate] = (),
@@ -452,14 +452,14 @@ def build_target(
     from rdkit.Chem.rdMolDescriptors import CalcNumHeavyAtoms
 
     CAPABILITIES.validate(
-        job.sequences, bonds=job.bonds, templates=templates, conditioning=constraints or method or None
+        job.components, bonds=job.bonds, templates=templates, conditioning=constraints or method or None
     )
     if method is not None and method.lower() not in const.method_types_ids:
         raise ValueError(f"Method {method} not supported. Supported: {list(const.method_types_ids)}")
-    custom = collect_components(job.sequences)
+    custom = collect_components(job.components)
     for comp in custom.values():
         _validate_component(comp, f"job {job.name!r}")
-    used_codes = used_component_codes(job.sequences)
+    used_codes = used_component_codes(job.components)
     assigned_ids = resolved_chain_ids(job)
     for entry_ids in assigned_ids:
         for cid in entry_ids:
@@ -479,7 +479,7 @@ def build_target(
     # Group entries that share type and sequence into entities, in first-seen order.
     groups: dict[tuple[str, Any], list[tuple[Entry, tuple[str, ...]]]] = {}
     chain_type_of: dict[str, str] = {}
-    for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True):
+    for entry, entry_ids in zip(job.components, assigned_ids, strict=True):
         groups.setdefault(_group_key(entry, seed_override=seed), []).append((entry, entry_ids))
         for chain_id in entry_ids:
             chain_type_of[chain_id] = entry.mol_type
@@ -620,7 +620,7 @@ def build_target(
         connections.append((i_c1, i_c2, i_r1, i_r2, i_a1, i_a2, const.bond_type_ids["COVALENT"]))
     for constraint in constraints:
         if isinstance(constraint, Bond):
-            raise TypeError("pass covalent Bond objects on Job.bonds, not constraints=")
+            raise TypeError("pass covalent Bond objects on Assembly.bonds, not constraints=")
         if isinstance(constraint, Pocket):
             if constraint.binder not in chain_to_idx:
                 raise ValueError(f"pocket binder {constraint.binder} is not a chain of the job")
@@ -668,7 +668,7 @@ def build_target(
             )
     n_protein_templates = sum(
         len(entry.templates) * len(entry_ids)
-        for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True)
+        for entry, entry_ids in zip(job.components, assigned_ids, strict=True)
         if isinstance(entry, Protein)
     )
     explicit_names = {t.resolved_name(i) for i, t in enumerate(templates, start=n_protein_templates)}

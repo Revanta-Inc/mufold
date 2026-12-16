@@ -2,7 +2,7 @@ import jax
 import numpy as np
 import pytest
 
-from mufold import Job, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
+from mufold import Assembly, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold.alphabet import AMINO_ACIDS
 from mufold.models.alphafold2 import JobFeatures, features_for_job, predict
 from mufold.models.alphafold2.config import model_config
@@ -87,7 +87,7 @@ def multimer_model() -> Model:
 
 
 def test_features_for_job_recycling_override_pad_to_and_soft_monomer(monomer_model: Model) -> None:
-    job = Job("mono", [Protein("ACDEFG", ids="A")])
+    job = Assembly([Protein("ACDEFG", ids="A")], name="mono")
     prepared = features_for_job(job, multimer=False, config=monomer_model.config, seed=0, recycling_steps=0)
     assert isinstance(prepared, JobFeatures)
     assert prepared.n_token == 6
@@ -121,7 +121,9 @@ def test_features_for_job_recycling_override_pad_to_and_soft_monomer(monomer_mod
     _ = predict(monomer_model, job, seed=0, recycling_steps=0, kernel="xla")
     assert len(_EXECUTABLES) == before
 
-    msa_job = Job("mono_msa", [Protein("ACDEFG", ids="A", unpaired_msa=">q\nACDEFG\n>h1\nA-DEFG\n>h2\nACGEFG\n")])
+    msa_job = Assembly(
+        [Protein("ACDEFG", ids="A", unpaired_msa=">q\nACDEFG\n>h1\nA-DEFG\n>h2\nACGEFG\n")], name="mono_msa"
+    )
     mix_soft = SoftInputs(SoftSequence("A", [{"A": 0.6, "W": 0.4}], positions=[1]), straight_through=())
     res_msa_soft = predict(monomer_model, msa_job, seed=0, recycling_steps=0, soft_inputs=mix_soft, kernel="xla")
     assert np.isfinite(res_msa_soft.result["distogram"]["logits"]).all()
@@ -139,12 +141,12 @@ def test_features_for_job_recycling_override_pad_to_and_soft_monomer(monomer_mod
 
 
 def test_pad_to_and_soft_multimer(multimer_model: Model) -> None:
-    job = Job(
-        "dimer",
+    job = Assembly(
         [
             Protein("ACDE", ids="A", unpaired_msa=">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"),
             Protein("FGHI", ids="B"),
         ],
+        name="dimer",
     )
     res_hard = predict(multimer_model, job, key=0, recycling_steps=0, kernel="xla")
     assert res_hard.num_recycles == 0

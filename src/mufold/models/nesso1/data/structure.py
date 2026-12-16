@@ -8,7 +8,7 @@ import numpy as np
 
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol, CCDStore, ccd_store
-from mufold.models.nesso1.data.job import Entry, Job, Ligand, Protein, entity_key
+from mufold.models.nesso1.data.job import Assembly, Entry, Ligand, Protein, entity_key
 
 __all__ = [
     "CONFORMER_SEED",
@@ -345,10 +345,10 @@ class _ChainData:
     residues: list[dict[str, Any]]
 
 
-def _group_entities(job: Job) -> list[tuple[Entry, list[Entry]]]:
+def _group_entities(job: Assembly) -> list[tuple[Entry, list[Entry]]]:
     """``parse_schema``'s ``defaultdict`` grouping: entity order is first-appearance order."""
     groups: dict[tuple, list[Entry]] = {}
-    for entry in job.sequences:
+    for entry in job.components:
         groups.setdefault(entity_key(entry), []).append(entry)
     return [(entries[0], entries) for entries in groups.values()]
 
@@ -426,7 +426,7 @@ def _structure_from_chains(chains_map: dict[str, _ChainData], chain_order: list[
 
 
 def build_structure(
-    job: Job,
+    job: Assembly,
     *,
     ccd: CCDStore | None = None,
     esm: Mapping[str, np.ndarray] | None = None,
@@ -513,9 +513,9 @@ def _record(
     return Record(id=name, chains=chains, binder_asym_id=binder_asym_id)
 
 
-def sequences_by_msa_id(job: Job) -> dict[str, str]:
+def sequences_by_msa_id(job: Assembly) -> dict[str, str]:
     out: dict[str, str] = {}
-    for entry in job.sequences:
+    for entry in job.components:
         if isinstance(entry, Protein):
             out[hashlib.md5(entry.sequence.encode("utf-8")).hexdigest()] = entry.sequence
     return out
