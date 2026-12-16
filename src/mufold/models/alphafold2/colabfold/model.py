@@ -14,7 +14,7 @@ from tensorferry import Concat, Pending
 from tensorferry.cache import CacheLike
 
 from mufold.convert.load import default_backend
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.alphafold2.colabfold import config as cf_config
 from mufold.models.alphafold2.colabfold import features as cf_features
 from mufold.models.alphafold2.colabfold import scores as cf_scores
@@ -423,7 +423,7 @@ def _align_job_paired_msas(job_chains: Sequence[ChainInput]) -> list[str | None]
 @with_precision
 def predict(
     model: "Model | Pending[Model]",
-    sequences: Job | str | Sequence[str],
+    sequences: Assembly | str | Sequence[str],
     *,
     seed: int = 0,
     recycling_steps: int | None = None,
@@ -446,10 +446,10 @@ def predict(
     else:
         pending = None
     job_chains = None
-    source_job: Job | None = None
-    if isinstance(sequences, Job):
+    source_job: Assembly | None = None
+    if isinstance(sequences, Assembly):
         if msas is not None or templates is not None:
-            raise TypeError("pass MSAs and templates on Protein entries when folding a Job")
+            raise TypeError("pass MSAs and templates on Protein entries when folding an Assembly")
         validate_job(sequences, multimer=model.multimer, model_name=model.name, colabfold_ptm=not model.multimer)
         source_job = fetch_job_msas(sequences) if fetch_msas else sequences
         job_chains, _ = chains_from_job(source_job)

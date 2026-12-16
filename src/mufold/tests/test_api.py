@@ -141,5 +141,7 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
     entry = prepared.job.sequences[0]
     assert isinstance(entry, Protein)
     assert dict(entry.templates[0].residue_map or {}) == {10: 0, 11: 1}
+    exported = prepared.assembly.document(file_ref=lambda _: "model.pdb")
+    assert exported["components"][0]["templates"][0]["residue_map"] == residue_map
     with pytest.raises(ValueError, match=r"'model\.pdb\.tmp' must be named"):
         prepare_prediction(job_input("model.pdb.tmp"), name="job_1", resolve_file=lambda ref: tmp_path / ref)

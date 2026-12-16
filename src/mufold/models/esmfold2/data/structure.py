@@ -7,7 +7,7 @@ import numpy as np
 from biotite.structure import AtomArray, BondList
 
 from mufold.ccd import Component
-from mufold.job import Entry, Job, Ligand, MolType, Protein, has_chain_break
+from mufold.job import Assembly, Entry, Ligand, MolType, Protein, has_chain_break
 from mufold.models.esmfold2.data.constants import DNA_1TO3, PROTEIN_1TO3, RES_TYPE_TO_CCD, RNA_1TO3
 from mufold.requests import (
     InputCapabilities,
@@ -164,11 +164,11 @@ def _polymer_group(
     )
 
 
-def _smiles_codes(job: Job) -> dict[tuple[str, int], str]:
+def _smiles_codes(job: Assembly) -> dict[tuple[str, int], str]:
     """Map each distinct ``(smiles, seed)`` in `job` to a collision-free residue code (``LIG1``, ...)."""
-    used = used_component_codes(job.sequences)
+    used = used_component_codes(job.components)
     assigned: dict[tuple[str, int], str] = {}
-    for entry in job.sequences:
+    for entry in job.components:
         if isinstance(entry, Ligand) and entry.smiles is not None:
             key = (entry.smiles, entry.seed)
             if key not in assigned:
@@ -178,8 +178,8 @@ def _smiles_codes(job: Job) -> dict[tuple[str, int], str]:
     return assigned
 
 
-def resolve_components(job: Job) -> dict[str, Component]:
-    components = collect_components(job.sequences)
+def resolve_components(job: Assembly) -> dict[str, Component]:
+    components = collect_components(job.components)
     for (smiles, seed), code in _smiles_codes(job).items():
         components[code] = Component.from_smiles(smiles, code=code, seed=seed)
     return components
@@ -241,9 +241,9 @@ def _split_chain_breaks(entry: Protein, entry_index: int) -> list[_Group]:
     ]
 
 
-def _groups(job: Job) -> list[_Group]:
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
-    breaking = [i for i, entry in enumerate(job.sequences) if has_chain_break(entry)]
+def _groups(job: Assembly) -> list[_Group]:
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    breaking = [i for i, entry in enumerate(job.components) if has_chain_break(entry)]
     if breaking and job.bonds:
         raise ValueError(
             "Covalent bonds are not supported when using chainbreaks. "
@@ -256,7 +256,7 @@ def _groups(job: Job) -> list[_Group]:
         )
     smiles_codes = _smiles_codes(job)
     groups: list[_Group] = []
-    for index, entry in enumerate(job.sequences):
+    for index, entry in enumerate(job.components):
         if index in breaking:
             assert isinstance(entry, Protein)
             groups.extend(_split_chain_breaks(entry, index))
@@ -265,7 +265,7 @@ def _groups(job: Job) -> list[_Group]:
     return groups
 
 
-def chains_for_job(job: Job) -> list[Chain]:
+def chains_for_job(job: Assembly) -> list[Chain]:
     groups = _groups(job)
     ids = expand_chain_ids((group.ids, group.count) for group in groups)
     entity_of: dict[tuple, int] = {}

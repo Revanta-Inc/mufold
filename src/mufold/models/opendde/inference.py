@@ -14,7 +14,7 @@ from tensorferry.cache import CacheLike
 from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.design.structure import OutputLoss
 from mufold.distributions import DistanceDistribution
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.opendde._inference_features import (
     FoldOptions as FoldOptions,
 )
@@ -232,7 +232,7 @@ class Prediction(RankedPrediction):
 
 def predict(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -246,7 +246,7 @@ def predict(
 
 def steered_predict(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -321,7 +321,7 @@ def _predict(
 
 def precompile(
     model: OpenDDE | Pending[OpenDDE],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],

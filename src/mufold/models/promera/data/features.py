@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from mufold.job import RNA, Job, Protein, resolved_chain_ids
+from mufold.job import RNA, Assembly, Protein, resolved_chain_ids
 from mufold.models.promera.data.ccd import DNA, PROTEIN, STD_TYPES, TOKENS, rname_to_token
 from mufold.models.promera.data.ccd import RNA as RNA_TYPE
 from mufold.models.promera.data.conditioning import DistanceConditioning
@@ -108,7 +108,7 @@ def _parse_a3m(text: str | None) -> tuple[list[str], list[str]] | None:
 
 
 def load_msas(
-    job: Job,
+    job: Assembly,
     structure: Structure,
     taxonomy: Taxonomy | None = None,
     *,
@@ -116,10 +116,12 @@ def load_msas(
 ) -> dict[str, MSA]:
     """Each chain's alignment from the job's A3M text, or the query alone if it has none."""
     if use_rna_msa is None:
-        use_rna_msa = any(isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.sequences)
+        use_rna_msa = any(
+            isinstance(e, RNA) and bool(e.unpaired_msa and e.unpaired_msa.strip()) for e in job.components
+        )
     assigned_ids = resolved_chain_ids(job)
     entries = {
-        chain_id: entry for entry, entry_ids in zip(job.sequences, assigned_ids, strict=True) for chain_id in entry_ids
+        chain_id: entry for entry, entry_ids in zip(job.components, assigned_ids, strict=True) for chain_id in entry_ids
     }
     species_ids: dict[str, int] = {}
     out = {}
@@ -409,7 +411,7 @@ class JobFeatures(PreparedJob):
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     rng: np.random.RandomState | None = None,
     taxonomy: Taxonomy | None = None,

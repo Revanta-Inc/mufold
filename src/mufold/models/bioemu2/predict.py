@@ -14,7 +14,7 @@ from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.distributions import DistanceDistribution
 from mufold.geometry import weighted_rigid_align
-from mufold.job import Job as MuFoldJob
+from mufold.job import Assembly as MuFoldJob
 from mufold.models.bioemu2.config import PREVIEW_CONFIG, BioEmu2Config
 from mufold.models.bioemu2.data import Job, JobFeatures, features_for_job, pad_features, to_mufold_job
 from mufold.models.bioemu2.data.pipeline import TOKEN_IDS

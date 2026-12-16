@@ -278,7 +278,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         obs = active_progress()
         if obs is not None:
             obs.on_msa_complete(num_sequences=12, cached=True)
-        return replace(job, sequences=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.sequences])
+        return replace(job, components=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.sequences])
 
     def fake_run_predict(loaded, job, *, num_samples=1, **kwargs):
         obs = active_progress()
@@ -566,7 +566,7 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
         seen["msa_types"] = [type(s) for s in job.sequences]
         return replace(
             job,
-            sequences=[
+            components=[
                 replace(e, unpaired_msa=f">query\n{e.sequence}\n") if isinstance(e, (Protein, RNA)) else e
                 for e in job.sequences
             ],

@@ -10,7 +10,7 @@ import numpy as np
 from mufold.alphabet import AMINO_ACIDS
 from mufold.ccd import ConformerStore
 from mufold.design.inputs import token_rows
-from mufold.job import Job, Protein
+from mufold.job import Assembly, Protein
 from mufold.models.esmc.tokenizer import amino_acid_probabilities
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.data.constants import ESM_PROTEIN_VOCAB, MOL_TYPE_PROTEIN, PROTEIN_1TO3, PROTEIN_HEAVY_ATOMS
@@ -64,7 +64,7 @@ class AtomTemplates(eqx.Module):
 
 def build_atom_templates(ccd: Ccd | ConformerStore | Path | str | None = None) -> AtomTemplates:
     """Build once on the host, from the same featurizer and CCD store as a prediction."""
-    job = features_for_job(Job("templates", (Protein(AMINO_ACIDS),)), ccd=ccd)
+    job = features_for_job(Assembly((Protein(AMINO_ACIDS),), name="templates"), ccd=ccd)
     f = job.features
     real = np.asarray(f["atom_attention_mask"], bool)
     owner = np.asarray(f["atom_to_token"])

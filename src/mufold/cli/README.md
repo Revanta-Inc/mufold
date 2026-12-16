@@ -95,6 +95,7 @@ token instead.
 
 | `--model` | Model | MSA |
 | --- | --- | --- |
+| `bioemu2` | BioEmu2 ensembles | yes |
 | `boltz2` *(default)* | Boltz-2 | yes |
 | `opendde` | OpenDDE v1 | yes |
 | `opendde:abag` | OpenDDE v1 (Ab/Ag) | yes |
@@ -128,20 +129,26 @@ msa/            MSAs, with --msa
 folder can be moved. A new `--out` folder gets a `.gitignore` that keeps it out
 of git.
 
-Each sample in `result.yaml` has the scores its model gives:
+The CLI reads the same sample scores for remote and local runs. Models without
+confidence scores omit these fields. Local runs can include extra metrics.
 
 ```yaml
-ranking_score: 0.86   # the model's own; orders the samples
-plddt: 91.2
+mean_plddt: 91.2
+chain_plddt: {A: 92.1, B: 88.0}
 ptm: 0.88
 iptm: 0.81
-min_ipsae: 0.66       # the lower direction; two polymer chains only
+chain_pair_min_pae:
+  A: {A: 0.3, B: 1.9}
+  B: {A: 2.1, B: 0.2}
+# Additional local metrics
+ranking_score: 0.86
+min_ipsae: 0.66
 chains:
-  A: {plddt: 92.1, ptm: 0.90}
-  B: {plddt: 88.0, ptm: 0.85}
+  A: {ptm: 0.90}
+  B: {ptm: 0.85}
 chain_pairs:          # [aligned chain][scored chain]
-  A: {B: {ipsae: 0.74, iptm: 0.81, min_pae: 1.9}}
-  B: {A: {ipsae: 0.66, iptm: 0.79, min_pae: 2.1}}
+  A: {B: {ipsae: 0.74, iptm: 0.81}}
+  B: {A: {ipsae: 0.66, iptm: 0.79}}
 ```
 
 ipSAE (Dunbrack 2025) is computed from the PAE with a 10 Å cutoff. The summary

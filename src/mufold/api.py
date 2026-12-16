@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
@@ -17,17 +17,25 @@ import numpy as np
 
 from mufold.ccd import Component
 from mufold.cif import write_bcif, write_cif
-from mufold.job import DNA, RNA, AtomRef, Bond, Job, Ligand, Modification, Protein, resolved_chain_ids
+from mufold.job import DNA, RNA, Assembly, AtomRef, Bond, Ligand, Modification, Protein, resolved_chain_ids
 from mufold.output import sample_mean_plddt, write_confidence, write_distogram
 from mufold.prediction import Sample, StructurePrediction
 from mufold.soft import SoftInputs, SoftSequence
 from mufold.templates import Template
+
+if TYPE_CHECKING:
+    from mufold.nn.kernels import TriangleKernel
+    from mufold.nn.precision import Precision
+    from mufold.schema import Assembly as AssemblyDocument
+    from mufold.schema import PredictionJobInput
 
 __all__ = [
     "FileResolver",
     "PreparedPrediction",
     "file_path",
     "file_uri",
+    "predict",
+    "prepare_assembly",
     "prepare_prediction",
     "sample_prefix",
     "sample_scores",
@@ -69,18 +77,22 @@ class PreparedPrediction:
     """A ``PredictionJobInput`` resolved into the arguments of a prediction."""
 
     model: str
-    job: Job
+    assembly: Assembly
     seed: int
     recycling_steps: int | None
     sampling_steps: int | None
     num_samples: int | None
     soft_inputs: SoftInputs | None
 
+    @property
+    def job(self) -> Assembly:
+        return self.assembly
+
 
 def prepare_prediction(
-    job_input: Mapping[str, Any],
+    job_input: "Mapping[str, Any] | PredictionJobInput",
     *,
-    name: str,
+    name: str = "assembly",
     resolve_file: FileResolver = file_path,
     resolved_chains: Sequence[Mapping[str, Any]] | None = None,
     resolved_options: Mapping[str, Any] | None = None,
@@ -91,10 +103,47 @@ def prepare_prediction(
     The fold service resolves chain IDs, options, and soft inputs when it accepts a job and passes them as
     ``resolved_*``. Without them, chain IDs come from the input or mufold's defaults, and options from the input.
     """
-    job_input = _without_nulls(job_input)
-    assembly = job_input["assembly"]
+    if not isinstance(job_input, Mapping):
+        job_input = job_input.document()
+    doc = _without_nulls(job_input)
+    if doc.get("kind", "prediction") != "prediction":
+        raise ValueError("prepare_prediction requires a prediction input")
+    assembly = prepare_assembly(doc["assembly"], name=name, resolve_file=resolve_file, resolved_chains=resolved_chains)
+    options = _without_nulls(resolved_options) if resolved_options is not None else doc.get("options", {})
+    topology = _without_nulls(resolved_soft_inputs or {}).get("atom_topology") or options.get("atom_topology")
+    soft_sequences = []
+    for entry, ids in zip(assembly.components, resolved_chain_ids(assembly), strict=True):
+        if not isinstance(entry, Protein) or entry.soft_sequence is None:
+            continue
+        soft = entry.soft_sequence
+        probabilities = (
+            _soft_probabilities(resolve_file(soft["probabilities_file"]))
+            if "probabilities_file" in soft
+            else soft["probabilities"]
+        )
+        soft_sequences.extend(SoftSequence(cid, probabilities, positions=soft.get("positions")) for cid in ids)
+    return PreparedPrediction(
+        model=str(doc["model"]),
+        assembly=assembly,
+        seed=int(options.get("seed", 0)),
+        recycling_steps=_optional_int(options.get("recycling_steps")),
+        sampling_steps=_optional_int(options.get("sampling_steps")),
+        num_samples=_optional_int(options.get("num_samples")),
+        soft_inputs=SoftInputs(soft_sequences, atom_topology=topology or "argmax") if soft_sequences else None,
+    )
+
+
+def prepare_assembly(
+    assembly: "Mapping[str, Any] | AssemblyDocument",
+    *,
+    name: str = "assembly",
+    resolve_file: FileResolver = file_path,
+    resolved_chains: Sequence[Mapping[str, Any]] | None = None,
+) -> Assembly:
+    """Resolve the shared assembly of a prediction or trajectory."""
+    if not isinstance(assembly, Mapping):
+        assembly = assembly.document()
     components = assembly["components"]
-    options = _without_nulls(resolved_options) if resolved_options is not None else job_input.get("options", {})
     resolved_ids: dict[int, Any] | None = None
     if resolved_chains is not None:
         resolved_ids = {int(group["component_index"]): group["chain_ids"] for group in resolved_chains}
@@ -104,6 +153,8 @@ def prepare_prediction(
     custom_by_code: dict[str, Component] = {}
     for custom in assembly.get("custom_components", []):
         code = custom["ccd_code"]
+        if code in custom_by_code:
+            raise ValueError(f"duplicate custom component {code!r}")
         if custom.get("smiles") is not None:
             custom_by_code[code] = Component.from_smiles(custom["smiles"], code=code)
         else:
@@ -113,17 +164,13 @@ def prepare_prediction(
         return None if ref is None else resolve_file(ref).read_text(encoding="utf-8")
 
     entries: list[Protein | DNA | RNA | Ligand] = []
-    soft_specs: list[tuple[int, Any, Any]] = []
     for index, comp in enumerate(components):
         if resolved_ids is not None:
-            chains: dict[str, Any] = {"ids": resolved_ids[index]}
+            chains: dict[str, Any] = {"chain_ids": resolved_ids[index]}
         else:
-            chains = {"ids": comp.get("chain_ids"), "copies": comp.get("copies")}
+            chains = {"chain_ids": comp.get("chain_ids"), "copies": comp.get("copies")}
         kind = comp["kind"]
-        mods = [
-            Modification(m["position"], custom_by_code.get(m["ccd_code"], m["ccd_code"]))
-            for m in comp.get("modifications", [])
-        ]
+        mods = [Modification(m["position"], ccd_code=m["ccd_code"]) for m in comp.get("modifications", [])]
         msa = comp.get("msa") or {}
         if kind == "protein":
             entries.append(
@@ -134,16 +181,10 @@ def prepare_prediction(
                     cyclic=comp.get("cyclic", False),
                     unpaired_msa=read_text(msa.get("unpaired")),
                     paired_msa=read_text(msa.get("paired")),
+                    soft_sequence=comp.get("soft_sequence"),
                     templates=[_template(tpl, resolve_file) for tpl in comp.get("templates", [])],
                 )
             )
-            if soft := comp.get("soft_sequence"):
-                probabilities = (
-                    _soft_probabilities(resolve_file(soft["probabilities_file"]))
-                    if soft.get("probabilities_file")
-                    else soft["probabilities"]
-                )
-                soft_specs.append((index, probabilities, soft.get("positions")))
         elif kind == "dna":
             entries.append(DNA(comp["sequence"], **chains, modifications=mods, cyclic=comp.get("cyclic", False)))
         elif kind == "rna":
@@ -157,36 +198,55 @@ def prepare_prediction(
                 )
             )
         elif kind == "ligand":
-            if comp.get("smiles") is not None:
-                entries.append(Ligand(smiles=comp["smiles"], **chains))
-            else:
-                ccd = [custom_by_code.get(code, code) for code in comp["ccd_codes"]]
-                entries.append(Ligand(ccd, **chains, branched=comp.get("branched", False)))
+            entries.append(
+                Ligand(
+                    ccd_codes=comp.get("ccd_codes"),
+                    smiles=comp.get("smiles"),
+                    **chains,
+                    branched=comp.get("branched", False),
+                )
+            )
         else:
             raise ValueError(f"unsupported component kind: {kind}")
 
-    def atom(ref: Mapping[str, Any]) -> AtomRef:
-        return ref["chain_id"], int(ref["residue"]), ref["atom_name"] if "atom_name" in ref else int(ref["atom_map"])
+    bonds = [Bond(AtomRef(**b["atom1"]), AtomRef(**b["atom2"])) for b in assembly.get("bonds", [])]
+    return Assembly(name=name, components=entries, bonds=bonds, custom_components=tuple(custom_by_code.values()))
 
-    bonds = [Bond(atom(b["atom1"]), atom(b["atom2"])) for b in assembly.get("bonds", [])]
-    job = Job(name=name, sequences=entries, bonds=bonds)
-    # Soft sequences apply to every chain of their component, including chain IDs mufold assigns.
-    chain_ids = resolved_chain_ids(job) if soft_specs else []
-    soft_sequences = [
-        SoftSequence(chain_id, probabilities, positions=positions)
-        for index, probabilities, positions in soft_specs
-        for chain_id in chain_ids[index]
-    ]
-    atom_topology = _without_nulls(resolved_soft_inputs or {}).get("atom_topology") or options.get("atom_topology")
-    return PreparedPrediction(
-        model=str(job_input["model"]),
-        job=job,
-        seed=int(options.get("seed", 0)),
-        recycling_steps=_optional_int(options.get("recycling_steps")),
-        sampling_steps=_optional_int(options.get("sampling_steps")),
-        num_samples=_optional_int(options.get("num_samples")),
-        soft_inputs=SoftInputs(soft_sequences, atom_topology=atom_topology or "argmax") if soft_sequences else None,
-    )
+
+def predict(
+    job_input: "PredictionJobInput",
+    *,
+    resolve_file: FileResolver = file_path,
+    directory: str | Path | None = None,
+    weights: str | Path | None = None,
+    kernel: "TriangleKernel" = "auto",
+    precision: "Precision | None" = None,
+) -> StructurePrediction:
+    """Run a prediction locally and optionally write ranked files using the request's output settings."""
+    from mufold.cli.models import resolve_model, run_predict, start_load
+
+    if job_input.model_revision is not None:
+        raise ValueError("model_revision requires the hosted model catalog and cannot be verified locally")
+    name = (job_input.metadata or {}).get("name", "assembly")
+    prepared = prepare_prediction(job_input, name=name, resolve_file=resolve_file)
+    with start_load(resolve_model(prepared.model), weights=weights, precision=precision) as loaded:
+        prediction = run_predict(
+            loaded,
+            prepared.assembly,
+            key=prepared.seed,
+            recycling_steps=prepared.recycling_steps,
+            sampling_steps=prepared.sampling_steps,
+            num_samples=prepared.num_samples,
+            soft_inputs=prepared.soft_inputs,
+            kernel=kernel,
+            precision=precision,
+            unload_esmc=True,
+        )
+    if directory is not None:
+        directory = Path(directory)
+        directory.mkdir(exist_ok=True, parents=True)
+        write_result(prediction, directory, name=name, output=job_input.output.document())
+    return prediction
 
 
 def write_result(
@@ -215,7 +275,7 @@ def write_result(
         prefix = sample_prefix(rank)
         structure = directory / f"{prefix}{'.bcif' if binary else '.cif'}"
         write_structure(sample.atoms, structure, name=f"{name}_{prefix}", components=sample.components or None)
-        entry: dict[str, Any] = {"rank": rank, **sample_scores(sample)}
+        entry: dict[str, Any] = {"rank": rank, **sample_scores(sample, include_local=True)}
         entry["structure"] = {"url": file_uri(structure, base)}
         if include_confidence and any(a is not None for a in (sample.pae, sample.plddt_token, sample.plddt_atom)):
             confidence = directory / f"{prefix}_pae.npz"
@@ -231,42 +291,47 @@ def write_result(
     return result
 
 
-def sample_scores(sample: Sample) -> dict[str, Any]:
-    """The scores of a result document's sample: ``ranking_score``, ``plddt``, ``ptm``, ``iptm``, ``min_ipsae``,
-    ``chains`` (``plddt``, ``ptm``) and ``chain_pairs[aligned][scored]`` (``ipsae``, ``iptm``, ``min_pae``).
-
-    Scores the model does not give are left out. ``ranking_score`` is the model's own and orders the samples.
-    """
+def sample_scores(sample: Sample, *, include_local: bool = False) -> dict[str, Any]:
+    """Fold API scores, optionally including the additional metrics available in local runs."""
     scores: dict[str, Any] = {}
-    if sample.ranking_score is not None and math.isfinite(sample.ranking_score):
-        scores["ranking_score"] = sample.ranking_score
     for name, value, upper in (
-        ("plddt", sample_mean_plddt(sample), 100.0),
+        ("mean_plddt", sample_mean_plddt(sample), 100.0),
         ("ptm", sample.ptm, 1.0),
         ("iptm", sample.iptm, 1.0),
-        ("min_ipsae", sample.min_ipsae, 1.0),
     ):
         if (bounded := _bounded(value, upper)) is not None:
             scores[name] = bounded
-
-    chains: dict[str, dict[str, float]] = {}
-    chain_plddt = {chain: 100.0 * value for chain, value in (sample.chain_plddt or {}).items()}
-    for name, table, upper in (("plddt", chain_plddt, 100.0), ("ptm", sample.chain_ptm, 1.0)):
-        for chain, value in (table or {}).items():
-            if (bounded := _bounded(value, upper)) is not None:
-                chains.setdefault(str(chain), {})[name] = bounded
-    pairs: dict[str, dict[str, dict[str, float]]] = {}
-    for name, table, upper in (
-        ("ipsae", sample.chain_pair_ipsae, 1.0),
-        ("iptm", sample.chain_pair_iptm, 1.0),
-        ("min_pae", sample.chain_pair_min_pae, math.inf),
-    ):
-        for aligned, row in (table or {}).items():
-            for scored, value in row.items():
-                if aligned != scored and (bounded := _bounded(value, upper)) is not None:
-                    pairs.setdefault(str(aligned), {}).setdefault(str(scored), {})[name] = bounded
+    chain_plddt = {
+        str(k): value
+        for k, raw in (sample.chain_plddt or {}).items()
+        if (value := _bounded(100.0 * raw, 100.0)) is not None
+    }
+    if chain_plddt:
+        scores["chain_plddt"] = chain_plddt
+    if (min_pae := sample.chain_pair_min_pae) is not None:
+        scores["chain_pair_min_pae"] = {
+            str(a): {str(b): value for b, raw in row.items() if (value := _bounded(raw, math.inf)) is not None}
+            for a, row in min_pae.items()
+        }
+    if not include_local:
+        return scores
+    if sample.ranking_score is not None and math.isfinite(sample.ranking_score):
+        scores["ranking_score"] = sample.ranking_score
+    if (min_ipsae := _bounded(sample.min_ipsae, 1.0)) is not None:
+        scores["min_ipsae"] = min_ipsae
+    chains = {
+        str(k): {"ptm": value}
+        for k, raw in (sample.chain_ptm or {}).items()
+        if (value := _bounded(raw, 1.0)) is not None
+    }
     if chains:
         scores["chains"] = chains
+    pairs: dict[str, dict[str, dict[str, float]]] = {}
+    for name, table in (("ipsae", sample.chain_pair_ipsae), ("iptm", sample.chain_pair_iptm)):
+        for aligned, row in (table or {}).items():
+            for scored, raw in row.items():
+                if aligned != scored and (bounded := _bounded(raw, 1.0)) is not None:
+                    pairs.setdefault(str(aligned), {}).setdefault(str(scored), {})[name] = bounded
     if pairs:
         scores["chain_pairs"] = pairs
     return scores
@@ -289,7 +354,7 @@ def _template(spec: Mapping[str, Any], resolve_file: FileResolver) -> Template:
     )
     return Template.from_file(
         path,
-        spec["template_chain_id"],
+        template_chain_id=spec["template_chain_id"],
         residue_map=residue_map,
         use_author_fields=spec.get("numbering", "author") == "author",
     )
