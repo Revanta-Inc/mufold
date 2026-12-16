@@ -729,7 +729,7 @@ def featurize(
         feats |= _msa_features(tokens, target, chain_msas, zero_deletions=zero_deletions, affinity=affinity)
     if affinity:
         if target.affinity is None:
-            raise ValueError(f"{target.name}: no affinity binder")
+            raise ValueError("no affinity binder")
         feats["affinity_mw"] = target.affinity.mw
     if include_templates:
         feats |= _template_features(tokens, target, affinity=affinity, store=store)
@@ -791,7 +791,6 @@ def features_for_job(
         max_msa_rows=max_msa_rows,
     )
     return JobFeatures(
-        job.name,
         feats,
         to_atom_array(target, store=store),
         target,
@@ -815,7 +814,7 @@ def affinity_features(
     from mufold.models.boltz2.data.affinity import AFFINITY_MAX_ATOMS, AFFINITY_MAX_TOKENS, affinity_crop
 
     if target.affinity is None:
-        raise ValueError(f"{target.name}: no affinity binder")
+        raise ValueError("no affinity binder")
     posed = with_coords(target, coords)
     tokens, token_bonds = tokenize_structure(posed.structure, posed.affinity)
     keep = affinity_crop(

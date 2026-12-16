@@ -32,7 +32,6 @@ from mufold.output import write_prediction
 model = protenix2.load_model("/path/to/protenix-v2.safetensors.index.json")
 
 job = Assembly(
-    name="example",
     components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),

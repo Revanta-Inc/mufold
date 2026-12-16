@@ -452,7 +452,6 @@ def features_for_job(
     if conditioning is not None:
         features |= conditioning.features(len(features["restype"]))
     return JobFeatures(
-        job.name,
         features,
         to_atom_array(structure, host["ref_pos"]),
         structure,

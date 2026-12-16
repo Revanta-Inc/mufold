@@ -33,7 +33,6 @@ JOB = Assembly(
         Protein("MKTAYIAKQRQISFVK", ids=("A",)),
         Protein("AEKLAQEAIRLVKE", ids=("B",)),
     ],
-    name="pad",
 )
 
 
@@ -108,7 +107,7 @@ def test_pad_features_is_a_no_op_without_a_target(base: dict) -> None:
 
 
 def test_fit_covers_every_job() -> None:
-    small = Assembly([Protein("MKTAYIAKQR", ids=("A",))], name="small")
+    small = Assembly([Protein("MKTAYIAKQR", ids=("A",))])
     pad = PadTo.fit([small, JOB], featurize=features_for_job)
     assert pad.atoms % ATOMS_PER_WINDOW == 0
     assert pad.chains == 2

@@ -150,7 +150,7 @@ def _template_atoms(sequence: str):
 
 
 def _features(*proteins: Protein, templates=()) -> dict:
-    feats = features_for_job(Assembly(tuple(proteins), name="job"), templates=templates).features
+    feats = features_for_job(Assembly(tuple(proteins)), templates=templates).features
     return feats | token_atom_features(feats)
 
 

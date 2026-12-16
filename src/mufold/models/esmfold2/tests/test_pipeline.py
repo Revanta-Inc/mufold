@@ -108,10 +108,9 @@ def test_multi_component_ligand_residues_and_entities_survive_cif_roundtrip(ccd)
             Ligand(ccd=["NAG", "BMA"], ids="B"),
             Ligand(ccd=["NAG", "BMA"], ids="C"),
         ],
-        name="glycans",
     )
     atoms = features_for_job(job, ccd=ccd).atom_array
-    cif = cif_file(atoms, name=job.name)
+    cif = cif_file(atoms, name="glycans")
     read = pdbx.get_structure(pdbx.CIFFile.read(io.StringIO(cif.serialize())), model=1, extra_fields=["entity_id"])
     starts = get_residue_starts(read)
     assert read.chain_id[starts].tolist() == ["A", "A", "B", "B", "C", "C"]

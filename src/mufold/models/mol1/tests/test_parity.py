@@ -34,7 +34,7 @@ def _job(raw):
             entities.append(RNA(fields["sequence"], copies=count))
         else:
             entities.append(Ligand(fields["ligand"].removeprefix("CCD_"), copies=count))
-    return Assembly(tuple(entities), name=raw["name"])
+    return Assembly(tuple(entities))
 
 
 @FIXTURES.needs("pipeline")
@@ -57,7 +57,7 @@ def test_design_templates_use_the_jobs_ccd():
     from mufold.models.protenix2.data import features_for_job as protenix_features
     from mufold.models.protenix2.data.ccd import component
 
-    job = Assembly((Protein("MKTAY"),), name="design")
+    job = Assembly((Protein("MKTAY"),))
     mol = features_for_job(job, ref_pos_augment=False)
     protenix = protenix_features(job, ref_pos_augment=False)
     assert (mol.conformer_namespace, protenix.conformer_namespace) == ("mol1", "protenix2")

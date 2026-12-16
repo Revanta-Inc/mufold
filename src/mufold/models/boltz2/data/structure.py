@@ -123,7 +123,6 @@ class AffinityInfo:
 
 @dataclass(frozen=True)
 class Target:
-    name: str
     structure: Structure
     residue_constraints: dict[str, np.ndarray]
     chains: tuple[ChainInfo, ...]
@@ -378,13 +377,13 @@ def _check_affinity_size(num_atoms: int) -> None:
 # The job -----------------------------------------------------------------------------------------
 
 
-def _validate_component(comp: Component, where: str) -> None:
+def _validate_component(comp: Component) -> None:
     if len(comp.code) > 5:
-        raise ValueError(f"{where}: component code {comp.code!r} exceeds Boltz-2's 5-char limit")
+        raise ValueError(f"component code {comp.code!r} exceeds Boltz-2's 5-char limit")
     heavy_names = comp.atom_name[comp.heavy_mask()].tolist()
     too_long = [name for name in heavy_names if len(name) > 4]
     if too_long:
-        raise ValueError(f"{where}: component {comp.code!r} has atom names exceeding 4 chars: {too_long[:3]}")
+        raise ValueError(f"component {comp.code!r} has atom names exceeding 4 chars: {too_long[:3]}")
 
 
 def _group_key(entry: Entry, *, seed_override: int | None = None) -> tuple[Any, ...]:
@@ -458,13 +457,13 @@ def build_target(
         raise ValueError(f"Method {method} not supported. Supported: {list(const.method_types_ids)}")
     custom = collect_components(job.components)
     for comp in custom.values():
-        _validate_component(comp, f"job {job.name!r}")
+        _validate_component(comp)
     used_codes = used_component_codes(job.components)
     assigned_ids = resolved_chain_ids(job)
     for entry_ids in assigned_ids:
         for cid in entry_ids:
             if len(cid) > 5:
-                raise ValueError(f"job {job.name!r}: chain id {cid!r} exceeds Boltz-2's 5-char limit")
+                raise ValueError(f"chain id {cid!r} exceeds Boltz-2's 5-char limit")
 
     loaded_store: MolStore | None = store
 
@@ -587,7 +586,7 @@ def build_target(
             if len(name) > 5:
                 name = auto_ligand_code((*extra_mols, *used_codes), prefix="L", start=1)
             if len(name) > 5:
-                raise ValueError(f"job {job.name!r}: SMILES ligand code {name!r} exceeds Boltz-2's 5-char limit")
+                raise ValueError(f"SMILES ligand code {name!r} exceeds Boltz-2's 5-char limit")
             extra_mols[name] = CCDMol.from_rdkit(name, mol_no_h, keep_binary=False)
             components[name] = Component.from_mol(mol, code=name, name=smiles)
             residue = parse_ccd_residue(name, mol, 0)
@@ -674,7 +673,6 @@ def build_target(
     explicit_names = {t.resolved_name(i) for i, t in enumerate(templates, start=n_protein_templates)}
     all_templates = (*_protein_templates(job, assigned_ids, explicit_names), *templates)
     return Target(
-        name=job.name,
         structure=structure,
         residue_constraints=residue_cons,
         chains=chain_infos,

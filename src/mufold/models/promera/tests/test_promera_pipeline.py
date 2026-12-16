@@ -43,7 +43,6 @@ def jobs():
                 Ligand(("NAG", "NAG"), ids="G1", branched=True),
                 Protein("MXGX", ids="H1", modifications=(Modification(2, "MSE"),), unpaired_msa=""),
             ),
-            name="complex",
             bonds=(
                 Bond(("A1", 8, "ND2"), ("G1", 1, "C1")),
                 Bond(("G1", 1, "O4"), ("G1", 2, "C1")),
@@ -56,7 +55,6 @@ def jobs():
                 Protein(PROT, ids="A1", unpaired_msa=a3m(PROT)),
                 Protein("GSXWEDLN", ids="B1", modifications=(Modification(3, "SEP"),), unpaired_msa=a3m("GSXWEDLN")),
             ),
-            name="paired",
         ),
     }
 

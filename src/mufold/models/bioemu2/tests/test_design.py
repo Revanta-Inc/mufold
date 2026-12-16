@@ -39,9 +39,7 @@ def precision():
 
 
 def prepared(binder="AGW", target="DCH"):
-    return features_for_job(
-        Assembly([Protein(target, ids="T"), Protein(binder, ids="B")], name="design"), window_size=4
-    )
+    return features_for_job(Assembly([Protein(target, ids="T"), Protein(binder, ids="B")]), window_size=4)
 
 
 def design_features(job):
@@ -281,7 +279,7 @@ def test_released_designer_has_finite_nonzero_coordinate_gradients():
     if path is None:
         pytest.skip("set BIOEMU2_TEST_CHECKPOINT to the converted preview file")
     model = load_model(path).result()
-    job = features_for_job(Assembly([Protein("DH", ids="T"), Protein("GW", ids="B")], name="released_design"))
+    job = features_for_job(Assembly([Protein("DH", ids="T"), Protein("GW", ids="B")]))
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"))
     loss = BioEmu2DesignLoss(
         model,
@@ -303,7 +301,7 @@ def test_released_designer_has_finite_nonzero_coordinate_gradients():
 
 
 def test_design_features_support_unknown_residue_x_on_binder_and_target(model):
-    job = features_for_job(Assembly([Protein("DX", ids="T"), Protein("XX", ids="B")], name="unk_design"), window_size=4)
+    job = features_for_job(Assembly([Protein("DX", ids="T"), Protein("XX", ids="B")]), window_size=4)
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"), window_size=4)
     seq = jax.nn.one_hot(jnp.asarray([AMINO_ACIDS.index("G"), AMINO_ACIDS.index("W")]), 20)
     feats, full, _ = features(seq)

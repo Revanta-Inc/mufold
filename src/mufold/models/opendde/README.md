@@ -34,7 +34,6 @@ from mufold.output import write_prediction
 model = opendde.load_model("opendde-v2-co")  # loads in the background
 
 job = Assembly(
-    name="example",
     components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),

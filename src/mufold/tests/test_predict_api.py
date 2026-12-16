@@ -38,7 +38,7 @@ def test_unified_pad_to_validation() -> None:
     with pytest.raises(ValueError, match="at least one job"):
         PadTo.fit([])
     with pytest.raises(TypeError, match="PreparedJob"):
-        PadTo.fit([Assembly([Protein("ACDE")], name="raw")])
+        PadTo.fit([Assembly([Protein("ACDE")])])
 
 
 def _assert_written_chem_comp(prediction, out_dir, expected_code: str, expected_formula: str) -> None:
@@ -70,7 +70,6 @@ def test_boltz2_raw_and_prepared_job_components_and_msa_padding(tmp_path) -> Non
     a3m = ">q\nMKTAY\n>h1\nMKTGY\n"
     job = Assembly(
         [Protein("MKTAY", ids="A", unpaired_msa=a3m), Ligand(comp, ids="B"), Ligand(smiles="CC=O", ids="C")],
-        name="boltz_api",
     )
     model = toy_model()
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=1)
@@ -105,7 +104,7 @@ def test_boltz2_raw_and_prepared_job_components_and_msa_padding(tmp_path) -> Non
 
     from mufold.models.boltz2 import inference as boltz2_inf
 
-    small_job = Assembly([Protein("ACDE", ids="A")], name="boltz_small")
+    small_job = Assembly([Protein("ACDE", ids="A")])
     small_prepared = boltz2.features_for_job(small_job, seed=0)
     shared_pad = PadTo.fit([small_prepared, prepared], atom_multiple=32)
     boltz2_inf.compilation_cache.clear()
@@ -129,7 +128,7 @@ def test_protenix2_and_mol1_raw_job_namespace_and_smiles_cif(tmp_path) -> None:
     if not exists(repo_path("protenix2", "conformers.npz")):
         pytest.skip("no protenix2 conformer store")
 
-    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")], name="px_api")
+    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")])
     model = tiny_model()
     opts: FoldOptions = {
         "precision": "fp32",
@@ -191,7 +190,7 @@ def test_opendde_raw_job_and_smiles_cif(tmp_path) -> None:
     model = jax.tree.map(
         lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x, shape
     )
-    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")], name="od_api")
+    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")])
     res = opendde.predict(
         model,
         job,
@@ -242,7 +241,7 @@ def test_promera_raw_and_prepared_job_and_smiles_cif(tmp_path) -> None:
     model = jax.tree.map(
         lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x, shape
     )
-    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")], name="pm_api")
+    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")])
     inf = InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=1)
 
     res = promera.predict(model, job, cfg=inf, kernel="xla", precision="fp32")
@@ -262,7 +261,7 @@ def test_esmfold2_raw_job_and_smiles_cif(tmp_path) -> None:
     if not exists(CCD_STORE):
         pytest.skip("no esmfold2 conformer store")
 
-    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")], name="ef_api")
+    job = Assembly([Protein("ACDE", ids="A"), Ligand(smiles="CCO", ids="B")])
     prepared = esmfold2.features_for_job(job, ccd=CCD_STORE)
     model = tiny_model("release")
     lm = random_lm_states(prepared.n_token)

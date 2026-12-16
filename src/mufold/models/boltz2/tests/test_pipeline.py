@@ -93,7 +93,7 @@ def job_from_schema(schema: dict) -> tuple[Assembly, dict]:
                 threshold=t.get("threshold"),
             )
         )
-    job = Assembly(tuple(sequences), tuple(bonds), name=schema["name"])
+    job = Assembly(tuple(sequences), tuple(bonds))
     extras = {"constraints": tuple(constraints), "templates": tuple(templates), "affinity": affinity}
     return job, extras
 
@@ -257,7 +257,6 @@ def test_head_to_tail_bond_only_detected_on_the_first_chain():
                 Protein("MKT" if first == "A" else seq, ids="B"),
             ),
             (Bond((first, 1, "N"), (first, len(seq), "C")),),
-            name="c",
         )
         feats = _featurize(job, include_msa=False, include_templates=False)
         return feats["cyclic_period"]
@@ -267,7 +266,7 @@ def test_head_to_tail_bond_only_detected_on_the_first_chain():
 
 
 def test_smiles_conformer_is_seeded():
-    job = Assembly((Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O", ids="A"),), name="lig")
+    job = Assembly((Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O", ids="A"),))
     first = build_target(job, seed=5).extra_mols["LIG1"].conformers
     again = build_target(job, seed=5).extra_mols["LIG1"].conformers
     other = build_target(job, seed=6).extra_mols["LIG1"].conformers
@@ -276,7 +275,7 @@ def test_smiles_conformer_is_seeded():
 
 
 def test_provided_alignments_override_query_only_default():
-    job = Assembly((Protein("MKTAYIAK", ids="A"),), name="p")
+    job = Assembly((Protein("MKTAYIAK", ids="A"),))
     assert features_for_job(job).features["msa"].shape == (1, 8)
     from mufold.models.boltz2.data.msa import ChainMSA
 
@@ -288,17 +287,17 @@ def test_provided_alignments_override_query_only_default():
     ("job", "kwargs", "message"),
     [
         (
-            Assembly((Protein("MK", ids="A"),), name="x"),
+            Assembly((Protein("MK", ids="A"),)),
             {"affinity": Affinity("A")},
             "not a ligand",
         ),
         (
-            Assembly((Ligand("ATP", ids=("A", "B")),), name="x"),
+            Assembly((Ligand("ATP", ids=("A", "B")),)),
             {"affinity": Affinity("A")},
             "multiple copies",
         ),
-        (Assembly((Ligand("NOTACODE", ids="A"),), name="x"), {}, "not found"),
-        (Assembly((Protein("MK", ids="A"),), name="x"), {"method": "cryo"}, "not supported"),
+        (Assembly((Ligand("NOTACODE", ids="A"),)), {}, "not found"),
+        (Assembly((Protein("MK", ids="A"),)), {"method": "cryo"}, "not supported"),
     ],
 )
 def test_build_target_errors(job, kwargs, message):

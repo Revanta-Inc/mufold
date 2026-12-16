@@ -25,7 +25,7 @@ needs_store = pytest.mark.skipif(
 
 
 def test_copies_become_separate_chains():
-    job = Assembly((Protein("AG", copies=3),), name="x")
+    job = Assembly((Protein("AG", copies=3),))
     chains = chains_for_job(job)
     assert [c.chain_id for c in chains] == ["A", "B", "C"]
     assert [c.copy_index for c in chains] == [0, 1, 2]
@@ -33,7 +33,7 @@ def test_copies_become_separate_chains():
 
 
 def test_modification_is_one_based_and_replaces_a_residue():
-    job = Assembly((Protein("AG", modifications=(Modification(2, "CCD_SEP"),)),), name="x")
+    job = Assembly((Protein("AG", modifications=(Modification(2, "CCD_SEP"),)),))
     assert chains_for_job(job)[0].residues == ("ALA", "SEP")
 
 
@@ -135,11 +135,11 @@ def _zinc_name() -> str:
 
 @needs_store
 def test_disulfide_reaches_token_bonds_and_a_peptide_bond_does_not():
-    bare = features_for_job(Assembly((Protein("C"), Protein("C")), name="x"))
+    bare = features_for_job(Assembly((Protein("C"), Protein("C"))))
     assert bare.features["token_bonds"].sum() == 0
-    assert features_for_job(Assembly((Protein("CC"),), name="x")).features["token_bonds"].sum() == 0
+    assert features_for_job(Assembly((Protein("CC"),))).features["token_bonds"].sum() == 0
     linked = features_for_job(
-        Assembly((Protein("C"), Protein("C")), name="x", bonds=(Bond(("A", 1, "SG"), ("B", 1, "SG")),)),
+        Assembly((Protein("C"), Protein("C")), bonds=(Bond(("A", 1, "SG"), ("B", 1, "SG")),)),
     )
     np.testing.assert_array_equal(linked.features["token_bonds"], [[0, 1], [1, 0]])
 
@@ -147,10 +147,10 @@ def test_disulfide_reaches_token_bonds_and_a_peptide_bond_does_not():
 @needs_store
 def test_covalent_bond_drops_the_carboxyl_leaving_group():
     name = _zinc_name()
-    plain = features_for_job(Assembly((Protein("A"), Ligand("ZN")), name="x"))
+    plain = features_for_job(Assembly((Protein("A"), Ligand("ZN"))))
     assert "OXT" in set(plain.atom_array.atom_name)
     bonded = features_for_job(
-        Assembly((Protein("A"), Ligand("ZN")), name="x", bonds=(Bond(("A", 1, "C"), ("B", 1, name)),)),
+        Assembly((Protein("A"), Ligand("ZN")), bonds=(Bond(("A", 1, "C"), ("B", 1, name)),)),
     )
     assert "OXT" not in set(bonded.atom_array.atom_name)
 
@@ -161,7 +161,6 @@ def test_one_covalent_bond_drops_the_first_ccd_leaving_group():
     bonded = features_for_job(
         Assembly(
             (Ligand("9NE"), Ligand("ZN")),
-            name="x",
             bonds=(Bond(("A", 1, "C"), ("B", 1, _zinc_name())),),
         ),
     )
@@ -176,7 +175,6 @@ def test_explicit_copy_bond_links_only_named_chains():
     one = features_for_job(
         Assembly(
             (Protein("C", copies=2), Ligand("ZN", copies=2)),
-            name="x",
             bonds=(Bond(("B", 1, "SG"), ("C", 1, name)),),
         ),
     )
@@ -186,7 +184,7 @@ def test_explicit_copy_bond_links_only_named_chains():
 
 @needs_store
 def test_reference_conformers_are_centered():
-    job = Assembly((Protein("AG"),), name="p")
+    job = Assembly((Protein("AG"),))
     f = features_for_job(job).features
     for uid in np.unique(f["ref_space_uid"]):
         block = f["ref_space_uid"] == uid
@@ -195,7 +193,7 @@ def test_reference_conformers_are_centered():
 
 @needs_store
 def test_conformer_augmentation_is_a_rigid_motion():
-    job = Assembly((Protein("ACD"),), name="p")
+    job = Assembly((Protein("ACD"),))
     plain = features_for_job(job).features["ref_pos"]
     moved = features_for_job(job, rng=np.random.default_rng(0)).features["ref_pos"]
     uid = features_for_job(job).features["ref_space_uid"]
@@ -209,7 +207,7 @@ def test_conformer_augmentation_is_a_rigid_motion():
 
 
 def test_a_chain_without_alignments_reads_its_query():
-    f = features_for_job(Assembly((Protein("MKTAYIAKQ"), Ligand("ZN")), name="x")).features
+    f = features_for_job(Assembly((Protein("MKTAYIAKQ"), Ligand("ZN")))).features
     query = f["restype"][:9].argmax(-1)
     assert (f["msa"][:, :9].argmax(-1) == query).all()
     np.testing.assert_array_equal(f["profile"][:9].argmax(-1), query)

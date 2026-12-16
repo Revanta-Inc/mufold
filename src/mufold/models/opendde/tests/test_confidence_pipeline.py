@@ -26,7 +26,7 @@ from mufold.weights import repo_path
 
 WEIGHTS = repo_path("opendde", "opendde.safetensors.index.json")
 N_SAMPLE = 3
-JOB = Assembly((Protein("MKTAYIAKQR"), Protein("GSHMLE"), Ligand("EDO")), name="pipeline")
+JOB = Assembly((Protein("MKTAYIAKQR"), Protein("GSHMLE"), Ligand("EDO")))
 
 
 def _store_available() -> bool:
@@ -123,7 +123,6 @@ def _prediction() -> Prediction:
         resolved=jnp.asarray(ref["head_out::resolved"]),
     )
     return Prediction(
-        name="pipeline",
         coords=jnp.asarray(ref["head_in::x_pred_coords"]),
         confidence=build_af3_confidence_outputs(
             summaries, ref["summary_in::atom_to_token_idx"], len(ref["summary_in::asym_id"]), raw

@@ -85,7 +85,6 @@ def test_job_chain_ids_normalization_and_validation():
             Ligand("CCD_NAG_BMA"),
             Ligand(smiles="CCO", seed=3),
         ],
-        name="mix",
         bonds=[Bond(("P", 2, "SG"), ("A", 1, "CB"))],
     )
     assert resolved_chain_ids(job) == [("P",), ("A", "B"), ("C",), ("D",), ("E",), ("F",)]
@@ -97,9 +96,9 @@ def test_job_chain_ids_normalization_and_validation():
     assert has_chain_break(Protein("ACDE:FGHI"))
 
     with pytest.raises(ValueError, match="at least one component"):
-        Assembly([], name="empty")
+        Assembly([])
     with pytest.raises(TypeError, match="Protein, DNA, RNA, or Ligand"):
-        Assembly(["not_an_entry"], name="bad")  # ty: ignore[invalid-argument-type]
+        Assembly(["not_an_entry"])  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="A3M text"):
         Protein(_PROT_A, unpaired_msa=Path("a.a3m"))  # ty: ignore[invalid-argument-type]
     with pytest.raises(TypeError, match="A3M text"):
@@ -109,19 +108,17 @@ def test_job_chain_ids_normalization_and_validation():
     with pytest.raises(ValueError, match="duplicate modification"):
         Protein(_PROT_A, modifications=[Modification(1, "SEP"), Modification(1, "TPO")])
     with pytest.raises(ValueError, match="unknown chain"):
-        Assembly([Protein(_PROT_A, ids="A")], name="bad_bond", bonds=[Bond(("A", 1, "CA"), ("Z", 1, "CA"))])
+        Assembly([Protein(_PROT_A, ids="A")], bonds=[Bond(("A", 1, "CA"), ("Z", 1, "CA"))])
     with pytest.raises(ValueError, match="chainbreaks"):
-        Assembly([Protein("ACD:EFG", ids="A")], name="cb_bond", bonds=[Bond(("A", 1, "CA"), ("A", 2, "CA"))])
+        Assembly([Protein("ACD:EFG", ids="A")], bonds=[Bond(("A", 1, "CA"), ("A", 2, "CA"))])
     assert Ligand(smiles="c1cc[nH:1]c1").smiles == "c1cc[nH]c1"
     with pytest.raises(ValueError, match="more than one atom"):
         Ligand(smiles="[CH3:1][CH2:1]O")
     cys = Protein("GCG", ids="A")
     with pytest.raises(ValueError, match="not a SMILES ligand"):
-        Assembly([cys, Ligand("ATP", ids="L")], name="map_ccd", bonds=[Bond(("A", 2, "SG"), ("L", 1, 1))])
+        Assembly([cys, Ligand("ATP", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 1))])
     with pytest.raises(ValueError, match="has atom map 2"):
-        Assembly(
-            [cys, Ligand(smiles="[CH3:1]CO", ids="L")], name="map_missing", bonds=[Bond(("A", 2, "SG"), ("L", 1, 2))]
-        )
+        Assembly([cys, Ligand(smiles="[CH3:1]CO", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 2))])
     with pytest.raises(ValueError, match="exactly one"):
         Ligand()
     with pytest.raises(ValueError, match="exactly one"):
@@ -223,7 +220,6 @@ def test_fetch_msas_fills_missing_proteins_preserves_explicit_empty_and_refuses_
             Protein("MKTAYIA", ids="C"),
             Ligand("ATP", ids="L"),
         ],
-        name="fetch",
     )
     filled = fetch_msas(job)
     assert calls == [[_PROT_A, "MKTAYIA"]]
@@ -237,7 +233,7 @@ def test_fetch_msas_fills_missing_proteins_preserves_explicit_empty_and_refuses_
     assert len(calls) == 1
 
     with pytest.raises(ValueError, match="chain breaks"):
-        fetch_msas(Assembly([Protein("ACDE:FGHI")], name="broken"))
+        fetch_msas(Assembly([Protein("ACDE:FGHI")]))
 
 
 def test_pairing_key_recognizes_all_standard_header_formats():
@@ -313,7 +309,6 @@ def test_single_mixed_job_featurizes_across_all_six_all_atom_ports():
             Ligand(_CUSTOM_LIG, ids="F"),
             Ligand(smiles="CC(=O)O", ids="G", seed=0),
         ],
-        name="mixed",
         bonds=[Bond(("A", 2, "SG"), ("F", 1, "C1"))],
     )
 
@@ -359,7 +354,6 @@ def test_paired_msa_formats_pair_across_all_seven_ports(header_a: str, header_b:
             Protein(_PROT_A, ids="A", paired_msa=paired_a),
             Protein(_PROT_B, ids="B", paired_msa=paired_b),
         ],
-        name="pair",
     )
 
     boltz = boltz2_features(job, seed=0, augment=False)
@@ -409,7 +403,6 @@ def test_three_chain_gap_rows_query_species_large_keys_and_empty_a3ms():
             Protein(_PROT_B, ids="B", paired_msa=paired_b),
             Protein(seq_c, ids="C", paired_msa=paired_c),
         ],
-        name="tri",
     )
     boltz = boltz2_features(job, seed=0, augment=False)
     assert boltz.features["msa_paired"].shape[0] >= 3
@@ -431,7 +424,6 @@ def test_three_chain_gap_rows_query_species_large_keys_and_empty_a3ms():
             Protein(_PROT_B, ids="B", paired_msa=f">query\n{_PROT_B}\n>UniRef100_B1_1/\nIKLMNPE\n"),
             Protein(seq_c, ids="C", paired_msa=f">query\n{seq_c}\n>UniRef100_C1_1/\n-------\n"),
         ],
-        name="af2_gap",
     )
     chains, mode = af2_chains_from_job(af2_gap_job)
     af2_out = af2_build_features(chains, pairing=mode)
@@ -443,7 +435,6 @@ def test_three_chain_gap_rows_query_species_large_keys_and_empty_a3ms():
             Protein(_PROT_A, ids="A", paired_msa=f">sp|P00001|QA_HUMAN\n{_PROT_A}\n>tr|P00011|H1_ECOLI\nACDEFGK\n"),
             Protein(_PROT_B, ids="B", paired_msa=f">sp|P00002|QB_HUMAN\n{_PROT_B}\n>tr|P00012|H2_ECOLI\nIKLMNPE\n"),
         ],
-        name="af2_qsp",
     )
     chains_sp, mode_sp = af2_chains_from_job(af2_query_species)
     assert mode_sp == "species"
@@ -457,7 +448,6 @@ def test_three_chain_gap_rows_query_species_large_keys_and_empty_a3ms():
             Protein(_PROT_B, ids="B", unpaired_msa="   \n"),
             RNA("ACGU", ids="R", unpaired_msa="  \n"),
         ],
-        name="empty_a3m",
     )
     assert promera_features(empty_a3m_job, rng=np.random.RandomState(0)).n_token == len(_PROT_A) + len(_PROT_B) + 4
     assert boltz2_features(empty_a3m_job, seed=0, augment=False).n_token == len(_PROT_A) + len(_PROT_B) + 4
@@ -469,13 +459,13 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
     from mufold.models.boltz2.data.structure import build_target
 
     atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
-    job_t = Assembly([Protein(_PROT_A, ids="A", templates=[Template(atoms, "T", name="template_1")])], name="tcol")
+    job_t = Assembly([Protein(_PROT_A, ids="A", templates=[Template(atoms, "T", name="template_1")])])
     target_t = build_target(job_t, templates=[BoltzTemplate(atoms, chain_id="A", template_id="T")])
     assert len(target_t.templates) == 2
 
     with pytest.raises(TypeError, match=r"Protein\(\.\.\., templates="):
         build_target(
-            Assembly([Protein(_PROT_A, ids="A")], name="bad_t"),
+            Assembly([Protein(_PROT_A, ids="A")]),
             templates=[Template(atoms, "T")],  # ty: ignore[invalid-argument-type]
         )
 
@@ -484,7 +474,6 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
             Protein(_PROT_A, ids="A"),
             Protein(_PROT_A, ids="B", modifications=[Modification(1, _CUSTOM_AA)], cyclic=True),
         ],
-        name="dup",
     )
     built_dup = boltz2_features(job_dup, seed=0, augment=False)
     assert "XAA" in set(built_dup.atom_array.res_name.tolist())
@@ -495,7 +484,7 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
     assert msa.num_rows == 3
 
     pm = promera_features(
-        Assembly([Protein(_PROT_A, ids="A")], name="np_ep"),
+        Assembly([Protein(_PROT_A, ids="A")]),
         epitopes={"A": np.array([1, 3], dtype=np.int64)},
         rng=np.random.RandomState(0),
     )
@@ -505,7 +494,7 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
 def test_single_template_job_featurizes_across_all_five_template_ports():
     atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
     tmpl = Template(atoms, "T", name="synth")
-    job = Assembly([Protein(_PROT_A, ids="A", templates=[tmpl])], name="templated")
+    job = Assembly([Protein(_PROT_A, ids="A", templates=[tmpl])])
 
     boltz = boltz2_features(job, seed=0, augment=False)
     assert bool(boltz.features["template_mask"].any())
@@ -528,9 +517,7 @@ def test_single_template_job_featurizes_across_all_five_template_ports():
 
 
 def test_capability_rejections_across_ports():
-    tmpl_job = Assembly(
-        [Protein(_PROT_A, ids="A", templates=[Template(_backbone_template_atoms(_PROT_A), "T")])], name="t"
-    )
+    tmpl_job = Assembly([Protein(_PROT_A, ids="A", templates=[Template(_backbone_template_atoms(_PROT_A), "T")])])
     for fn in (
         lambda: promera_features(tmpl_job, rng=np.random.RandomState(0)),
         lambda: esmfold2_features(tmpl_job),
@@ -538,7 +525,7 @@ def test_capability_rejections_across_ports():
         with pytest.raises(ValueError, match="template"):
             fn()
 
-    rna_msa_job = Assembly([RNA("ACGU", ids="R", unpaired_msa=">q\nACGU\n>h1\nACGA\n")], name="rmsa")
+    rna_msa_job = Assembly([RNA("ACGU", ids="R", unpaired_msa=">q\nACGU\n>h1\nACGA\n")])
     for fn in (
         lambda: boltz2_features(rna_msa_job, seed=0, augment=False),
         lambda: esmfold2_features(rna_msa_job),
@@ -546,7 +533,7 @@ def test_capability_rejections_across_ports():
         with pytest.raises(ValueError, match="RNA MSA"):
             fn()
 
-    cb_job = Assembly([Protein("ACDE:FGHI", ids="A")], name="cb")
+    cb_job = Assembly([Protein("ACDE:FGHI", ids="A")])
     assert esmfold2_features(cb_job).n_token == 8
     for fn in (
         lambda: boltz2_features(cb_job, seed=0, augment=False),
@@ -560,16 +547,15 @@ def test_capability_rejections_across_ports():
             fn()
 
     with pytest.raises(ValueError, match="ligand"):
-        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A"), Ligand("ATP", ids="B")], name="lig"))
+        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A"), Ligand("ATP", ids="B")]))
     with pytest.raises(ValueError, match="dna"):
-        af2_chains_from_job(Assembly([DNA("ACGT", ids="A")], name="dna"))
+        af2_chains_from_job(Assembly([DNA("ACGT", ids="A")]))
     with pytest.raises(ValueError, match="modifications"):
-        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A", modifications=[Modification(1, "MSE")])], name="mod"))
+        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A", modifications=[Modification(1, "MSE")])]))
     with pytest.raises(ValueError, match="covalent bonds"):
         af2_chains_from_job(
             Assembly(
                 [Protein(_PROT_A, ids="A"), Protein(_PROT_B, ids="B")],
-                name="bond",
                 bonds=[Bond(("A", 1, "CA"), ("B", 1, "CA"))],
             )
         )
@@ -599,9 +585,9 @@ def test_cyclic_polymers_across_all_ports():
 
     seq = "ACDEFGH"
     n = len(seq)
-    mixed = Assembly([Protein(seq, ids="A", cyclic=True), Protein(seq, ids="B", cyclic=False)], name="mixed_cyc")
-    single_cyc = Assembly([Protein(seq, ids="A", cyclic=True)], name="single_cyc")
-    single_lin = Assembly([Protein(seq, ids="A", cyclic=False)], name="single_lin")
+    mixed = Assembly([Protein(seq, ids="A", cyclic=True), Protein(seq, ids="B", cyclic=False)])
+    single_cyc = Assembly([Protein(seq, ids="A", cyclic=True)])
+    single_lin = Assembly([Protein(seq, ids="A", cyclic=False)])
 
     # Boltz-2 (native reference)
     boltz = boltz2_features(mixed, seed=0, augment=False)
@@ -707,9 +693,7 @@ def test_cyclic_polymers_across_all_ports():
     assert restype_order["K"] not in cf_multi["msa"][:, 2 * n - 1]
 
     # Cyclic DNA/RNA + explicit redundant head-to-tail bond idempotence.
-    cyc_dna = Assembly(
-        [DNA("ACGT", ids="A", cyclic=True)], name="cyc_dna", bonds=[Bond(("A", 4, "O3'"), ("A", 1, "P"))]
-    )
+    cyc_dna = Assembly([DNA("ACGT", ids="A", cyclic=True)], bonds=[Bond(("A", 4, "O3'"), ("A", 1, "P"))])
     for featurize_fn in (protenix_features, mol1_features):
         dna_f = featurize_fn(cyc_dna, ref_pos_augment=False)
         assert dna_f.features["token_bonds"][0, 3] == 1.0

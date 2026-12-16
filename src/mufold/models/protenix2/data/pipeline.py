@@ -126,7 +126,6 @@ def features_for_job(
     features["atom_mask"] = np.ones(len(array), bool)
     features["msa_row_mask"] = np.ones(len(features["msa"]), bool)
     return JobFeatures(
-        name=job.name,
         features=features,
         atom_array=array,
         conformer_namespace=conformer_namespace,

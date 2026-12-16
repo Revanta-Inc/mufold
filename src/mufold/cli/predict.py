@@ -402,7 +402,7 @@ def run_predict_command(
 
     # run.yaml is written once, as soon as its inputs are final: after fetching MSAs when --msa is set.
     resolve_file = partial(file_path, base=run_dir)
-    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
+    prepared = prepare_prediction(job_input.document(), resolve_file=resolve_file)
     make_run_dir(run_dir)
     run_yaml, result_yaml = run_dir / "run.yaml", run_dir / "result.yaml"
     run_yaml_written = not request.msa
@@ -456,7 +456,7 @@ def run_predict_command(
                     job_input = _with_msas(job_input, fetched, run_dir)
                     job_input.write_yaml(run_yaml)
                     run_yaml_written = True
-                    prepared = prepare_prediction(job_input.document(), name=run_name, resolve_file=resolve_file)
+                    prepared = prepare_prediction(job_input.document(), resolve_file=resolve_file)
                 else:
                     progress.on_msa_complete(skipped=True)
                 prediction = run_predict(

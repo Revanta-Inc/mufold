@@ -72,10 +72,8 @@ def test_pipeline_matches_reference_features(tag, monkeypatch):
     ubiquitin = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
     dimer = "GSHMKTAYIAKQRQISFVKSHFSRQ"
     jobs = {
-        "ubiquitin": Assembly((Protein(ubiquitin, ids="A1"),), name="ubiquitin"),
-        "dimer_atp_zn": Assembly(
-            (Protein(dimer, ids=("A1", "A2")), Ligand("ATP", ids="B1"), Ligand("ZN", ids="C1")), name="dimer_atp_zn"
-        ),
+        "ubiquitin": Assembly((Protein(ubiquitin, ids="A1"),)),
+        "dimer_atp_zn": Assembly((Protein(dimer, ids=("A1", "A2")), Ligand("ATP", ids="B1"), Ligand("ZN", ids="C1"))),
     }
     # Seed NumPy before conformer jitter.
     feats = features_for_job(jobs[tag], rng=np.random.RandomState(0)).features

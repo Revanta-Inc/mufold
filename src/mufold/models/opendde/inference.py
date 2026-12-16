@@ -155,7 +155,6 @@ def prepare(model: OpenDDE, *, dtype: Any = None) -> OpenDDE:
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    name: str
     coords: np.ndarray | Float[Array, "n_sample n_atom 3"]
     confidence: ConfidenceOutputs
     distogram_logits: np.ndarray | Float[Array, "n_token n_token K"]
@@ -309,7 +308,6 @@ def _predict(
     )
     summaries = _summarize(job, coords, confidence, distogram_logits, statics["n_cycle"])
     return Prediction(
-        name=job.name,
         coords=coords,
         confidence=build_af3_confidence_outputs(summaries, job.compact_atom_token, job.n_token, confidence),
         distogram_logits=distogram_logits,

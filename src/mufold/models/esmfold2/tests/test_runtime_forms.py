@@ -22,7 +22,7 @@ from mufold.tests.test_stages import FakeCudaArray, patch_fake_stages
 def job():
     if not CCD_STORE.exists():
         pytest.skip("no CCD store")
-    return features_for_job(Assembly([Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")], name="pair"), ccd=CCD_STORE)
+    return features_for_job(Assembly([Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")]), ccd=CCD_STORE)
 
 
 @pytest.mark.parametrize("kind", ["experimental", "release"])
@@ -142,7 +142,7 @@ def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(mo
 
     from mufold.models.esmfold2._inference_stages import _bind_stages, _without_esmc
 
-    pair_job = features_for_job(Assembly([Protein("MKTAYIAK"), Protein("GSHSAKVL")], name="pair"))
+    pair_job = features_for_job(Assembly([Protein("MKTAYIAK"), Protein("GSHSAKVL")]))
     model = tiny_model("release")
     params, static = eqx.partition(model, eqx.is_array)
     fold_params = _without_esmc(params)
@@ -171,7 +171,7 @@ def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(mo
 
 
 def test_fake_cuda_stage_outputs_and_large_n_steering(monkeypatch):
-    job = features_for_job(Assembly([Protein("MKTAY")], name="p"))
+    job = features_for_job(Assembly([Protein("MKTAY")]))
     model = tiny_model("release", esmc=True)
     assert model.esmc is not None
 

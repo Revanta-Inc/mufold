@@ -81,7 +81,6 @@ type Entry = Protein | Ligand
 @dataclass(frozen=True)
 class Assembly:
     components: Sequence[Entry]
-    name: str = "record"
     affinity_binder: str | None = None
 
     capabilities: ClassVar[InputCapabilities] = InputCapabilities(frozenset(("protein", "ligand")), smiles=True)

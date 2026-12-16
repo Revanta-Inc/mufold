@@ -122,7 +122,6 @@ def test_resolve_sequence_and_constructors():
         Protein.from_pdb("4HHB", client=client)
 
     job = Assembly.from_pdb("4HHB", chains=("A", "B"), residues="1-5", client=client)
-    assert job.name == "4HHB"
     assert [(p.ids, p.sequence) for p in job.components if isinstance(p, Protein)] == [
         (("A",), "VLSPA"),
         (("B",), "VHLTP"),

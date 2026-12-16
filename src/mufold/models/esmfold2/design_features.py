@@ -64,7 +64,7 @@ class AtomTemplates(eqx.Module):
 
 def build_atom_templates(ccd: Ccd | ConformerStore | Path | str | None = None) -> AtomTemplates:
     """Build once on the host, from the same featurizer and CCD store as a prediction."""
-    job = features_for_job(Assembly((Protein(AMINO_ACIDS),), name="templates"), ccd=ccd)
+    job = features_for_job(Assembly((Protein(AMINO_ACIDS),)), ccd=ccd)
     f = job.features
     real = np.asarray(f["atom_attention_mask"], bool)
     owner = np.asarray(f["atom_to_token"])

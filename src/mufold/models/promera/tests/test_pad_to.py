@@ -66,7 +66,6 @@ def tiny_model() -> PromeraModel:
 def job():
     spec = Assembly(
         (Protein("MKTAYIAK", ids="A", unpaired_msa=A3M), Protein("GSHM", ids="B"), Ligand("ATP", ids="C")),
-        name="padded",
     )
     return features_for_job(spec, rng=np.random.RandomState(0))
 
@@ -156,7 +155,7 @@ def test_pad_features_grows_every_axis_and_rejects_bad_targets(job) -> None:
     assert not padded["msa_mask"][:, n:].any()
 
     cond_job = features_for_job(
-        Assembly((Protein("ACDEF", ids="A"),), name="cond"),
+        Assembly((Protein("ACDEF", ids="A"),)),
         rng=np.random.RandomState(0),
         conditioning=DistanceConditioning(np.zeros((5, 3), np.float32), np.ones(5, bool)),
     )
@@ -222,7 +221,7 @@ def test_masked_centering_keeps_rollout_invariant_to_atom_padding(tiny_model, jo
 
 
 def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, job, monkeypatch) -> None:
-    small = features_for_job(Assembly((Protein("ACDEF", ids="A"),), name="small"), rng=np.random.RandomState(1))
+    small = features_for_job(Assembly((Protein("ACDEF", ids="A"),)), rng=np.random.RandomState(1))
     pad = PadTo.fit([small, job])
     pad = replace(pad, tokens=pad.tokens + 4, atoms=pad.atoms + 32)
     cfg = InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=2)
@@ -281,7 +280,7 @@ def test_steered_predict_with_pad_to_matches_unpadded_steering(tiny_model, job) 
 
 
 def test_non_prefix_masks_compact_outputs_and_metadata(tiny_model, monkeypatch) -> None:
-    base = features_for_job(Assembly((Protein("AA", ids="A"),), name="np"), rng=np.random.RandomState(2))
+    base = features_for_job(Assembly((Protein("AA", ids="A"),)), rng=np.random.RandomState(2))
     padded = dict(pad_features(base.features, tokens=4, atoms=base.n_allocated_atom + 32))
     # Insert an interior False token at index 1 and an interior False atom at index 1.
     tok_mask = np.array([True, False, True, False])
@@ -295,7 +294,7 @@ def test_non_prefix_masks_compact_outputs_and_metadata(tiny_model, monkeypatch) 
     padded["atom_to_token"] = atom_to_tok
     padded["frames_mask"] = np.array([1, 0, 1, 0], dtype=np.int32)
     padded["token_to_rep_atom"] = np.array([0, 0, int(np.flatnonzero(atom_to_tok == 2)[0]), 0], dtype=np.int32)
-    gapped = JobFeatures("np", padded, base.atom_array, base.structure, base.host, components=base.components)
+    gapped = JobFeatures(padded, base.atom_array, base.structure, base.host, components=base.components)
 
     stats = patch_fake_stages(monkeypatch, predict_module, "_compiled", pos=1)
     cfg = InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=2)

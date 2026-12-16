@@ -35,7 +35,7 @@ def job_from_spec(spec: dict) -> Assembly:
             )
         else:
             entries.append(DNA(entry["sequence"], ids=entry["ids"], modifications=mods))
-    return Assembly(entries, [Bond(tuple(a), tuple(b)) for a, b in spec.get("bonds", [])], name=spec["name"])
+    return Assembly(entries, [Bond(tuple(a), tuple(b)) for a, b in spec.get("bonds", [])])
 
 
 @pytest.fixture(name="ccd", scope="module")

@@ -91,7 +91,7 @@ def test_opendde_searches_while_loading(monkeypatch, downloads):
     model = opendde.load_model()
     from mufold import Assembly, Protein, fetch_msas
 
-    job = Assembly((Protein("ACDE"),), name="test")
+    job = Assembly((Protein("ACDE"),))
     found = fetch_msas(job)
     first = found.components[0]
     assert isinstance(first, Protein)

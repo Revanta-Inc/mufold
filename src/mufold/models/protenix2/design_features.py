@@ -67,7 +67,7 @@ def build_atom_templates(*, conformer_namespace: str = "protenix2") -> AtomTempl
         for aa, letter in enumerate(AMINO_ACIDS):
             sequence, row = ("GG" + letter, 2) if terminal else ("G" + letter + "G", 1)
             job = features_for_job(
-                Assembly((Protein(sequence),), name="residue"),
+                Assembly((Protein(sequence),)),
                 ref_pos_augment=False,
                 conformer_namespace=conformer_namespace,
             )

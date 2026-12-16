@@ -100,7 +100,7 @@ def test_load_model_without_esmc_and_embed_matches_attached_prediction(checkpoin
 
     folds, encoder = checkpoints
     path, config = folds["experimental"]
-    job = Assembly([Protein("ACDEFG", ids="A")], name="split")
+    job = Assembly([Protein("ACDEFG", ids="A")])
 
     with Pending(lambda _: encoder, shape=eqx.filter_eval_shape(lambda: encoder)) as lm:
         states = embed(lm, job, precision="fp32")

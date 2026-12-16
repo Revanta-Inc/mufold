@@ -453,7 +453,7 @@ def test_chain_pairs_and_sampled_intervals_use_native_atoms_across_padding(rep_k
         features["token_to_rep_atom"] = matrix
     else:
         features[rep_key] = np.array([1, 0, 3, 4, -1])
-    job = PreparedJob("mixture", features, atoms)
+    job = PreparedJob(features, atoms)
     pairs = job.resolve_pairs([(("R", 7), ("L", 1, "C1")), (("L", 1, "C2"), ("R", 7)), (("A", 9), ("R", 7))])
     np.testing.assert_array_equal(pairs, [[0, 2], [3, 0], [4, 0]])
     with pytest.raises(ValueError, match="ambiguous"):

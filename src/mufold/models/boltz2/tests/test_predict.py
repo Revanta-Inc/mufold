@@ -41,7 +41,6 @@ JOB = Assembly(
         DNA("ACG", ids=("D",)),
         RNA("GU", ids=("E",)),
     ],
-    name="mixed",
 )
 
 
@@ -129,7 +128,7 @@ def test_samples_expose_native_coordinates_and_confidences(result, padding):
 
 def test_pair_steering_preserves_prediction_and_padding(monkeypatch):
     model = toy_model()
-    job = Assembly([Protein("ACDE", ids="A")], name="steering")
+    job = Assembly([Protein("ACDE", ids="A")])
     prepared = features_for_job(job)
     pad = replace(PadTo.fit([prepared]), tokens=prepared.n_token + 3, atoms=prepared.n_allocated_atom + 32)
     check_prediction(

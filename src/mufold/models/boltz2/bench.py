@@ -110,7 +110,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     model = random_model(tiny_config() if args.tiny else boltz2_conf(), k_model)
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")], name="bench")
+    job = Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")])
     feats = features_for_job(job).features
     feats = feats | token_atom_features(feats)
     asym = np.asarray(feats["asym_id"])

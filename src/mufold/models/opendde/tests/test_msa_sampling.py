@@ -114,9 +114,7 @@ def test_predict_subsamples_msa_for_v1_and_v2(constraint_embedder: bool):
             ("ACDEF", "ACDEG", "ACDEH", "ACDEI", "ACDEK", "ACDEL", "ACDEM", "ACDEN", "ACDEP", "ACDEQ")
         )
     )
-    job = features_for_job(
-        Assembly((Protein("ACDEF", unpaired_msa=a3m),), name="msa_sub"), rng=np.random.default_rng(0)
-    )
+    job = features_for_job(Assembly((Protein("ACDEF", unpaired_msa=a3m),)), rng=np.random.default_rng(0))
     assert job.features["msa"].shape[0] == 11
 
     def run(key: int, msa_sampling: bool):

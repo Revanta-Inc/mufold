@@ -258,7 +258,6 @@ def features_for_job(
     meta_features["atom_to_token"] = atom_to_token
     meta_features["atom_mask"] = np.ones(len(atoms), bool)
     return JobFeatures(
-        name=job.name,
         features=meta_features,
         atom_array=atoms,
         sequences=seqs,

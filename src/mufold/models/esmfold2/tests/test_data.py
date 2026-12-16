@@ -60,7 +60,6 @@ def test_entity_ids_are_chemical_identity_and_sym_ids_count_copies():
             Protein("AAA", ids="I"),
             Protein("AAA", ids="J", unpaired_msa=">q\nAAA"),
         ],
-        name="x",
     )
     chains = chains_for_job(job)
     assert [c.chain_id for c in chains] == list("ABCDEFGHIJ")
@@ -70,12 +69,12 @@ def test_entity_ids_are_chemical_identity_and_sym_ids_count_copies():
 
 
 def test_chain_breaks_use_only_the_first_id_of_a_multi_id_entry():
-    chains = chains_for_job(Assembly([Protein("AA:GG", ids=["P", "Q"])], name="x"))
+    chains = chains_for_job(Assembly([Protein("AA:GG", ids=["P", "Q"])]))
     assert [c.chain_id for c in chains] == ["P_0", "P_1"]
 
 
 def test_chain_breaks_without_ids_get_automatic_ones():
-    chains = chains_for_job(Assembly([Protein("AA:GG:AA")], name="x"))
+    chains = chains_for_job(Assembly([Protein("AA:GG:AA")]))
     assert [c.chain_id for c in chains] == ["A", "B", "C"]
     assert [c.residues[0] for c in chains] == ["ALA", "ALA", "GLY"]
 
@@ -84,11 +83,11 @@ def test_chain_breaks_without_ids_get_automatic_ones():
     ("build", "message"),
     [
         (
-            lambda: chains_for_job(Assembly([Protein("AA:GG", ids="A"), Protein("CC:TT", ids="B")], name="x")),
+            lambda: chains_for_job(Assembly([Protein("AA:GG", ids="A"), Protein("CC:TT", ids="B")])),
             "at most one",
         ),
-        (lambda: chains_for_job(Assembly([Protein("AA::GG", ids="A")], name="x")), "empty chain"),
-        (lambda: chains_for_job(Assembly([Protein("AA:GG", copies=2)], name="x")), "copies"),
+        (lambda: chains_for_job(Assembly([Protein("AA::GG", ids="A")])), "empty chain"),
+        (lambda: chains_for_job(Assembly([Protein("AA:GG", copies=2)])), "copies"),
     ],
 )
 def test_chain_break_input_the_reference_mishandles_is_refused(build, message):
@@ -98,7 +97,7 @@ def test_chain_break_input_the_reference_mishandles_is_refused(build, message):
 
 def test_unknown_ligand_code_is_an_error(ccd):
     with pytest.raises(ValueError, match="CCD component 'NOPE' not found"):
-        features_for_job(Assembly([Ligand(ccd="NOPE", ids="A")], name="x"), ccd=ccd)
+        features_for_job(Assembly([Ligand(ccd="NOPE", ids="A")]), ccd=ccd)
 
 
 @pytest.mark.parametrize(
@@ -109,7 +108,6 @@ def test_unknown_ligand_code_is_an_error(ccd):
                 Assembly(
                     [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
                     [Bond(("A", 9, "N"), ("B", 1, "C1"))],
-                    name="x",
                 ),
                 ccd=ccd,
             ),
@@ -120,7 +118,6 @@ def test_unknown_ligand_code_is_an_error(ccd):
                 Assembly(
                     [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
                     [Bond(("A", 1, "N"), ("B", 1, "O1"))],
-                    name="x",
                 ),
                 ccd=ccd,
             ),
@@ -134,13 +131,13 @@ def test_bad_covalent_bonds_raise_rather_than_fold_unbonded(ccd, build, message)
 
 
 def test_standard_residues_without_ccd_conformers_get_zero_positions(ccd):
-    got = features_for_job(Assembly([Protein("A", ids="A")], name="x"), ccd=ccd)
+    got = features_for_job(Assembly([Protein("A", ids="A")]), ccd=ccd)
     assert got.n_atom == 5
     assert not got.features["ref_pos"].any()
 
 
 def test_peptide_bonds_to_a_modified_residue_without_the_backbone_atom_attach_to_its_first_token(ccd):
-    job = Assembly([Protein("AAA", ids="A", modifications=[Modification(2, "LIG")])], name="x")
+    job = Assembly([Protein("AAA", ids="A", modifications=[Modification(2, "LIG")])])
     bonds = features_for_job(job, ccd=ccd).features["token_bonds"][..., 0]
     edges = {(i, j) for i, j in np.argwhere(bonds).tolist() if i < j}
     assert edges == {(0, 1), (1, 2), (1, 4)}
@@ -149,7 +146,6 @@ def test_peptide_bonds_to_a_modified_residue_without_the_backbone_atom_attach_to
 def test_atom_array_carries_what_the_cif_writer_needs(ccd):
     job = Assembly(
         [Protein("AG", ids="A"), DNA("AC", ids="B"), Ligand(ccd="LIG", ids="L")],
-        name="x",
     )
     got = features_for_job(job, ccd=ccd)
     atoms = got.atom_array
@@ -171,7 +167,6 @@ def test_atom_array_bonds_are_ccd_bonds_backbone_links_and_covalent_bonds(ccd):
             RNA("GU", ids="D"),
         ],
         [Bond(("A", 2, "O"), ("B", 1, "C1"))],
-        name="x",
     )
     got = features_for_job(job, ccd=ccd)
     atoms = got.atom_array
@@ -191,7 +186,7 @@ def test_atom_array_bonds_are_ccd_bonds_backbone_links_and_covalent_bonds(ccd):
 
 
 def test_unknown_nucleotides_are_named_by_their_ccd_component_in_the_atom_array(ccd):
-    got = features_for_job(Assembly([DNA("X", ids="A"), RNA("N", ids="B")], name="x"), ccd=ccd)
+    got = features_for_job(Assembly([DNA("X", ids="A"), RNA("N", ids="B")]), ccd=ccd)
     assert set(got.atom_array.res_name[got.atom_array.chain_id == "A"]) == {"DN"}
     assert set(got.atom_array.res_name[got.atom_array.chain_id == "B"]) == {"N"}
     assert got.features["res_type"].tolist() == [32, 27]
@@ -274,7 +269,7 @@ def test_all_gap_paired_rows_are_skipped_without_shifting_pairing_keys():
     a_align = entry_alignment(protein_a)
     assert a_align is not None
     assert a_align.taxonomy.tolist() == [-1, 1, 3, -1]
-    f = features_for_job(Assembly([protein_a, protein_b], name="x")).features
+    f = features_for_job(Assembly([protein_a, protein_b])).features
     msa = f["msa"]
     a_cols, b_cols = f["asym_id"] == 0, f["asym_id"] == 1
     assert msa.shape[0] == 4

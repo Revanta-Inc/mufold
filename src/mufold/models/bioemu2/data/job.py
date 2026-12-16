@@ -35,7 +35,6 @@ class Protein(Entity):
 @dataclass(frozen=True, slots=True)
 class Assembly:
     components: Sequence[Protein]
-    name: str = "assembly"
     capabilities: ClassVar[InputCapabilities] = CAPABILITIES
 
     def __post_init__(self) -> None:
@@ -61,7 +60,7 @@ def coerce_job(job: Assembly | MuFoldAssembly) -> Assembly:
         for entry in job.components
         if isinstance(entry, MuFoldProtein)
     )
-    return Assembly(proteins, name=job.name)
+    return Assembly(proteins)
 
 
 def to_mufold_job(job: Assembly | MuFoldAssembly) -> MuFoldAssembly:
@@ -79,7 +78,6 @@ def to_mufold_job(job: Assembly | MuFoldAssembly) -> MuFoldAssembly:
             )
             for p in job.components
         ),
-        name=job.name,
     )
 
 

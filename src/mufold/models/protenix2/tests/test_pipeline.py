@@ -202,6 +202,6 @@ def test_components_without_ideal_coordinates_featurize():
     fx = load_fixture("pipeline", "ccd")
     for code in (str(fx["missing_ideal_all"][0]), str(fx["missing_ideal_some"][0])):
         features = features_for_job(
-            Assembly([Protein(sequence="GSHMSLF"), Ligand(ccd=code)], name="j"), ref_pos_augment=False
+            Assembly([Protein(sequence="GSHMSLF"), Ligand(ccd=code)]), ref_pos_augment=False
         ).features
         assert np.isfinite(features["ref_pos"]).all()

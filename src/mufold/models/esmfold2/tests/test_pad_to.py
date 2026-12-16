@@ -44,14 +44,12 @@ MODEL_KEYS = [
 
 @pytest.fixture(scope="module")
 def small():
-    return features_for_job(Assembly([Protein("MKTAYIAKQR"), Ligand("ATP")], name="small"), ccd=CCD_STORE)
+    return features_for_job(Assembly([Protein("MKTAYIAKQR"), Ligand("ATP")]), ccd=CCD_STORE)
 
 
 @pytest.fixture(scope="module")
 def large():
-    return features_for_job(
-        Assembly([Protein("MKTAYIAKQRQISF"), Protein("GSHMKTAYIAK"), Ligand("ATP")], name="large"), ccd=CCD_STORE
-    )
+    return features_for_job(Assembly([Protein("MKTAYIAKQRQISF"), Protein("GSHMKTAYIAK"), Ligand("ATP")]), ccd=CCD_STORE)
 
 
 def awake(model):
