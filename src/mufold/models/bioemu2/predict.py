@@ -14,9 +14,9 @@ from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.distributions import DistanceDistribution
 from mufold.geometry import weighted_rigid_align
-from mufold.job import Job as MuFoldJob
+from mufold.job import Assembly as MuFoldAssembly
 from mufold.models.bioemu2.config import PREVIEW_CONFIG, BioEmu2Config
-from mufold.models.bioemu2.data import Job, JobFeatures, features_for_job, pad_features, to_mufold_job
+from mufold.models.bioemu2.data import Assembly, JobFeatures, features_for_job, pad_features, to_mufold_job
 from mufold.models.bioemu2.data.pipeline import TOKEN_IDS
 from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_centers, distogram_boundaries
 from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
@@ -176,7 +176,7 @@ class EmbeddedSystem:
 
 def embed(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Job | MuFoldJob | JobFeatures,
+    job: Assembly | MuFoldAssembly | JobFeatures,
     *,
     recycling_steps: int | None = None,
     kernel: TriangleKernel = "auto",
@@ -344,7 +344,7 @@ def _apply_soft_features(
 
 def _inputs(
     model: BioEmu2,
-    job: Job | MuFoldJob | JobFeatures,
+    job: Assembly | MuFoldAssembly | JobFeatures,
     *,
     key: RandomKey = 0,
     recycling_steps: int | None = None,
@@ -389,7 +389,7 @@ def _inputs(
     rounded: tuple[RoundedResidue, ...] = ()
     probs_by_pos: dict[tuple[str, int], np.ndarray] | None = None
     if soft_inputs is not None:
-        source: MuFoldJob | JobFeatures = job if isinstance(job, JobFeatures) else to_mufold_job(job)
+        source: MuFoldAssembly | JobFeatures = job if isinstance(job, JobFeatures) else to_mufold_job(job)
         unpadded, rounded, probs_by_pos = prepare_soft_inputs(
             source,
             soft_inputs,
@@ -398,7 +398,7 @@ def _inputs(
     else:
         unpadded = (
             features_for_job(job, mode=mode, window_size=model.config.atoms_per_window_queries)
-            if isinstance(job, (Job, MuFoldJob))
+            if isinstance(job, (Assembly, MuFoldAssembly))
             else job
         )
 
@@ -467,7 +467,7 @@ def _inputs(
 
 def predict(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Job | MuFoldJob | JobFeatures,
+    job: Assembly | MuFoldAssembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -510,7 +510,7 @@ def predict(
 
 def precompile(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Job | MuFoldJob | JobFeatures,
+    job: Assembly | MuFoldAssembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],

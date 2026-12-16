@@ -4,7 +4,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.protenix2.data import features_for_job
 from mufold.models.protenix2.data.constants import GAP, STD_RESIDUES_WITH_GAP
 from mufold.models.protenix2.data.template import ChainTemplates, assemble_templates
@@ -126,7 +126,7 @@ def test_templates_from_atoms_give_the_reference_features():
             np.testing.assert_array_equal(got[key], ref[key], key)
 
     n = len(TEMPLATE_QUERY)
-    dimer_b = job.sequences[1].sequence
+    dimer_b = job.components[1].sequence
     n_atp = got["token_index"].size - 2 * n - len(dimer_b)
     exact_tpl = assemble_templates(
         [
@@ -202,6 +202,6 @@ def test_components_without_ideal_coordinates_featurize():
     fx = load_fixture("pipeline", "ccd")
     for code in (str(fx["missing_ideal_all"][0]), str(fx["missing_ideal_some"][0])):
         features = features_for_job(
-            Job("j", [Protein(sequence="GSHMSLF"), Ligand(ccd=code)]), ref_pos_augment=False
+            Assembly([Protein(sequence="GSHMSLF"), Ligand(ccd=code)], name="j"), ref_pos_augment=False
         ).features
         assert np.isfinite(features["ref_pos"]).all()

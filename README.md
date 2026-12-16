@@ -112,7 +112,7 @@ write_prediction(result, "out/ubiquitin_aspirin", name="ubiquitin_aspirin")
 
 To save ~11.8 GiB of VRAM/unified memory during folding, embed first inside `with load_esmc(...) as lm:`, then fold with `esmc=None` and `lm_hidden_states=...` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md)).
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Job.from_pdb("4HHB", chains=("A", "B"))`.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
 
 To run the same complex through an MSA-backed co-folder, swap in `boltz2`, `opendde`, `mol1`, or `promera` (and call `fetch_msas(job, cache=True)` or pass `unpaired_msa=...`). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
@@ -200,7 +200,7 @@ To design a binder against a fixed target, hold the folding model's weights fixe
 import jax
 import jax.numpy as jnp
 import numpy as np
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.design import AMINO_ACIDS, BinderTargetContact, WithinBinderContact, optimize_then_sharpen
 from mufold.models import esmfold2, mpnn, opendde
 from mufold.models.esmc.loading import load_model as load_esmc
@@ -210,7 +210,7 @@ from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
 from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
-job = Job("ubq_binder", [Protein(target, ids="A"), Protein("A" * 40, ids="B")])
+job = Assembly([Protein(target, ids="A"), Protein("A" * 40, ids="B")], name="ubq_binder")
 prepared = esmfold2.features_for_job(job)
 binder_rows = np.flatnonzero(prepared.token_chain_id == "B")
 
@@ -234,7 +234,7 @@ sequences = ["".join(AMINO_ACIDS[i] for i in row) for row in np.asarray(design.f
 # Independently refold the top candidate with a different model and fresh seed
 refold = opendde.predict(
     opendde.load_model("opendde-v2-co"),
-    Job("check", [Protein(target, ids="A"), Protein(sequences[0], ids="B")]),
+    Assembly([Protein(target, ids="A"), Protein(sequences[0], ids="B")], name="check"),
     key=42,
 )
 best = refold.samples()[refold.best]

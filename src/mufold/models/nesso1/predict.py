@@ -16,7 +16,7 @@ from mufold.convert import check_weight_precision, load_prepare, load_weights_as
 from mufold.distributions import DistanceDistribution
 from mufold.models.esm2 import embed_sequence, embed_soft_sequence, load_esm2_async
 from mufold.models.nesso1.config import NessoConfig, nesso1
-from mufold.models.nesso1.data import Job, features_for_job
+from mufold.models.nesso1.data import Assembly, features_for_job
 from mufold.models.nesso1.data.job import Protein
 from mufold.models.nesso1.distogram import compute_distogram_entropy, distogram_bin_centers
 from mufold.models.nesso1.model.crop import refine_crop_size
@@ -105,12 +105,12 @@ def load_model(
 load_model_async = load_model
 
 
-def _sequences(job: Job) -> list[str]:
-    return [entry.sequence for entry in job.sequences if isinstance(entry, Protein)]
+def _sequences(job: Assembly) -> list[str]:
+    return [entry.sequence for entry in job.components if isinstance(entry, Protein)]
 
 
 def featurize(
-    model: Model | Pending[Model], job: Job | None, *, precision: Precision | None = None, **kwargs: Any
+    model: Model | Pending[Model], job: Assembly | None, *, precision: Precision | None = None, **kwargs: Any
 ) -> dict[str, np.ndarray]:
     if job is None:
         raise ValueError("provide a job or prebuilt features")
@@ -235,7 +235,7 @@ def _stages(static: Nesso1, statics: Mapping[str, Any]) -> tuple[Callable[..., A
 
 def predict(
     model: Model | Pending[Model],
-    job: Job | None,
+    job: Assembly | None,
     *,
     feats: dict[str, np.ndarray] | None = None,
     key: RandomKey | None = None,
@@ -325,7 +325,7 @@ def predict(
 def affinity_of_sequence(
     probabilities: Float[Array, "l 20"],
     model: Model | Pending[Model],
-    job: Job | None,
+    job: Assembly | None,
     *,
     feats: dict[str, np.ndarray] | None = None,
     chain: int = 0,

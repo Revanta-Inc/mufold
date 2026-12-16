@@ -6,7 +6,7 @@ import pytest
 from safetensors.numpy import save_file
 
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Job, JobFeatures, Protein, features_for_job, pad_features
+from mufold.models.bioemu2.data import Assembly, JobFeatures, Protein, features_for_job, pad_features
 from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_centers, distogram_boundaries
 from mufold.models.bioemu2.predict import compilation_cache, load_model, precompile, predict
 from mufold.output import write_prediction
@@ -31,7 +31,7 @@ def model(checkpoint):
 
 
 def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path):
-    job = Job("complex", [Protein("GW", ids="B"), Protein("DC", ids="T")])
+    job = Assembly([Protein("GW", ids="B"), Protein("DC", ids="T")], name="complex")
     result = predict(model, job, key=4, sampling_steps=2, num_samples=2, kernel="xla")
     assert result.n_sample == 2
     assert result.best == 0
@@ -68,7 +68,7 @@ def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path
 
 
 def test_pending_loading_and_precompilation_share_cached_executables(checkpoint):
-    job = Job("precompile", [Protein("GW")])
+    job = Assembly([Protein("GW")], name="precompile")
     pending = load_model(checkpoint, config=tiny_config())
     compilation_cache.clear()
     precompile(pending, job, sampling_steps=2, kernel="xla")
@@ -79,7 +79,7 @@ def test_pending_loading_and_precompilation_share_cached_executables(checkpoint)
 
 
 def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
-    job = features_for_job(Job("propagate", [Protein("GW", ids="A")]), window_size=4)
+    job = features_for_job(Assembly([Protein("GW", ids="A")], name="propagate"), window_size=4)
     x0 = np.random.default_rng(5).normal(size=(job.n_atom, 3)).astype(np.float32)
     result = predict(model, job, key=7, starting_coordinates=x0, lag_time_ns=1, sampling_steps=2, kernel="xla")
     assert result.metadata["lag_time_ns"] == 1

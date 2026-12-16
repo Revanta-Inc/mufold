@@ -6,7 +6,7 @@ import numpy as np
 from biotite.structure import get_residue_starts
 from biotite.structure.io import pdbx
 
-from mufold import DNA, RNA, Bond, Job, Ligand, Modification, Protein, Template
+from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein, Template
 from mufold.models.protenix2.data.template import EncodedTemplate
 from mufold.models.protenix2.tests._fixtures import ROOT
 
@@ -56,14 +56,13 @@ def nanobody_templates_from_atoms() -> tuple[Template, ...]:
     return tuple(templates)
 
 
-def _jobs() -> dict[str, Job]:
+def _jobs() -> dict[str, Assembly]:
     dimer = (_protein_a(), _protein_b(copies=2))
     return {
-        "peptide": Job("peptide", (Protein(sequence="GSWTEHKSPDGRTYYYNTETKQSTWEKP"),)),
-        "heterodimer": Job("heterodimer", dimer),
-        "heterodimer_unpaired_only": Job("heterodimer", dimer),
-        "protein_dna_ligand": Job(
-            "protein_dna_ligand",
+        "peptide": Assembly((Protein(sequence="GSWTEHKSPDGRTYYYNTETKQSTWEKP"),), name="peptide"),
+        "heterodimer": Assembly(dimer, name="heterodimer"),
+        "heterodimer_unpaired_only": Assembly(dimer, name="heterodimer"),
+        "protein_dna_ligand": Assembly(
             (
                 Protein(sequence=DIMER_B, unpaired_msa=_a3m("dimer_b_unpaired.a3m")),
                 Protein(sequence="GSW", unpaired_msa=">q\nGSW\n>UniRef100_X_9606/1-3\nGAW\n"),
@@ -71,30 +70,30 @@ def _jobs() -> dict[str, Job]:
                 DNA(sequence="NTGTAATC"),
                 Ligand(ccd="CCD_ATP", copies=2),
             ),
+            name="protein_dna_ligand",
         ),
-        "rna_msa": Job(
-            "rna_msa",
+        "rna_msa": Assembly(
             (
                 RNA(sequence=RNA_SEQUENCE, unpaired_msa=_a3m("rna_unpaired.a3m")),
                 Protein(sequence=DIMER_B, unpaired_msa=_a3m("dimer_b_unpaired.a3m")),
                 RNA(sequence="GGAUCC"),
             ),
+            name="rna_msa",
         ),
-        "smiles": Job(
-            "smiles",
+        "smiles": Assembly(
             (
                 Protein(sequence=DIMER_B),
                 Ligand(smiles="CC(=O)Nc1ccc(O)cc1", seed=SMILES_SEED),
                 Ligand(smiles="C[N+](C)(C)CCO", seed=SMILES_SEED, copies=2),
             ),
+            name="smiles",
         ),
-        "glycan": Job("glycan", (Protein(sequence=DIMER_B), Ligand(ccd="CCD_NAG_BMA", copies=2))),
-        "ion": Job(
-            "ion",
+        "glycan": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_NAG_BMA", copies=2)), name="glycan"),
+        "ion": Assembly(
             (Ligand(ccd="ZN"), _protein_a(), _protein_b(), Ligand(ccd="MG", copies=2), Ligand(ccd="CCD_ATP")),
+            name="ion",
         ),
-        "modified": Job(
-            "modified",
+        "modified": Assembly(
             (
                 Protein(
                     sequence="AMKSAYIAKMQRG",
@@ -104,14 +103,15 @@ def _jobs() -> dict[str, Job]:
                 RNA(sequence="GCAUCG", modifications=(Modification(1, "CCD_2MG"), Modification(4, "CCD_PSU"))),
                 DNA(sequence="GATTACA", modifications=(Modification(1, "CCD_6OG"),)),
             ),
+            name="modified",
         ),
-        "covalent": Job(
-            "covalent",
+        "covalent": Assembly(
             (
                 Protein(sequence="GSCNGTKCSDEW"),
                 Ligand(ccd="CCD_NAG_BMA"),
                 Ligand(smiles="CC(=O)C=C", seed=SMILES_SEED),
             ),
+            name="covalent",
             bonds=(
                 Bond(("A", 4, "ND2"), ("B", 1, "C1")),
                 Bond(("B", 1, "O4"), ("B", 2, "C1")),
@@ -119,23 +119,23 @@ def _jobs() -> dict[str, Job]:
                 Bond(("A", 7, "NZ"), ("C", 1, "C4")),
             ),
         ),
-        "json_template": Job(
-            "json_template",
+        "json_template": Assembly(
             (
                 Protein(sequence=TEMPLATE_QUERY, copies=2, templates=nanobody_templates_from_atoms()),
                 Protein(sequence=DIMER_B),
                 Ligand(ccd="CCD_ATP"),
             ),
+            name="json_template",
         ),
-        "many_entities": Job(
-            "many_entities",
+        "many_entities": Assembly(
             (
                 Protein(sequence=DIMER_B, ids=["B"]),
                 DNA(sequence="GATTACA"),
                 *(Ligand(ccd=f"CCD_{code}") for code in ("ZN", "MG", "NA", "CL", "K", "CA", "FE", "MN", "EDO")),
             ),
+            name="many_entities",
         ),
-        "augment": Job("augment", (Protein(sequence=DIMER_B), Ligand(ccd="CCD_ATP"))),
+        "augment": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_ATP")), name="augment"),
     }
 
 

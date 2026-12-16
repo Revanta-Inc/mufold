@@ -8,7 +8,7 @@ from tensorferry.cache import CacheLike
 
 from mufold.convert import load_prepare, load_weights_async
 from mufold.design.structure import OutputLoss
-from mufold.job import Job
+from mufold.job import Assembly
 from mufold.models.mol1.catalog import CATALOG, DEFAULT_WEIGHTS
 from mufold.models.mol1.config import mol1_base
 from mufold.models.mol1.data import JobFeatures, features_for_job
@@ -59,7 +59,7 @@ def load_model(
 
 def predict(
     model: Mol | Pending[Mol],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
@@ -69,7 +69,7 @@ def predict(
 
 def steered_predict(
     model: Mol | Pending[Mol],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     objective: OutputLoss,
     key: RandomKey = 0,
@@ -83,7 +83,7 @@ def steered_predict(
 
 def precompile(
     model: Mol | Pending[Mol],
-    job: Job | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],

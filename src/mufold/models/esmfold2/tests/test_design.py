@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold import Job, Ligand, Modification, Protein
+from mufold import Assembly, Ligand, Modification, Protein
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design import (
     BinderTargetContact,
@@ -114,7 +114,9 @@ def soft_features(templates):
 def job(binder="WARCK", target="DCEN", *, ligand="EDO", binder_first=False, **binder_options):
     entries = [Protein(binder, ids="B", **binder_options), Protein(target, ids="T")]
     entries = entries if binder_first else entries[::-1]
-    return features_for_job(Job("design", (*entries, *((Ligand(ligand, ids="L"),) if ligand else ()))), ccd=CCD_STORE)
+    return features_for_job(
+        Assembly((*entries, *((Ligand(ligand, ids="L"),) if ligand else ())), name="design"), ccd=CCD_STORE
+    )
 
 
 def binder_rows(prepared):
@@ -803,7 +805,7 @@ def test_invalid_binders_are_refused(templates):
     modified = job("GGGGG", modifications=[Modification(3, "SEP")])
     with pytest.raises(ValueError, match=r"standard amino acids|one token per residue"):
         ESMFold2DesignFeatures(modified, binder_rows(modified), templates=templates)
-    same = features_for_job(Job("same", (Protein("DCEN", ids="B"), Protein("DCEN", ids="T"))), ccd=CCD_STORE)
+    same = features_for_job(Assembly((Protein("DCEN", ids="B"), Protein("DCEN", ids="T")), name="same"), ccd=CCD_STORE)
     with pytest.raises(ValueError, match="entity"):
         ESMFold2DesignFeatures(same, np.arange(4), templates=templates)
     deep = replace(
@@ -818,7 +820,9 @@ def test_invalid_binders_are_refused(templates):
 
 def test_a_protein_only_complex_and_a_modified_target_residue_are_supported(templates, experimental):
     prepared = features_for_job(
-        Job("mod", (Protein("GGGGG", ids="B"), Protein("DSEN", ids="T", modifications=[Modification(2, "SEP")]))),
+        Assembly(
+            (Protein("GGGGG", ids="B"), Protein("DSEN", ids="T", modifications=[Modification(2, "SEP")])), name="mod"
+        ),
         ccd=CCD_STORE,
     )
     features = ESMFold2DesignFeatures(prepared, np.arange(5), templates=templates)

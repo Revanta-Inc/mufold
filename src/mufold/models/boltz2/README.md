@@ -27,15 +27,15 @@ prediction** (`load_model(affinity=True)`), **pocket and contact constraints**,
 ## Quick start
 
 ```python
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models import boltz2
 from mufold.output import write_prediction
 
 model = boltz2.load_model()  # loads in the background
 
-job = Job(
+job = Assembly(
     name="example",
-    sequences=[
+    components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),
     ],

@@ -7,8 +7,8 @@ from typing import Any
 import numpy as np
 from biotite.structure import AtomArray, connect_via_residue_names
 
-from mufold.job import Job as MuFoldJob
-from mufold.models.bioemu2.data.job import Job, Protein, chains_for_job, coerce_job
+from mufold.job import Assembly as MuFoldAssembly
+from mufold.models.bioemu2.data.job import Assembly, Protein, chains_for_job, coerce_job
 from mufold.msa import parse_fasta, split_insertions
 from mufold.padding import PadTo
 from mufold.prepared import PreparedJob
@@ -141,7 +141,7 @@ def msa_features(chains: tuple[tuple[Protein, str, int, int], ...], *, max_rows:
 
 
 def features_for_job(
-    job: Job | MuFoldJob, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
+    job: Assembly | MuFoldAssembly, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
 ) -> JobFeatures:
     if mode not in ("equilibrium", "structure"):
         raise ValueError("mode must be 'equilibrium' or 'structure'")

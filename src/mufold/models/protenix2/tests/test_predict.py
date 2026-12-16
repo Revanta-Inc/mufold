@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold import Job, Ligand, Protein
+from mufold import Assembly, Ligand, Protein
 from mufold.models.protenix2.data import features_for_job
 from mufold.models.protenix2.inference import FoldOptions, Prediction, load_model, precompile, predict
 from mufold.models.protenix2.postprocess import fix_cterminal_carboxyl_oxygens
@@ -30,7 +30,8 @@ BF16: FoldOptions = {**FAST, "precision": "bf16"}
 @pytest.fixture(scope="module")
 def job():
     return features_for_job(
-        Job("complex", (Protein("MKTAYIAKQRQ"), Protein("GSHMEELL"), Ligand("ATP"))), rng=np.random.default_rng(0)
+        Assembly((Protein("MKTAYIAKQRQ"), Protein("GSHMEELL"), Ligand("ATP")), name="complex"),
+        rng=np.random.default_rng(0),
     )
 
 
@@ -38,7 +39,7 @@ def test_pair_steering_with_padded_tokens():
     from mufold.models.protenix2.inference import PadTo, steered_predict
     from mufold.tests._steering import check_prediction
 
-    job = features_for_job(Job("steering", (Protein("ACDE"),)), rng=np.random.default_rng(0))
+    job = features_for_job(Assembly((Protein("ACDE"),), name="steering"), rng=np.random.default_rng(0))
     check_prediction(
         predict,
         steered_predict,
@@ -107,7 +108,7 @@ def test_samples_expose_native_coordinates_and_confidences(job) -> None:
 
 
 def test_a_free_amino_acid_is_a_ligand_token() -> None:
-    job = features_for_job(Job("free", (Protein("MKTAY"), Ligand("GLY"))), rng=np.random.default_rng(0))
+    job = features_for_job(Assembly((Protein("MKTAY"), Ligand("GLY")), name="free"), rng=np.random.default_rng(0))
     glycine = job.atom_array.chain_id == "B"
     assert np.asarray(job.features["is_protein"])[glycine].all()
     options: FoldOptions = {**FAST, "sampler": SamplerConfig(num_steps=2, num_samples=1)}
@@ -148,7 +149,7 @@ def test_precompile_needs_only_shapes_and_predict_reuses_it(job) -> None:
 def test_released_model_folds_a_peptide_confidently() -> None:
     if not exists(weights_path("protenix2", "protenix-v2.safetensors.index.json")):
         pytest.skip("no converted protenix-v2 checkpoint under $MUFOLD_WEIGHTS/protenix2/")
-    job = features_for_job(Job("helix", (Protein("AEAAAKEAAAKEAAAKA"),)), rng=np.random.default_rng(0))
+    job = features_for_job(Assembly((Protein("AEAAAKEAAAKEAAAKA"),), name="helix"), rng=np.random.default_rng(0))
     out = predict(
         load_model(), job, key=jax.random.key(0), sampler=SamplerConfig(num_steps=20, num_samples=2), recycling_steps=2
     )

@@ -6,7 +6,7 @@ import pytest
 from biotite.structure import get_residue_starts
 from biotite.structure.io import pdbx
 
-from mufold import Job, Ligand
+from mufold import Assembly, Ligand
 from mufold.cif import cif_file
 from mufold.models.esmfold2.data import JobFeatures, features_for_job
 from mufold.models.esmfold2.data import constants as const
@@ -102,13 +102,13 @@ def test_constants_match_the_reference():
 
 
 def test_multi_component_ligand_residues_and_entities_survive_cif_roundtrip(ccd):
-    job = Job(
-        "glycans",
+    job = Assembly(
         [
             Ligand(ccd=["NAG", "NAG"], ids="A"),
             Ligand(ccd=["NAG", "BMA"], ids="B"),
             Ligand(ccd=["NAG", "BMA"], ids="C"),
         ],
+        name="glycans",
     )
     atoms = features_for_job(job, ccd=ccd).atom_array
     cif = cif_file(atoms, name=job.name)

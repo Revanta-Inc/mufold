@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from mufold.alphabet import AMINO_ACIDS
-from mufold.job import Job, Protein, has_chain_break, resolved_chain_ids
+from mufold.job import Assembly, Protein, has_chain_break, resolved_chain_ids
 from mufold.prepared import PreparedJob
 
 __all__ = [
@@ -217,11 +217,11 @@ def _update_a3m_query(a3m: str | None, sequence: str) -> str | None:
 
 
 def materialize_soft_job(
-    job: Job, soft: SoftInputs
-) -> tuple[Job, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
+    job: Assembly, soft: SoftInputs
+) -> tuple[Assembly, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
     assigned = resolved_chain_ids(job)
     chain_owner: dict[str, tuple[int, object]] = {}
-    for entry_idx, (entry, cids) in enumerate(zip(job.sequences, assigned, strict=True)):
+    for entry_idx, (entry, cids) in enumerate(zip(job.components, assigned, strict=True)):
         if has_chain_break(entry):
             raise ValueError(
                 "soft_inputs cannot be used with chain-break separators (':'/'|'); pass separate Protein entries"
@@ -270,7 +270,7 @@ def materialize_soft_job(
         return job, tuple(rounded), probs_by_pos
 
     new_entries = []
-    for entry, cids in zip(job.sequences, assigned, strict=True):
+    for entry, cids in zip(job.components, assigned, strict=True):
         if not isinstance(entry, Protein) or not any(cid in overrides_by_chain for cid in cids):
             new_entries.append(entry)
             continue
@@ -307,13 +307,13 @@ def materialize_soft_job(
 
 
 def prepare_soft_inputs[P: PreparedJob](
-    job: Job | P,
+    job: Assembly | P,
     soft: SoftInputs,
-    featurize: Callable[[Job], P],
+    featurize: Callable[[Assembly], P],
 ) -> tuple[P, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
     if isinstance(job, PreparedJob):
         if soft.atom_topology == "argmax":
-            raise ValueError("soft_inputs with atom_topology='argmax' requires a Job, not a prebuilt JobFeatures")
+            raise ValueError("soft_inputs with atom_topology='argmax' requires an Assembly, not a prebuilt JobFeatures")
         probs_by_pos: dict[tuple[str, int], np.ndarray] = {}
         rounded: list[RoundedResidue] = []
         for item in soft.sequence:

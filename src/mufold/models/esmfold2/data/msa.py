@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mufold.job import Job, Protein
+from mufold.job import Assembly, Protein
 from mufold.models.esmfold2.data.constants import (
     MSA_GAP_TOKEN_ID,
     PROTEIN_3TO1,
@@ -138,7 +138,7 @@ def entry_alignment(entry: Protein, *, species_ids: dict[str, int] | None = None
     return alignment_from_records(headers, sequences)
 
 
-def chain_alignments(job: Job, chains: Sequence[Chain]) -> list[Alignment | None]:
+def chain_alignments(job: Assembly, chains: Sequence[Chain]) -> list[Alignment | None]:
     """One alignment per chain, or None for a chain that has none (anything but a protein)."""
     entries: dict[int, Alignment | None] = {}
     species_ids: dict[str, int] = {}
@@ -147,7 +147,7 @@ def chain_alignments(job: Job, chains: Sequence[Chain]) -> list[Alignment | None
         if chain.mol_type != "protein":
             out.append(None)
             continue
-        entry = job.sequences[chain.entry_index]
+        entry = job.components[chain.entry_index]
         assert isinstance(entry, Protein)
         if chain.entry_index not in entries:
             entries[chain.entry_index] = entry_alignment(entry, species_ids=species_ids)
@@ -261,7 +261,7 @@ def construct_paired_msa(
 
 
 def msa_features(
-    job: Job, chains: Sequence[Chain], features: Mapping[str, np.ndarray], *, max_seqs: int = MAX_ROWS
+    job: Assembly, chains: Sequence[Chain], features: Mapping[str, np.ndarray], *, max_seqs: int = MAX_ROWS
 ) -> dict[str, np.ndarray]:
     asym_id, residue_index, res_type = (features[k] for k in ("asym_id", "residue_index", "res_type"))
     alignments = chain_alignments(job, chains)

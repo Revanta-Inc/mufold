@@ -28,7 +28,6 @@ from mufold.cli.models import resolve_model, run_predict, start_load
 from mufold.cli.progress import RichProgress, create_progress
 from mufold.cli.schema import (
     MAX_METADATA_ENTRIES,
-    Assembly,
     AssemblyComponent,
     DnaComponent,
     JobError,
@@ -46,7 +45,10 @@ from mufold.cli.schema import (
     ResolvedOptions,
     RnaComponent,
 )
-from mufold.job import Job, resolved_chain_ids
+from mufold.cli.schema import (
+    Assembly as AssemblyDocument,
+)
+from mufold.job import Assembly, resolved_chain_ids
 from mufold.msa_server import DEFAULT_HOST_URL, fetch_alignments, fetch_msas, msa_keys, resolve_msa_cache
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
@@ -151,10 +153,10 @@ def _source_metadata(sources: Sequence[str | None]) -> dict[str, str] | None:
     return labels if 0 < len(labels) <= MAX_METADATA_ENTRIES else None
 
 
-def _with_msas(job_input: PredictionJobInput, job: Job, run_dir: Path) -> PredictionJobInput:
+def _with_msas(job_input: PredictionJobInput, job: Assembly, run_dir: Path) -> PredictionJobInput:
     """Write each polymer's fetched MSAs into ``run_dir/msa`` and reference them from the job input."""
     components: list[AssemblyComponent] = []
-    for index, (component, entry) in enumerate(zip(job_input.assembly.components, job.sequences, strict=True)):
+    for index, (component, entry) in enumerate(zip(job_input.assembly.components, job.components, strict=True)):
         if not isinstance(component, (ProteinComponent, RnaComponent)):
             components.append(component)
             continue
@@ -166,7 +168,7 @@ def _with_msas(job_input: PredictionJobInput, job: Job, run_dir: Path) -> Predic
                 path.write_text(text, encoding="utf-8")
                 refs[kind] = file_uri(path, run_dir)
         components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
-    return job_input.model_copy(update={"assembly": Assembly(components=components)})
+    return job_input.model_copy(update={"assembly": AssemblyDocument(components=components)})
 
 
 def _with_remote_msas(
@@ -185,9 +187,7 @@ def _with_remote_msas(
     paired_ids the rows of different searches.
     """
     sequences = [
-        component.sequence
-        for component in job_input.assembly.components
-        if isinstance(component, ProteinComponent)
+        component.sequence for component in job_input.assembly.components if isinstance(component, ProteinComponent)
     ]
     if not sequences:
         progress.on_msa_complete(skipped=True)
@@ -232,7 +232,7 @@ def _with_remote_msas(
         }
         refs = {kind: file_id for kind, file_id in refs.items() if file_id}
         components.append(component.model_copy(update={"msa": ProteinMsa(**refs) if refs else None}))
-    return job_input.model_copy(update={"assembly": Assembly(components=components)})
+    return job_input.model_copy(update={"assembly": AssemblyDocument(components=components)})
 
 
 def _paired_msa_ids(text: str | None, keys: Mapping[str, tuple[str, str | None]]) -> dict[str, str] | None:
@@ -263,7 +263,7 @@ def _to_component(item: ResolvedInput) -> AssemblyComponent:
 def _job_input(model: str, resolved_inputs: Sequence[ResolvedInput], request: PredictRequest) -> PredictionJobInput:
     return PredictionJobInput(
         model=model,
-        assembly=Assembly(components=[_to_component(item) for item in resolved_inputs]),
+        assembly=AssemblyDocument(components=[_to_component(item) for item in resolved_inputs]),
         options=PredictionOptions(
             seed=request.seed,
             recycling_steps=request.recycling_steps,

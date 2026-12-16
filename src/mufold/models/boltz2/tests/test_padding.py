@@ -5,7 +5,7 @@ import pytest
 from highpairformer import jax as hpf_jax
 from tensorferry import exists, join
 
-from mufold import Job, Protein
+from mufold import Assembly, Protein
 from mufold.models.boltz2.config import InferenceConfig
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.data.features import ATOMS_PER_WINDOW, features_for_job, pad_features
@@ -28,12 +28,12 @@ needs_weights = pytest.mark.skipif(
 )
 pytestmark = needs_store
 
-JOB = Job(
-    "pad",
+JOB = Assembly(
     [
         Protein("MKTAYIAKQRQISFVK", ids=("A",)),
         Protein("AEKLAQEAIRLVKE", ids=("B",)),
     ],
+    name="pad",
 )
 
 
@@ -108,7 +108,7 @@ def test_pad_features_is_a_no_op_without_a_target(base: dict) -> None:
 
 
 def test_fit_covers_every_job() -> None:
-    small = Job("small", [Protein("MKTAYIAKQR", ids=("A",))])
+    small = Assembly([Protein("MKTAYIAKQR", ids=("A",))], name="small")
     pad = PadTo.fit([small, JOB], featurize=features_for_job)
     assert pad.atoms % ATOMS_PER_WINDOW == 0
     assert pad.chains == 2

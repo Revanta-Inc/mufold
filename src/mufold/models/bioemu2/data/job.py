@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from typing import ClassVar, overload
 
 from mufold.alphabet import AMINO_ACIDS_WITH_X
-from mufold.job import Job as MuFoldJob
+from mufold.job import Assembly as MuFoldAssembly
 from mufold.job import Protein as MuFoldProtein
 from mufold.requests import Entity, InputCapabilities, expand_chain_ids
 
@@ -33,23 +33,23 @@ class Protein(Entity):
 
 
 @dataclass(frozen=True, slots=True)
-class Job:
-    name: str
-    sequences: Sequence[Protein]
+class Assembly:
+    components: Sequence[Protein]
+    name: str = "assembly"
     capabilities: ClassVar[InputCapabilities] = CAPABILITIES
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "sequences", tuple(self.sequences))
-        self.capabilities.validate(self.sequences)
+        object.__setattr__(self, "components", tuple(self.components))
+        self.capabilities.validate(self.components)
 
 
-def coerce_job(job: Job | MuFoldJob) -> Job:
-    """Validate and convert a shared :class:`mufold.Job` (or native BioEmu2 ``Job``) to BioEmu2's ``Job``."""
-    if isinstance(job, Job):
+def coerce_job(job: Assembly | MuFoldAssembly) -> Assembly:
+    """Validate and convert a shared or native assembly for BioEmu2."""
+    if isinstance(job, Assembly):
         return job
-    if not isinstance(job, MuFoldJob):
-        raise TypeError(f"expected mufold.models.bioemu2.data.Job or mufold.Job, not {type(job).__name__}")
-    CAPABILITIES.validate(job.sequences, bonds=job.bonds)
+    if not isinstance(job, MuFoldAssembly):
+        raise TypeError(f"expected mufold.models.bioemu2.data.Assembly or mufold.Assembly, not {type(job).__name__}")
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
     proteins = tuple(
         Protein(
             entry.sequence,
@@ -58,18 +58,17 @@ def coerce_job(job: Job | MuFoldJob) -> Job:
             ids=entry.ids,
             copies=entry.copies,
         )
-        for entry in job.sequences
+        for entry in job.components
         if isinstance(entry, MuFoldProtein)
     )
-    return Job(job.name, proteins)
+    return Assembly(proteins, name=job.name)
 
 
-def to_mufold_job(job: Job | MuFoldJob) -> MuFoldJob:
-    """Convert a native BioEmu2 ``Job`` (or shared :class:`mufold.Job`) into a :class:`mufold.Job`."""
-    if isinstance(job, MuFoldJob):
+def to_mufold_job(job: Assembly | MuFoldAssembly) -> MuFoldAssembly:
+    """Convert a native BioEmu2 ``Assembly`` (or shared :class:`mufold.Assembly`) into a :class:`mufold.Assembly`."""
+    if isinstance(job, MuFoldAssembly):
         return job
-    return MuFoldJob(
-        job.name,
+    return MuFoldAssembly(
         tuple(
             MuFoldProtein(
                 p.sequence,
@@ -78,16 +77,17 @@ def to_mufold_job(job: Job | MuFoldJob) -> MuFoldJob:
                 unpaired_msa=p.unpaired_msa,
                 paired_msa=p.paired_msa,
             )
-            for p in job.sequences
+            for p in job.components
         ),
+        name=job.name,
     )
 
 
-def chains_for_job(job: Job | MuFoldJob) -> tuple[tuple[Protein, str, int, int], ...]:
+def chains_for_job(job: Assembly | MuFoldAssembly) -> tuple[tuple[Protein, str, int, int], ...]:
     native = coerce_job(job)
-    ids = expand_chain_ids((p.chain_ids, p.copy_count) for p in native.sequences)
+    ids = expand_chain_ids((p.chain_ids, p.copy_count) for p in native.components)
     groups: dict[str, tuple[Protein, list[str]]] = {}
-    for protein, names in zip(native.sequences, ids, strict=True):
+    for protein, names in zip(native.components, ids, strict=True):
         if protein.sequence not in groups:
             groups[protein.sequence] = protein, []
         previous, copies = groups[protein.sequence]
@@ -100,30 +100,32 @@ def chains_for_job(job: Job | MuFoldJob) -> tuple[tuple[Protein, str, int, int],
 
 
 @overload
-def fetch_msas(job: Job, *, pairing: bool = True, host_url: str | None = None) -> Job: ...
+def fetch_msas(job: Assembly, *, pairing: bool = True, host_url: str | None = None) -> Assembly: ...
 
 
 @overload
-def fetch_msas(job: MuFoldJob, *, pairing: bool = True, host_url: str | None = None) -> MuFoldJob: ...
+def fetch_msas(job: MuFoldAssembly, *, pairing: bool = True, host_url: str | None = None) -> MuFoldAssembly: ...
 
 
-def fetch_msas(job: Job | MuFoldJob, *, pairing: bool = True, host_url: str | None = None) -> Job | MuFoldJob:
+def fetch_msas(
+    job: Assembly | MuFoldAssembly, *, pairing: bool = True, host_url: str | None = None
+) -> Assembly | MuFoldAssembly:
     """Fetch only entities with both MSAs absent; supplied alignments, including empty ones, are retained."""
     from mufold.msa_server import DEFAULT_HOST_URL, fetch_alignments
     from mufold.msa_server import fetch_msas as mufold_fetch_msas
 
-    if isinstance(job, MuFoldJob):
+    if isinstance(job, MuFoldAssembly):
         return mufold_fetch_msas(job, pairing=pairing, host_url=DEFAULT_HOST_URL if host_url is None else host_url)
-    todo = [p.sequence for p in job.sequences if p.unpaired_msa is None and p.paired_msa is None]
+    todo = [p.sequence for p in job.components if p.unpaired_msa is None and p.paired_msa is None]
     if not todo:
         return job
     found = fetch_alignments(todo, pairing=pairing, host_url=DEFAULT_HOST_URL if host_url is None else host_url)
     return replace(
         job,
-        sequences=tuple(
+        components=tuple(
             replace(p, unpaired_msa=found[p.sequence].unpaired, paired_msa=found[p.sequence].paired)
             if p.unpaired_msa is None and p.paired_msa is None and p.sequence in found
             else p
-            for p in job.sequences
+            for p in job.components
         ),
     )

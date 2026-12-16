@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mufold.ccd import ConformerStore
-from mufold.job import Job, Ligand
+from mufold.job import Assembly, Ligand
 from mufold.models.esmfold2.data.ccd import Ccd, default_ccd
 from mufold.models.esmfold2.data.features import build_features
 from mufold.models.esmfold2.data.lm import lm_inputs
@@ -51,7 +51,7 @@ class JobFeatures(PreparedJob):
 
 
 def features_for_job(
-    job: Job,
+    job: Assembly,
     *,
     ccd: Ccd | ConformerStore | Path | str | None = None,
     msa_max_rows: int = MAX_ROWS,
@@ -70,7 +70,7 @@ def features_for_job(
     smiles_atom_names = {
         chain.chain_id: components[chain.residues[0]].atom_name.tolist()
         for chain in chains
-        if isinstance(entry := job.sequences[chain.entry_index], Ligand) and entry.smiles is not None
+        if isinstance(entry := job.components[chain.entry_index], Ligand) and entry.smiles is not None
     }
     all_bonds = _cyclic_bonds(chains, job.named_bonds(smiles_atom_names))
     tokenization = tokenize_chains(chains, lookup, all_bonds)

@@ -278,7 +278,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         obs = active_progress()
         if obs is not None:
             obs.on_msa_complete(num_sequences=12, cached=True)
-        return replace(job, components=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.sequences])
+        return replace(job, components=[replace(e, unpaired_msa=f">query\n{e.sequence}\n") for e in job.components])
 
     def fake_run_predict(loaded, job, *, num_samples=1, **kwargs):
         obs = active_progress()
@@ -565,12 +565,12 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
         return LoadedModel(spec=spec, pending=Pending(lambda _: object(), shape=object()))
 
     def fake_fetch_msas(job, **kw):
-        seen["msa_types"] = [type(s) for s in job.sequences]
+        seen["msa_types"] = [type(s) for s in job.components]
         return replace(
             job,
             components=[
                 replace(e, unpaired_msa=f">query\n{e.sequence}\n") if isinstance(e, (Protein, RNA)) else e
-                for e in job.sequences
+                for e in job.components
             ],
         )
 
@@ -599,9 +599,9 @@ def test_predict_dna_rna_and_ligands(tmp_path: Path, monkeypatch):
         ]
     )
     assert code == 0
-    assert [type(s) for s in seen["job"].sequences] == [Protein, DNA, RNA, Ligand, Ligand]
-    assert seen["job"].sequences[3].smiles == "CC(=O)O"
-    assert seen["job"].sequences[4].ccd == ("ATP", "MG")
+    assert [type(s) for s in seen["job"].components] == [Protein, DNA, RNA, Ligand, Ligand]
+    assert seen["job"].components[3].smiles == "CC(=O)O"
+    assert seen["job"].components[4].ccd == ("ATP", "MG")
 
     run_doc = PredictionJobInput.model_validate(yaml.safe_load((tmp_path / "mixed" / "run.yaml").read_text()))
     assert [type(c) for c in run_doc.assembly.components] == [

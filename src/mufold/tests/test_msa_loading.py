@@ -89,11 +89,11 @@ def test_opendde_searches_while_loading(monkeypatch, downloads):
 
     monkeypatch.setattr(msa_server, "fetch_alignments", alignments)
     model = opendde.load_model()
-    from mufold import Job, Protein, fetch_msas
+    from mufold import Assembly, Protein, fetch_msas
 
-    job = Job("test", (Protein("ACDE"),))
+    job = Assembly((Protein("ACDE"),), name="test")
     found = fetch_msas(job)
-    first = found.sequences[0]
+    first = found.components[0]
     assert isinstance(first, Protein)
     assert first.unpaired_msa == ">query\nACDE\n"
     assert not model.done()
