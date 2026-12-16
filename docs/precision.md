@@ -29,8 +29,6 @@ The `bf16_pair_carry(n, remat=...)` predicate controls when $O(N^2)$ pair tensor
 | **Forward (large-N)** | `N > 2048` | Same | **FP32** | **BF16** | BF16 | **BF16** (if kept; streamed by default) | On (recomputes `relpos` >1×, `z_init` >2×; skips bias hoist >1.5×) |
 | **Backward / Steering / Design** | `remat=True` / `jax.grad` | **FP32** master params | **FP32** | **BF16** | Hoisted BF16 (`cast_stacked_bf16`) | **FP32** | Off (`fast_inference=False` inside AD) |
 
-In forward on GPU backends, a pair residual whose input is not needed while its branch runs (ESMFold2's Parcae carry around the LM encoder, its confidence trunk input) waits in host memory (`highpairformer.jax.host_residual`, decided by `nn/host_stash.py`) when the pairs the step would keep live, its weights and the triangle update's workspace (`highpairformer.jax.trimul_workspace_bytes`) exceed the device's total memory. The decision depends only on shapes and device capacity; the copy is exact, so results are bit-identical.
-
 ## 3. Model Stages (under default `precision="bf16"`)
 
 Every folding model shares the same global rules above:

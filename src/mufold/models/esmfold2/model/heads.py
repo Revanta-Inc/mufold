@@ -398,7 +398,6 @@ class _ConfidenceHeadBase(eqx.Module):
             with autocast(trunk_dtype):
                 return self.folding_trunk(p, pmask, kernel=kernel, remat=remat, prepared=prepared).astype(p.dtype)
 
-        # The trunk's output already contains `pair`, which waits on the host when it and the trunk's stream don't fit.
         if not remat and host_stash_needed(pair, live_pairs=2, weights=self.folding_trunk):
             pair = host_residual(pair, trunk, lambda p_rows, d_rows, _i0, _size: p_rows + d_rows, pair)
         else:

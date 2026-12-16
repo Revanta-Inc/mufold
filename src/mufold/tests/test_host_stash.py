@@ -27,7 +27,7 @@ def test_esmfold2_large_n_stash_is_bit_identical_to_the_device_path(monkeypatch)
 
     job = features_for_job(Job("pair", [Protein("MKTAYIAKQRQ"), Protein("GSHSAKVLTG")]))
     model = tiny_model("release", esmc=True)
-    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")  # every large-N path: row-wise inject, recomputed z_init
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "4")
     stashes = []
 
     def counted(*args, **kwargs):
@@ -43,7 +43,6 @@ def test_esmfold2_large_n_stash_is_bit_identical_to_the_device_path(monkeypatch)
         pred = predict(
             model, job, key=1, precision="bf16", kernel="xla", recycling_steps=1, sampler=SamplerConfig(2, 1)
         )
-        # The trunk stashes its carry (and the MSA term) in each loop step, and the confidence head its pair.
         assert (len(stashes) >= 2) == stash
         confidence = (getattr(pred.confidence, f.name) for f in fields(pred.confidence))
         arrays = (pred.coords, pred.distogram_logits, *(v for v in confidence if isinstance(v, np.ndarray | jax.Array)))

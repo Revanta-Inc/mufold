@@ -1,8 +1,4 @@
-"""When a large-N pair should wait in host memory (``highpairformer.jax.host_residual``) instead of on the device.
-
-Decided from shapes and total device memory, never from what happens to be free at trace time, so compiled graphs
-stay cacheable.
-"""
+"""When a large-N pair should wait in host memory (``highpairformer.jax.host_residual``)."""
 
 import math
 from typing import Any
@@ -18,7 +14,6 @@ __all__ = ["host_stash_needed"]
 
 
 def _device_capacity() -> int | None:
-    """Total memory of the discrete GPU running the stage; None elsewhere (unified memory, CPU) and inside autodiff."""
     if is_differentiating():
         return None
     if cuda_rt_available():
@@ -34,12 +29,7 @@ def _nbytes(x: Any) -> int:
 
 
 def host_stash_needed(pair: Array | jax.ShapeDtypeStruct, *, live_pairs: int, weights: Any = None) -> bool:
-    """Whether ``live_pairs`` arrays like ``pair`` (``[N, N, C]``) overflow the device beside a triangle update.
-
-    Counts the arrays in ``weights`` and the workspace the backend's triangle multiplicative update needs
-    (``highpairformer.jax.trimul_workspace_bytes``); when the sum exceeds the device's total memory, one of the pairs
-    should wait on the host.
-    """
+    """Whether ``live_pairs`` pairs, ``weights`` and a triangle update overflow the device's total memory."""
     capacity = _device_capacity()
     if capacity is None:
         return False
