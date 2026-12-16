@@ -211,7 +211,6 @@ def prepare(model: Model, *, dtype: Any = None) -> Model:
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    name: str
     coords: Float[Array, "num_samples n_atom 3"]
     confidence: ConfidenceOutputs
     distogram_logits: Float[Array, "n_token n_token n_bins"]
@@ -479,7 +478,6 @@ def _predict(
         idx = np.flatnonzero(job.token_mask)
         distogram = distogram[idx][:, idx]
     return Prediction(
-        name=job.name,
         coords=coords,
         confidence=_confidence_outputs(job, confidence, summaries),
         distogram_logits=distogram,

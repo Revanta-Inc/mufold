@@ -240,7 +240,6 @@ def _attach_distance_constraint(job: JobFeatures, distance_constraint: DistanceC
         job.n_token,
     )
     return JobFeatures(
-        name=job.name,
         features={**job.features, "distance_constraint": tensor},
         atom_array=job.atom_array,
         components=job.components,

@@ -34,7 +34,7 @@ def test_boltz2_soft_predict_argmax_and_base_sequence_topology() -> None:
     model = toy_model()
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=1)
     a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")], name="b2_soft")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
     hard = boltz2.predict(model, job, key=0, cfg=cfg, precision="fp32", kernel="xla")
 
     soft_oh = boltz2.predict(
@@ -81,7 +81,7 @@ def test_boltz2_soft_predict_argmax_and_base_sequence_topology() -> None:
     )
     _assert_soft_metadata(soft_mix, (RoundedResidue("A", 1, "A"),))
 
-    x_job = Assembly([Protein("XXXX", ids="A")], name="b2_x")
+    x_job = Assembly([Protein("XXXX", ids="A")])
     seq_wy = SoftSequence("A", [{"W": 0.8, "Y": 0.2}] * 4)
     argmax_res = boltz2.predict(
         model,
@@ -113,7 +113,7 @@ def test_protenix2_and_mol1_soft_predict() -> None:
 
     model = tiny_model()
     a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")], name="px_soft")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
     sampler = SamplerConfig(num_steps=2, num_samples=1)
 
     def _run_px(pad_to: PadTo | None = None, soft_inputs: SoftInputs | None = None):
@@ -213,7 +213,7 @@ def test_opendde_soft_predict() -> None:
         shape,
     )
     a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")], name="od_soft")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
     sampler = SamplerConfig(num_steps=2, num_samples=1)
 
     def _run_od(pad_to: PadTo | None = None, soft_inputs: SoftInputs | None = None):
@@ -281,7 +281,7 @@ def test_promera_soft_predict() -> None:
         shape,
     )
     a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")], name="pm_soft")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
     inf = InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=1)
 
     hard = promera.predict(model, job, key=0, cfg=inf, kernel="xla", precision="fp32")
@@ -314,7 +314,7 @@ def test_esmfold2_soft_predict_soft_and_hard_lm() -> None:
 
     model = tiny_model("release", esmc=True)
     a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")], name="ef_soft")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
     sampler = SamplerConfig(num_steps=2, num_samples=1)
 
     def _run_ef(pad_to: PadTo | None = None, soft_inputs: SoftInputs | None = None):

@@ -327,9 +327,8 @@ def test_af3_confidence_compaction_and_prepared_helpers():
         "atom_pad_mask": a_nonprefix[:4],
         "atom_to_token": np.array([0, 1, 0, 2]),
     }
-    nonprefix_job = PreparedJob("np", base_feats | {"token_pad_mask": t_nonprefix}, AtomArray(3))
+    nonprefix_job = PreparedJob(base_feats | {"token_pad_mask": t_nonprefix}, AtomArray(3))
     prefix_job = PreparedJob(
-        "p",
         base_feats | {"token_pad_mask": t_prefix, "atom_to_token": np.array([0, 1, 0, 1])},
         AtomArray(3),
     )

@@ -34,7 +34,7 @@ from mufold.output import write_prediction
 
 model = bioemu2.load_model()  # loads in the background
 
-job = Assembly(name="example", components=[Protein("MKLVRQ...", ids="A")])
+job = Assembly(components=[Protein("MKLVRQ...", ids="A")])
 
 result = bioemu2.predict(model, job, num_samples=10, mode="equilibrium", key=0)
 write_prediction(result, "out/example")

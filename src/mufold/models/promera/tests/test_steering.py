@@ -12,7 +12,7 @@ def test_pair_steering(model):
         component_store()
     except FileNotFoundError:
         pytest.skip("Promera's converted reference CCD store is required")
-    job = Assembly([Protein("ACDE", ids="A", unpaired_msa="")], name="steering")
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa="")])
     check_prediction(
         predict,
         steered_predict,

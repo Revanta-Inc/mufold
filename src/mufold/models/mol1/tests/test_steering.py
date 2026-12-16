@@ -21,7 +21,7 @@ def test_pair_steering_at_the_resident_width():
         lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x,
         shape,
     )
-    job = features_for_job(Assembly((Protein("ACDE"),), name="steering"), rng=np.random.default_rng(0))
+    job = features_for_job(Assembly((Protein("ACDE"),)), rng=np.random.default_rng(0))
     check_prediction(
         predict,
         steered_predict,

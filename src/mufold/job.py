@@ -288,7 +288,6 @@ class Assembly:
 
     components: Sequence[Entry]
     bonds: Sequence[Bond] = ()
-    name: str = field(default="assembly", kw_only=True)
 
     def __post_init__(self) -> None:
         components = tuple(self.components)
@@ -359,7 +358,6 @@ class Assembly:
         *,
         chains: str | Sequence[str] | None = None,
         residues: "ResiduesLike | None" = None,
-        name: str | None = None,
         client: "httpx.Client | None" = None,
     ) -> Self:
         """Build an `Assembly` from canonical protein chains in an RCSB PDB entry."""
@@ -367,7 +365,6 @@ class Assembly:
 
         seqs = fetch_pdb(pdb_id, chains=chains, residues=residues, client=client)
         return cls(
-            name=pdb_id.strip().upper() if name is None else name,
             components=tuple(Protein(seq, ids=cid) for cid, seq in seqs.items()),
         )
 

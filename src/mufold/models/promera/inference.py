@@ -96,7 +96,6 @@ class FoldOptions(PredictionOptions, total=False):
 
 @dataclass
 class Prediction(RankedPrediction):
-    name: str
     coords: np.ndarray  # [samples, n_atoms, 3], unpadded
     confidence: ConfidenceOutputs
     summaries: tuple[Summary, ...]
@@ -641,7 +640,6 @@ def _predict(
         chain_pair_iptm=chain_pair_iptm,
     )
     return Prediction(
-        name=built.name,
         coords=coords_np,
         confidence=confidence,
         summaries=summaries,

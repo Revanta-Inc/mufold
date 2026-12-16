@@ -23,7 +23,7 @@ def features(monkeypatch):
     monkeypatch.setattr("mufold.models.promera.data.structure.residue_template", template)
 
     def build(*entries, epitopes=None):
-        return features_for_job(Assembly(entries, name="epitope"), epitopes=epitopes, rng=np.random.RandomState(7))
+        return features_for_job(Assembly(entries), epitopes=epitopes, rng=np.random.RandomState(7))
 
     return build
 

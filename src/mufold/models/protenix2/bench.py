@@ -127,9 +127,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         model = random_model(args.tiny, k_model, model=args.model)
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = features_for_job(
-        Assembly((Protein("G" * args.binder_length), Protein(target)), name="bench"), ref_pos_augment=False
-    )
+    job = features_for_job(Assembly((Protein("G" * args.binder_length), Protein(target))), ref_pos_augment=False)
     rows = np.flatnonzero(np.asarray(job.features["asym_id"]) == 0)
     features = ProtenixDesignFeatures(job, rows)
     objective = (

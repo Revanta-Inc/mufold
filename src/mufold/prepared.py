@@ -34,7 +34,6 @@ def compact_token_pair(arr: np.ndarray, token_mask: np.ndarray) -> np.ndarray:
 class PreparedJob:
     """Real atoms in feature order, with counts and mappings for the allocated feature axes."""
 
-    name: str
     features: dict[str, np.ndarray]
     atom_array: AtomArray
     components: Mapping[str, Component] = field(default_factory=dict, kw_only=True)

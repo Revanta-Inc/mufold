@@ -151,7 +151,6 @@ def prepare(model: Protenix, *, dtype: Any = None) -> Protenix:
 
 @dataclass(frozen=True, slots=True)
 class Prediction(RankedPrediction):
-    name: str
     coords: np.ndarray | Float[Array, "n_sample n_atom 3"]
     confidence: ConfidenceOutputs
     distogram_logits: np.ndarray | Float[Array, "n_token n_token 64"]
@@ -396,7 +395,6 @@ def _predict[M: Protenix](
     coords, raw_conf, distogram = to_host_numpy(compact_af3_outputs(coords, raw_conf, distogram, token_mask, atom_mask))
     summaries = _summarize(job, coords, raw_conf, distogram, statics["n_cycle"])
     return Prediction(
-        name=job.name,
         coords=coords,
         confidence=build_af3_confidence_outputs(summaries, job.compact_atom_token, job.n_token, raw_conf),
         distogram_logits=distogram,

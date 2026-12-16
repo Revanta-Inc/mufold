@@ -83,7 +83,6 @@ class ChainInfo:
 
 @dataclass(frozen=True)
 class Record:
-    id: str
     chains: list[ChainInfo]
     binder_asym_id: int | None = None
 
@@ -470,7 +469,7 @@ def build_structure(
 
     structure = _structure_from_chains(chains_map, chain_order)
     binder_asym_id = chain_order.index(job.affinity_binder) if job.affinity_binder is not None else None
-    record = _record(structure, entity_to_seq, job.name, binder_asym_id)
+    record = _record(structure, entity_to_seq, binder_asym_id)
 
     # ``InferenceDataset.__getitem__``, in order: drop invalid chains (which
     # zeroes `coords`), then name the single protein-ligand interface.
@@ -496,7 +495,6 @@ def build_structure(
 def _record(
     structure: Structure,
     entity_to_seq: dict[int, str],
-    name: str,
     binder_asym_id: int | None,
 ) -> Record:
     protein = const.chain_type_ids["PROTEIN"]
@@ -510,7 +508,7 @@ def _record(
         if mol_type == protein and entity_id in entity_to_seq:
             msa_id = hashlib.md5(entity_to_seq[entity_id].encode("utf-8")).hexdigest()
         chains.append(ChainInfo(chain_name=str(chain["name"]).strip(), msa_id=msa_id))
-    return Record(id=name, chains=chains, binder_asym_id=binder_asym_id)
+    return Record(chains=chains, binder_asym_id=binder_asym_id)
 
 
 def sequences_by_msa_id(job: Assembly) -> dict[str, str]:

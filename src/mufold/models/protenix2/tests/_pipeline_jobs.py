@@ -59,9 +59,9 @@ def nanobody_templates_from_atoms() -> tuple[Template, ...]:
 def _jobs() -> dict[str, Assembly]:
     dimer = (_protein_a(), _protein_b(copies=2))
     return {
-        "peptide": Assembly((Protein(sequence="GSWTEHKSPDGRTYYYNTETKQSTWEKP"),), name="peptide"),
-        "heterodimer": Assembly(dimer, name="heterodimer"),
-        "heterodimer_unpaired_only": Assembly(dimer, name="heterodimer"),
+        "peptide": Assembly((Protein(sequence="GSWTEHKSPDGRTYYYNTETKQSTWEKP"),)),
+        "heterodimer": Assembly(dimer),
+        "heterodimer_unpaired_only": Assembly(dimer),
         "protein_dna_ligand": Assembly(
             (
                 Protein(sequence=DIMER_B, unpaired_msa=_a3m("dimer_b_unpaired.a3m")),
@@ -70,7 +70,6 @@ def _jobs() -> dict[str, Assembly]:
                 DNA(sequence="NTGTAATC"),
                 Ligand(ccd="CCD_ATP", copies=2),
             ),
-            name="protein_dna_ligand",
         ),
         "rna_msa": Assembly(
             (
@@ -78,7 +77,6 @@ def _jobs() -> dict[str, Assembly]:
                 Protein(sequence=DIMER_B, unpaired_msa=_a3m("dimer_b_unpaired.a3m")),
                 RNA(sequence="GGAUCC"),
             ),
-            name="rna_msa",
         ),
         "smiles": Assembly(
             (
@@ -86,12 +84,10 @@ def _jobs() -> dict[str, Assembly]:
                 Ligand(smiles="CC(=O)Nc1ccc(O)cc1", seed=SMILES_SEED),
                 Ligand(smiles="C[N+](C)(C)CCO", seed=SMILES_SEED, copies=2),
             ),
-            name="smiles",
         ),
-        "glycan": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_NAG_BMA", copies=2)), name="glycan"),
+        "glycan": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_NAG_BMA", copies=2))),
         "ion": Assembly(
             (Ligand(ccd="ZN"), _protein_a(), _protein_b(), Ligand(ccd="MG", copies=2), Ligand(ccd="CCD_ATP")),
-            name="ion",
         ),
         "modified": Assembly(
             (
@@ -103,7 +99,6 @@ def _jobs() -> dict[str, Assembly]:
                 RNA(sequence="GCAUCG", modifications=(Modification(1, "CCD_2MG"), Modification(4, "CCD_PSU"))),
                 DNA(sequence="GATTACA", modifications=(Modification(1, "CCD_6OG"),)),
             ),
-            name="modified",
         ),
         "covalent": Assembly(
             (
@@ -111,7 +106,6 @@ def _jobs() -> dict[str, Assembly]:
                 Ligand(ccd="CCD_NAG_BMA"),
                 Ligand(smiles="CC(=O)C=C", seed=SMILES_SEED),
             ),
-            name="covalent",
             bonds=(
                 Bond(("A", 4, "ND2"), ("B", 1, "C1")),
                 Bond(("B", 1, "O4"), ("B", 2, "C1")),
@@ -125,7 +119,6 @@ def _jobs() -> dict[str, Assembly]:
                 Protein(sequence=DIMER_B),
                 Ligand(ccd="CCD_ATP"),
             ),
-            name="json_template",
         ),
         "many_entities": Assembly(
             (
@@ -133,9 +126,8 @@ def _jobs() -> dict[str, Assembly]:
                 DNA(sequence="GATTACA"),
                 *(Ligand(ccd=f"CCD_{code}") for code in ("ZN", "MG", "NA", "CL", "K", "CA", "FE", "MN", "EDO")),
             ),
-            name="many_entities",
         ),
-        "augment": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_ATP")), name="augment"),
+        "augment": Assembly((Protein(sequence=DIMER_B), Ligand(ccd="CCD_ATP"))),
     }
 
 

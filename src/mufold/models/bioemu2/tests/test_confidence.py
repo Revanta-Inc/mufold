@@ -56,11 +56,9 @@ def models():
 
 
 def jobs(binder="GW", target="DC"):
-    source = features_for_job(
-        Assembly([Protein(target, ids="T"), Protein(binder, ids="B")], name="transfer"), window_size=4
-    )
+    source = features_for_job(Assembly([Protein(target, ids="T"), Protein(binder, ids="B")]), window_size=4)
     destination = esm_features_for_job(
-        EsmAssembly([EsmProtein(binder, ids="B"), EsmProtein(target, ids="T")], name="transfer"), ccd=CCD_STORE
+        EsmAssembly([EsmProtein(binder, ids="B"), EsmProtein(target, ids="T")]), ccd=CCD_STORE
     )
     return source, destination
 

@@ -35,7 +35,6 @@ from mufold.output import write_prediction
 model = alphafold2.load_model("model_1_multimer_v3")  # loads in the background
 
 job = Assembly(
-    name="example",
     components=[
         Protein("MKLVRQ...", ids="A"),
         Protein("GSSYKL...", ids="B"),

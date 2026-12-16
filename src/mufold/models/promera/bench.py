@@ -100,7 +100,6 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
             Protein("G" * args.binder_length, ids="B", unpaired_msa=""),
             Protein(target, ids="T", unpaired_msa=""),
         ],
-        name="bench",
     )
     built = features_for_job(job, rng=np.random.RandomState(args.seed))
     rows = np.flatnonzero(np.asarray(built.features["asym_id"]) == 0)

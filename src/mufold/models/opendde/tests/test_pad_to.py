@@ -67,7 +67,7 @@ def tiny_model() -> OpenDDE:
 
 @pytest.fixture(scope="module")
 def job():
-    spec = Assembly((Protein("MKTAYIAKQR", unpaired_msa=A3M), Protein("GSHM"), Ligand("EDO")), name="padded")
+    spec = Assembly((Protein("MKTAYIAKQR", unpaired_msa=A3M), Protein("GSHM"), Ligand("EDO")))
     return features_for_job(spec, rng=np.random.default_rng(0))
 
 
@@ -228,7 +228,7 @@ def test_breaking_the_masks_changes_the_outputs(tiny_model, job) -> None:
 
 
 def test_predict_with_pad_to_cuts_back_and_shares_compiled_stages(tiny_model, job) -> None:
-    small = features_for_job(Assembly((Protein("ACDEF"),), name="small"), rng=np.random.default_rng(1))
+    small = features_for_job(Assembly((Protein("ACDEF"),)), rng=np.random.default_rng(1))
     pad = PadTo.fit([small, job])
     assert pad.tokens == job.n_token
     assert pad.atoms == job.n_atom
@@ -330,9 +330,7 @@ def test_pad_to_with_templates_preserves_trunk(tiny_model) -> None:
                 )
             )
     tmpl = Template(array(atoms), chain_id="A")
-    templated = features_for_job(
-        Assembly((Protein("ACDEF", templates=[tmpl]),), name="templated"), rng=np.random.default_rng(2)
-    )
+    templated = features_for_job(Assembly((Protein("ACDEF", templates=[tmpl]),)), rng=np.random.default_rng(2))
     assert templated.has_templates
     pad = PadTo(
         tokens=templated.n_token + 5,
@@ -398,7 +396,7 @@ def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job, monkeypa
     assert res.distogram_logits.shape == plain.distogram_logits.shape
     assert res.distogram_distribution.logits.shape == plain.distogram_distribution.logits.shape
     assert _relative(res.distogram_logits, plain.distogram_logits) < TOLERANCE
-    base = features_for_job(Assembly((Protein("AA"),), name="g"), rng=np.random.default_rng(0))
+    base = features_for_job(Assembly((Protein("AA"),)), rng=np.random.default_rng(0))
     feats = dict(
         pad_features(base.features, tokens=4, atoms=base.n_atom + 2, structural_tokens=base.n_structural_token + 2)
     )
@@ -413,7 +411,7 @@ def test_pre_padded_job_features_work_with_pad_to_none(tiny_model, job, monkeypa
     feats["atom_to_token_idx"] = atom_to_token
     feats["distogram_rep_atom_mask"] = rep_mask
 
-    gapped = JobFeatures("g", feats, base.atom_array)
+    gapped = JobFeatures(feats, base.atom_array)
     rep = np.asarray(predict_module._prepare(tiny_model, gapped, 0, precision="fp32", **KERNELS)[0][5])
     assert rep[0] != 1
     assert atom_mask[rep[0]]

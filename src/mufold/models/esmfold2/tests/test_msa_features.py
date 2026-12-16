@@ -135,10 +135,10 @@ def test_entry_alignment_maps_paired_and_unpaired_rows_onto_one_alignment():
 
 
 def test_alignment_of_the_wrong_width_is_refused(ccd):
-    job = Assembly([Protein(sequence="ACDE", unpaired_msa=">q\nACD\n")], name="x")
+    job = Assembly([Protein(sequence="ACDE", unpaired_msa=">q\nACD\n")])
     with pytest.raises(ValueError, match="3 columns but its sequence has 4"):
         features_for_job(job, ccd=ccd)
-    broken = Assembly([Protein(sequence="AC:DE", unpaired_msa=">q\nAC:D\n")], name="x")
+    broken = Assembly([Protein(sequence="AC:DE", unpaired_msa=">q\nAC:D\n")])
     with pytest.raises(ValueError, match="4 columns but its sequence has 5"):
         features_for_job(broken, ccd=ccd)
 
@@ -163,7 +163,6 @@ def test_rows_a_protein_chain_does_not_have_are_masked(ccd):
             Protein(sequence="KLMN", ids="C", unpaired_msa=">q\nKLMN\n>r1\nKlLMN\n"),
             DNA(sequence="ACGT", ids="D"),
         ],
-        name="x",
     )
     f = features_for_job(job, ccd=ccd).features
     chain = {c: f["asym_id"] == i for i, c in enumerate("ABCD")}
@@ -205,7 +204,7 @@ def test_a_shorter_alignment_runs_out_into_masked_rows(ccd):
 
 
 def test_jobs_without_alignments_include_query_only_msa_features(ccd):
-    job = Assembly([Protein(sequence="MKVLAAGIVG"), Ligand(ccd="ATP")], name="x")
+    job = Assembly([Protein(sequence="MKVLAAGIVG"), Ligand(ccd="ATP")])
     f = features_for_job(job, ccd=ccd).features
     assert set(MSA_KEYS) <= set(f)
     np.testing.assert_array_equal(f["msa"], f["res_type"][None])
@@ -216,6 +215,6 @@ def test_jobs_without_alignments_include_query_only_msa_features(ccd):
 
 def test_msa_max_rows_caps_the_depth(ccd):
     rows = "".join(f">r{i}\nACDE\n" for i in range(50))
-    job = Assembly([Protein(sequence="ACDE", unpaired_msa=">q\nACDE\n" + rows)], name="x")
+    job = Assembly([Protein(sequence="ACDE", unpaired_msa=">q\nACDE\n" + rows)])
     assert features_for_job(job, ccd=ccd).features["msa"].shape[0] == 51
     assert features_for_job(job, ccd=ccd, msa_max_rows=20).features["msa"].shape[0] == 20

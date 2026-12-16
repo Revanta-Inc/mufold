@@ -226,7 +226,7 @@ def features_for_job(
     atoms.set_annotation("entity_id", np.asarray(atom_entity))
     atoms.set_annotation("mol_type", np.full(n_atoms, "protein"))
     atoms.bonds = connect_via_residue_names(atoms)
-    return JobFeatures(native_job.name, f, atoms, chains)
+    return JobFeatures(f, atoms, chains)
 
 
 def pad_features(prepared: JobFeatures, pad_to: PadTo, *, window_size: int = 32) -> JobFeatures:
@@ -303,4 +303,4 @@ def pad_features(prepared: JobFeatures, pad_to: PadTo, *, window_size: int = 32)
         ("msa_mask", 0),
     ):
         f[key] = pad2(f[key], dmsa, dtok, fill)
-    return JobFeatures(prepared.name, f, prepared.atom_array, prepared.chains)
+    return JobFeatures(f, prepared.atom_array, prepared.chains)

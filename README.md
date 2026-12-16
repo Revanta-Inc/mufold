@@ -93,7 +93,6 @@ esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), dtype=jnp.bfloat16)
 model = esmfold2.load_model("esmfold2_fast", esmc=esmc)  # streams weights in the background
 
 job = Assembly(
-    name="ubiquitin_aspirin",
     components=[
         Protein(
             "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG",
@@ -210,7 +209,7 @@ from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
 from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
-job = Assembly([Protein(target, ids="A"), Protein("A" * 40, ids="B")], name="ubq_binder")
+job = Assembly([Protein(target, ids="A"), Protein("A" * 40, ids="B")])
 prepared = esmfold2.features_for_job(job)
 binder_rows = np.flatnonzero(prepared.token_chain_id == "B")
 
@@ -234,7 +233,7 @@ sequences = ["".join(AMINO_ACIDS[i] for i in row) for row in np.asarray(design.f
 # Independently refold the top candidate with a different model and fresh seed
 refold = opendde.predict(
     opendde.load_model("opendde-v2-co"),
-    Assembly([Protein(target, ids="A"), Protein(sequences[0], ids="B")], name="check"),
+    Assembly([Protein(target, ids="A"), Protein(sequences[0], ids="B")]),
     key=42,
 )
 best = refold.samples()[refold.best]

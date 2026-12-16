@@ -35,7 +35,7 @@ def store():
     return ccd_store(STORE if exists(STORE) else None)
 
 
-def job_from_schema(schema: dict, esm: dict[str, np.ndarray], name: str) -> Assembly:
+def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> Assembly:
     entries: list[Protein | Ligand] = []
     for item in schema["sequences"]:
         kind = next(iter(item))
@@ -51,14 +51,14 @@ def job_from_schema(schema: dict, esm: dict[str, np.ndarray], name: str) -> Asse
         affinity = prop.get("affinity")
         if isinstance(affinity, dict) and "binder" in affinity:
             binder = affinity["binder"]
-    return Assembly(name=name, components=entries, affinity_binder=binder)
+    return Assembly(components=entries, affinity_binder=binder)
 
 
 def load_case(case: str) -> tuple[Assembly, dict[str, np.ndarray]]:
     fixture = fx.load_fixture("pipeline", f"pipeline_{case}")
     meta = json.loads(str(fixture["meta"]))
     esm = {k.removeprefix("in.esm."): v for k, v in fixture.items() if k.startswith("in.esm.")}
-    job = job_from_schema(meta["schema"], esm, meta["case"])
+    job = job_from_schema(meta["schema"], esm)
     reference = {k.removeprefix("out."): v for k, v in fixture.items() if k.startswith("out.")}
     return job, reference
 
@@ -74,7 +74,7 @@ def load_end_to_end_case() -> tuple[Assembly, dict[str, np.ndarray]]:
     embedding = np.zeros((len(sequence) + 2, reference["s_esm"].shape[-1]), np.float32)
     embedding[1:-1][reference["residue_index"][protein]] = reference["s_esm"][protein]
     esm = {e["protein"]["id"]: embedding for e in schema["sequences"] if "protein" in e}
-    return job_from_schema(schema, esm, "end_to_end"), reference
+    return job_from_schema(schema, esm), reference
 
 
 @needs_store

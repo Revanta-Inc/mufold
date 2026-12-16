@@ -23,7 +23,7 @@ needs_store = pytest.mark.skipif(
     reason="build $MUFOLD_WEIGHTS/protenix2/conformers.npz with python -m mufold.models.protenix2.convert.conformers",
 )
 
-PEPTIDE = Assembly([Protein(sequence="GSWTEHKSPDGRTYY")], name="peptide")
+PEPTIDE = Assembly([Protein(sequence="GSWTEHKSPDGRTYY")])
 
 COMPLEX = Assembly(
     [
@@ -39,6 +39,5 @@ COMPLEX = Assembly(
         Ligand(ccd=("NAG", "BMA")),
         Ligand(smiles="CCO"),
     ],
-    name="complex",
     bonds=[Bond(("F", 1, "O4"), ("F", 2, "C1"))],
 )

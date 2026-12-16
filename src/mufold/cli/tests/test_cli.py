@@ -271,10 +271,10 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         pending: Pending[object] = Pending(lambda _: object(), shape=object())
         return LoadedModel(spec=spec, pending=pending)
 
-    msa_calls: list[str] = []
+    msa_calls: list[int] = []
 
     def fake_fetch_msas(job, *, host_url, cache):
-        msa_calls.append(job.name)
+        msa_calls.append(len(job.components))
         obs = active_progress()
         if obs is not None:
             obs.on_msa_complete(num_sequences=12, cached=True)
@@ -367,7 +367,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         ]
     )
     assert code == 0
-    assert msa_calls == ["multi"]
+    assert msa_calls == [2]
     multi_dir = tmp_path / "multi"
     assert (multi_dir / "a0001.bcif").is_file()
     assert (multi_dir / "a0001_pae.npz").is_file()

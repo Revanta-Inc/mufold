@@ -32,7 +32,6 @@ from mufold.output import write_prediction
 model = promera.load_model()  # loads in the background
 
 job = Assembly(
-    name="example",
     components=[
         Protein("MKLVRQ...", ids="A"),
         Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"),

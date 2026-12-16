@@ -30,7 +30,7 @@ def model():
 
 @pytest.fixture
 def prepared():
-    return features_for_job(Assembly([Protein("GW", ids="A")], name="rollout"), window_size=4)
+    return features_for_job(Assembly([Protein("GW", ids="A")]), window_size=4)
 
 
 @pytest.fixture

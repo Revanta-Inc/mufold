@@ -71,7 +71,7 @@ def query_only(ids, sequence, **kwargs):
 
 def featurize(*entries, bonds=(), epitopes=None, rng=None):
     built = features_for_job(
-        Assembly(entries, bonds, name="test"),
+        Assembly(entries, bonds),
         epitopes=epitopes,
         rng=rng or CenteredRNG(),  # ty: ignore[invalid-argument-type]
     )
@@ -558,7 +558,7 @@ def test_native_conditioned_prediction(model, templates, scope):
     _, trunk = eqx.filter_jit(lambda loss: loss.trunk(probabilities("AGW"), key=jax.random.key(0)))(loss)
     result = predict(
         model,
-        Assembly((query_only("T", "DC"), query_only("B", "AGW")), name="test"),
+        Assembly((query_only("T", "DC"), query_only("B", "AGW"))),
         key=jax.random.key(0),
         conditioning=condition,
         cfg=InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=1),
@@ -591,7 +591,7 @@ def test_samples_expose_native_coordinates_and_confidences(model):
     )
     result = predict(
         model,
-        Assembly(sequences, name="samples"),
+        Assembly(sequences),
         key=jax.random.key(3),
         cfg=InferenceConfig(recycling_steps=0, diffusion_steps=3, diffusion_samples=2),
         kernel="xla",

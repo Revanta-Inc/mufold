@@ -78,4 +78,4 @@ def features_for_job(
     features = build_features(tokenization, bonds)
     features |= msa_features(job, chains, features, max_seqs=msa_max_rows)
     atom_array = build_atom_array(tokenization, lookup, resolve_bonds(tokenization, all_bonds))
-    return JobFeatures(job.name, features, atom_array, tuple(chains), tokenization.tokens, components=components)
+    return JobFeatures(features, atom_array, tuple(chains), tokenization.tokens, components=components)

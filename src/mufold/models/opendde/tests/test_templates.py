@@ -147,7 +147,7 @@ def side_by_side(*templates: EncodedTemplate) -> EncodedTemplate:
 def test_each_protein_chain_reads_its_own_entitys_templates():
     first = template_of(["SER", "GLY", "TRP", "ALA", "LEU", "ILE"])
     second = [template_of(["ALA"] * 7, shift=shift) for shift in (2.0, 30.0)]
-    job = Assembly((Protein("MKTAYI", templates=[first]), Protein("GSHMKLV", templates=second)), name="x")
+    job = Assembly((Protein("MKTAYI", templates=[first]), Protein("GSHMKLV", templates=second)))
     f = features_for_job(job, msa_depth=0).features
     a, b = np.arange(6), np.arange(6, 13)
 
@@ -180,7 +180,6 @@ def test_short_chains_proteins_without_templates_and_ligands_read_the_empty_temp
             Ligand("ATP"),
             Ligand("ZN", copies=2),
         ),
-        name="x",
     )
     f = features_for_job(job, msa_depth=0).features
     for chain in range(1, 6):
@@ -195,7 +194,7 @@ def test_short_chains_proteins_without_templates_and_ligands_read_the_empty_temp
 def test_copies_share_their_entitys_first_four_templates():
     sequence = "MKTAYIAK"
     templates = [template_of(["ALA", "GLY"] * 4, shift=float(k)) for k in range(MAX_TEMPLATES + 1)]
-    f = features_for_job(Assembly((Protein(sequence, copies=2, templates=templates),), name="x"), msa_depth=0).features
+    f = features_for_job(Assembly((Protein(sequence, copies=2, templates=templates),)), msa_depth=0).features
     encoded = [encode_template(t, sequence) for t in templates[:MAX_TEMPLATES]]
     tiled = [side_by_side(t, t) for t in encoded]
     for key, value in template_features(tiled).items():

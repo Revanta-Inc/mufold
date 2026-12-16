@@ -297,9 +297,9 @@ def run_confidence_head(w, x):
 
 
 FEATURE_JOBS = {
-    "features_peptide": Assembly((Protein("ACDEFGHIK"),), name="peptide"),
-    "features_dimer": Assembly((Protein("GAVLIP", copies=2),), name="dimer"),
-    "features_complex": Assembly((Protein("MKTAYIAK"), DNA("ACGT"), Ligand("ATP")), name="complex"),
+    "features_peptide": Assembly((Protein("ACDEFGHIK"),)),
+    "features_dimer": Assembly((Protein("GAVLIP", copies=2),)),
+    "features_complex": Assembly((Protein("MKTAYIAK"), DNA("ACGT"), Ligand("ATP"))),
 }
 
 

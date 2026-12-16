@@ -81,7 +81,7 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     rng = np.random.default_rng(args.seed)
     target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
     job = features_for_job(
-        Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")], name="bench"),
+        Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]),
         window_size=window,
     )
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"), window_size=window)

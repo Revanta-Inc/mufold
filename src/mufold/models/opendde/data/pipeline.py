@@ -150,4 +150,4 @@ def features_for_job(
             len(features["token_index"]),
         )
 
-    return JobFeatures(name=job.name, features=features, atom_array=atom_array, components=components)
+    return JobFeatures(features=features, atom_array=atom_array, components=components)

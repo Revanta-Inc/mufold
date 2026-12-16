@@ -80,7 +80,7 @@ class PreparedPrediction:
 def prepare_prediction(
     job_input: Mapping[str, Any],
     *,
-    name: str,
+    name: str = "prediction",
     resolve_file: FileResolver = file_path,
     resolved_chains: Sequence[Mapping[str, Any]] | None = None,
     resolved_options: Mapping[str, Any] | None = None,
@@ -102,7 +102,7 @@ def prepare_prediction(
             for group in resolved_chains
         }
         if len(resolved_chains) != len(components) or set(resolved_ids) != set(range(len(components))):
-            raise ValueError("resolved_chains must list each assembly component exactly once")
+            raise ValueError(f"{name}: resolved_chains must list each assembly component exactly once")
 
     custom_by_code: dict[str, Component] = {}
     for custom in assembly.get("custom_components", []):
@@ -174,7 +174,7 @@ def prepare_prediction(
         return ref["chain_id"], int(ref["residue"]), ref["atom_name"] if "atom_name" in ref else int(ref["atom_map"])
 
     bonds = [Bond(atom(b["atom1"]), atom(b["atom2"])) for b in assembly.get("bonds", [])]
-    job = Assembly(name=name, components=entries, bonds=bonds)
+    job = Assembly(components=entries, bonds=bonds)
     # Soft sequences apply to every chain of their component, including chain IDs mufold assigns.
     chain_ids = resolved_chain_ids(job) if soft_specs else []
     soft_sequences = [
