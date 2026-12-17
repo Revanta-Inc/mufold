@@ -43,6 +43,7 @@ dependencies = [
   "rdkit>=2024.3",
   "biotite>=2.0",
   "httpx>=0.28",
+  "msgpack>=1.0",
   "chembl_structure_pipeline>=1.2.2",
   "tensorferry>=0.4.0",
   "zstandard>=0.25.0",

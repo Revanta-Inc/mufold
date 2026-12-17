@@ -86,7 +86,9 @@ def test_write_bcif_round_trips_coordinates_labels_and_bonds(tmp_path):
     assert block["atom_site"]["label_seq_id"].as_array(str).tolist() == ["3", "3", "4", "4", "."]
     assert block["struct_conn"]["ptnr2_label_asym_id"].as_item() == "Y"
 
-    read = pdbx.get_structure(bcif, model=1, include_bonds=True, extra_fields=["b_factor", "occupancy"])
+    read = pdbx.get_structure(
+        bcif, model=1, include_bonds=True, extra_fields=["b_factor", "occupancy"], use_author_fields=True
+    )
     np.testing.assert_array_equal(read.coord, array.coord)
     np.testing.assert_array_equal(read.b_factor, array.b_factor)
     np.testing.assert_array_equal(read.occupancy, array.occupancy)
