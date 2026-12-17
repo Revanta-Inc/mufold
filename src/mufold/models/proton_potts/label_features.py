@@ -1,8 +1,9 @@
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray, annotate_sse, get_residue_starts, sasa
+from biotite.structure import AtomArray, get_residue_starts
 
+from mufold.models.proton_potts._surface import psea_sse, shrake_rupley_sasa
 from mufold.models.proton_potts.hbonds import HBond, find_hbonds
 
 METAL_CUT = 3.5
@@ -85,14 +86,11 @@ class _Structure:
             "bbN": self.name == "N",
             **{label: np.array([p in members for p in pairs]) for label, members in BY_RESIDUE.items()},
         }
-        try:
-            self.sasa = np.nan_to_num(sasa(protein, vdw_radii="Single"))
-        except Exception:
-            self.sasa = np.zeros(len(protein))
-        try:
-            self.sse = annotate_sse(protein)
-        except Exception:
-            self.sse = None
+        self.sasa = np.nan_to_num(shrake_rupley_sasa(self.xyz, protein.element))
+        ca_coords = np.full((len(self.starts), 3), np.nan, dtype=np.float64)
+        ca_idx = np.flatnonzero(self.name == "CA")
+        ca_coords[self.res[ca_idx]] = self.xyz[ca_idx]
+        self.sse = psea_sse(ca_coords, protein.res_id[self.starts], self.residue_chain)
         centroids = [
             self.xyz[(self.res == r) & np.isin(self.name, AROM_RINGS[self.residue_name[r]])]
             for r in np.flatnonzero(np.isin(self.residue_name, tuple(AROM_RINGS)))
@@ -121,7 +119,7 @@ class _Structure:
             rec |= {f"n_{c}{r}": float(n) for c, n in counts.items()}
             rec[f"n_res{r}"] = float(sum(counts.values()))
             rec[f"net_q{r}"] = float(counts["basic"] - counts["acidic"])
-        rec["sse"] = str(self.sse[residue]) if self.sse is not None and residue < len(self.sse) else "c"
+        rec["sse"] = str(self.sse[residue])
         rec["rel_pos"] = float(residue) / max(len(self.starts), 1)
         rec["chain_len"] = float((self.residue_chain == self.residue_chain[residue]).sum())
         for off in (-2, -1, 1, 2):
