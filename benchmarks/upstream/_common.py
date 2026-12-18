@@ -48,10 +48,11 @@ class UpstreamModelSpec:
 def _spec(
     model: str, repo: str, ref: str, checkpoint: str, recycles: int, install_hint: str, precision_note: str,
     *, family: str | None = None, categories: tuple[str, ...] = ALL_CATEGORIES, steps: int = 200,
+    default_precision: PrecisionMode = "bf16",
 ) -> UpstreamModelSpec:
     return UpstreamModelSpec(
         model, family or model, f"https://github.com/{repo}", ref, checkpoint,
-        ("bf16", "fp32"), "bf16", categories, recycles, steps, install_hint, precision_note,
+        ("bf16", "fp32"), default_precision, categories, recycles, steps, install_hint, precision_note,
     )
 
 
@@ -119,6 +120,17 @@ UPSTREAM_SPECS: dict[str, UpstreamModelSpec] = {
             "uv pip install --python .venv-bioemu2/bin/python 'bioemu2==0.1.0rc0'",
             "Native load_model(..., precision='bf16-mixed' | '32-true'); denoiser always runs in fp32.",
             categories=PROTEIN_ONLY_CATEGORIES,
+        ),
+        _spec(
+            "simplefold2", "apple-aiml-research/ml-simplefold", "79af3612c0aa8972e4133085bbca23434b0bfb29",
+            "apple/simplefold2_3b (+ simplefold2_confidence)", 0,
+            "git clone https://github.com/apple-aiml-research/ml-simplefold && "
+            "git -C ml-simplefold checkout 79af3612c0aa8972e4133085bbca23434b0bfb29 && "
+            "uv venv .venv-simplefold2 --python 3.12 && "
+            "uv pip install --python .venv-simplefold2/bin/python -e ml-simplefold",
+            "fp32 is upstream default (fp32 autocast + float32_matmul_precision='medium', PLMs in bf16); "
+            "bf16 runs denoiser and confidence head under torch.autocast('cuda', dtype=torch.bfloat16).",
+            default_precision="fp32",
         ),
     )
 }

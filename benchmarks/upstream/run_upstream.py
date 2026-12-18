@@ -1,4 +1,4 @@
-"""Unified dispatcher for all 8 upstream PyTorch reference accuracy runners."""
+"""Unified dispatcher for all 9 upstream PyTorch reference accuracy runners."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ _BENCH_ROOT = str(Path(__file__).resolve().parents[1])
 if _BENCH_ROOT not in sys.path:
     sys.path.insert(0, _BENCH_ROOT)
 
-from upstream import af3_json, bioemu2, boltz2, esmfold2, promera  # noqa: E402
+from upstream import af3_json, bioemu2, boltz2, esmfold2, promera, simplefold2  # noqa: E402
 from upstream._common import UPSTREAM_SPECS  # noqa: E402
 
 
@@ -56,6 +56,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "esmfold2:fast": lambda a: esmfold2.main(["--variant", "fast", *a]),
         "promera": lambda a: promera.main(a),
         "bioemu2": lambda a: bioemu2.main(a),
+        "simplefold2": lambda a: simplefold2.main(a),
     }
     return dispatch[model](rest)
 

@@ -65,7 +65,7 @@ def to_numpy(value: Any) -> np.ndarray:
 type KeyFn = Callable[[tuple[Any, ...]], str]
 
 
-def stacked_keys(tree: PyTree) -> Callable[[tuple[Any, ...], Any], Any]:
+def stacked_keys(tree: PyTree, *, prefix: str = "") -> Callable[[tuple[Any, ...], Any], Any]:
     from tensorferry import Concat, Part, Spec, Stack
 
     from mufold.nn.scan import Grouped, Stacked
@@ -86,7 +86,9 @@ def stacked_keys(tree: PyTree) -> Callable[[tuple[Any, ...], Any], Any]:
     for path, node, source_path in nodes:
         if isinstance(node, PackedTransition):
             head = f"{state_dict_key(path)}." if path else ""
-            stacks[(*path, GetAttrKey("fc12_weight"))] = Concat([f"{head}fc1.weight", f"{head}fc2.weight"])
+            stacks[(*path, GetAttrKey("fc12_weight"))] = Concat(
+                [f"{prefix}{head}fc1.weight", f"{prefix}{head}fc2.weight"]
+            )
             continue
         if not isinstance(node, Stacked):
             continue
@@ -108,18 +110,18 @@ def stacked_keys(tree: PyTree) -> Callable[[tuple[Any, ...], Any], Any]:
                 hidden = leaf.shape[-2] // 2
                 stacks[target] = [
                     Part(
-                        f"{head}{source_index}.{parent}fc{projection + 1}.weight",
+                        f"{prefix}{head}{source_index}.{parent}fc{projection + 1}.weight",
                         (i, slice(projection * hidden, (projection + 1) * hidden)),
                     )
                     for i, source_index in enumerate(indices if indices is not None else range(leaf.shape[0]))
                     for projection in range(2)
                 ]
             else:
-                keys = [f"{head}{i}.{tail}" for i in (indices if indices is not None else range(leaf.shape[0]))]
+                keys = [f"{prefix}{head}{i}.{tail}" for i in (indices if indices is not None else range(leaf.shape[0]))]
                 stacks[target] = Stack(keys)
 
     def keys(path: tuple[Any, ...], _: Any) -> Any:
-        return stacks.get(tuple(path)) or state_dict_key(path)
+        return stacks.get(tuple(path)) or f"{prefix}{state_dict_key(path)}"
 
     return keys
 
@@ -307,7 +309,8 @@ def load_weights_async(
         if key_fn is not None:
             raise ValueError("prepare and key_fn cannot be combined")
         model = eqx.filter_eval_shape(prepare, model)
-        keys = stacked_keys(model)
+        keys = stacked_keys(model, prefix=prefix)
+        prefix = ""
     else:
         keys = None if key_fn is None else lambda path, _: key_fn(tuple(path))
     return tfj.load(

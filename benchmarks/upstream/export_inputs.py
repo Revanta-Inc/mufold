@@ -33,7 +33,7 @@ if _BENCH_ROOT not in sys.path:
 from upstream._common import DEFAULT_SEEDS, model_slug, parse_seeds  # noqa: E402
 
 ALL_MODELS: tuple[str, ...] = (
-    "boltz2", "opendde2", "protenix2", "mol1", "esmfold2", "esmfold2:fast", "promera", "bioemu2",
+    "boltz2", "opendde2", "protenix2", "mol1", "esmfold2", "esmfold2:fast", "promera", "bioemu2", "simplefold2",
 )
 _BOLTZ_MAX_PAIRED, _BOLTZ_MAX_TOTAL = 8192, 16384
 _SPECIES_KEY_BASE, _ESMFOLD2_SPECIES_BASE = 1_000_000_000, 10**12
@@ -388,6 +388,42 @@ def _export_promera(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
     return _write_manifest(model_dir, "promera", ctx.seeds, exported, tinyprot_cache_dir=str(cache_dir))
 
 
+def _export_simplefold2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
+    exported: list[dict[str, Any]] = []
+    for t in ctx.targets:
+        files = ctx.msas(t)
+        chains: list[dict[str, Any]] = []
+        for e in t.entities:
+            cids = list(e.chain_ids)
+            if e.kind == "protein":
+                assert e.sequence is not None
+                up, _ = _protein_msas(e, files)
+                chain: dict[str, Any] = {"molecule_type": "protein", "chain_ids": cids, "sequence": e.sequence}
+                if up is not None:
+                    chain["main_msa_file_paths"] = [str(up.resolve())]
+            elif e.kind in ("dna", "rna"):
+                assert e.sequence is not None
+                chain = {"molecule_type": e.kind, "chain_ids": cids, "sequence": e.sequence}
+            elif e.kind == "ligand":
+                if e.use_smiles:
+                    if not e.smiles:
+                        raise ValueError(f"{t.target_id}: ligand marked use_smiles=True missing SMILES")
+                    chain = {"molecule_type": "ligand", "chain_ids": cids, "smiles": e.smiles}
+                else:
+                    if not e.ccd:
+                        raise ValueError(f"{t.target_id}: ligand missing CCD code")
+                    chain = {"molecule_type": "ligand", "chain_ids": cids, "ccd_codes": [e.ccd]}
+            else:
+                raise ValueError(f"unsupported entity kind {e.kind!r}")
+            chains.append(chain)
+        qpath = _write_json(
+            model_dir / "queries" / f"{t.target_id}.json",
+            {"queries": {t.target_id: {"chains": chains}}},
+        )
+        exported.append(_target_meta(t, query_path=str(qpath), entities=_norm_entities(t, files, include_msa=True)))
+    return _write_manifest(model_dir, "simplefold2", ctx.seeds, exported, checkpoint="simplefold2_3b")
+
+
 def _export_bioemu2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
     exported, skipped = [], []
     for t in ctx.targets:
@@ -438,6 +474,8 @@ def export_models(
             res = _export_esmfold2(model, ctx, mdir)
         elif model == "promera":
             res = _export_promera(ctx, mdir)
+        elif model == "simplefold2":
+            res = _export_simplefold2(ctx, mdir)
         else:
             res = _export_bioemu2(ctx, mdir)
         summary["models"][model] = {
