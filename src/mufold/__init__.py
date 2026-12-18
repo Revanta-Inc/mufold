@@ -1,5 +1,11 @@
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
+
+try:
+    __version__ = version("mufold")
+except PackageNotFoundError:
+    __version__ = "0.0.0"
 
 if TYPE_CHECKING:
     from .alphabet import AMINO_ACIDS, AMINO_ACIDS_WITH_X
@@ -31,6 +37,7 @@ __all__ = [
     "SoftInputs",
     "SoftSequence",
     "Template",
+    "__version__",
     "fetch_msas",
 ]
 

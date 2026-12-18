@@ -134,3 +134,30 @@ def test_every_model_package_exposes_load_model_and_pending_consumers_unwrap():
     esmc_model = SimpleNamespace(tag="esmc")
     esmc_pending = tf.Pending(lambda _: esmc_model, shape=esmc_model)
     assert EsmcDesigner(esmc_pending, layer=0).model is esmc_model
+
+
+def test_weights_configures_tensorferry_user_agent_and_respects_overrides(monkeypatch):
+    import mufold
+    from mufold import weights
+
+    expected = f"mufold/{mufold.__version__} tensorferry/{tf.__version__}"
+    assert expected == weights.USER_AGENT
+
+    prev = tf.user_agent()
+    try:
+        monkeypatch.delenv("TENSORFERRY_USER_AGENT", raising=False)
+        tf.set_user_agent(None)
+        weights._configure_user_agent()
+        assert tf.user_agent() == expected
+
+        tf.set_user_agent(None)
+        monkeypatch.setenv("TENSORFERRY_USER_AGENT", "custom-env/1.0")
+        weights._configure_user_agent()
+        assert tf.user_agent() == "custom-env/1.0"
+
+        monkeypatch.delenv("TENSORFERRY_USER_AGENT")
+        tf.set_user_agent("custom-call/2.0")
+        weights._configure_user_agent()
+        assert tf.user_agent() == "custom-call/2.0"
+    finally:
+        tf.set_user_agent(prev if prev != tf.default_user_agent() else None)
