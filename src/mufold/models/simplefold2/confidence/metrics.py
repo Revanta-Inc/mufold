@@ -1,11 +1,12 @@
+import itertools
 import math
 from dataclasses import dataclass
 
-import biotite.structure as struc
 import numpy as np
-from biotite.structure import AtomArray
 from scipy.special import softmax
 
+from mufold.atom_array import AtomArray, filter_amino_acids, get_chain_starts, get_residue_starts
+from mufold.models.proton_potts._surface import shrake_rupley_sasa
 from mufold.nn.alphafold3.confidence import _pairwise_count_below
 
 __all__ = [
@@ -315,22 +316,90 @@ def smooth_rasa(res_rasa: np.ndarray, window: int = RASA_WINDOW) -> np.ndarray:
     return np.convolve(np.pad(res_rasa, (half_w, half_w), mode="reflect"), np.ones(window), mode="valid") / window
 
 
+# Tsai et al. (1999) ProtOr united-atom VdW radii (Å) for standard protein heavy atoms.
+_PROTOR_C_SP2_0H = frozenset(
+    {
+        ("ARG", "CZ"),
+        ("ASN", "CG"),
+        ("ASP", "CG"),
+        ("GLN", "CD"),
+        ("GLU", "CD"),
+        ("HIS", "CG"),
+        ("PHE", "CG"),
+        ("TRP", "CG"),
+        ("TRP", "CD2"),
+        ("TRP", "CE2"),
+        ("TYR", "CG"),
+        ("TYR", "CZ"),
+    }
+)
+_PROTOR_C_SP2_1H = frozenset(
+    {
+        ("HIS", "CD2"),
+        ("HIS", "CE1"),
+        ("PHE", "CD1"),
+        ("PHE", "CD2"),
+        ("PHE", "CE1"),
+        ("PHE", "CE2"),
+        ("PHE", "CZ"),
+        ("TRP", "CD1"),
+        ("TRP", "CE3"),
+        ("TRP", "CZ2"),
+        ("TRP", "CZ3"),
+        ("TRP", "CH2"),
+        ("TYR", "CD1"),
+        ("TYR", "CD2"),
+        ("TYR", "CE1"),
+        ("TYR", "CE2"),
+    }
+)
+_PROTOR_O_OH = frozenset({"OXT", "OG", "OG1", "OH"})
+_PROTOR_O_OH_PAIR = frozenset({("ASP", "OD2"), ("GLU", "OE2")})
+
+
+def _protor_vdw_radii(atoms: AtomArray) -> np.ndarray:
+    """ProtOr VdW radii (Å) matching Biotite's ``vdw_radius_protor`` for protein heavy atoms."""
+    radii = np.full(len(atoms), np.nan, dtype=np.float32)
+    for i, (res, name, elem) in enumerate(
+        zip(atoms.res_name.tolist(), atoms.atom_name.tolist(), atoms.element.tolist(), strict=True)
+    ):
+        el = str(elem).strip().upper()
+        rn, an = str(res), str(name)
+        if el == "C":
+            if an == "C" or (rn, an) in _PROTOR_C_SP2_0H:
+                radii[i] = 1.61
+            elif (rn, an) in _PROTOR_C_SP2_1H:
+                radii[i] = 1.76
+            else:
+                radii[i] = 1.88
+        elif el == "N":
+            radii[i] = 1.64
+        elif el == "O":
+            radii[i] = 1.46 if (an in _PROTOR_O_OH or (rn, an) in _PROTOR_O_OH_PAIR) else 1.42
+        elif el == "S":
+            radii[i] = 1.77
+    return radii
+
+
 def compute_disorder(atom_array: AtomArray, coords: np.ndarray, threshold: float = DISORDER_THRESHOLD) -> float:
     """Fraction of protein residues with smoothed RASA above ``threshold``."""
-    protein_mask = struc.filter_amino_acids(atom_array)
+    protein_mask = filter_amino_acids(atom_array)
     if not np.any(protein_mask) or not np.isfinite(xyz := np.asarray(coords, dtype=np.float32)[protein_mask]).all():
         return 0.0
     work = atom_array[protein_mask].copy()
     work.coord = xyz
     values = []
-    for chain in struc.chain_iter(work):
-        if chain.array_length() == 0:
+    for c_lo, c_hi in itertools.pairwise(get_chain_starts(work, add_exclusive_stop=True).tolist()):
+        chain = work[c_lo:c_hi]
+        if len(chain) == 0:
             continue
-        res_sasa = struc.apply_residue_wise(
-            chain, np.nan_to_num(struc.sasa(chain, vdw_radii="ProtOr"), nan=0.0), np.sum
+        atom_sasa = np.nan_to_num(
+            shrake_rupley_sasa(chain.coord, chain.element, vdw_radii=_protor_vdw_radii(chain)), nan=0.0
         )
+        res_starts = get_residue_starts(chain, add_exclusive_stop=True)
+        res_sasa = np.add.reduceat(atom_sasa, res_starts[:-1]).astype(np.float64)
         max_acc = np.array(
-            [SANDER_MAX_ACC.get(str(nm), DEFAULT_MAX_ACC) for nm in struc.get_residues(chain)[1]], np.float64
+            [SANDER_MAX_ACC.get(str(nm), DEFAULT_MAX_ACC) for nm in chain.res_name[res_starts[:-1]]], np.float64
         )
         values.append(smooth_rasa(np.clip(res_sasa / np.maximum(max_acc, 1e-8), 0.0, 1.0)))
     return float(np.mean(np.concatenate(values) > threshold)) if values else 0.0

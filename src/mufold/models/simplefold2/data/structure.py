@@ -3,8 +3,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray, BondList
 
+from mufold.atom_array import AtomArray, BondList
 from mufold.ccd import Component
 from mufold.job import DNA, RNA, Assembly, Ligand, MolType, Polymer, Protein, resolved_chain_ids
 from mufold.models.simplefold2.data.ccd import (
