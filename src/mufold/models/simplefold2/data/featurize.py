@@ -39,35 +39,15 @@ _NUCLEIC_FRAME = ("C1'", "C3'", "C4'")
 _PEPTIDE_SYMBOLS = frozenset("ACDEFGHIKLMNPQRSTVWYBXZ")
 _NUCLEIC_SYMBOLS = frozenset("ACGTN")
 _TOKEN_KEYS = (
-    "asym_id",
-    "entity_id",
-    "is_atomized",
-    "is_dna",
-    "is_ligand",
-    "is_protein",
-    "is_rna",
-    "residue_index",
-    "restype",
-    "sym_id",
-    "token_bonds_laplacian",
-    "token_chiral_feats",
-    "token_rep_atom_idxs",
-    "token_pad_mask",
-)
+    "asym_id", "entity_id", "is_atomized", "is_dna", "is_ligand", "is_protein", "is_rna",
+    "residue_index", "restype", "sym_id", "token_bonds_laplacian", "token_chiral_feats",
+    "token_rep_atom_idxs", "token_pad_mask",
+)  # fmt: skip
 _ATOM_KEYS = (
-    "atom_to_token_map",
-    "atom_to_tokatom_idx",
-    "is_atomized_atom_level",
-    "ref_atom_name_chars",
-    "ref_charge",
-    "ref_element",
-    "ref_mask",
-    "ref_pos",
-    "ref_pos_angstrom",
-    "ref_space_uid",
-    "resolved_atom_mask",
-    "atom_pad_mask",
-)
+    "atom_to_token_map", "atom_to_tokatom_idx", "is_atomized_atom_level", "ref_atom_name_chars",
+    "ref_charge", "ref_element", "ref_mask", "ref_pos", "ref_pos_angstrom", "ref_space_uid",
+    "resolved_atom_mask", "atom_pad_mask",
+)  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)

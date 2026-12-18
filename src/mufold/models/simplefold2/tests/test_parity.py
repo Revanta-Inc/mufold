@@ -290,14 +290,7 @@ def test_e1_tokenizer_and_model_parity():
         num_attention_heads=4,
         num_key_value_heads=4,
         max_num_sequences=16,
-        max_num_positions_within_seq=64,
-        max_num_positions_global=256,
-        rope_theta_within_seq=10000.0,
-        rope_theta_global=500000.0,
         global_attention_every_n_layers=3,
-        rms_norm_eps=1e-5,
-        clip_qkv=8.0,
-        gated_mlp=True,
     )
     model = _load_weights_from_npz(E1Model(cfg, key=jax.random.key(0)), d)
     for candidate in (model, model.prestacked()):

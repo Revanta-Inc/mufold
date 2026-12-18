@@ -217,24 +217,19 @@ class SwiGLUFeedForward(eqx.Module):
         if self.stacked_w13 is not None or self.w1 is None or self.w3 is None:
             return self
         is_mlx = hpf_jax.is_mlx_array(self.w1.weight)
-        if is_mlx:
-            import mlx.core as mx
-
-            cat: Any = mx.concatenate
-        elif isinstance(self.w1.weight, np.ndarray):
-            cat = np.concatenate
-        else:
-            cat = jnp.concatenate
+        mx = __import__("mlx.core", fromlist=["core"]) if is_mlx else None
+        cat: Any = (
+            mx.concatenate
+            if mx is not None
+            else (np.concatenate if isinstance(self.w1.weight, np.ndarray) else jnp.concatenate)
+        )
         w13 = cat([self.w1.weight, self.w3.weight], axis=-2)
         b13 = (
             cat([self.w1.bias, self.w3.bias], axis=-1)
             if self.w1.bias is not None and self.w3.bias is not None
             else None
         )
-        if is_mlx:
-            import mlx.core as mx
-
-            # Materialize on the creating thread so lazy worker-stream nodes never cross threads.
+        if mx is not None:
             mx.eval(w13, b13) if b13 is not None else mx.eval(w13)
         new = copy.copy(self)
         object.__setattr__(new, "stacked_w13", w13)

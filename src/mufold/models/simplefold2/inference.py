@@ -3,7 +3,7 @@ import os
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Unpack, overload
+from typing import Any, Literal, NamedTuple, Unpack, overload
 
 import equinox as eqx
 import jax
@@ -88,48 +88,32 @@ __all__ = [
 
 DEFAULT_WEIGHTS = DEFAULT_MODEL
 compilation_cache = StageCache()
-
 _MODEL_FEATURE_KEYS = (
-    "asym_id",
-    "atom_to_token_map",
-    "atom_to_tokatom_idx",
-    "entity_id",
-    "is_atomized",
-    "is_atomized_atom_level",
-    "is_dna",
-    "is_ligand",
-    "is_protein",
-    "is_rna",
-    "max_num_tokens",
-    "ref_atom_name_chars",
-    "ref_charge",
-    "ref_element",
-    "ref_mask",
-    "ref_pos",
-    "ref_space_uid",
-    "residue_index",
-    "resolved_atom_mask",
-    "restype",
-    "sym_id",
-    "token_bonds_laplacian",
-    "token_chiral_feats",
-    "token_rep_atom_idxs",
-    "token_pad_mask",
-    "atom_pad_mask",
-)
+    "asym_id", "atom_to_token_map", "atom_to_tokatom_idx", "entity_id", "is_atomized",
+    "is_atomized_atom_level", "is_dna", "is_ligand", "is_protein", "is_rna", "max_num_tokens",
+    "ref_atom_name_chars", "ref_charge", "ref_element", "ref_mask", "ref_pos", "ref_space_uid",
+    "residue_index", "resolved_atom_mask", "restype", "sym_id", "token_bonds_laplacian",
+    "token_chiral_feats", "token_rep_atom_idxs", "token_pad_mask", "atom_pad_mask",
+)  # fmt: skip
 
 
 def _default_precision() -> Precision:
     return "bf16" if stage_backend_available() else "fp32"
 
 
+def _plm_precision(precision: Precision | None) -> Precision:
+    return resolve_precision(
+        precision, default="bf16" if jax.default_backend() != "cpu" or stage_backend_available() else "fp32"
+    )
+
+
+def _host_f32(x: Array) -> np.ndarray:
+    return np.asarray(to_host_numpy(x), dtype=np.float32)
+
+
 @contextlib.contextmanager
 def _pure_bf16_linear() -> Generator[None]:
-    """Disable cuda_rt's FP8/MXFP8 linear intercept during SimpleFold2 unless explicitly overridden.
-
-    24-target accuracy benchmarks show FP8/MXFP8 linear quantization degrades SimpleFold2 Anchor DockQ
-    (-0.027 vs upstream fp32) and pTM (-0.040) while adding ~6 GB VRAM; pure BF16 passes 14/14 gates.
-    """
+    """Disable cuda_rt's FP8/MXFP8 linear intercept during SimpleFold2 unless explicitly overridden."""
     if "HIGHPAIRFORMER_CUDA_FP8_LINEAR" in os.environ:
         yield
         return
@@ -144,36 +128,32 @@ def _without_plms(tree: Any) -> Any:
     return eqx.tree_at(lambda m: (m.esmc, m.e1), tree, (None, None), is_leaf=lambda x: x is None)
 
 
-def _pack_trunk_swiglu(blocks: Any) -> Any:
-    if isinstance(blocks, Stacked):
-        return blocks.transform(lambda blk: eqx.tree_at(lambda b: b.mlp, blk, blk.mlp.with_packed_weights()))
-    return tuple(eqx.tree_at(lambda b: b.mlp, blk, blk.mlp.with_packed_weights()) for blk in blocks)
-
-
-def _prepare_trunks(model: BioMoleculeFlowTransformer, *, dtype: Any = None) -> BioMoleculeFlowTransformer:
-    return prepare_model(
-        model,
-        lambda m: (m.encoding_trunk.blocks, m.flow_trunk.blocks, m.atom_encoder.blocks, m.atom_decoder.blocks),
-        dtype=dtype,
-    )
+def _trunks(m: BioMoleculeFlowTransformer) -> tuple[Any, ...]:
+    return (m.encoding_trunk.blocks, m.flow_trunk.blocks, m.atom_encoder.blocks, m.atom_decoder.blocks)
 
 
 def _pack_swiglu(model: BioMoleculeFlowTransformer) -> BioMoleculeFlowTransformer:
-    return eqx.tree_at(
-        lambda m: (m.encoding_trunk.blocks, m.flow_trunk.blocks, m.atom_encoder.blocks, m.atom_decoder.blocks),
-        model,
-        replace_fn=_pack_trunk_swiglu,
-    )
+    def pack(blocks: Any) -> Any:
+        fn = lambda blk: eqx.tree_at(lambda b: b.mlp, blk, blk.mlp.with_packed_weights())  # noqa: E731
+        return blocks.transform(fn) if isinstance(blocks, Stacked) else tuple(fn(blk) for blk in blocks)
+
+    return eqx.tree_at(_trunks, model, replace_fn=pack)
+
+
+def _prepare_trunks(model: BioMoleculeFlowTransformer, *, dtype: Any = None) -> BioMoleculeFlowTransformer:
+    return prepare_model(model, _trunks, dtype=dtype)
 
 
 def prepare(model: BioMoleculeFlowTransformer, *, dtype: Any = None) -> BioMoleculeFlowTransformer:
     """Pre-stack all four homogeneous trunks, pack SwiGLU ``[w1; w3]`` weights, and optionally cast projections."""
-    esmc = model.esmc.prestacked() if model.esmc is not None else None
-    e1 = model.e1.prestacked() if model.e1 is not None else None
+    esmc = None if model.esmc is None else model.esmc.prestacked()
+    e1 = None if model.e1 is None else model.e1.prestacked()
     fold = _pack_swiglu(_prepare_trunks(_without_plms(model), dtype=dtype))
-    if esmc is None and e1 is None:
-        return fold
-    return eqx.tree_at(lambda m: (m.esmc, m.e1), fold, (esmc, e1), is_leaf=lambda x: x is None)
+    return (
+        fold
+        if (esmc is None and e1 is None)
+        else eqx.tree_at(lambda m: (m.esmc, m.e1), fold, (esmc, e1), is_leaf=lambda x: x is None)
+    )
 
 
 def prepare_confidence(model: SimpleFold2Confidence, *, dtype: Any = None) -> SimpleFold2Confidence:
@@ -182,17 +162,18 @@ def prepare_confidence(model: SimpleFold2Confidence, *, dtype: Any = None) -> Si
 
 
 def _validate_plm[M: (EsmcModel, E1Model)](
-    plm: Pending[M] | M | None, cls: type[M], expected_dim: int, expected_layers: int, name: str, label: str
+    plm: Pending[M] | M | None, cls: type[M], name: str, label: str, expected: tuple[int, int] | None = None
 ) -> M | None:
     if plm is None:
         return None
     shape = plm.shape if isinstance(plm, Pending) else plm
     if not isinstance(shape, cls):
         raise TypeError(f"{name} must be an {cls.__name__}, Pending[{cls.__name__}], or None")
-    if shape.config.hidden_size != expected_dim:
-        raise ValueError(f"{label} hidden_size must match the fold config's {label} embedding dimension")
-    if shape.config.num_hidden_layers + 1 != expected_layers:
-        raise ValueError(f"{label} num_hidden_layers + 1 must match the fold config's {label} layer count")
+    if expected is not None:
+        if shape.config.hidden_size != expected[0]:
+            raise ValueError(f"{label} hidden_size must match the fold config's {label} embedding dimension")
+        if shape.config.num_hidden_layers + 1 != expected[1]:
+            raise ValueError(f"{label} num_hidden_layers + 1 must match the fold config's {label} layer count")
     return shape
 
 
@@ -213,9 +194,9 @@ def load_model(
         None if entry is not None else weights, "simplefold2", (entry or CATALOG[DEFAULT_WEIGHTS]).file
     )
     esmc_shape = _validate_plm(
-        esmc, EsmcModel, config.resolved_plm_dims[1], config.resolved_plm_num_layers[1], "esmc", "ESM-C"
+        esmc, EsmcModel, "esmc", "ESM-C", (config.resolved_plm_dims[1], config.resolved_plm_num_layers[1])
     )
-    e1_shape = _validate_plm(e1, E1Model, config.resolved_plm_dims[0], config.resolved_plm_num_layers[0], "e1", "E1")
+    e1_shape = _validate_plm(e1, E1Model, "e1", "E1", (config.resolved_plm_dims[0], config.resolved_plm_num_layers[0]))
 
     shape = eqx.filter_eval_shape(BioMoleculeFlowTransformer, config, key=jax.random.key(0))
     prep = load_prepare(_prepare_trunks, stacked=stacked, precision=precision, default=_default_precision())
@@ -246,19 +227,17 @@ def load_confidence_model(
 ) -> Pending[SimpleFold2Confidence]:
     """Stream SimpleFold2-Confidence (live 3B trunk + 4-block confidence head)."""
     default_trunk, default_head = simplefold2_confidence()
-    trunk_source = checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, "model.safetensors.index.json")
-    head_source = checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, CONFIDENCE_HEAD_FILE)
     default_prec = _default_precision()
     pending_trunk = load_weights_async(
         eqx.filter_eval_shape(BioMoleculeFlowTransformer, trunk_config or default_trunk, key=jax.random.key(0)),
-        trunk_source,
+        checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, "model.safetensors.index.json"),
         prepare=load_prepare(_prepare_trunks, stacked=stacked, precision=precision, default=default_prec),
         cache=cache,
     )
     pending_trunk = pending_trunk.then(_pack_swiglu, shape=eqx.filter_eval_shape(_pack_swiglu, pending_trunk.shape))
     pending_head = load_weights_async(
         eqx.filter_eval_shape(ConfidenceHead, head_config or default_head, key=jax.random.key(0)),
-        head_source,
+        checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, CONFIDENCE_HEAD_FILE),
         prepare=load_prepare(
             lambda h, dtype=None: prepare_model(h, dtype=dtype),
             stacked=False,
@@ -307,8 +286,7 @@ class Prediction(RankedPrediction):
         )
 
     def samples(self) -> list[Sample]:
-        coords = np.asarray(self.coords)[:, self.job.atom_mask]
-        atom_token = self.job.compact_atom_token
+        coords, atom_token = np.asarray(self.coords)[:, self.job.atom_mask], self.job.compact_atom_token
         summaries: Sequence[ConfidenceSummary | None] = self.summaries or [None] * len(coords)
         return [
             make_sample(
@@ -343,81 +321,6 @@ class FoldOptions(PredictionOptions, total=False):
     smiles_to_ccd: bool
 
 
-def _plm_precision(precision: Precision | None) -> Precision:
-    return resolve_precision(
-        precision, default="bf16" if jax.default_backend() != "cpu" or stage_backend_available() else "fp32"
-    )
-
-
-def _compute_esmc(
-    esmc: EsmcModel | None,
-    prepared: JobFeatures,
-    cfg: ModelConfig,
-    precision: Precision,
-    *,
-    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
-    lm_input: str = "soft",
-) -> np.ndarray:
-    if esmc is None:
-        return np.zeros(
-            (1, prepared.n_token, cfg.resolved_plm_num_layers[1], cfg.resolved_plm_dims[1]), dtype=np.float32
-        )
-    return esmc_hidden_states(
-        esmc,
-        n_tokens=prepared.n_token,
-        is_protein=prepared.features["is_protein"],
-        full_seqs=prepared.full_seqs,
-        seq_gather_idxs=prepared.seq_gather_idxs,
-        seq_scatter_idxs=prepared.seq_scatter_idxs,
-        prot_seq=prepared.prot_seq,
-        max_chain_len=cfg.plm.esmc_max_full_seq_len,
-        max_total_len=cfg.plm.esmc_max_total_seq_len,
-        precision=precision,
-        soft_probs_by_pos=soft_probs_by_pos,
-        lm_input="hard" if lm_input == "hard" else "soft",
-    )
-
-
-def _compute_e1(
-    e1: E1Model | None,
-    prepared: JobFeatures,
-    cfg: ModelConfig,
-    seed: int,
-    precision: Precision,
-    tokenizer: E1Tokenizer | None = None,
-    *,
-    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
-    lm_input: str = "soft",
-) -> np.ndarray:
-    if e1 is None:
-        return np.zeros(
-            (1, prepared.n_token, cfg.resolved_plm_num_layers[0], cfg.resolved_plm_dims[0]), dtype=np.float32
-        )
-    msa_in = sample_msa_inputs(
-        full_seqs=prepared.full_seqs,
-        seq_scatter_idxs=prepared.seq_scatter_idxs,
-        chain_msas=prepared.chain_msas,
-        rng=np.random.default_rng(seed),
-        n_msa=cfg.plm.n_msa,
-        max_msa_seqlen=cfg.plm.max_msa_seqlen,
-        max_context_tokens=cfg.plm.max_msa_context_tokens,
-        e1_max_query_len=cfg.plm.e1_max_query_len,
-        tokenizer=tokenizer or E1Tokenizer(max_num_positions_within_seq=cfg.plm.e1_max_query_len),
-    )
-    return e1_hidden_states(
-        e1,
-        n_tokens=prepared.n_token,
-        e1_batch=msa_in["e1_batch"],
-        e1_chains=msa_in["e1_chains"],
-        e1_query_mask=msa_in["e1_query_mask"],
-        seq_gather_idxs=prepared.seq_gather_idxs,
-        seq_scatter_idxs=prepared.seq_scatter_idxs,
-        precision=precision,
-        soft_probs_by_pos=soft_probs_by_pos,
-        lm_input="hard" if lm_input == "hard" else "soft",
-    )
-
-
 def _embed_samples(
     esmc: Pending[EsmcModel] | EsmcModel | None,
     e1: Pending[E1Model] | E1Model | None,
@@ -428,49 +331,65 @@ def _embed_samples(
     base_seed: int,
     precision: Precision,
     soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
-    lm_input: str = "soft",
+    lm_input: Literal["soft", "hard"] = "soft",
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     has_msa = bool(prepared.chain_msas)
     loaded_e1 = e1.result() if isinstance(e1, Pending) else e1
-    tok = E1Tokenizer(max_num_positions_within_seq=cfg.plm.e1_max_query_len)
-    e1_list = (
-        [
-            _compute_e1(
-                loaded_e1,
-                prepared,
-                cfg,
-                base_seed + i,
-                precision,
-                tokenizer=tok,
-                soft_probs_by_pos=soft_probs_by_pos,
-                lm_input=lm_input,
-            )
-            for i in range(n_samples)
+    if loaded_e1 is None:
+        e1_list = [
+            np.zeros((1, prepared.n_token, cfg.resolved_plm_num_layers[0], cfg.resolved_plm_dims[0]), np.float32)
         ]
-        if has_msa
-        else [
-            _compute_e1(
-                loaded_e1,
-                prepared,
-                cfg,
-                base_seed,
-                precision,
+    else:
+        tok = E1Tokenizer(max_num_positions_within_seq=cfg.plm.e1_max_query_len)
+        e1_list = []
+        for i in range(n_samples if has_msa else 1):
+            msa_in = sample_msa_inputs(
+                full_seqs=prepared.full_seqs,
+                seq_scatter_idxs=prepared.seq_scatter_idxs,
+                chain_msas=prepared.chain_msas,
+                rng=np.random.default_rng(base_seed + i),
+                n_msa=cfg.plm.n_msa,
+                max_msa_seqlen=cfg.plm.max_msa_seqlen,
+                max_context_tokens=cfg.plm.max_msa_context_tokens,
+                e1_max_query_len=cfg.plm.e1_max_query_len,
                 tokenizer=tok,
-                soft_probs_by_pos=soft_probs_by_pos,
-                lm_input=lm_input,
             )
-        ]
-        * n_samples
-    )
-    if loaded_e1 is not None:
+            e1_list.append(
+                e1_hidden_states(
+                    loaded_e1,
+                    n_tokens=prepared.n_token,
+                    e1_batch=msa_in["e1_batch"],
+                    e1_chains=msa_in["e1_chains"],
+                    e1_query_mask=msa_in["e1_query_mask"],
+                    seq_gather_idxs=prepared.seq_gather_idxs,
+                    seq_scatter_idxs=prepared.seq_scatter_idxs,
+                    precision=precision,
+                    soft_probs_by_pos=soft_probs_by_pos,
+                    lm_input=lm_input,
+                )
+            )
         release_device_weights(partition_params(loaded_e1)[0], n_tokens=prepared.n_token)
+
     loaded_esmc = esmc.result() if isinstance(esmc, Pending) else esmc
-    esmc_raw = _compute_esmc(
-        loaded_esmc, prepared, cfg, precision, soft_probs_by_pos=soft_probs_by_pos, lm_input=lm_input
-    )
-    if loaded_esmc is not None:
+    if loaded_esmc is None:
+        esmc_raw = np.zeros((1, prepared.n_token, cfg.resolved_plm_num_layers[1], cfg.resolved_plm_dims[1]), np.float32)
+    else:
+        esmc_raw = esmc_hidden_states(
+            loaded_esmc,
+            n_tokens=prepared.n_token,
+            is_protein=prepared.features["is_protein"],
+            full_seqs=prepared.full_seqs,
+            seq_gather_idxs=prepared.seq_gather_idxs,
+            seq_scatter_idxs=prepared.seq_scatter_idxs,
+            prot_seq=prepared.prot_seq,
+            max_chain_len=cfg.plm.esmc_max_full_seq_len,
+            max_total_len=cfg.plm.esmc_max_total_seq_len,
+            precision=precision,
+            soft_probs_by_pos=soft_probs_by_pos,
+            lm_input=lm_input,
+        )
         release_device_weights(partition_params(loaded_esmc)[0], n_tokens=prepared.n_token)
-    return [(e1_list[0], esmc_raw)] * n_samples if not has_msa else [(e1_raw, esmc_raw) for e1_raw in e1_list]
+    return [(e1_list[0], esmc_raw)] * n_samples if len(e1_list) == 1 else [(e1_raw, esmc_raw) for e1_raw in e1_list]
 
 
 @overload
@@ -485,8 +404,6 @@ def embed(
     precision: Precision | None = None,
     soft_inputs: SoftInputs | None = None,
 ) -> tuple[np.ndarray, np.ndarray]: ...
-
-
 @overload
 def embed(
     esmc: Pending[EsmcModel] | EsmcModel | None,
@@ -515,10 +432,8 @@ def embed(
     """Compute raw per-layer ``(e1_layers, esmc_layers)`` for ``job`` so PLMs can be released before folding."""
     if esmc is None and e1 is None:
         raise ValueError("pass at least one of esmc or e1 to embed()")
-    if esmc is not None and not isinstance(esmc.shape if isinstance(esmc, Pending) else esmc, EsmcModel):
-        raise TypeError("esmc must be an EsmcModel, Pending[EsmcModel], or None")
-    if e1 is not None and not isinstance(e1.shape if isinstance(e1, Pending) else e1, E1Model):
-        raise TypeError("e1 must be an E1Model, Pending[E1Model], or None")
+    _validate_plm(esmc, EsmcModel, "esmc", "ESM-C")
+    _validate_plm(e1, E1Model, "e1", "E1")
     cfg = config or simplefold2_3b()
     prepared, _, probs_by_pos = _resolve_job(
         job, soft_inputs, ref_scale=cfg.ref_scale, chirality_include_non_ligand=cfg.chirality_include_non_ligand
@@ -598,14 +513,22 @@ def _batched_features(prepared: JobFeatures, pad_to: PadTo | None, *, abstract: 
     return out
 
 
-def _pad_esm_layers(layers: Sequence[Array | np.ndarray], n_tokens: int, target_tokens: int) -> tuple[Array, ...]:
+def _pad_sample_layers(
+    samples: Sequence[Sequence[Array | np.ndarray]], n_tokens: int, target_tokens: int
+) -> list[tuple[Array, ...]]:
     pad = target_tokens - n_tokens
-    out = []
-    for x in layers:
-        arr = jnp.asarray(x)
-        arr = arr[None] if arr.ndim == 3 else arr
-        out.append(jnp.pad(arr, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad > 0 else arr)
-    return tuple(out)
+
+    def pad_one(layers: Sequence[Array | np.ndarray]) -> tuple[Array, ...]:
+        out = []
+        for x in layers:
+            arr = jnp.asarray(x)
+            arr = arr[None] if arr.ndim == 3 else arr
+            out.append(jnp.pad(arr, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad > 0 else arr)
+        return tuple(out)
+
+    if len(samples) > 1 and all(item is samples[0] for item in samples[1:]):
+        return [pad_one(samples[0])] * len(samples)
+    return [pad_one(item) for item in samples]
 
 
 def _resolve_job(
@@ -617,42 +540,29 @@ def _resolve_job(
     ref_scale: float = 5.0,
     chirality_include_non_ligand: bool = False,
 ) -> tuple[JobFeatures, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
-    def featurize(assembly: Assembly) -> JobFeatures:
-        return features_for_job(
-            assembly,
-            smiles_seed=smiles_seed,
-            smiles_to_ccd=smiles_to_ccd,
-            ref_scale=ref_scale,
-            chirality_include_non_ligand=chirality_include_non_ligand,
-        )
-
+    featurize = lambda a: features_for_job(  # noqa: E731
+        a,
+        smiles_seed=smiles_seed,
+        smiles_to_ccd=smiles_to_ccd,
+        ref_scale=ref_scale,
+        chirality_include_non_ligand=chirality_include_non_ligand,
+    )
     if soft_inputs is not None:
         return prepare_soft_inputs(job, soft_inputs, featurize)
     return (featurize(job) if isinstance(job, Assembly) else job), (), None
 
 
-def _apply_soft_restype(
-    prepared: JobFeatures,
-    feats: dict[str, Any],
-    soft_inputs: SoftInputs,
-    probs_by_pos: Mapping[tuple[str, int], np.ndarray],
-) -> None:
-    rows, probs = resolve_soft_rows(prepared, probs_by_pos)
-    channels = encode_soft_channels(probs, soft_inputs, tuple(range(20)), len(AF3_TOKENS))
-    feats["restype"] = feats["restype"].at[0, jnp.asarray(rows, dtype=jnp.int32)].set(channels.residues)
+class _PreparedRun(NamedTuple):
+    prepared: JobFeatures
+    rounded: tuple[RoundedResidue, ...]
+    probs_by_pos: dict[tuple[str, int], np.ndarray] | None
+    sampler: SamplerConfig
+    precision: Precision
+    trimul_kernel: TriangleKernel
+    statics: dict[str, Any]
 
 
-def _prepare_job(
-    shape: BioMoleculeFlowTransformer, job: Assembly | JobFeatures, options: FoldOptions
-) -> tuple[
-    JobFeatures,
-    tuple[RoundedResidue, ...],
-    dict[tuple[str, int], np.ndarray] | None,
-    SamplerConfig,
-    Precision,
-    TriangleKernel,
-    dict[str, Any],
-]:
+def _prepare_job(shape: BioMoleculeFlowTransformer, job: Assembly | JobFeatures, options: FoldOptions) -> _PreparedRun:
     validate_fold_options(options, FoldOptions)
     sampler = sampling_config(
         options.get("sampler") or shape.config.sampler,
@@ -676,7 +586,7 @@ def _prepare_job(
         "scale": shape.config.scale,
         "padded": options.get("pad_to") is not None,
     }
-    return prepared, rounded, probs_by_pos, sampler, precision, trimul_kernel, statics
+    return _PreparedRun(prepared, rounded, probs_by_pos, sampler, precision, trimul_kernel, statics)
 
 
 def _compile_stages(
@@ -694,9 +604,9 @@ def _compile_stages(
         statics,
         bind=_bind_stages,
         options=stage_compiler_options(2, tuned=1),
-        plan=lambda params, arrs: (
-            lambda _: (params, arrs[0], arrs[1]),
-            lambda outs: (params, arrs[0], outs[0][0], outs[0][1], arrs[2]),
+        plan=lambda p, arrs: (
+            lambda _: (p, arrs[0], arrs[1]),
+            lambda outs: (p, arrs[0], outs[0][0], outs[0][1], arrs[2]),
         ),
         token_count=target_tokens,
     )
@@ -711,9 +621,9 @@ def precompile(
 ) -> None:
     """Compile the ``encode`` and ``sample`` stages without transferring weights or feature arrays."""
     fold_shape = _without_plms(model.shape if isinstance(model, Pending) else model)
-    prepared, _, _, _, _, _, statics = _prepare_job(fold_shape, job, options)
+    run = _prepare_job(fold_shape, job, options)
     pad_to = options.get("pad_to")
-    target_tokens = prepared.n_token if pad_to is None else pad_to.tokens
+    target_tokens = run.prepared.n_token if pad_to is None else pad_to.tokens
     esm_abs = tuple(
         jax.ShapeDtypeStruct((1, target_tokens, n_l, d), jnp.float32)
         for n_l, d in zip(fold_shape.config.resolved_plm_num_layers, fold_shape.config.resolved_plm_dims, strict=True)
@@ -721,29 +631,23 @@ def precompile(
     k = random_key(key)
     _compile_stages(
         fold_shape,
-        _batched_features(prepared, pad_to, abstract=True),
+        _batched_features(run.prepared, pad_to, abstract=True),
         esm_abs,
         jax.ShapeDtypeStruct(k.shape, k.dtype),
-        statics,
+        run.statics,
         target_tokens,
     )
 
 
 def _precomputed_plm_layers(
-    prepared: JobFeatures,
-    options: FoldOptions,
-    *,
-    n_samples: int,
-    target_tokens: int,
+    prepared: JobFeatures, options: FoldOptions, *, n_samples: int, target_tokens: int
 ) -> list[tuple[Array, ...]] | None:
     if (per_sample := options.get("per_sample_esm_layers")) is not None:
         if len(per_sample) != n_samples:
             raise ValueError(f"per_sample_esm_layers length {len(per_sample)} != num_samples {n_samples}")
-        if n_samples > 1 and all(item is per_sample[0] for item in per_sample[1:]):
-            return [_pad_esm_layers(per_sample[0], prepared.n_token, target_tokens)] * n_samples
-        return [_pad_esm_layers(item, prepared.n_token, target_tokens) for item in per_sample]
+        return _pad_sample_layers(per_sample, prepared.n_token, target_tokens)
     if (shared := options.get("esm_layers")) is not None:
-        return [_pad_esm_layers(shared, prepared.n_token, target_tokens)] * n_samples
+        return _pad_sample_layers([shared] * n_samples, prepared.n_token, target_tokens)
     return None
 
 
@@ -758,12 +662,10 @@ def predict(
     loading = isinstance(model, Pending)
     shape = model.shape if loading else model
     fold_shape = _without_plms(shape)
-    prepared, rounded, probs_by_pos, sampler, precision, trimul_kernel, statics = _prepare_job(fold_shape, job, options)
-    keep_logits = should_keep_confidence_logits(options)
-
-    pad_to = options.get("pad_to")
-    target_tokens = prepared.n_token if pad_to is None else pad_to.tokens
-    n_samples = sampler.num_samples
+    run = _prepare_job(fold_shape, job, options)
+    prepared, sampler = run.prepared, run.sampler
+    keep_logits, pad_to = should_keep_confidence_logits(options), options.get("pad_to")
+    target_tokens, n_samples = prepared.n_token if pad_to is None else pad_to.tokens, sampler.num_samples
     base_key = random_key(key)
     sample_keys = jax.random.split(base_key, n_samples)
 
@@ -775,11 +677,14 @@ def predict(
 
     soft_inputs = options.get("soft_inputs")
     feats = _batched_features(prepared, pad_to, abstract=False)
-    if soft_inputs is not None and probs_by_pos is not None:
-        _apply_soft_restype(prepared, feats, soft_inputs, probs_by_pos)
+    if soft_inputs is not None and run.probs_by_pos is not None:
+        rows, probs = resolve_soft_rows(prepared, run.probs_by_pos)
+        channels = encode_soft_channels(probs, soft_inputs, tuple(range(20)), len(AF3_TOKENS))
+        feats["restype"] = feats["restype"].at[0, jnp.asarray(rows, dtype=jnp.int32)].set(channels.residues)
+
     if per_sample_layers is not None:
         encode_stage, sample_stage = _compile_stages(
-            fold_shape, feats, per_sample_layers[0], sample_keys[0], statics, target_tokens
+            fold_shape, feats, per_sample_layers[0], sample_keys[0], run.statics, target_tokens
         )
         network = model.result() if loading else model
     else:
@@ -792,21 +697,18 @@ def predict(
             n_samples=n_samples,
             base_seed=random_seed(base_key),
             precision=_plm_precision(options.get("precision")),
-            soft_probs_by_pos=probs_by_pos,
+            soft_probs_by_pos=run.probs_by_pos,
             lm_input="soft" if soft_inputs is None else soft_inputs.lm_input,
         )
-        if n_samples > 1 and all(item is raw_samples[0] for item in raw_samples[1:]):
-            per_sample_layers = [_pad_esm_layers(raw_samples[0], prepared.n_token, target_tokens)] * n_samples
-        else:
-            per_sample_layers = [_pad_esm_layers(item, prepared.n_token, target_tokens) for item in raw_samples]
+        per_sample_layers = _pad_sample_layers(raw_samples, prepared.n_token, target_tokens)
         encode_stage, sample_stage = _compile_stages(
-            fold_shape, feats, per_sample_layers[0], sample_keys[0], statics, target_tokens
+            fold_shape, feats, per_sample_layers[0], sample_keys[0], run.statics, target_tokens
         )
 
     params, _ = partition_params(_without_plms(network))
-    coords_list: list[np.ndarray] = []
     shared_layers = all(layer is per_sample_layers[0] for layer in per_sample_layers[1:])
     cached_enc: tuple[Array, Array] | None = None
+    coords_list: list[np.ndarray] = []
     with _pure_bf16_linear():
         for i in range(n_samples):
             if shared_layers and cached_enc is not None:
@@ -826,11 +728,11 @@ def predict(
                 total=sampler.num_steps,
                 unit="steps",
             )
-            coords_list.append(np.asarray(to_host_numpy(xyz[: prepared.n_atom]), dtype=np.float32))
+            coords_list.append(_host_f32(xyz[: prepared.n_atom]))
     coords = np.stack(coords_list, axis=0)
 
     if (conf_model := options.get("confidence_model")) is None:
-        return Prediction(coords=jnp.asarray(coords), job=prepared, rounded_residues=rounded)
+        return Prediction(coords=jnp.asarray(coords), job=prepared, rounded_residues=run.rounded)
 
     conf_loading = isinstance(conf_model, Pending)
     conf_shape = conf_model.shape if conf_loading else conf_model
@@ -839,7 +741,7 @@ def predict(
         compilation_cache,
         conf_shape,
         (jax.ShapeDtypeStruct((n_atom_alloc, 3), jnp.float32), feats, per_sample_layers[0]),
-        {"precision": precision, "trimul_kernel": trimul_kernel, "padded": pad_to is not None},
+        {"precision": run.precision, "trimul_kernel": run.trimul_kernel, "padded": pad_to is not None},
         bind=_bind_confidence,
         options=stage_compiler_options(1, tuned=None),
         plan=lambda p, arrs: (lambda _: (p, arrs[0], arrs[1], arrs[2]),),
@@ -857,14 +759,19 @@ def predict(
             if n_atom_alloc > n_atom_real:
                 xyz_in[:n_atom_real] = xyz_centered
             out = run_stage("confidence", conf_stage, conf_params, jnp.asarray(xyz_in), feats, per_sample_layers[i])
-            pae_l = np.asarray(to_host_numpy(out["pae_logits"][0, :n_tok_real, :n_tok_real]), dtype=np.float32)
-            pde_l = np.asarray(to_host_numpy(out["pde_logits"][0, :n_tok_real, :n_tok_real]), dtype=np.float32)
-            dist_l = np.asarray(to_host_numpy(out["distogram_logits"][0, :n_tok_real, :n_tok_real]), dtype=np.float32)
-            plddt = np.asarray(to_host_numpy(out["plddt"][0, :n_atom_real]), dtype=np.float32)
+            pae_l = _host_f32(out["pae_logits"][0, :n_tok_real, :n_tok_real])
+            pde_l = _host_f32(out["pde_logits"][0, :n_tok_real, :n_tok_real])
+            dist_l = _host_f32(out["distogram_logits"][0, :n_tok_real, :n_tok_real])
+            plddt = _host_f32(out["plddt"][0, :n_atom_real])
             distos.append(dist_l)
             if keep_logits:
-                plddt_l = np.asarray(to_host_numpy(out["plddt_logits"][0, :n_atom_real]), dtype=np.float32)
-                raw_logits.append({"pae_logits": pae_l, "pde_logits": pde_l, "plddt_logits": plddt_l})
+                raw_logits.append(
+                    {
+                        "pae_logits": pae_l,
+                        "pde_logits": pde_l,
+                        "plddt_logits": _host_f32(out["plddt_logits"][0, :n_atom_real]),
+                    }
+                )
             summaries.append(
                 summarize_confidence(
                     atom_array=prepared.atom_array,
@@ -882,26 +789,24 @@ def predict(
                 )
             )
 
-    summaries_tuple = tuple(summaries)
+    st = tuple(summaries)
     conf_out = ConfidenceOutputs(
         plddt_token=None,
-        plddt_atom=np.stack([s.plddt_atom for s in summaries_tuple]),
+        plddt_atom=np.stack([s.plddt_atom for s in st]),
         plddt_logits=np.stack([r["plddt_logits"] for r in raw_logits]) if keep_logits else None,
-        pae=np.stack([s.pae for s in summaries_tuple]),
+        pae=np.stack([s.pae for s in st]),
         pae_logits=np.stack([r["pae_logits"] for r in raw_logits]) if keep_logits else None,
-        pde=np.stack([s.pde for s in summaries_tuple]),
+        pde=np.stack([s.pde for s in st]),
         pde_logits=np.stack([r["pde_logits"] for r in raw_logits]) if keep_logits else None,
-        ptm=np.array([s.ptm for s in summaries_tuple], dtype=np.float32),
-        iptm=np.array([0.0 if s.iptm is None else s.iptm for s in summaries_tuple], dtype=np.float32),
-        ranking_score=np.array([s.ranking_score for s in summaries_tuple], dtype=np.float32),
-        has_clash=np.array([s.has_clash for s in summaries_tuple], dtype=bool),
-        disorder=np.array([s.fraction_disordered for s in summaries_tuple], dtype=np.float32),
+        ptm=np.array([s.ptm for s in st], np.float32),
+        iptm=np.array([0.0 if s.iptm is None else s.iptm for s in st], np.float32),
+        ranking_score=np.array([s.ranking_score for s in st], np.float32),
+        has_clash=np.array([s.has_clash for s in st], bool),
+        disorder=np.array([s.fraction_disordered for s in st], np.float32),
         extra={
-            "gpde": np.array([s.gpde for s in summaries_tuple], dtype=np.float32),
-            "complex_iplddt": np.array([s.complex_iplddt for s in summaries_tuple], dtype=np.float32),
-            "complex_ipde": np.array(
-                [np.nan if s.complex_ipde is None else s.complex_ipde for s in summaries_tuple], dtype=np.float32
-            ),
+            "gpde": np.array([s.gpde for s in st], np.float32),
+            "complex_iplddt": np.array([s.complex_iplddt for s in st], np.float32),
+            "complex_ipde": np.array([np.nan if s.complex_ipde is None else s.complex_ipde for s in st], np.float32),
         },
     )
     return Prediction(
@@ -909,6 +814,6 @@ def predict(
         job=prepared,
         confidence=conf_out,
         distogram_logits=jnp.asarray(np.stack(distos, axis=0)),
-        summaries=summaries_tuple,
-        rounded_residues=rounded,
+        summaries=st,
+        rounded_residues=run.rounded,
     )

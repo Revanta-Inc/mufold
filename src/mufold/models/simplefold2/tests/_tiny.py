@@ -32,15 +32,11 @@ def spread_tree(tree, seed: int = 0, std: float = 0.1):
 
 
 def tiny_model_config(*, multiple_of: int = 16, bond_dim: int = 256) -> ModelConfig:
-    token_rope = RoPEConfig(embed_dim=32, num_heads=2, num_axes=4, base=(2000.0, 10.0, 10.0, 10.0))
-    atom_rope = RoPEConfig(embed_dim=32, num_heads=2, num_axes=4, base=(2000.0, 20.0, 20.0, 20.0))
+    token_rope = RoPEConfig(32, 2, 4, (2000.0, 10.0, 10.0, 10.0))
+    atom_rope = RoPEConfig(32, 2, 4, (2000.0, 20.0, 20.0, 20.0))
     return ModelConfig(
         name="TinySimpleFold2",
         hidden_size=32,
-        num_heads=2,
-        atom_hidden_size_enc=16,
-        atom_hidden_size_dec=16,
-        atom_num_heads=1,
         encoding_trunk=TrunkConfig(2, 32, 2, mlp_ratio=2.0, is_dit=False, rope=token_rope, multiple_of=multiple_of),
         flow_trunk=TrunkConfig(2, 32, 2, mlp_ratio=2.0, is_dit=True, rope=token_rope, multiple_of=multiple_of),
         atom_encoder=TrunkConfig(
@@ -67,9 +63,9 @@ def tiny_model_config(*, multiple_of: int = 16, bond_dim: int = 256) -> ModelCon
             mask_n_keys=8,
             multiple_of=multiple_of,
         ),
-        coord_embedder=FourierConfig(in_dim=3, num_freqs=8, max_period=20.0),
-        index_embedder=FourierConfig(in_dim=1, num_freqs=8, max_period=2000.0),
-        time_embedder=FourierConfig(in_dim=1, num_freqs=8, max_period=10.0, embed_mlp=False, embed_dim=32),
+        coord_embedder=FourierConfig(3, 8, 20.0),
+        index_embedder=FourierConfig(1, 8, 2000.0),
+        time_embedder=FourierConfig(1, 8, 10.0, embed_mlp=False, embed_dim=32),
         bond_dim=bond_dim,
         plm_dims=(12, 16),
         plm_num_layers=(3, 4),
@@ -85,7 +81,7 @@ def tiny_confidence_head_config(*, multiple_of: int = 16) -> ConfidenceHeadConfi
         num_heads=2,
         mlp_ratio=2.0,
         multiple_of=multiple_of,
-        rope=RoPEConfig(embed_dim=32, num_heads=2, num_axes=4, base=(2000.0, 10.0, 10.0, 10.0)),
+        rope=RoPEConfig(32, 2, 4, (2000.0, 10.0, 10.0, 10.0)),
         max_atoms_per_token=24,
     )
 
@@ -99,8 +95,6 @@ def tiny_e1_config() -> E1Config:
         num_attention_heads=2,
         num_key_value_heads=2,
         max_num_sequences=16,
-        max_num_positions_within_seq=64,
-        max_num_positions_global=256,
         global_attention_every_n_layers=2,
     )
 

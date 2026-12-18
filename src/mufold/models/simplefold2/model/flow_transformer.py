@@ -137,7 +137,7 @@ class BioMoleculeFlowTransformer(eqx.Module):
             else None
         )
 
-        h, a_enc, a_dec = config.hidden_size, config.atom_hidden_size_enc, config.atom_hidden_size_dec
+        h, a_enc, a_dec = config.hidden_size, config.atom_encoder.hidden_size, config.atom_decoder.hidden_size
         self.flow_latent_project = LinearProjector(h * 2, h, key=keys[11])
         self.atom_encoder_down_proj = LinearProjector(h, a_enc, key=keys[12])
         self.atom_encoder_up_proj = LinearProjector(a_enc, h, key=keys[13])
