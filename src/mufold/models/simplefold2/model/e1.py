@@ -10,6 +10,7 @@ from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
+from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import load_prepare, load_weights_async, prepare_model
 from mufold.models.simplefold2.config import E1Config, e1_600m
 from mufold.nn.embedding import Embedding
@@ -18,7 +19,16 @@ from mufold.nn.precision import Precision, cast, precision_jit
 from mufold.nn.scan import Stacked, stack_blocks
 from mufold.weights import checkpoint_path
 
-__all__ = ["E1Model", "E1Tokenizer", "load_e1", "prepare_e1"]
+__all__ = [
+    "E1_AA_IDS",
+    "E1_VOCAB",
+    "E1_VOCAB_SIZE",
+    "E1Model",
+    "E1Tokenizer",
+    "load_e1",
+    "prepare_e1",
+    "soft_e1_tokens",
+]
 
 E1_VOCAB: dict[str, int] = {
     "<pad>": 0,
@@ -31,7 +41,29 @@ E1_VOCAB: dict[str, int] = {
     "2": 7,
     **{chr(ord("A") + i): 8 + i for i in range(26)},
 }
+E1_VOCAB_SIZE = len(E1_VOCAB)
+E1_AA_IDS: tuple[int, ...] = tuple(E1_VOCAB[a] for a in AMINO_ACIDS)
 _E1_BOUNDARY_IDS = (E1_VOCAB["<bos>"], E1_VOCAB["<eos>"], E1_VOCAB["1"], E1_VOCAB["2"], E1_VOCAB["<pad>"])
+
+
+def soft_e1_tokens(
+    input_ids: Array,
+    batch_idx: Array | np.ndarray,
+    pos_idx: Array | np.ndarray,
+    probabilities: Array | np.ndarray,
+    *,
+    soft: bool = True,
+) -> Array:
+    """Build pure-JAX E1 inputs: hard token ids ``[B, L]`` or soft weights ``[B, L, E1_VOCAB_SIZE]``."""
+    ids_in = jnp.asarray(input_ids, dtype=jnp.int32)
+    b_idx, p_idx = jnp.asarray(batch_idx, dtype=jnp.int32), jnp.asarray(pos_idx, dtype=jnp.int32)
+    probs = jnp.asarray(probabilities)
+    aa_ids = jnp.asarray(E1_AA_IDS, dtype=jnp.int32)
+    if not soft:
+        return ids_in.at[b_idx, p_idx].set(aa_ids[jax.lax.stop_gradient(probs.argmax(-1))])
+    base = jax.nn.one_hot(ids_in, E1_VOCAB_SIZE, dtype=probs.dtype)
+    soft_rows = jnp.zeros((probs.shape[0], E1_VOCAB_SIZE), dtype=probs.dtype).at[:, aa_ids].set(probs)
+    return base.at[b_idx, p_idx].set(soft_rows)
 
 
 class E1Tokenizer:
@@ -249,17 +281,30 @@ class E1Model(eqx.Module):
     @precision_jit
     def __call__(
         self,
-        input_ids: Int[Array, "b l"],
+        input_ids: Int[Array, "b l"] | None,
         within_seq_position_ids: Int[Array, "b l"],
         global_position_ids: Int[Array, "b l"],
         sequence_ids: Int[Array, "b l"],
         *,
         gather: Int[Array, "b g"] | None = None,
+        soft_tokens: Float[Array, "b l v"] | None = None,
+        inputs_embeds: Float[Array, "b l c"] | None = None,
+        remat: bool = False,
         precision: Precision | None = None,
     ) -> Float[Array, "n_layers_plus_1 b s c"]:
         """Return all ``num_hidden_layers + 1`` hidden states (or gathered query positions)."""
         seq_ids = sequence_ids.astype(jnp.int32)
-        x = self.embed_tokens(input_ids.astype(jnp.int32)) + self.embed_seq_id(jnp.maximum(seq_ids, 0))
+        if soft_tokens is not None:
+            table = self.embed_tokens.weight
+            tok_emb = jnp.matmul(
+                soft_tokens.astype(jnp.float32), table.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
+            ).astype(table.dtype)
+        elif inputs_embeds is not None:
+            tok_emb = inputs_embeds
+        else:
+            assert input_ids is not None
+            tok_emb = self.embed_tokens(input_ids.astype(jnp.int32))
+        x = tok_emb + self.embed_seq_id(jnp.maximum(seq_ids, 0))
         seq_len = seq_ids.shape[1]
 
         valid = seq_ids >= 0
@@ -290,13 +335,16 @@ class E1Model(eqx.Module):
                 )
                 return layer(carry, rotary, jnp.where(is_glob, global_mask, within_mask)), keep(carry)
 
-            x, pre_states = jax.lax.scan(scan_step, x, (stacked.params, jnp.asarray(is_global_flags, dtype=jnp.bool_)))
+            body = jax.checkpoint(scan_step) if remat else scan_step
+            x, pre_states = jax.lax.scan(body, x, (stacked.params, jnp.asarray(is_global_flags, dtype=jnp.bool_)))
             return jnp.concatenate([pre_states, keep(self.norm(x))[None]], axis=0)
 
         states = []
         for layer, is_glob in zip(self.layers, is_global_flags, strict=True):
             states.append(keep(x))
-            x = layer(x, global_rotary if is_glob else within_rotary, global_mask if is_glob else within_mask)
+            rotary = global_rotary if is_glob else within_rotary
+            mask = global_mask if is_glob else within_mask
+            x = jax.checkpoint(layer)(x, rotary, mask) if remat else layer(x, rotary, mask)
         states.append(keep(self.norm(x)))
         return jnp.stack(states, axis=0)
 

@@ -189,6 +189,7 @@ def run_predict(
                 key=prepared.seed,
                 num_samples=prepared.num_samples or 1,
                 precision=precision,
+                soft_inputs=prepared.soft_inputs,
             )
     return module.predict(
         loaded.pending, prepared.job, key=prepared.seed, kernel=kernel, precision=precision, **options

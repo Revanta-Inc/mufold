@@ -364,12 +364,15 @@ def project_pair_bias(
     if z.ndim >= 3:
         n = int(z.shape[-3])
         rc = row_chunk_size(n, int(z.shape[-2]) * int(z.shape[-1]) * 4, budget=512 << 20, chunk_size=row_chunk)
-        out = map_rows(
-            n,
-            lambda i0, size: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-3))),
-            chunk_size=rc,
-            axis=-3,
-        )
+        if rc < n:
+            out = map_rows(
+                n,
+                lambda i0, size: lin_z(norm_z(jax.lax.dynamic_slice_in_dim(z, i0, size, axis=-3))),
+                chunk_size=rc,
+                axis=-3,
+            )
+        else:
+            out = lin_z(norm_z(z))
     else:
         out = lin_z(norm_z(z))
     if out_dtype is not None and out.dtype != out_dtype:

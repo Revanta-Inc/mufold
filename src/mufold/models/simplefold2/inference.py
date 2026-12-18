@@ -27,6 +27,7 @@ from mufold.models.simplefold2.config import (
     simplefold2_3b,
     simplefold2_confidence,
 )
+from mufold.models.simplefold2.data.constants import AF3_TOKENS
 from mufold.models.simplefold2.data.featurize import JobFeatures, features_for_job, pad_features
 from mufold.models.simplefold2.data.msa import sample_msa_inputs
 from mufold.models.simplefold2.model.e1 import E1Model, E1Tokenizer, load_e1
@@ -58,6 +59,14 @@ from mufold.options import (
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.progress import run_stage
+from mufold.soft import (
+    RoundedResidue,
+    SoftInputs,
+    encode_soft_channels,
+    prepare_soft_inputs,
+    resolve_soft_rows,
+    rounded_metadata,
+)
 from mufold.weights import checkpoint_path
 
 __all__ = [
@@ -271,6 +280,11 @@ class Prediction(RankedPrediction):
     confidence: ConfidenceOutputs | None = None
     distogram_logits: Float[Array, "num_samples n_token n_token n_bins"] | None = None
     summaries: tuple[ConfidenceSummary, ...] = ()
+    rounded_residues: tuple[RoundedResidue, ...] = ()
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        return rounded_metadata(self.rounded_residues)
 
     @property
     def ranking(self) -> np.ndarray:
@@ -335,7 +349,15 @@ def _plm_precision(precision: Precision | None) -> Precision:
     )
 
 
-def _compute_esmc(esmc: EsmcModel | None, prepared: JobFeatures, cfg: ModelConfig, precision: Precision) -> np.ndarray:
+def _compute_esmc(
+    esmc: EsmcModel | None,
+    prepared: JobFeatures,
+    cfg: ModelConfig,
+    precision: Precision,
+    *,
+    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
+    lm_input: str = "soft",
+) -> np.ndarray:
     if esmc is None:
         return np.zeros(
             (1, prepared.n_token, cfg.resolved_plm_num_layers[1], cfg.resolved_plm_dims[1]), dtype=np.float32
@@ -351,6 +373,8 @@ def _compute_esmc(esmc: EsmcModel | None, prepared: JobFeatures, cfg: ModelConfi
         max_chain_len=cfg.plm.esmc_max_full_seq_len,
         max_total_len=cfg.plm.esmc_max_total_seq_len,
         precision=precision,
+        soft_probs_by_pos=soft_probs_by_pos,
+        lm_input="hard" if lm_input == "hard" else "soft",
     )
 
 
@@ -361,6 +385,9 @@ def _compute_e1(
     seed: int,
     precision: Precision,
     tokenizer: E1Tokenizer | None = None,
+    *,
+    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
+    lm_input: str = "soft",
 ) -> np.ndarray:
     if e1 is None:
         return np.zeros(
@@ -386,6 +413,8 @@ def _compute_e1(
         seq_gather_idxs=prepared.seq_gather_idxs,
         seq_scatter_idxs=prepared.seq_scatter_idxs,
         precision=precision,
+        soft_probs_by_pos=soft_probs_by_pos,
+        lm_input="hard" if lm_input == "hard" else "soft",
     )
 
 
@@ -398,19 +427,47 @@ def _embed_samples(
     n_samples: int,
     base_seed: int,
     precision: Precision,
+    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None = None,
+    lm_input: str = "soft",
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     has_msa = bool(prepared.chain_msas)
     loaded_e1 = e1.result() if isinstance(e1, Pending) else e1
     tok = E1Tokenizer(max_num_positions_within_seq=cfg.plm.e1_max_query_len)
     e1_list = (
-        [_compute_e1(loaded_e1, prepared, cfg, base_seed + i, precision, tokenizer=tok) for i in range(n_samples)]
+        [
+            _compute_e1(
+                loaded_e1,
+                prepared,
+                cfg,
+                base_seed + i,
+                precision,
+                tokenizer=tok,
+                soft_probs_by_pos=soft_probs_by_pos,
+                lm_input=lm_input,
+            )
+            for i in range(n_samples)
+        ]
         if has_msa
-        else [_compute_e1(loaded_e1, prepared, cfg, base_seed, precision, tokenizer=tok)] * n_samples
+        else [
+            _compute_e1(
+                loaded_e1,
+                prepared,
+                cfg,
+                base_seed,
+                precision,
+                tokenizer=tok,
+                soft_probs_by_pos=soft_probs_by_pos,
+                lm_input=lm_input,
+            )
+        ]
+        * n_samples
     )
     if loaded_e1 is not None:
         release_device_weights(partition_params(loaded_e1)[0], n_tokens=prepared.n_token)
     loaded_esmc = esmc.result() if isinstance(esmc, Pending) else esmc
-    esmc_raw = _compute_esmc(loaded_esmc, prepared, cfg, precision)
+    esmc_raw = _compute_esmc(
+        loaded_esmc, prepared, cfg, precision, soft_probs_by_pos=soft_probs_by_pos, lm_input=lm_input
+    )
     if loaded_esmc is not None:
         release_device_weights(partition_params(loaded_esmc)[0], n_tokens=prepared.n_token)
     return [(e1_list[0], esmc_raw)] * n_samples if not has_msa else [(e1_raw, esmc_raw) for e1_raw in e1_list]
@@ -426,6 +483,7 @@ def embed(
     num_samples: None = None,
     config: ModelConfig | None = None,
     precision: Precision | None = None,
+    soft_inputs: SoftInputs | None = None,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -439,6 +497,7 @@ def embed(
     num_samples: int,
     config: ModelConfig | None = None,
     precision: Precision | None = None,
+    soft_inputs: SoftInputs | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray]]: ...
 
 
@@ -451,6 +510,7 @@ def embed(
     num_samples: int | None = None,
     config: ModelConfig | None = None,
     precision: Precision | None = None,
+    soft_inputs: SoftInputs | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | list[tuple[np.ndarray, np.ndarray]]:
     """Compute raw per-layer ``(e1_layers, esmc_layers)`` for ``job`` so PLMs can be released before folding."""
     if esmc is None and e1 is None:
@@ -459,15 +519,20 @@ def embed(
         raise TypeError("esmc must be an EsmcModel, Pending[EsmcModel], or None")
     if e1 is not None and not isinstance(e1.shape if isinstance(e1, Pending) else e1, E1Model):
         raise TypeError("e1 must be an E1Model, Pending[E1Model], or None")
-    prepared = features_for_job(job) if isinstance(job, Assembly) else job
+    cfg = config or simplefold2_3b()
+    prepared, _, probs_by_pos = _resolve_job(
+        job, soft_inputs, ref_scale=cfg.ref_scale, chirality_include_non_ligand=cfg.chirality_include_non_ligand
+    )
     samples = _embed_samples(
         esmc,
         e1,
         prepared,
-        config or simplefold2_3b(),
+        cfg,
         n_samples=1 if num_samples is None else num_samples,
         base_seed=random_seed(key),
         precision=_plm_precision(precision),
+        soft_probs_by_pos=probs_by_pos,
+        lm_input="soft" if soft_inputs is None else soft_inputs.lm_input,
     )
     return samples[0] if num_samples is None else samples
 
@@ -543,9 +608,51 @@ def _pad_esm_layers(layers: Sequence[Array | np.ndarray], n_tokens: int, target_
     return tuple(out)
 
 
+def _resolve_job(
+    job: Assembly | JobFeatures,
+    soft_inputs: SoftInputs | None = None,
+    *,
+    smiles_seed: int = 0,
+    smiles_to_ccd: bool = True,
+    ref_scale: float = 5.0,
+    chirality_include_non_ligand: bool = False,
+) -> tuple[JobFeatures, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
+    def featurize(assembly: Assembly) -> JobFeatures:
+        return features_for_job(
+            assembly,
+            smiles_seed=smiles_seed,
+            smiles_to_ccd=smiles_to_ccd,
+            ref_scale=ref_scale,
+            chirality_include_non_ligand=chirality_include_non_ligand,
+        )
+
+    if soft_inputs is not None:
+        return prepare_soft_inputs(job, soft_inputs, featurize)
+    return (featurize(job) if isinstance(job, Assembly) else job), (), None
+
+
+def _apply_soft_restype(
+    prepared: JobFeatures,
+    feats: dict[str, Any],
+    soft_inputs: SoftInputs,
+    probs_by_pos: Mapping[tuple[str, int], np.ndarray],
+) -> None:
+    rows, probs = resolve_soft_rows(prepared, probs_by_pos)
+    channels = encode_soft_channels(probs, soft_inputs, tuple(range(20)), len(AF3_TOKENS))
+    feats["restype"] = feats["restype"].at[0, jnp.asarray(rows, dtype=jnp.int32)].set(channels.residues)
+
+
 def _prepare_job(
     shape: BioMoleculeFlowTransformer, job: Assembly | JobFeatures, options: FoldOptions
-) -> tuple[JobFeatures, SamplerConfig, Precision, TriangleKernel, dict[str, Any]]:
+) -> tuple[
+    JobFeatures,
+    tuple[RoundedResidue, ...],
+    dict[tuple[str, int], np.ndarray] | None,
+    SamplerConfig,
+    Precision,
+    TriangleKernel,
+    dict[str, Any],
+]:
     validate_fold_options(options, FoldOptions)
     sampler = sampling_config(
         options.get("sampler") or shape.config.sampler,
@@ -555,16 +662,13 @@ def _prepare_job(
     precision = resolve_precision(options.get("precision"), default=_default_precision())
     check_weight_precision(shape, precision)
     trimul_kernel, _ = resolve_triangle_kernels(options)
-    prepared = (
-        features_for_job(
-            job,
-            smiles_seed=options.get("smiles_seed", 0),
-            smiles_to_ccd=options.get("smiles_to_ccd", True),
-            ref_scale=shape.config.ref_scale,
-            chirality_include_non_ligand=shape.config.chirality_include_non_ligand,
-        )
-        if isinstance(job, Assembly)
-        else job
+    prepared, rounded, probs_by_pos = _resolve_job(
+        job,
+        options.get("soft_inputs"),
+        smiles_seed=options.get("smiles_seed", 0),
+        smiles_to_ccd=options.get("smiles_to_ccd", True),
+        ref_scale=shape.config.ref_scale,
+        chirality_include_non_ligand=shape.config.chirality_include_non_ligand,
     )
     statics = {
         "precision": precision,
@@ -572,7 +676,7 @@ def _prepare_job(
         "scale": shape.config.scale,
         "padded": options.get("pad_to") is not None,
     }
-    return prepared, sampler, precision, trimul_kernel, statics
+    return prepared, rounded, probs_by_pos, sampler, precision, trimul_kernel, statics
 
 
 def _compile_stages(
@@ -607,7 +711,7 @@ def precompile(
 ) -> None:
     """Compile the ``encode`` and ``sample`` stages without transferring weights or feature arrays."""
     fold_shape = _without_plms(model.shape if isinstance(model, Pending) else model)
-    prepared, _, _, _, statics = _prepare_job(fold_shape, job, options)
+    prepared, _, _, _, _, _, statics = _prepare_job(fold_shape, job, options)
     pad_to = options.get("pad_to")
     target_tokens = prepared.n_token if pad_to is None else pad_to.tokens
     esm_abs = tuple(
@@ -654,7 +758,7 @@ def predict(
     loading = isinstance(model, Pending)
     shape = model.shape if loading else model
     fold_shape = _without_plms(shape)
-    prepared, sampler, precision, trimul_kernel, statics = _prepare_job(fold_shape, job, options)
+    prepared, rounded, probs_by_pos, sampler, precision, trimul_kernel, statics = _prepare_job(fold_shape, job, options)
     keep_logits = should_keep_confidence_logits(options)
 
     pad_to = options.get("pad_to")
@@ -669,7 +773,10 @@ def predict(
             "this model has no ESM-C or E1: load them (`load_model(esmc=..., e1=...)`) or pass `esm_layers`"
         )
 
+    soft_inputs = options.get("soft_inputs")
     feats = _batched_features(prepared, pad_to, abstract=False)
+    if soft_inputs is not None and probs_by_pos is not None:
+        _apply_soft_restype(prepared, feats, soft_inputs, probs_by_pos)
     if per_sample_layers is not None:
         encode_stage, sample_stage = _compile_stages(
             fold_shape, feats, per_sample_layers[0], sample_keys[0], statics, target_tokens
@@ -685,6 +792,8 @@ def predict(
             n_samples=n_samples,
             base_seed=random_seed(base_key),
             precision=_plm_precision(options.get("precision")),
+            soft_probs_by_pos=probs_by_pos,
+            lm_input="soft" if soft_inputs is None else soft_inputs.lm_input,
         )
         if n_samples > 1 and all(item is raw_samples[0] for item in raw_samples[1:]):
             per_sample_layers = [_pad_esm_layers(raw_samples[0], prepared.n_token, target_tokens)] * n_samples
@@ -721,7 +830,7 @@ def predict(
     coords = np.stack(coords_list, axis=0)
 
     if (conf_model := options.get("confidence_model")) is None:
-        return Prediction(coords=jnp.asarray(coords), job=prepared)
+        return Prediction(coords=jnp.asarray(coords), job=prepared, rounded_residues=rounded)
 
     conf_loading = isinstance(conf_model, Pending)
     conf_shape = conf_model.shape if conf_loading else conf_model
@@ -801,4 +910,5 @@ def predict(
         confidence=conf_out,
         distogram_logits=jnp.asarray(np.stack(distos, axis=0)),
         summaries=summaries_tuple,
+        rounded_residues=rounded,
     )

@@ -164,6 +164,7 @@ def scan_blocks[B: eqx.Module, C](
     apply: Callable[[B, C], C],
     *,
     what: str = "block",
+    remat: bool = False,
     unroll: int = 1,
     on_step: Callable[[Any, C], None] | None = None,
 ) -> C:
@@ -175,6 +176,7 @@ def scan_blocks[B: eqx.Module, C](
         lambda c, params: apply(eqx.combine(params, static), c),
         carry,
         stacked,
+        remat=remat,
         unroll=unroll,
         on_step=on_step,
     )

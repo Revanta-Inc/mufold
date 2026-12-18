@@ -7,7 +7,7 @@ from tensorferry import exists
 
 from mufold import Assembly, Ligand, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold.alphabet import AMINO_ACIDS
-from mufold.models import boltz2, esmfold2, mol1, opendde, promera, protenix2
+from mufold.models import boltz2, esmfold2, mol1, opendde, promera, protenix2, simplefold2
 from mufold.weights import repo_path
 
 
@@ -352,4 +352,67 @@ def test_esmfold2_soft_predict_soft_and_hard_lm() -> None:
     assert not np.allclose(
         np.asarray(mix_soft_lm.distogram_logits), np.asarray(mix_hard_lm.distogram_logits), atol=1e-6
     )
+    _assert_soft_metadata(mix_soft_lm, (RoundedResidue("A", 1, "A"),))
+
+
+def test_simplefold2_soft_predict_soft_and_hard_lm() -> None:
+    import equinox as eqx
+
+    from mufold.models.esmc.config import EsmcConfig
+    from mufold.models.esmc.model import EsmcModel
+    from mufold.models.simplefold2.inference import SamplerConfig, prepare
+    from mufold.models.simplefold2.tests._tiny import spread_tree, tiny_confidence_model, tiny_e1_model, tiny_model
+
+    e1 = tiny_e1_model(seed=4).prestacked()
+    esmc = spread_tree(
+        EsmcModel(EsmcConfig(hidden_size=16, num_attention_heads=2, num_hidden_layers=3), key=jax.random.key(5)),
+        seed=5,
+        std=0.1,
+    ).prestacked()
+    fold = prepare(tiny_model(seed=3))
+    model = eqx.tree_at(lambda m: (m.esmc, m.e1), fold, (esmc, e1), is_leaf=lambda x: x is None)
+    conf = tiny_confidence_model(seed=6)
+
+    a3m = ">q\nACDE\n>h1\nA-DE\n>h2\nACGE\n"
+    job = Assembly([Protein("ACDE", ids="A", unpaired_msa=a3m), Ligand(smiles="CCO", ids="B")])
+    sampler = SamplerConfig(num_steps=2, num_samples=1)
+
+    def _run_sf2(pad_to: PadTo | None = None, soft_inputs: SoftInputs | None = None):
+        return simplefold2.predict(
+            model,
+            job,
+            key=0,
+            sampler=sampler,
+            confidence_model=conf,
+            precision="fp32",
+            kernel="xla",
+            pad_to=pad_to,
+            soft_inputs=soft_inputs,
+        )
+
+    hard = _run_sf2()
+    oh_soft = _run_sf2(soft_inputs=SoftInputs(SoftSequence("A", _one_hot("ACDE")), lm_input="soft"))
+    assert hard.distogram_logits is not None
+    assert oh_soft.distogram_logits is not None
+    np.testing.assert_allclose(np.asarray(oh_soft.coords), np.asarray(hard.coords), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(oh_soft.distogram_logits), np.asarray(hard.distogram_logits), atol=1e-4)
+
+    mix_soft_lm = _run_sf2(
+        pad_to=PadTo(tokens=16, atoms=64),
+        soft_inputs=SoftInputs(
+            SoftSequence("A", [{"A": 0.55, "W": 0.45}], positions=[1]), straight_through=(), lm_input="soft"
+        ),
+    )
+    mix_hard_lm = _run_sf2(
+        pad_to=PadTo(tokens=16, atoms=64),
+        soft_inputs=SoftInputs(
+            SoftSequence("A", [{"A": 0.55, "W": 0.45}], positions=[1]), straight_through=(), lm_input="hard"
+        ),
+    )
+    assert mix_soft_lm.distogram_logits is not None
+    assert mix_hard_lm.distogram_logits is not None
+    assert np.isfinite(np.asarray(mix_soft_lm.coords)).all()
+    assert np.isfinite(np.asarray(mix_soft_lm.distogram_logits)).all()
+    assert not np.allclose(np.asarray(mix_soft_lm.coords), np.asarray(hard.coords), atol=1e-6)
+    assert not np.allclose(np.asarray(mix_soft_lm.coords), np.asarray(mix_hard_lm.coords), atol=1e-6)
     _assert_soft_metadata(mix_soft_lm, (RoundedResidue("A", 1, "A"),))

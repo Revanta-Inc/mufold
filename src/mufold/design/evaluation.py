@@ -168,6 +168,9 @@ class StructureDesignLoss(BatchLoss):
             state = self.trunk(sequence, key=feature_key)
         return self._score(sequence, state, required, sample_key, loss_key, coordinates)
 
+    def _needs_coordinates(self, required: OutputRequirements) -> bool:
+        return required.structure
+
     def _score(
         self,
         sequence: jax.Array,
@@ -193,7 +196,7 @@ class StructureDesignLoss(BatchLoss):
                 raise ValueError("an OutputLoss must return a scalar per design and structure")
             return value, aux
 
-        if not required.structure:
+        if not self._needs_coordinates(required):
             return evaluate(None, loss_key)
         with jax.named_scope("design_sampling"):
             coords = self.sample(state, key=sample_key) if coordinates is None else coordinates

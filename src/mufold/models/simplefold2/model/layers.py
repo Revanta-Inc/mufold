@@ -216,7 +216,8 @@ class SwiGLUFeedForward(eqx.Module):
         """Concatenate ``[w1; w3]`` along the output axis once and drop the separate ``w1``/``w3`` copies."""
         if self.stacked_w13 is not None or self.w1 is None or self.w3 is None:
             return self
-        if hpf_jax.is_mlx_array(self.w1.weight):
+        is_mlx = hpf_jax.is_mlx_array(self.w1.weight)
+        if is_mlx:
             import mlx.core as mx
 
             cat: Any = mx.concatenate
@@ -224,10 +225,21 @@ class SwiGLUFeedForward(eqx.Module):
             cat = np.concatenate
         else:
             cat = jnp.concatenate
+        w13 = cat([self.w1.weight, self.w3.weight], axis=-2)
+        b13 = (
+            cat([self.w1.bias, self.w3.bias], axis=-1)
+            if self.w1.bias is not None and self.w3.bias is not None
+            else None
+        )
+        if is_mlx:
+            import mlx.core as mx
+
+            # Materialize on the creating thread so lazy worker-stream nodes never cross threads.
+            mx.eval(w13, b13) if b13 is not None else mx.eval(w13)
         new = copy.copy(self)
-        object.__setattr__(new, "stacked_w13", cat([self.w1.weight, self.w3.weight], axis=-2))
-        if self.w1.bias is not None and self.w3.bias is not None:
-            object.__setattr__(new, "stacked_b13", cat([self.w1.bias, self.w3.bias], axis=-1))
+        object.__setattr__(new, "stacked_w13", w13)
+        if b13 is not None:
+            object.__setattr__(new, "stacked_b13", b13)
         object.__setattr__(new, "w1", None)
         object.__setattr__(new, "w3", None)
         return new
@@ -531,6 +543,7 @@ class HomogenTrunk(eqx.Module):
         rope: RopePair | None = None,
         attention_bias: Float[Array, "b h n n"] | None = None,
         key_mask: Bool[Array, "b n"] | None = None,
+        remat: bool = False,
     ) -> Float[Array, "b n c"]:
         local_window = (
             (
@@ -552,9 +565,9 @@ class HomogenTrunk(eqx.Module):
             return block(x, rope=rope, attention_bias=attention_bias, local_window=local_window, key_mask=key_mask)
 
         if isinstance(self.blocks, Stacked):
-            return scan_blocks(self.blocks, latents, apply, what="HomogenTrunk")
+            return scan_blocks(self.blocks, latents, apply, what="HomogenTrunk", remat=remat)
         for block in self.blocks:
-            latents = apply(block, latents)
+            latents = jax.checkpoint(lambda x, b=block: apply(b, x))(latents) if remat else apply(block, latents)
         return latents
 
 

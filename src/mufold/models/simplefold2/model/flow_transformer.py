@@ -229,6 +229,7 @@ class BioMoleculeFlowTransformer(eqx.Module):
         esm_layers: Sequence[Array] | None = None,
         esm_s: Array | None = None,
         token_mask: Bool[Array, "b m"] | None = None,
+        remat: bool = False,
     ) -> tuple[Float[Array, "b m c"], Float[Array, "b m 37"]]:
         """Run the residue encoding trunk once per structure."""
         if esm_s is None:
@@ -250,6 +251,7 @@ class BioMoleculeFlowTransformer(eqx.Module):
             self.residue_input_proj(jnp.concatenate(parts, axis=-1)),
             pos=self.residue_pe_pos(feats),
             key_mask=token_mask,
+            remat=remat,
         )
         return latent, res_feat
 
@@ -266,6 +268,7 @@ class BioMoleculeFlowTransformer(eqx.Module):
         token_mask: Bool[Array, "b m"] | None = None,
         atom_mask: Bool[Array, "b n"] | None = None,
         step_cache: StepCache | None = None,
+        remat: bool = False,
     ) -> tuple[Float[Array, "b n 3"], Float[Array, "b m c"]]:
         """Single denoiser evaluation reusing the cached encoding-trunk latent."""
         b_sz = noised_pos.shape[0]
@@ -293,7 +296,7 @@ class BioMoleculeFlowTransformer(eqx.Module):
 
         atom_lat = self.atom_encoder_down_proj(atom_input)
         atom_lat = self.atom_encoder(
-            atom_lat, c=self.atom_encoder_c_proj(c_emb), pos=atom_pe, rope=atom_rope, key_mask=atom_mask
+            atom_lat, c=self.atom_encoder_c_proj(c_emb), pos=atom_pe, rope=atom_rope, key_mask=atom_mask, remat=remat
         )
         atom_lat = self.atom_encoder_up_proj(atom_lat)
 
@@ -312,11 +315,11 @@ class BioMoleculeFlowTransformer(eqx.Module):
             flow_lat = self.sc_concat_proj(jnp.concatenate([flow_lat, sc_emb], axis=-1))
 
         flow_lat = self.flow_latent_project(jnp.concatenate([flow_lat, encoding_latent], axis=-1))
-        flow_lat = self.flow_trunk(flow_lat, c=c_emb, pos=res_pe, rope=res_rope, key_mask=token_mask)
+        flow_lat = self.flow_trunk(flow_lat, c=c_emb, pos=res_pe, rope=res_rope, key_mask=token_mask, remat=remat)
 
         dec_lat = self.atom_decoder_down_proj(_gather(flow_lat, a2t) + atom_lat)
         dec_lat = self.atom_decoder(
-            dec_lat, c=self.atom_decoder_c_proj(c_emb), pos=atom_pe, rope=atom_rope, key_mask=atom_mask
+            dec_lat, c=self.atom_decoder_c_proj(c_emb), pos=atom_pe, rope=atom_rope, key_mask=atom_mask, remat=remat
         )
         return self.velocity_module(dec_lat, c=c_emb), flow_lat
 
@@ -333,9 +336,12 @@ class BioMoleculeFlowTransformer(eqx.Module):
         self_cond_pos: Float[Array, "b n 3"] | None = None,
         token_mask: Bool[Array, "b m"] | None = None,
         atom_mask: Bool[Array, "b n"] | None = None,
+        remat: bool = False,
     ) -> dict[str, Any]:
         if latent is None or res_feat is None:
-            latent, res_feat = self.encode(feats, esm_layers=esm_layers, esm_s=esm_s, token_mask=token_mask)
+            latent, res_feat = self.encode(
+                feats, esm_layers=esm_layers, esm_s=esm_s, token_mask=token_mask, remat=remat
+            )
         velocity, flow_latent = self.denoise_step(
             noised_pos,
             t,
@@ -345,5 +351,6 @@ class BioMoleculeFlowTransformer(eqx.Module):
             self_cond_pos=self_cond_pos,
             token_mask=token_mask,
             atom_mask=atom_mask,
+            remat=remat,
         )
         return {"predict_velocity": velocity, "latent": latent, "flow_latent": flow_latent, "res_feat": res_feat}
