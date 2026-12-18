@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import time
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +27,7 @@ from mufold_bench.accuracy.manifest import (
     ensure_target_files,
     load_manifest,
 )
-from mufold_bench.accuracy.score import accuracy_record_to_rows, primary_rank_key, score_structure
+from mufold_bench.accuracy.score import accuracy_record_to_rows, score_structure
 
 _EXTRA_MODELS = {"protenix2": ModelSpec("protenix2", "protenix2", "protenix-v2", True, "Protenix-v2")}
 
@@ -42,23 +41,8 @@ def _sample_confidence(sample: Sample) -> dict[str, float | None]:
     }
 
 
-def _base_rec(
-    manifest: Manifest, target: TargetSpec, model: str, prec: str, kernel: str,
-    seed: int, num_samples: int, status: str, env: dict[str, str], error: str | None = None,
-) -> dict[str, Any]:
-    rec: dict[str, Any] = {
-        "schema_version": manifest.schema_version, "timestamp": datetime.now(UTC).isoformat(), "runner": "mufold",
-        "status": status, "target_id": target.target_id, "pdb_id": target.pdb_id, "category": target.category,
-        "tier": target.tier, "smoke": target.smoke, "num_tokens": target.num_tokens, "model": model,
-        "precision": prec, "kernel": kernel, "scorer": "builtin", "seed": seed, "num_samples": num_samples, **env,
-    }
-    if error is not None:
-        rec["error"] = error
-    return rec
-
-
 def _run_target(
-    loaded: LoadedModel, manifest: Manifest, target: TargetSpec, *, truth_path: Path, job: Any,
+    loaded: LoadedModel, target: TargetSpec, *, truth_path: Path, job: Any,
     precision: Precision | None, kernel: TriangleKernel, num_samples: int, seed: int,
     save_dir: Path | None, env_info: dict[str, str],
 ) -> dict[str, Any]:
@@ -80,14 +64,13 @@ def _run_target(
                 s.atoms, out_dir / f"sample_{i}.bcif",
                 name=f"{target.target_id}_seed{seed}_s{i}", components=s.components,
             )
-    best5_idx = max(range(len(scores)), key=lambda i: primary_rank_key(target.category, scores[i]))
     merged = [{**sc.to_dict(), **_sample_confidence(s)} for sc, s in zip(scores, samples, strict=True)]
-    base = _base_rec(
-        manifest, target, loaded.spec.spec, precision or "default", kernel, seed, len(samples), "ok", env_info
-    )
     return {
-        **base, "wall_s": round(wall_s, 3), "top1": merged[int(pred.best)],
-        "best5": merged[best5_idx], "samples": merged, "ranking": ranking,
+        "model": loaded.spec.spec, "precision": precision or "default",
+        "hpf_backend": env_info["hpf_backend"], "device": env_info["device"],
+        "target_id": target.target_id, "category": target.category,
+        "tier": target.tier, "num_tokens": target.num_tokens, "seed": seed,
+        "wall_s": round(wall_s, 3), "top1": merged[int(pred.best)], "samples": merged, "ranking": ranking,
     }
 
 
@@ -113,17 +96,13 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     return p
 
 
-def _load_completed_keys(path: Path) -> set[tuple[str, str, str, str, int]]:
+def _load_completed_keys(path: Path) -> set[tuple[str, str, str, str, str, int]]:
     if not path.is_file() or (df := read_table(path, table=ACCURACY_TABLE)).is_empty():
         return set()
-    rows = (
-        df.filter(df["status"].is_in(["ok", "skipped"]))
-        .select(["model", "precision", "kernel", "target_id", "seed"])
-        .unique()
-    )
+    rows = df.select(["model", "precision", "hpf_backend", "device", "target_id", "seed"]).unique()
     return {
-        (str(m or ""), str(p or "default"), str(k or ""), str(t or ""), int(s or 0))
-        for m, p, k, t, s in rows.iter_rows()
+        (str(m or ""), str(p or "default"), str(hb or ""), str(d or ""), str(t or ""), int(s or 0))
+        for m, p, hb, d, t, s in rows.iter_rows()
     }
 
 
@@ -144,39 +123,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.resume and args.out.is_file():
         args.out.unlink()
 
+    hpf_backend, device = env_info["hpf_backend"], env_info["device"]
     for model_name in csv(args.models) or []:
         spec = _EXTRA_MODELS.get(model_name.lower()) or resolve_model(model_name)
-        if not any((spec.spec, prec_label, kernel, t.target_id, s) not in completed for t in targets for s in seeds):
+        runnable = [
+            t for t in targets
+            if not (spec.family == "bioemu2" and (t.has_ligands or t.has_nucleic_acid))
+        ]
+        if not any(
+            (spec.spec, prec_label, hpf_backend, device, t.target_id, s) not in completed
+            for t in runnable for s in seeds
+        ):
             print(f"=== Skipping {spec.spec} ({prec_label}, {kernel}): all records complete ===", flush=True)
             continue
         print(
             f"=== Loading {spec.spec} (precision={prec_label}, kernel={kernel}, "
-            f"seeds={seeds}, hpf={env_info['hpf_backend']}, device={env_info['device']}) ===",
+            f"seeds={seeds}, hpf={hpf_backend}, device={device}) ===",
             flush=True,
         )
         with start_load(spec, weights=args.weights, precision=precision) as loaded:
             for idx, target in enumerate(targets, start=1):
-                pending = [s for s in seeds if (spec.spec, prec_label, kernel, target.target_id, s) not in completed]
-                if not pending:
-                    continue
                 if spec.family == "bioemu2" and (target.has_ligands or target.has_nucleic_acid):
-                    reason = "bioemu2 supports protein-only complexes"
-                    skip_rows = [
-                        row for s in pending
-                        for row in accuracy_record_to_rows(
-                            _base_rec(
-                                manifest, target, spec.spec, prec_label, kernel,
-                                s, args.num_samples, "skipped", env_info, reason,
-                            ),
-                            runner="mufold",
-                        )
-                    ]
-                    completed.update((spec.spec, prec_label, kernel, target.target_id, s) for s in pending)
-                    upsert_parquet(args.out, skip_rows, ACCURACY_TABLE)
                     print(
-                        f"[{idx:02d}/{len(targets):02d}] {spec.spec} :: {target.target_id} -> SKIPPED ({reason})",
+                        f"[{idx:02d}/{len(targets):02d}] {spec.spec} :: {target.target_id} "
+                        "-> SKIPPED (bioemu2 supports protein-only complexes)",
                         flush=True,
                     )
+                    continue
+                pending = [
+                    s for s in seeds
+                    if (spec.spec, prec_label, hpf_backend, device, target.target_id, s) not in completed
+                ]
+                if not pending:
                     continue
 
                 files = ensure_target_files(
@@ -195,18 +173,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     try:
                         rec = _run_target(
-                            loaded, manifest, target, truth_path=files[target.truth_path], job=job,
+                            loaded, target, truth_path=files[target.truth_path], job=job,
                             precision=precision, kernel=kernel, num_samples=args.num_samples,
                             seed=seed, save_dir=args.save_structures_dir, env_info=env_info,
                         )
                     except Exception as exc:
                         if args.fail_fast:
                             raise
-                        rec = _base_rec(
-                            manifest, target, spec.spec, prec_label, kernel, seed,
-                            args.num_samples, "error", env_info, f"{type(exc).__name__}: {exc}",
-                        )
-                        print(f"        -> ERROR: {rec['error']}", flush=True)
+                        print(f"        -> ERROR: {type(exc).__name__}: {exc}", flush=True)
                     else:
                         t1 = rec["top1"]
                         print(
@@ -216,8 +190,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"pTM={t1['ptm'] if t1['ptm'] is not None else '-'}",
                             flush=True,
                         )
-                        completed.add((spec.spec, prec_label, kernel, target.target_id, seed))
-                    upsert_parquet(args.out, accuracy_record_to_rows(rec, runner="mufold"), ACCURACY_TABLE)
+                        completed.add((spec.spec, prec_label, hpf_backend, device, target.target_id, seed))
+                        upsert_parquet(args.out, accuracy_record_to_rows(rec), ACCURACY_TABLE)
 
     print(f"Wrote benchmark Parquet to {args.out}", flush=True)
     return 0

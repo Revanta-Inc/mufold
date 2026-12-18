@@ -31,9 +31,9 @@ CATASTROPHIC_CLASH_THRESHOLD = 50
 
 _SAMPLE_FIELDS = (
     "lddt_ca", "tm_score", "ca_rmsd", "dockq", "i_lddt", "ligand_rmsd",
-    "lddt_pli", "clash_count", "finite_coords", "ptm", "iptm", "mean_plddt",
+    "lddt_pli", "clash_count", "ptm", "iptm", "mean_plddt",
 )
-_SAMPLE_ONLY = frozenset((*_SAMPLE_FIELDS, "sample_idx", "rank", "is_top1", "is_best_of_k"))
+_SAMPLE_ONLY = frozenset((*_SAMPLE_FIELDS, "sample_idx", "rank"))
 type _TierStats = dict[str, tuple[dict[str, Any], dict[str, Any]]]
 
 
@@ -70,24 +70,22 @@ class ComparisonReport:
 def df_to_accuracy_records(df: Any) -> list[dict[str, Any]]:
     """Reconstruct target-seed accuracy records from a sample-level ``ACCURACY_TABLE`` DataFrame."""
     from mufold_bench._store import ACCURACY_TABLE, normalize_df
+    from mufold_bench.accuracy.score import primary_rank_key
 
     norm = normalize_df(df, ACCURACY_TABLE)
     if norm.is_empty():
         return []
-    group_cols = ["runner", "device", "hpf_backend", "model", "precision", "kernel", "target_id", "seed"]
+    group_cols = ["device", "hpf_backend", "model", "precision", "target_id", "seed"]
     records: list[dict[str, Any]] = []
     for _, grp in norm.group_by(group_cols, maintain_order=True):
         rows = grp.sort("sample_idx").to_dicts()
         first = rows[0]
-        rec = {k: v for k, v in first.items() if k not in _SAMPLE_ONLY and not (k == "error" and v is None)}
-        if first["status"] != "ok" or (len(rows) == 1 and first["sample_idx"] == -1):
-            records.append(rec)
-            continue
+        rec = {k: v for k, v in first.items() if k not in _SAMPLE_ONLY}
         samples = [{k: row[k] for k in _SAMPLE_FIELDS} for row in rows]
         ranking = [i for _, i in sorted((r["rank"] if r["rank"] is not None else i, i) for i, r in enumerate(rows))]
-        top1_idx = next((i for i, r in enumerate(rows) if r["is_top1"]), ranking[0])
-        best_idx = next((i for i, r in enumerate(rows) if r["is_best_of_k"]), top1_idx)
-        rec.update(samples=samples, ranking=ranking, top1=samples[top1_idx], best5=samples[best_idx])
+        cat = str(first.get("category") or "")
+        best_idx = max(range(len(samples)), key=lambda i: primary_rank_key(cat, samples[i]))
+        rec.update(samples=samples, ranking=ranking, top1=samples[ranking[0]], best5=samples[best_idx])
         records.append(rec)
     return records
 
@@ -97,9 +95,8 @@ def load_records(
     *,
     model: str | None = None,
     precision: str | None = None,
-    kernel: str | None = None,
+    hpf_backend: str | None = None,
     device: str | None = None,
-    runner: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load target-seed accuracy records from a Parquet file, HTTPS URL, or ``r2:...`` ref."""
     import polars as pl
@@ -108,8 +105,8 @@ def load_records(
 
     df = read_table(source, table=ACCURACY_TABLE)
     for col, val, lower in (
-        ("model", model, True), ("precision", precision, True), ("kernel", kernel, True),
-        ("device", device, False), ("runner", runner, True),
+        ("model", model, True), ("precision", precision, True),
+        ("hpf_backend", hpf_backend, True), ("device", device, False),
     ):
         if val:
             df = df.filter(pl.col(col).str.to_lowercase() == val.lower() if lower else pl.col(col) == val)
@@ -531,7 +528,7 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     p.add_argument("--model", type=str, default=None)
     p.add_argument("--precision", type=str, default=None)
     p.add_argument("--baseline-precision", type=str, default=None)
-    p.add_argument("--kernel", type=str, default=None)
+    p.add_argument("--hpf-backend", type=str, default=None)
     p.add_argument("--device", type=str, default=None)
     p.add_argument("--out", type=Path, default=None)
     return p
@@ -544,7 +541,7 @@ def _source_label(ref: str, *parts: str | None) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cand = load_records(
-        args.candidate, model=args.model, precision=args.precision, kernel=args.kernel, device=args.device
+        args.candidate, model=args.model, precision=args.precision, hpf_backend=args.hpf_backend, device=args.device
     )
     cand_label = _source_label(args.candidate, args.model, args.precision)
     if args.baseline is None:
