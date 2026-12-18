@@ -1,5 +1,5 @@
-from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -18,12 +18,17 @@ __all__ = [
     "ESMC_AA_IDS",
     "ESMC_VOCAB",
     "LINKER_SIZE",
+    "E1Plan",
+    "EsmcPlan",
+    "build_e1_plan",
+    "build_esmc_plan",
     "e1_hidden_states",
     "e1_layers_from_plan",
     "esmc_hidden_states",
     "esmc_layers_from_plan",
     "plan_esmc_full_seq_rows",
     "soft_esmc_tokens",
+    "tokenize_esmc",
 ]
 
 DEFAULT_MAX_FULL_SEQ_LEN = 2046
@@ -31,6 +36,35 @@ DEFAULT_MAX_TOTAL_FULL_SEQ_LEN = 4096
 LINKER_SIZE = 25
 ESMC_VOCAB = 64
 ESMC_AA_IDS: tuple[int, ...] = tuple(SEQUENCE_VOCAB.index(a) for a in AMINO_ACIDS)
+
+
+class EsmcPlan(NamedTuple):
+    input_ids: Array  # [B, S]
+    sequence_id: Array  # [B, S]
+    scatter_rows: Array  # [K]
+    scatter_b: Array  # [K]
+    scatter_pos: Array  # [K]
+    binder_b: Array  # [L]
+    binder_pos: Array  # [L]
+
+
+class E1Plan(NamedTuple):
+    input_ids: Array  # [B, L]
+    within_pos: Array  # [B, L]
+    global_pos: Array  # [B, L]
+    sequence_ids: Array  # [B, L]
+    gather: Array  # [B, G]
+    scatter_rows: Array  # [K]
+    scatter_b: Array  # [K]
+    scatter_q: Array  # [K]
+    binder_b: Array  # [L]
+    binder_pos: Array  # [L]
+
+
+def tokenize_esmc(rows: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    tok = EsmcTokenizer()
+    ids = np.asarray(tok(list(rows), padding=True, add_special_tokens=True, return_tensors="np")["input_ids"], np.int32)
+    return ids, np.where(ids != tok.pad_token_id, 0, -1).astype(np.int32)
 
 
 def soft_esmc_tokens(
@@ -50,6 +84,25 @@ def soft_esmc_tokens(
         return ids_in.at[b_idx, p_idx].set(aa_ids[jax.lax.stop_gradient(probs.argmax(-1))])
     base = jax.nn.one_hot(ids_in, ESMC_VOCAB, dtype=probs.dtype)
     return base.at[b_idx, p_idx].set(amino_acid_probabilities(probs))
+
+
+def _apply_soft_positions(
+    fn: Callable[..., Array],
+    ids: Array,
+    pos_map: Mapping[tuple[str, int], tuple[int, int]],
+    soft_probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None,
+    lm_input: Literal["soft", "hard"],
+) -> tuple[Array, Array | None]:
+    if not soft_probs_by_pos:
+        return ids, None
+    hits = [(pos_map[k], prob) for k, prob in soft_probs_by_pos.items() if k in pos_map]
+    if not hits:
+        return ids, None
+    b_idxs = np.asarray([bp[0] for bp, _ in hits], np.int32)
+    p_idxs = np.asarray([bp[1] for bp, _ in hits], np.int32)
+    soft = lm_input == "soft"
+    tok = fn(ids, b_idxs, p_idxs, np.stack([p for _, p in hits]), soft=soft)
+    return (ids, tok) if soft else (tok, None)
 
 
 def plan_esmc_full_seq_rows(
@@ -114,6 +167,133 @@ def plan_esmc_full_seq_rows(
     return rows, placement
 
 
+def build_esmc_plan(
+    full_seqs: Mapping[str, str],
+    seq_gather_idxs: Mapping[str, np.ndarray],
+    seq_scatter_idxs: Mapping[str, np.ndarray],
+    is_protein: np.ndarray,
+    *,
+    n_tokens: int,
+    max_chain_len: int = DEFAULT_MAX_FULL_SEQ_LEN,
+    max_total_len: int | None = DEFAULT_MAX_TOTAL_FULL_SEQ_LEN,
+    dedup: bool = True,
+    binder_chain: str | None = None,
+    binder_rows: np.ndarray | None = None,
+) -> tuple[EsmcPlan | None, dict[tuple[str, int], tuple[int, int]]]:
+    """Build a pure-JAX ``EsmcPlan`` and 1-based ``(chain, res_pos) -> (batch, col)`` map."""
+    is_prot = np.asarray(is_protein, dtype=bool).reshape(-1)
+    chains = []
+    for cid, seq in full_seqs.items():
+        if not seq or cid not in seq_gather_idxs or cid not in seq_scatter_idxs:
+            continue
+        g = np.asarray(seq_gather_idxs[cid], dtype=np.int64).reshape(-1)
+        s = np.asarray(seq_scatter_idxs[cid], dtype=np.int64).reshape(-1)
+        if (
+            g.size > 0
+            and g.size == s.size
+            and g.min() >= 0
+            and g.max() < len(seq)
+            and s.min() >= 0
+            and s.max() < n_tokens
+            and bool(is_prot[s].any())
+        ):
+            chains.append(cid)
+    rows, placement = plan_esmc_full_seq_rows(
+        full_seqs, seq_gather_idxs, chains, max_chain_len=max_chain_len, max_total_len=max_total_len, dedup=dedup
+    )
+    if not rows or (binder_chain is not None and binder_chain not in placement):
+        return None, {}
+    ids, seq_id = tokenize_esmc(rows)
+    s_rows, s_b, s_pos = [], [], []
+    pos_map: dict[tuple[str, int], tuple[int, int]] = {}
+    binder_map: dict[int, tuple[int, int]] = {}
+    for cid in chains:
+        b, p = placement[cid]
+        pos = (p + 1).astype(np.int32)
+        g = np.asarray(seq_gather_idxs[cid], dtype=np.int64).reshape(-1)
+        sc = np.asarray(seq_scatter_idxs[cid], dtype=np.int32).reshape(-1)
+        if pos.size and int(pos.min()) >= 1 and int(pos.max()) < ids.shape[1]:
+            s_rows.append(sc)
+            s_b.append(np.full(len(sc), b, dtype=np.int32))
+            s_pos.append(pos)
+        for gv, pv in zip(g.tolist(), pos.tolist(), strict=True):
+            pos_map[(cid, gv + 1)] = (b, pv)
+        if cid == binder_chain:
+            binder_map = {r: (b, pv) for r, pv in zip(sc.tolist(), pos.tolist(), strict=True)}
+    bb = [binder_map[int(r)][0] for r in binder_rows] if binder_rows is not None else []
+    bp = [binder_map[int(r)][1] for r in binder_rows] if binder_rows is not None else []
+    cat = lambda xs: np.concatenate(xs) if xs else np.empty(0, np.int32)  # noqa: E731
+    return (
+        EsmcPlan(*(jnp.asarray(x, jnp.int32) for x in (ids, seq_id, cat(s_rows), cat(s_b), cat(s_pos), bb, bp))),
+        pos_map,
+    )
+
+
+def build_e1_plan(
+    e1_batch: Mapping[str, np.ndarray],
+    e1_chains: Sequence[str],
+    e1_query_mask: Sequence[np.ndarray],
+    seq_gather_idxs: Mapping[str, np.ndarray],
+    seq_scatter_idxs: Mapping[str, np.ndarray],
+    *,
+    n_tokens: int,
+    binder_chain: str | None = None,
+    binder_rows: np.ndarray | None = None,
+) -> tuple[E1Plan | None, dict[tuple[str, int], tuple[int, int]]]:
+    """Build a pure-JAX ``E1Plan`` and 1-based ``(chain, res_pos) -> (batch, col)`` map."""
+    if not e1_batch or not e1_chains or (binder_chain is not None and binder_chain not in e1_chains):
+        return None, {}
+    positions = [np.flatnonzero(np.asarray(m, dtype=bool)) for m in e1_query_mask]
+    gather = np.zeros((len(positions), max(len(p) for p in positions)), dtype=np.int32)
+    for b, p in enumerate(positions):
+        gather[b, : len(p)] = p
+    s_rows, s_b, s_q = [], [], []
+    pos_map: dict[tuple[str, int], tuple[int, int]] = {}
+    binder_map: dict[int, tuple[int, int]] = {}
+    for b, cid in enumerate(e1_chains):
+        q_len = len(positions[b])
+        for gv, pv in enumerate(positions[b].tolist()):
+            pos_map[(cid, gv + 1)] = (b, pv)
+        g = np.asarray(seq_gather_idxs[cid], dtype=np.int32).reshape(-1)
+        sc = np.asarray(seq_scatter_idxs[cid], dtype=np.int32).reshape(-1)
+        if (
+            g.size
+            and sc.size
+            and int(g.min()) >= 0
+            and int(g.max()) < q_len
+            and int(sc.min()) >= 0
+            and int(sc.max()) < n_tokens
+        ):
+            s_rows.append(sc)
+            s_b.append(np.full(len(sc), b, dtype=np.int32))
+            s_q.append(g)
+        if cid == binder_chain:
+            binder_map = {r: (b, int(positions[b][gv])) for r, gv in zip(sc.tolist(), g.tolist(), strict=True)}
+    bb = [binder_map[int(r)][0] for r in binder_rows] if binder_rows is not None else []
+    bp = [binder_map[int(r)][1] for r in binder_rows] if binder_rows is not None else []
+    cat = lambda xs: np.concatenate(xs) if xs else np.empty(0, np.int32)  # noqa: E731
+    return (
+        E1Plan(
+            *(
+                jnp.asarray(x, jnp.int32)
+                for x in (
+                    e1_batch["input_ids"],
+                    e1_batch["within_seq_position_ids"],
+                    e1_batch["global_position_ids"],
+                    e1_batch["sequence_ids"],
+                    gather,
+                    cat(s_rows),
+                    cat(s_b),
+                    cat(s_q),
+                    bb,
+                    bp,
+                )
+            )
+        ),
+        pos_map,
+    )
+
+
 def _esmc_81_layers_from_ids(
     esmc: EsmcModel,
     ids: Int[Array, "b s"] | None,
@@ -124,16 +304,15 @@ def _esmc_81_layers_from_ids(
     precision: Precision | None = None,
 ) -> Float[Array, "n_layers b s d"]:
     """Run ``EsmcModel`` and recombine into SimpleFold2's 81-layer stack ``[block_0..block_79, norm(block_79)]``."""
+    embeds: Array | None = None
     if soft_tokens is not None:
         table = esmc.embed.weight
-        embeds: Array | None = jnp.matmul(
+        embeds = jnp.matmul(
             soft_tokens.astype(jnp.float32), table.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
         ).astype(table.dtype)
-        input_ids: Array | None = None
-    else:
-        input_ids, embeds = ids, None
+        ids = None
     out = esmc(
-        input_ids=input_ids,
+        input_ids=ids,
         inputs_embeds=embeds,
         sequence_id=seq_id,
         output_hidden_states=True,
@@ -151,82 +330,70 @@ def _esmc_81_layers_from_ids(
 def _esmc_81_layers(
     esmc: EsmcModel, rows: Sequence[str], *, precision: Precision | None = None
 ) -> Float[Array, "n_layers b s d"]:
-    """Tokenize ``rows`` and run ``EsmcModel`` into SimpleFold2's 81-layer stack."""
-    tokenizer = EsmcTokenizer()
-    ids = jnp.asarray(
-        tokenizer(list(rows), padding=True, add_special_tokens=True, return_tensors="np")["input_ids"], jnp.int32
-    )
-    seq_id = jnp.where(ids != tokenizer.pad_token_id, 0, -1)
-    return _esmc_81_layers_from_ids(esmc, ids, seq_id, precision=precision)
+    ids, seq_id = tokenize_esmc(rows)
+    return _esmc_81_layers_from_ids(esmc, jnp.asarray(ids), jnp.asarray(seq_id), precision=precision)
 
 
 def esmc_layers_from_plan(
     esmc: EsmcModel,
-    input_ids: Int[Array, "b s"],
-    sequence_id: Int[Array, "b s"],
-    scatter_rows: Int[Array, " k"],
-    scatter_b: Int[Array, " k"],
-    scatter_pos: Int[Array, " k"],
+    plan: EsmcPlan,
     *,
     n_tokens: int,
+    input_ids: Int[Array, "b s"] | None = None,
     soft_tokens: Float[Array, "b s v"] | None = None,
     remat: bool = False,
     precision: Precision | None = None,
 ) -> Float[Array, "1 t n_layers d"]:
     """Pure-JAX differentiable ESMC forward + scatter into ``(1, T, n_layers, D)``."""
     n_layers, d_model = esmc.config.num_hidden_layers + 1, esmc.config.hidden_size
-    if scatter_rows.size == 0:
+    if plan.scatter_rows.size == 0:
         return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32)
+    ids = plan.input_ids if input_ids is None else input_ids
     layers = _esmc_81_layers_from_ids(
         esmc,
-        None if soft_tokens is not None else input_ids,
-        sequence_id,
+        None if soft_tokens is not None else ids,
+        plan.sequence_id,
         soft_tokens=soft_tokens,
         remat=remat,
         precision=precision,
     )
-    gathered = jnp.transpose(layers[:, scatter_b, scatter_pos, :], (1, 0, 2))
+    gathered = jnp.transpose(layers[:, plan.scatter_b, plan.scatter_pos, :], (1, 0, 2))
     return (
         jnp.zeros((1, n_tokens, layers.shape[0], layers.shape[-1]), dtype=layers.dtype)
-        .at[0, scatter_rows]
+        .at[0, plan.scatter_rows]
         .set(gathered)
     )
 
 
 def e1_layers_from_plan(
     e1: E1Model,
-    input_ids: Int[Array, "b l"],
-    within_seq_position_ids: Int[Array, "b l"],
-    global_position_ids: Int[Array, "b l"],
-    sequence_ids: Int[Array, "b l"],
-    gather: Int[Array, "b g"],
-    scatter_rows: Int[Array, " k"],
-    scatter_b: Int[Array, " k"],
-    scatter_q: Int[Array, " k"],
+    plan: E1Plan,
     *,
     n_tokens: int,
+    input_ids: Int[Array, "b l"] | None = None,
     soft_tokens: Float[Array, "b l v"] | None = None,
     remat: bool = False,
     precision: Precision | None = None,
 ) -> Float[Array, "1 t n_layers d"]:
     """Pure-JAX differentiable E1 forward + scatter into ``(1, T, n_layers, D)``."""
     n_layers, d_model = e1.config.num_hidden_layers + 1, e1.config.hidden_size
-    if scatter_rows.size == 0:
+    if plan.scatter_rows.size == 0:
         return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32)
+    ids = plan.input_ids if input_ids is None else input_ids
     states = e1(
-        None if soft_tokens is not None else input_ids,
-        within_seq_position_ids,
-        global_position_ids,
-        sequence_ids,
-        gather=gather,
+        None if soft_tokens is not None else ids,
+        plan.within_pos,
+        plan.global_pos,
+        plan.sequence_ids,
+        gather=plan.gather,
         soft_tokens=soft_tokens,
         remat=remat,
         precision=precision,
     )
-    gathered = jnp.transpose(states[:, scatter_b, scatter_q, :], (1, 0, 2))
+    gathered = jnp.transpose(states[:, plan.scatter_b, plan.scatter_q, :], (1, 0, 2))
     return (
         jnp.zeros((1, n_tokens, states.shape[0], states.shape[-1]), dtype=states.dtype)
-        .at[0, scatter_rows]
+        .at[0, plan.scatter_rows]
         .set(gathered)
     )
 
@@ -253,98 +420,45 @@ def esmc_hidden_states(
     if not is_prot.any():
         return np.zeros((1, n_tokens, n_layers, d_model), dtype=np.float32)
 
-    tokenizer = EsmcTokenizer()
-    has_soft = bool(soft_probs_by_pos)
     if full_seq_mode:
-        chains, scatter = [], {}
-        for cid, seq in full_seqs.items():
-            if not seq or cid not in seq_gather_idxs or cid not in seq_scatter_idxs:
-                continue
-            g = np.asarray(seq_gather_idxs[cid], dtype=np.int64).reshape(-1)
-            s = np.asarray(seq_scatter_idxs[cid], dtype=np.int64).reshape(-1)
-            if (
-                g.size > 0
-                and g.size == s.size
-                and g.min() >= 0
-                and g.max() < len(seq)
-                and s.min() >= 0
-                and s.max() < n_tokens
-                and bool(is_prot[s].any())
-            ):
-                chains.append(cid)
-                scatter[cid] = s
-
-        rows, placement = plan_esmc_full_seq_rows(
+        plan, pos_map = build_esmc_plan(
             full_seqs,
             seq_gather_idxs,
-            chains,
+            seq_scatter_idxs,
+            is_prot,
+            n_tokens=n_tokens,
             max_chain_len=max_chain_len,
             max_total_len=max_total_len,
-            dedup=not has_soft,
+            dedup=not bool(soft_probs_by_pos),
         )
-        if rows:
-            ids = jnp.asarray(
-                tokenizer(list(rows), padding=True, add_special_tokens=True, return_tensors="np")["input_ids"],
-                jnp.int32,
+        if plan is not None:
+            ids, soft_tok = _apply_soft_positions(
+                soft_esmc_tokens, plan.input_ids, pos_map, soft_probs_by_pos, lm_input
             )
-            seq_id = jnp.where(ids != tokenizer.pad_token_id, 0, -1)
-            soft_tok: Array | None = None
-            if soft_probs_by_pos:
-                b_idxs, p_idxs, probs_list = [], [], []
-                for cid in chains:
-                    b, p = placement[cid]
-                    g = np.asarray(seq_gather_idxs[cid], dtype=np.int64).reshape(-1)
-                    g_to_p = {int(gv): int(pv) + 1 for gv, pv in zip(g.tolist(), p.tolist(), strict=True)}
-                    for (sc, spos), prob in soft_probs_by_pos.items():
-                        if sc == cid and (pos_in_row := g_to_p.get(spos - 1)) is not None:
-                            b_idxs.append(b)
-                            p_idxs.append(pos_in_row)
-                            probs_list.append(prob)
-                if probs_list:
-                    tok = soft_esmc_tokens(
-                        ids, np.array(b_idxs), np.array(p_idxs), np.stack(probs_list), soft=(lm_input == "soft")
-                    )
-                    if lm_input == "soft":
-                        soft_tok = tok
-                    else:
-                        ids = tok
-            layers = np.asarray(_esmc_81_layers_from_ids(esmc, ids, seq_id, soft_tokens=soft_tok, precision=precision))
-            out = np.zeros((1, n_tokens, layers.shape[0], layers.shape[-1]), dtype=layers.dtype)
-            for cid in chains:
-                b, p = placement[cid]
-                pos = p + 1
-                if pos.size and int(pos.min()) >= 1 and int(pos.max()) < layers.shape[2]:
-                    out[0, scatter[cid]] = np.transpose(layers[:, b, pos, :], (1, 0, 2))
-            return out
+            return np.asarray(
+                esmc_layers_from_plan(
+                    esmc, plan, n_tokens=n_tokens, input_ids=ids, soft_tokens=soft_tok, precision=precision
+                )
+            )
 
     joined = prot_seq.replace(":", ":" * LINKER_SIZE)
     mask = np.array([c != ":" for c in joined], dtype=bool)
-    ids = jnp.asarray(
-        tokenizer([joined.replace(":", "G")], padding=True, add_special_tokens=True, return_tensors="np")["input_ids"],
-        jnp.int32,
+    ids_np, seq_np = tokenize_esmc([joined.replace(":", "G")])
+    tok_to_joined = np.flatnonzero(mask) + 1
+    pos_map = {
+        (cid, int(gv) + 1): (0, int(tok_to_joined[int(sv)]))
+        for cid in seq_gather_idxs
+        if cid in seq_scatter_idxs
+        for gv, sv in zip(
+            np.asarray(seq_gather_idxs[cid], np.int64).reshape(-1).tolist(),
+            np.asarray(seq_scatter_idxs[cid], np.int64).reshape(-1).tolist(),
+            strict=True,
+        )
+    }
+    ids, soft_tok = _apply_soft_positions(soft_esmc_tokens, jnp.asarray(ids_np), pos_map, soft_probs_by_pos, lm_input)
+    layers = np.asarray(
+        _esmc_81_layers_from_ids(esmc, ids, jnp.asarray(seq_np), soft_tokens=soft_tok, precision=precision)
     )
-    seq_id = jnp.where(ids != tokenizer.pad_token_id, 0, -1)
-    soft_tok = None
-    if soft_probs_by_pos:
-        tok_to_joined = np.flatnonzero(mask) + 1
-        p_idxs, probs_list = [], []
-        for (sc, spos), prob in soft_probs_by_pos.items():
-            if sc in seq_gather_idxs and sc in seq_scatter_idxs:
-                g = np.asarray(seq_gather_idxs[sc], dtype=np.int64).reshape(-1)
-                s = np.asarray(seq_scatter_idxs[sc], dtype=np.int64).reshape(-1)
-                matches = np.flatnonzero(g == spos - 1)
-                if len(matches):
-                    p_idxs.append(int(tok_to_joined[int(s[matches[0]])]))
-                    probs_list.append(prob)
-        if probs_list:
-            tok = soft_esmc_tokens(
-                ids, np.zeros(len(p_idxs), np.int32), np.array(p_idxs), np.stack(probs_list), soft=(lm_input == "soft")
-            )
-            if lm_input == "soft":
-                soft_tok = tok
-            else:
-                ids = tok
-    layers = np.asarray(_esmc_81_layers_from_ids(esmc, ids, seq_id, soft_tokens=soft_tok, precision=precision))
     emb = np.transpose(layers[:, 0, 1:-1, :], (1, 0, 2))[None][:, mask]
     emb[:, ~is_prot] = 0
     return emb
@@ -364,56 +478,12 @@ def e1_hidden_states(
     lm_input: Literal["soft", "hard"] = "soft",
 ) -> np.ndarray:
     """Compute raw per-layer E1 states ``(1, T, 31, D)`` matching SimpleFold2's ``E1MSAEmbedder``."""
-    if not e1_batch or not e1_chains:
-        return np.zeros((1, n_tokens, e1.config.num_hidden_layers + 1, e1.config.hidden_size), dtype=np.float32)
-
-    positions = [np.flatnonzero(np.asarray(m, dtype=bool)) for m in e1_query_mask]
-    gather = np.zeros((len(positions), max(len(p) for p in positions)), dtype=np.int32)
-    for b, p in enumerate(positions):
-        gather[b, : len(p)] = p
-
-    input_ids = jnp.asarray(e1_batch["input_ids"], jnp.int32)
-    soft_tok: Array | None = None
-    if soft_probs_by_pos:
-        b_idxs, p_idxs, probs_list = [], [], []
-        chain_to_b = {cid: b for b, cid in enumerate(e1_chains)}
-        for (sc, spos), prob in soft_probs_by_pos.items():
-            if (b := chain_to_b.get(sc)) is not None and 0 <= spos - 1 < len(positions[b]):
-                b_idxs.append(b)
-                p_idxs.append(int(positions[b][spos - 1]))
-                probs_list.append(prob)
-        if probs_list:
-            tok = soft_e1_tokens(
-                input_ids, np.array(b_idxs), np.array(p_idxs), np.stack(probs_list), soft=(lm_input == "soft")
-            )
-            if lm_input == "soft":
-                soft_tok = tok
-            else:
-                input_ids = tok
-
-    states = np.asarray(
-        e1(
-            None if soft_tok is not None else input_ids,
-            jnp.asarray(e1_batch["within_seq_position_ids"], jnp.int32),
-            jnp.asarray(e1_batch["global_position_ids"], jnp.int32),
-            jnp.asarray(e1_batch["sequence_ids"], jnp.int32),
-            gather=jnp.asarray(gather, jnp.int32),
-            soft_tokens=soft_tok,
-            precision=precision,
-        )
+    plan, pos_map = build_e1_plan(
+        e1_batch, e1_chains, e1_query_mask, seq_gather_idxs, seq_scatter_idxs, n_tokens=n_tokens
     )
-    out = np.zeros((1, n_tokens, states.shape[0], states.shape[-1]), dtype=states.dtype)
-    for b, cid in enumerate(e1_chains):
-        g = np.asarray(seq_gather_idxs[cid], dtype=np.int64)
-        s = np.asarray(seq_scatter_idxs[cid], dtype=np.int64)
-        q_len = len(positions[b])
-        if (
-            g.size
-            and s.size
-            and int(g.min()) >= 0
-            and int(g.max()) < q_len
-            and int(s.min()) >= 0
-            and int(s.max()) < n_tokens
-        ):
-            out[0, s] = np.transpose(states[:, b, :q_len, :], (1, 0, 2))[g]
-    return out
+    if plan is None:
+        return np.zeros((1, n_tokens, e1.config.num_hidden_layers + 1, e1.config.hidden_size), dtype=np.float32)
+    ids, soft_tok = _apply_soft_positions(soft_e1_tokens, plan.input_ids, pos_map, soft_probs_by_pos, lm_input)
+    return np.asarray(
+        e1_layers_from_plan(e1, plan, n_tokens=n_tokens, input_ids=ids, soft_tokens=soft_tok, precision=precision)
+    )

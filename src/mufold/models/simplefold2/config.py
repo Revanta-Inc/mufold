@@ -18,16 +18,10 @@ __all__ = [
     "simplefold2_confidence",
 ]
 
-# Maps PLM specifier -> (embedding_dim, num_layers).
-PLM_DIMS: dict[str, tuple[int, int]] = {
-    "E1-600m_msa": (1280, 31),
-    "esmc_6b": (2560, 81),
-    "esmc_6b_fullseq": (2560, 81),
-}
+PLM_DIMS: dict[str, tuple[int, int]] = {"E1-600m_msa": (1280, 31), "esmc_6b": (2560, 81), "esmc_6b_fullseq": (2560, 81)}
 
 
 def parse_protein_lm(specifier: str) -> tuple[str, ...]:
-    """Split a PLM specifier such as ``'fuse:E1-600m_msa/esmc_6b_fullseq'`` into sub-model names."""
     names = (
         tuple(s.strip() for s in specifier.removeprefix("fuse:").split("/"))
         if specifier.startswith("fuse:")
@@ -75,7 +69,6 @@ class TrunkConfig:
 
 @dataclass(frozen=True, slots=True)
 class PLMConfig:
-    protein_lm: str = "fuse:E1-600m_msa/esmc_6b_fullseq"
     esmc_max_full_seq_len: int = 2046
     esmc_max_total_seq_len: int = 4096
     n_msa: int = 8
@@ -108,10 +101,6 @@ class SamplerConfig:
 class ModelConfig:
     name: str
     hidden_size: int
-    num_heads: int
-    atom_hidden_size_enc: int
-    atom_hidden_size_dec: int
-    atom_num_heads: int
     encoding_trunk: TrunkConfig
     flow_trunk: TrunkConfig
     atom_encoder: TrunkConfig
@@ -189,17 +178,12 @@ class E1Config:
     num_attention_heads: int = 20
     num_key_value_heads: int = 20
     max_num_sequences: int = 512
-    max_num_positions_within_seq: int = 8192
-    max_num_positions_global: int = 65536
     rope_theta_within_seq: float = 10000.0
     rope_theta_global: float = 500000.0
     global_attention_every_n_layers: int = 3
     rms_norm_eps: float = 1e-5
     clip_qkv: float | None = 8.0
     gated_mlp: bool = True
-    pad_token_id: int = 0
-    bos_token_id: int = 1
-    eos_token_id: int = 2
 
 
 def e1_600m() -> E1Config:
@@ -207,41 +191,22 @@ def e1_600m() -> E1Config:
 
 
 def _make_config(
-    name: str,
-    *,
-    hidden_size: int,
-    num_heads: int,
-    enc_depth: int,
-    flow_depth: int,
-    atom_hidden_size: int,
-    atom_num_heads: int,
-    atom_enc_depth: int,
-    atom_dec_depth: int,
+    name: str, hidden: int, heads: int, enc_d: int, flow_d: int, atom_h: int, atom_heads: int, dec_d: int
 ) -> ModelConfig:
-    token_rope = RoPEConfig(embed_dim=hidden_size, num_heads=num_heads, num_axes=4, base=(2000.0, 10.0, 10.0, 10.0))
-    atom_rope = RoPEConfig(embed_dim=hidden_size, num_heads=num_heads, num_axes=4, base=(2000.0, 20.0, 20.0, 20.0))
+    tok_rope = RoPEConfig(hidden, heads, 4, (2000.0, 10.0, 10.0, 10.0))
+    atom_rope = RoPEConfig(hidden, heads, 4, (2000.0, 20.0, 20.0, 20.0))
     return ModelConfig(
         name=name,
-        hidden_size=hidden_size,
-        num_heads=num_heads,
-        atom_hidden_size_enc=atom_hidden_size,
-        atom_hidden_size_dec=atom_hidden_size,
-        atom_num_heads=atom_num_heads,
-        encoding_trunk=TrunkConfig(enc_depth, hidden_size, num_heads, is_dit=False, rope=token_rope),
-        flow_trunk=TrunkConfig(flow_depth, hidden_size, num_heads, is_dit=True, rope=token_rope),
+        hidden_size=hidden,
+        encoding_trunk=TrunkConfig(enc_d, hidden, heads, is_dit=False, rope=tok_rope),
+        flow_trunk=TrunkConfig(flow_d, hidden, heads, is_dit=True, rope=tok_rope),
         atom_encoder=TrunkConfig(
-            atom_enc_depth,
-            atom_hidden_size,
-            atom_num_heads,
-            is_dit=True,
-            rope=atom_rope,
-            mask_n_queries=32,
-            mask_n_keys=128,
+            2, atom_h, atom_heads, is_dit=True, rope=atom_rope, mask_n_queries=32, mask_n_keys=128
         ),
         atom_decoder=TrunkConfig(
-            atom_dec_depth,
-            atom_hidden_size,
-            atom_num_heads,
+            dec_d,
+            atom_h,
+            atom_heads,
             qkv_bias=True,
             ffn_bias=True,
             is_dit=True,
@@ -249,24 +214,14 @@ def _make_config(
             mask_n_queries=32,
             mask_n_keys=128,
         ),
-        coord_embedder=FourierConfig(in_dim=3, num_freqs=128, max_period=20.0),
-        index_embedder=FourierConfig(in_dim=1, num_freqs=128, max_period=2000.0),
-        time_embedder=FourierConfig(in_dim=1, num_freqs=128, max_period=10.0, embed_mlp=False, embed_dim=hidden_size),
+        coord_embedder=FourierConfig(3, 128, 20.0),
+        index_embedder=FourierConfig(1, 128, 2000.0),
+        time_embedder=FourierConfig(1, 128, 10.0, embed_mlp=False, embed_dim=hidden),
     )
 
 
 def simplefold2_3b() -> ModelConfig:
-    return _make_config(
-        "SimpleFold2-3B",
-        hidden_size=2048,
-        num_heads=32,
-        enc_depth=20,
-        flow_depth=28,
-        atom_hidden_size=768,
-        atom_num_heads=12,
-        atom_enc_depth=2,
-        atom_dec_depth=6,
-    )
+    return _make_config("SimpleFold2-3B", 2048, 32, 20, 28, 768, 12, 6)
 
 
 def simplefold2_3b_pdbonly() -> ModelConfig:
@@ -274,45 +229,15 @@ def simplefold2_3b_pdbonly() -> ModelConfig:
 
 
 def simplefold2_850m() -> ModelConfig:
-    return _make_config(
-        "SimpleFold2-850M",
-        hidden_size=1280,
-        num_heads=20,
-        enc_depth=16,
-        flow_depth=16,
-        atom_hidden_size=512,
-        atom_num_heads=8,
-        atom_enc_depth=2,
-        atom_dec_depth=4,
-    )
+    return _make_config("SimpleFold2-850M", 1280, 20, 16, 16, 512, 8, 4)
 
 
 def simplefold2_410m() -> ModelConfig:
-    return _make_config(
-        "SimpleFold2-410M",
-        hidden_size=1024,
-        num_heads=16,
-        enc_depth=12,
-        flow_depth=12,
-        atom_hidden_size=384,
-        atom_num_heads=6,
-        atom_enc_depth=2,
-        atom_dec_depth=3,
-    )
+    return _make_config("SimpleFold2-410M", 1024, 16, 12, 12, 384, 6, 3)
 
 
 def simplefold2_155m() -> ModelConfig:
-    return _make_config(
-        "SimpleFold2-155M",
-        hidden_size=768,
-        num_heads=12,
-        enc_depth=8,
-        flow_depth=8,
-        atom_hidden_size=256,
-        atom_num_heads=4,
-        atom_enc_depth=2,
-        atom_dec_depth=2,
-    )
+    return _make_config("SimpleFold2-155M", 768, 12, 8, 8, 256, 4, 2)
 
 
 def simplefold2_confidence() -> tuple[ModelConfig, ConfidenceHeadConfig]:

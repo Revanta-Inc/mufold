@@ -23,11 +23,7 @@ from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.simplefold2.confidence.head import SimpleFold2Confidence, expected_value
 from mufold.models.simplefold2.config import SamplerConfig
-from mufold.models.simplefold2.design_features import (
-    E1_VOCAB_SIZE,
-    ESMC_VOCAB,
-    SimpleFold2DesignFeatures,
-)
+from mufold.models.simplefold2.design_features import E1_VOCAB_SIZE, ESMC_VOCAB, SimpleFold2DesignFeatures
 from mufold.models.simplefold2.inference import _pure_bf16_linear, _without_plms
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
 from mufold.models.simplefold2.model.plm import e1_layers_from_plan, esmc_layers_from_plan
@@ -61,13 +57,7 @@ def pae_bin_centers(n_bins: int = 64) -> np.ndarray:
 
 
 class SimpleFold2DesignLoss(StructureDesignLoss):
-    """Differentiable sequence design loss for SimpleFold2 (with optional SimpleFold2-Confidence).
-
-    The flow model must have both ``esmc`` and ``e1`` attached (``load_model(..., esmc=..., e1=...)``).
-    With ``confidence_model``, confidence and distogram objectives differentiate through the confidence trunk
-    even when ``coordinate_gradients=False``; set ``coordinate_gradients=True`` to also differentiate through
-    the flow-matching sampler coordinates.
-    """
+    """Differentiable sequence design loss for SimpleFold2 (with optional SimpleFold2-Confidence)."""
 
     model: BioMoleculeFlowTransformer
     confidence_model: SimpleFold2Confidence | None
@@ -118,16 +108,13 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         if resolved_conf is not None and not isinstance(resolved_conf, SimpleFold2Confidence):
             raise TypeError("confidence_model must be a SimpleFold2Confidence or None")
         check_kernel(kernel)
-        resolved_prec = resolve_precision(trunk_precision, allow_cpu_bf16=True)
         if plddt_token_atom not in ("ca", "contact"):
             raise ValueError("invalid plddt_token_atom")
         if lm_input not in ("soft", "hard"):
             raise ValueError("lm_input must be 'soft' or 'hard'")
 
-        self.kernel = kernel
-        self.plddt_token_atom = plddt_token_atom
-        self.lm_input = lm_input
-        self.trunk_precision = resolved_prec
+        self.kernel, self.plddt_token_atom, self.lm_input = kernel, plddt_token_atom, lm_input
+        self.trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
         self.evaluation = evaluation_options(
             evaluation,
             defaults=DESIGN_DEFAULTS,
@@ -143,16 +130,19 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
             stop_recycling_gradient=stop_recycling_gradient,
             coordinate_gradients=coordinate_gradients,
         )
-        self.model = resolved
-        self.confidence_model = resolved_conf
-        self.features = features
-        self.output_loss = output_loss
+        self.model, self.confidence_model, self.features, self.output_loss = (
+            resolved,
+            resolved_conf,
+            features,
+            output_loss,
+        )
         self.sampler = sampler or resolved.config.sampler
         check_weight_precision(_without_plms(resolved), self.trunk_precision)
         if resolved_conf is not None:
             check_weight_precision(resolved_conf, self.trunk_precision)
-        rows = design_target_rows(features.n_tokens, features.binder_rows, target_rows)
-        self.target_rows = jnp.asarray(rows, jnp.int32)
+        self.target_rows = jnp.asarray(
+            design_target_rows(features.n_tokens, features.binder_rows, target_rows), jnp.int32
+        )
         n_bins = resolved_conf.head.config.num_distogram_bins if resolved_conf is not None else 64
         self.distogram_bins = jnp.asarray(distogram_bin_centers(n_bins))
         self.distogram_boundaries = jnp.asarray(distogram_boundaries(n_bins))
@@ -162,8 +152,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
 
     def validate_cutoffs(self) -> None:
         assert self.confidence_model is not None
-        n_bins = self.confidence_model.head.config.num_distogram_bins
-        last = float(distogram_boundaries(n_bins)[-1])
+        last = float(distogram_boundaries(self.confidence_model.head.config.num_distogram_bins)[-1])
         too_far: set[float] = set()
         for cutoff in self.output_loss.distogram_cutoffs:
             try:
@@ -207,37 +196,28 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         return required.structure or required.distogram
 
     def language_model_states(self, sequence: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Pure-JAX ``(e1_layers, esmc_layers)`` of the design (soft token embeddings or rounded ids)."""
         assert self.model.esmc is not None
         assert self.model.e1 is not None
-        feats = self.features
-        soft = self.lm_input == "soft"
+        feats, soft = self.features, self.lm_input == "soft"
+        remat, prec = self.remat and soft, self.trunk_precision
+        e1_tok, esmc_tok = feats.e1_tokens(sequence, soft=soft), feats.esmc_tokens(sequence, soft=soft)
         e1_layers = e1_layers_from_plan(
             self.model.e1,
-            feats.e1_input_ids if soft else feats.e1_tokens(sequence, soft=False),
-            feats.e1_within_pos,
-            feats.e1_global_pos,
-            feats.e1_sequence_ids,
-            feats.e1_gather,
-            feats.e1_scatter_rows,
-            feats.e1_scatter_b,
-            feats.e1_scatter_q,
+            feats.e1_plan,
             n_tokens=feats.n_tokens,
-            soft_tokens=feats.e1_tokens(sequence, soft=True) if soft else None,
-            remat=self.remat and soft,
-            precision=self.trunk_precision,
+            input_ids=None if soft else e1_tok,
+            soft_tokens=e1_tok if soft else None,
+            remat=remat,
+            precision=prec,
         )
         esmc_layers = esmc_layers_from_plan(
             self.model.esmc,
-            feats.esmc_input_ids if soft else feats.esmc_tokens(sequence, soft=False),
-            feats.esmc_sequence_id,
-            feats.esmc_scatter_rows,
-            feats.esmc_scatter_b,
-            feats.esmc_scatter_pos,
+            feats.esmc_plan,
             n_tokens=feats.n_tokens,
-            soft_tokens=feats.esmc_tokens(sequence, soft=True) if soft else None,
-            remat=self.remat and soft,
-            precision=self.trunk_precision,
+            input_ids=None if soft else esmc_tok,
+            soft_tokens=esmc_tok if soft else None,
+            remat=remat,
+            precision=prec,
         )
         return e1_layers, esmc_layers
 
@@ -245,8 +225,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         self, sequence: jax.Array, /, *, key: jax.Array
     ) -> tuple[dict[str, jax.Array], tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
         del key
-        f = self.features(sequence)
-        esm_layers = self.language_model_states(sequence)
+        f, esm_layers = self.features(sequence), self.language_model_states(sequence)
         with _pure_bf16_linear(), autocast(precision_dtype(self.trunk_precision)):
             enc_latent, res_feat = self.model.encode(f, esm_layers=esm_layers, remat=self.remat)
         return f, esm_layers, enc_latent, res_feat
@@ -258,11 +237,9 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         )
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
-        """Sample ``[S, A, 3]`` coordinates sharing one trunk encoding; masked atoms are zero."""
         f, _, enc_latent, res_feat = self.gradients.sampling_inputs(state)
         sampler = replace(self.sampler, num_steps=self.sampling_steps, num_samples=1)
         remat = self.remat and self.gradients.coordinate_gradients
-        keys = jax.random.split(key, self.num_samples)
 
         def one(k: jax.Array) -> jax.Array:
             with _pure_bf16_linear(), autocast(precision_dtype(self.trunk_precision)):
@@ -278,9 +255,8 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
                     remat=remat,
                 )
 
-        coords = jax.lax.map(one, keys)
-        coords = jnp.where(f["atom_pad_mask"][:, :, None], coords, 0.0)
-        return self.gradients.coordinates(coords)
+        coords = jax.lax.map(one, jax.random.split(key, self.num_samples))
+        return self.gradients.coordinates(jnp.where(f["atom_pad_mask"][:, :, None], coords, 0.0))
 
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
         self.capabilities.validate(requirements)
@@ -309,13 +285,11 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
     def _structure_fields(
         self, f: dict[str, jax.Array], coords: jax.Array, requirements: OutputRequirements
     ) -> dict[str, Any]:
-        feats = self.features
-        atom_mask = f["atom_pad_mask"][0]
-        backbone = jnp.where(feats.backbone_mask[..., None], coords[feats.backbone_indices], 0.0)
+        feats, atom_mask = self.features, f["atom_pad_mask"][0]
         fields: dict[str, Any] = {
             "structure_coordinates": coords,
             "structure_mask": atom_mask,
-            "backbone_coordinates": backbone,
+            "backbone_coordinates": jnp.where(feats.backbone_mask[..., None], coords[feats.backbone_indices], 0.0),
             "backbone_mask": feats.backbone_mask,
         }
         if requirements.ligand_context:
@@ -323,9 +297,12 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
             fields["ligand_context"] = LigandContext(coords[feats.ligand_atoms], numbers, numbers > 0)
         if requirements.sidechain_context:
             owners = f["atom_to_token_map"][0]
-            protein = atom_mask & feats.backbone_mask[owners, 0]
             fields["sidechain_context"] = SidechainContext.from_atom_features(
-                coords, f["ref_element"][0], owners, f["ref_atom_name_chars"][0], protein
+                coords,
+                f["ref_element"][0],
+                owners,
+                f["ref_atom_name_chars"][0],
+                atom_mask & feats.backbone_mask[owners, 0],
             )
         return fields
 
@@ -346,12 +323,13 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
                 kernel=self.kernel,
                 remat=self.remat,
             )
-        feats = self.features
-        fields: dict[str, Any] = {}
+        feats, fields = self.features, {}
         if requirements.distogram:
-            fields["distogram_logits"] = conf["distogram_logits"][0]
-            fields["distogram_bins"] = self.distogram_bins
-            fields["distogram_boundaries"] = self.distogram_boundaries
+            fields |= {
+                "distogram_logits": conf["distogram_logits"][0],
+                "distogram_bins": self.distogram_bins,
+                "distogram_boundaries": self.distogram_boundaries,
+            }
         if (
             requirements.plddt_token
             or requirements.plddt_atom
@@ -363,8 +341,8 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
                 fields["plddt_atom"] = atom_plddt
             if requirements.plddt_token or requirements.plddt_ca or requirements.plddt_contact_rep:
                 rep = f["token_rep_atom_idxs"][0]
-                ca_atom = jnp.where(feats.backbone_mask[:, 1], feats.backbone_indices[:, 1], rep)
-                ca, contact = atom_plddt[ca_atom], atom_plddt[rep]
+                ca = atom_plddt[jnp.where(feats.backbone_mask[:, 1], feats.backbone_indices[:, 1], rep)]
+                contact = atom_plddt[rep]
                 if requirements.plddt_token:
                     fields["plddt_token"] = ca if self.plddt_token_atom == "ca" else contact
                 if requirements.plddt_ca:
@@ -375,6 +353,5 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
             fields["pae"] = expected_value(conf["pae_logits"][0], end=32.0)
         if requirements.pae_logits:
             pae_logits = conf["pae_logits"][0]
-            fields["pae_logits"] = pae_logits
-            fields["pae_bins"] = jnp.asarray(pae_bin_centers(pae_logits.shape[-1]))
+            fields |= {"pae_logits": pae_logits, "pae_bins": jnp.asarray(pae_bin_centers(pae_logits.shape[-1]))}
         return fields

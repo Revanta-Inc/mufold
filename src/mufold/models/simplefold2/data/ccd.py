@@ -76,16 +76,18 @@ def ccd_entry(code: str) -> CCDEntry:
         raise ValueError(f"CCD component {code!r} is not in the shared CCD store")
     comp = store.component(code)
     ccd_coord, ccd_mask = store.ccd_coordinates(code)
-    bond_span = store._span("bond_offsets", code)
-    arom = store._a["bond_aromatic"][bond_span]
+    arom = store._a["bond_aromatic"][store._span("bond_offsets", code)]
     orders = np.where(arom, BOND_ORDER_AROMATIC, comp.bond_order) if comp.bond_order is not None else None
+    coords = np.nan_to_num(ccd_coord, nan=0.0).astype(np.float32)
+    heavy_keep = comp.heavy_mask()
+    mask = np.zeros_like(ccd_mask) if int(heavy_keep.sum()) == 1 and np.allclose(coords[heavy_keep], 0.0) else ccd_mask
     heavy = Component(
         code=code,
         atom_name=comp.atom_name,
         element=comp.element,
         charge=comp.charge,
-        coord=np.nan_to_num(ccd_coord, nan=0.0).astype(np.float32),
-        mask=ccd_mask,
+        coord=coords,
+        mask=mask,
         leaving=comp.leaving,
         bonds=comp.bonds,
         bond_order=orders,
@@ -94,22 +96,6 @@ def ccd_entry(code: str) -> CCDEntry:
         formula=comp.formula,
         one_letter_code=comp.one_letter_code,
     ).without_hydrogens()
-    if len(heavy) == 1 and np.allclose(heavy.coord, 0.0):
-        heavy = Component(
-            code=heavy.code,
-            atom_name=heavy.atom_name,
-            element=heavy.element,
-            charge=heavy.charge,
-            coord=heavy.coord,
-            mask=np.zeros(1, dtype=bool),
-            leaving=heavy.leaving,
-            bonds=heavy.bonds,
-            bond_order=heavy.bond_order,
-            comp_type=heavy.comp_type,
-            name=heavy.name,
-            formula=heavy.formula,
-            one_letter_code=heavy.one_letter_code,
-        )
     return CCDEntry(heavy, _extract_chiral_centers(heavy.to_rdkit(conformer=bool(heavy.mask.all())), heavy.atom_name))
 
 
