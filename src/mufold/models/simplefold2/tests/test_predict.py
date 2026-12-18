@@ -4,9 +4,9 @@ import sys
 import equinox as eqx
 import jax
 import numpy as np
-from biotite.structure.io import pdbx
 from tensorferry import Pending
 
+from mufold import cif as pdbx
 from mufold.job import Assembly, Ligand, Protein
 from mufold.models import simplefold2
 from mufold.models.esmc.config import EsmcConfig

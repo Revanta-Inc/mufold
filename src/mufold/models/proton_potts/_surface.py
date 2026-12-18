@@ -103,11 +103,13 @@ def shrake_rupley_sasa(
     *,
     probe_radius: float = 1.4,
     n_points: int = 1000,
+    vdw_radii: np.ndarray | Sequence[float] | None = None,
 ) -> np.ndarray:
     """Per-atom Solvent Accessible Surface Area (Å²) via Shrake-Rupley rolling probe.
 
-    Matches ``biotite.structure.sasa(..., vdw_radii="Single")`` on finite, non-coincident atoms.
-    Coincident atoms with ``r_j >= r_i`` are treated as fully occluded rather than double-counting.
+    Matches ``biotite.structure.sasa(..., vdw_radii="Single")`` on finite, non-coincident atoms
+    (or custom per-atom ``vdw_radii`` when provided). Coincident atoms with ``r_j >= r_i`` are
+    treated as fully occluded rather than double-counting.
     """
     if n_points < 1:
         raise ValueError(f"n_points must be positive, got {n_points}")
@@ -117,16 +119,23 @@ def shrake_rupley_sasa(
     if xyz.ndim != 2 or xyz.shape[1] != 3:
         raise ValueError(f"coords must have shape (N, 3), got {xyz.shape}")
     n = len(xyz)
-    if len(elements) != n:
+    if vdw_radii is None and len(elements) != n:
         raise ValueError(f"elements length {len(elements)} does not match coords length {n}")
+    if vdw_radii is not None and len(vdw_radii) != n:
+        raise ValueError(f"vdw_radii length {len(vdw_radii)} does not match coords length {n}")
     if n == 0:
         return np.empty(0, dtype=np.float32)
 
-    finite = np.isfinite(xyz).all(axis=-1)
-    radii = np.array(
-        [_VDW_RADII.get(str(el).strip().upper(), _DEFAULT_VDW_RADIUS) for el in elements],
-        dtype=np.float32,
-    ) + np.float32(probe_radius)
+    raw_radii = (
+        np.array(
+            [_VDW_RADII.get(str(el).strip().upper(), _DEFAULT_VDW_RADIUS) for el in elements],
+            dtype=np.float32,
+        )
+        if vdw_radii is None
+        else np.asarray(vdw_radii, dtype=np.float32)
+    )
+    finite = np.isfinite(xyz).all(axis=-1) & np.isfinite(raw_radii) & (raw_radii >= 0.0)
+    radii = raw_radii + np.float32(probe_radius)
     radii_sq = radii * radii
 
     out = np.full(n, np.nan, dtype=np.float32)

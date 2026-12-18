@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import scipy.linalg
-from biotite.structure import AtomArray
 
+from mufold.atom_array import AtomArray
 from mufold.job import Assembly, Protein
 from mufold.models.simplefold2.confidence.metrics import build_ref_conformer_frames
 from mufold.models.simplefold2.data.ccd import CCDEntry, one_letter_for_ccd
