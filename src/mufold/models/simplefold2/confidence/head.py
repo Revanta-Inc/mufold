@@ -203,6 +203,7 @@ class ConfidenceHead(eqx.Module):
         sym_id: Float[Array, "b t"] | Int[Array, "b t"],
         token_mask: Bool[Array, "b t"] | None = None,
         kernel: TriangleKernel = "auto",
+        remat: bool = False,
     ) -> dict[str, Array]:
         clamp = self.config.clamp_s_trunk
         s = self.s_combine_proj(
@@ -221,16 +222,22 @@ class ConfidenceHead(eqx.Module):
         )
 
         for i, blk in enumerate(self.blocks):
-            attn_bias = project_pair_bias(z, self.pair_to_bias_lns[i], self.pair_to_bias_projs[i], heads_first=True)
-            s = blk(s, pos=pos, attention_bias=attn_bias, key_mask=token_mask)
-            p1, p2 = jnp.split(self.pair_update_projs[i](self.pair_update_lns[i](s)), 2, axis=-1)
-            z = z + p1[:, :, None, :] + p2[:, None, :, :]
-            z = z + self.tri_mul_out[i](z, pair_mask, kernel=kernel)
-            z = z + self.tri_mul_in[i](z, pair_mask, kernel=kernel)
-            pt = z
-            for layer in self.pair_transitions[i]:
-                pt = layer(pt)
-            z = z + pt
+
+            def _block_step(s_in: Array, z_in: Array, idx: int = i, b: TransformerBlock = blk) -> tuple[Array, Array]:
+                attn_bias = project_pair_bias(
+                    z_in, self.pair_to_bias_lns[idx], self.pair_to_bias_projs[idx], heads_first=True
+                )
+                s_out = b(s_in, pos=pos, attention_bias=attn_bias, key_mask=token_mask)
+                p1, p2 = jnp.split(self.pair_update_projs[idx](self.pair_update_lns[idx](s_out)), 2, axis=-1)
+                z_out = z_in + p1[:, :, None, :] + p2[:, None, :, :]
+                z_out = z_out + self.tri_mul_out[idx](z_out, pair_mask, kernel=kernel)
+                z_out = z_out + self.tri_mul_in[idx](z_out, pair_mask, kernel=kernel)
+                pt = z_out
+                for layer in self.pair_transitions[idx]:
+                    pt = layer(pt)
+                return s_out, z_out + pt
+
+            s, z = jax.checkpoint(_block_step)(s, z) if remat else _block_step(s, z)
 
         pae_logits = self.pae_head(self.pae_ln(z))
         pde_logits = self.pde_head(self.pde_ln(z + jnp.swapaxes(z, 1, 2)))
@@ -284,6 +291,7 @@ class SimpleFold2Confidence(eqx.Module):
         token_mask: Bool[Array, "1 m"] | None = None,
         atom_mask: Bool[Array, "1 n"] | None = None,
         kernel: TriangleKernel = "auto",
+        remat: bool = False,
     ) -> dict[str, Array]:
         """Run the confidence trunk at ``t = 1`` on centered coordinates, then the confidence head."""
         x_norm = coords_angstrom.astype(jnp.float32) / jnp.asarray(self.arch.config.scale, dtype=jnp.float32)
@@ -298,6 +306,7 @@ class SimpleFold2Confidence(eqx.Module):
             self_cond_pos=None,
             token_mask=token_mask,
             atom_mask=atom_mask,
+            remat=remat,
         )
         return self.head(
             out["latent"].astype(jnp.float32),
@@ -312,4 +321,5 @@ class SimpleFold2Confidence(eqx.Module):
             sym_id=feats["sym_id"],
             token_mask=token_mask,
             kernel=kernel,
+            remat=remat,
         )

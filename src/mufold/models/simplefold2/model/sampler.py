@@ -52,6 +52,7 @@ def sample_with_noise(
     sampler: SamplerConfig,
     token_mask: Bool[Array, "1 m"] | None = None,
     atom_mask: Bool[Array, "1 n"] | None = None,
+    remat: bool = False,
 ) -> Float[Array, "1 n 3"]:
     """Run the Karras/EDM flow sampler with explicit initial and per-step noise tensors."""
     sigmas = karras_sigmas(sampler.num_steps, sampler.s_max, sampler.s_min, sampler.rho)
@@ -90,6 +91,7 @@ def sample_with_noise(
             token_mask=token_mask,
             atom_mask=atom_mask,
             step_cache=step_cache,
+            remat=remat,
         )
         x_denoised = y + (1.0 - t) * v.astype(jnp.float32)
         x_next = x_noisy + sampler.step_scale * (s_next - s_hat) * ((x_noisy - x_denoised) / s_hat)
@@ -107,7 +109,7 @@ def sample_with_noise(
         return (x_next, sc_next, in_window), None
 
     (x_final, _, _), _ = jax.lax.scan(
-        body,
+        jax.checkpoint(body) if remat else body,
         (x0, jnp.zeros_like(x0), jnp.asarray(False)),
         (jnp.arange(sampler.num_steps), sigmas[:-1], sigmas[1:], step_noises),
     )
@@ -125,6 +127,7 @@ def sample_structure(
     scale: float = 16.0,
     token_mask: Bool[Array, "1 m"] | None = None,
     atom_mask: Bool[Array, "1 n"] | None = None,
+    remat: bool = False,
 ) -> Float[Array, "n 3"]:
     """Sample one all-atom structure in Angstroms (centered), with padding-invariant noise draws."""
     n_atoms = feats["ref_pos"].shape[1]
@@ -141,6 +144,7 @@ def sample_structure(
         sampler=sampler,
         token_mask=token_mask,
         atom_mask=atom_mask,
+        remat=remat,
     )
     mask = jnp.ones((1, n_atoms), dtype=jnp.bool_) if atom_mask is None else atom_mask
     return (center_coords(x, mask) * jnp.asarray(scale, dtype=jnp.float32))[0]

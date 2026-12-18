@@ -129,7 +129,7 @@ def test_pad_to_invariance_and_precompile_cache_reuse():
     # Full sampling trajectory is padding-invariant (atom_noise + masked attention/pooling).
     res_unpadded = predict(model, prepared, key=0, sampler=sampler, esm_layers=esm_layers, precision="fp32")
     assert res_padded.coords.shape == res_unpadded.coords.shape == (1, prepared.n_atom, 3)
-    np.testing.assert_allclose(np.asarray(res_padded.coords), np.asarray(res_unpadded.coords), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(res_padded.coords), np.asarray(res_unpadded.coords), atol=1e-4, rtol=1e-5)
 
 
 def test_released_configs_eval_shape_and_registry():

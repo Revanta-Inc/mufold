@@ -61,6 +61,25 @@ with simplefold2.load_model("simplefold2_3b", esmc=None, e1=None) as model:
     pred = simplefold2.predict(model, job, key=0, num_samples=5, per_sample_esm_layers=layers)
 ```
 
+### Soft sequence inputs & sequence design
+
+`simplefold2.predict` and `simplefold2.embed` accept `soft_inputs=SoftInputs(...)` (passing soft token mixtures through `restype`, ESM-C, and E1 when `lm_input="soft"`). For gradient-based binder design, build `SimpleFold2DesignFeatures` and `SimpleFold2DesignLoss`:
+
+```python
+from mufold.design import BinderTargetContact, PLDDTLoss, batched_simplex_APGM
+from mufold.models.simplefold2.design import SimpleFold2DesignLoss
+from mufold.models.simplefold2.design_features import SimpleFold2DesignFeatures, binder_rows_of_chain
+
+prepared = simplefold2.features_for_job(job)
+design_feats = SimpleFold2DesignFeatures(prepared, binder_rows_of_chain(prepared, "A"))
+loss = SimpleFold2DesignLoss(
+    model,
+    design_feats,
+    confidence_model=conf,
+    output_loss=BinderTargetContact(contact_distance=20.0) + PLDDTLoss(),
+)
+```
+
 ## Checkpoints
 
 Released safetensors checkpoints load directly with no offline conversion or key-mapping table:
