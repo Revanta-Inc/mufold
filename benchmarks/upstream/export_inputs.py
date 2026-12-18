@@ -7,6 +7,7 @@ import csv
 import gzip
 import hashlib
 import json
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ ALL_MODELS: tuple[str, ...] = (
 )
 _BOLTZ_MAX_PAIRED, _BOLTZ_MAX_TOTAL = 8192, 16384
 _SPECIES_KEY_BASE, _ESMFOLD2_SPECIES_BASE = 1_000_000_000, 10**12
+_COLABFOLD_PAIR_SUFFIX_RE = re.compile(r"_\d+/$")
 
 
 def target_unsupported_reason(model: str, target: TargetSpec) -> str | None:
@@ -305,28 +307,69 @@ def _export_esmfold2(model: str, ctx: _ExportCtx, model_dir: Path) -> dict[str, 
     return _write_manifest(model_dir, model, ctx.seeds, exported, use_msa=use_msa, checkpoint=ckpt)
 
 
+def _tinyprot_header(hdr: str) -> str:
+    tok = hdr.split()[0] if hdr.strip() else "hit"
+    if tok.startswith("UniRef100_"):
+        return _COLABFOLD_PAIR_SUFFIX_RE.sub("", tok)
+    return tok
+
+
+def write_promera_a3m_gz(
+    out_gz: Path, *, query_seq: str, unpaired_paths: Sequence[Path], paired_paths: Sequence[Path]
+) -> int:
+    """Merge paired and unpaired A3Ms into a single tinyprot cache entry with UniRef100 headers."""
+    lines: list[str] = []
+    seen: set[str] = set()
+
+    def _add(hdr: str, seq: str) -> None:
+        cleaned = seq.strip()
+        if cleaned and not (set(cleaned) <= {"-"}) and (dedup := cleaned.replace("-", "").upper()) not in seen:
+            seen.add(dedup)
+            lines.extend([f">{hdr}", cleaned])
+
+    _add("query", query_seq)
+    for p in paired_paths:
+        seqs, hdrs = _read_a3m(p)
+        for hdr, seq in zip(hdrs[1:], seqs[1:], strict=True):
+            _add(_tinyprot_header(hdr), seq)
+    for p in unpaired_paths:
+        seqs, hdrs = _read_a3m(p)
+        for hdr, seq in zip(hdrs[1:], seqs[1:], strict=True):
+            _add(hdr, seq)
+
+    out_gz.parent.mkdir(parents=True, exist_ok=True)
+    out_gz.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), mtime=0))
+    return len(seen)
+
+
 def _export_promera(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
     cache_dir = (model_dir / "tinyprot_cache").resolve()
     msa_dir = cache_dir / "msa"
     msa_dir.mkdir(parents=True, exist_ok=True)
-    exported, cached = [], set()
+    exported: list[dict[str, Any]] = []
+    # tinyprot caches MSAs by sequence hash, so merge all paired/unpaired files per unique sequence.
+    seq_msas: dict[str, tuple[list[Path], list[Path]]] = {}
     for t in ctx.targets:
         files, schema = ctx.msas(t), {}
         for idx, e in enumerate(t.entities, start=1):
             if e.kind == "protein":
                 assert e.sequence is not None
-                up, _ = _protein_msas(e, files)
-                if up is not None and e.sequence not in cached:
-                    gz = msa_dir / f"{tinyprot_msa_cache_stem(e.sequence)}.a3m.gz"
-                    gz.write_bytes(gzip.compress(up.read_bytes(), mtime=0))
-                    cached.add(e.sequence)
+                up, pp = _protein_msas(e, files)
+                if up is not None or pp is not None:
+                    ups, pps = seq_msas.setdefault(e.sequence, ([], []))
+                    if up is not None and (rup := up.resolve()) not in ups:
+                        ups.append(rup)
+                    if pp is not None and (rpp := pp.resolve()) not in pps:
+                        pps.append(rpp)
                 blk: dict[str, Any] = {
-                    "type": "protein", "sequence": e.sequence, "entity_id": idx, "use_msa": up is not None,
+                    "type": "protein", "sequence": e.sequence, "entity_id": idx,
+                    "use_msa": up is not None or pp is not None,
                 }
             elif e.kind in ("dna", "rna"):
                 assert e.sequence is not None
                 blk = {"type": e.kind, "sequence": e.sequence, "entity_id": idx}
             elif e.kind == "ligand":
+                # tinyprot.Structure.from_schema only reads CCD codes via "sequence".
                 if e.ccd:
                     blk = {"type": "ligand", "sequence": e.ccd, "entity_id": idx}
                 elif e.smiles:
@@ -339,6 +382,9 @@ def _export_promera(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
                 schema[cid] = dict(blk)
         spath = _write_json(model_dir / "schemas" / f"{t.target_id}.json", schema)
         exported.append(_target_meta(t, schema_path=str(spath), entities=_norm_entities(t, files, include_msa=True)))
+    for seq, (ups, pps) in seq_msas.items():
+        gz = msa_dir / f"{tinyprot_msa_cache_stem(seq)}.a3m.gz"
+        write_promera_a3m_gz(gz, query_seq=seq, unpaired_paths=ups, paired_paths=pps)
     return _write_manifest(model_dir, "promera", ctx.seeds, exported, tinyprot_cache_dir=str(cache_dir))
 
 
