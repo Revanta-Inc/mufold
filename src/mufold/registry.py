@@ -60,6 +60,12 @@ _SPECS = (
         "ESMFold2 Experimental Fast Cutoff2025",
     ),
     ModelSpec("bioemu2", "bioemu2", description="BioEmu-2 protein ensembles without confidence scores"),
+    ModelSpec("simplefold2", "simplefold2", "simplefold2_3b", True, "SimpleFold2-3B"),
+    ModelSpec("simplefold2:3b", "simplefold2", "simplefold2_3b", True, "SimpleFold2-3B"),
+    ModelSpec("simplefold2:3b-pdbonly", "simplefold2", "simplefold2_3b_pdbonly", True, "SimpleFold2-3B (PDB-only)"),
+    ModelSpec("simplefold2:850m", "simplefold2", "simplefold2_850m", True, "SimpleFold2-850M"),
+    ModelSpec("simplefold2:410m", "simplefold2", "simplefold2_410m", True, "SimpleFold2-410M"),
+    ModelSpec("simplefold2:155m", "simplefold2", "simplefold2_155m", True, "SimpleFold2-155M"),
 )
 MODELS: dict[str, ModelSpec] = {m.spec: m for m in _SPECS}
 
@@ -117,6 +123,25 @@ def start_load(
             module.load_model(token if weights is None else weights, esmc=None, precision=precision, cache=cache),
             (esmc,),
         )
+    if spec.family == "simplefold2":
+        from mufold.models.esmc.loading import load_model as load_esmc
+        from mufold.models.simplefold2.catalog import CATALOG, DEFAULT_E1, DEFAULT_ESMC, DEFAULT_MODEL
+        from mufold.weights import path as weights_path
+
+        token = spec.weight_name or DEFAULT_MODEL
+        entry = CATALOG.get(token)
+        esmc_name = entry.esmc if entry is not None else DEFAULT_ESMC
+        e1_name = entry.e1 if entry is not None else DEFAULT_E1
+        esmc = load_esmc(weights_path("esmc", esmc_name), stacked=True, cache=cache)
+        e1 = module.load_e1(weights_path("e1", e1_name), stacked=True, cache=cache)
+        conf = module.load_confidence_model(precision=precision, cache=cache)
+        return LoadedModel(
+            spec,
+            module.load_model(
+                token if weights is None else weights, esmc=None, e1=None, precision=precision, cache=cache
+            ),
+            (esmc, e1, conf),
+        )
     return LoadedModel(
         spec,
         module.load_model(spec.weight_name if weights is None else weights, precision=precision, cache=cache),
@@ -148,6 +173,22 @@ def run_predict(
         with esmc if unload_esmc else nullcontext(esmc) as lm:
             options["lm_hidden_states"] = module.embed(
                 lm, prepared.job, precision=precision, soft_inputs=prepared.soft_inputs
+            )
+    if loaded.spec.family == "simplefold2" and len(loaded.aux_pendings) >= 2:
+        esmc, e1 = loaded.aux_pendings[:2]
+        if len(loaded.aux_pendings) >= 3:
+            options["confidence_model"] = loaded.aux_pendings[2]
+        with (
+            esmc if unload_esmc else nullcontext(esmc) as lm_esmc,
+            e1 if unload_esmc else nullcontext(e1) as lm_e1,
+        ):
+            options["per_sample_esm_layers"] = module.embed(
+                lm_esmc,
+                lm_e1,
+                prepared.job,
+                key=prepared.seed,
+                num_samples=prepared.num_samples or 1,
+                precision=precision,
             )
     return module.predict(
         loaded.pending, prepared.job, key=prepared.seed, kernel=kernel, precision=precision, **options

@@ -21,6 +21,7 @@ from upstream.af3_json import build_af3_command, collect_af3_samples  # noqa: E4
 from upstream.bioemu2 import _build_system_and_msa  # noqa: E402
 from upstream.boltz2 import build_boltz_command, collect_boltz_samples  # noqa: E402
 from upstream.export_inputs import ALL_MODELS, export_models, model_slug, tinyprot_msa_cache_stem  # noqa: E402
+from upstream.simplefold2 import collect_simplefold2_samples, sample_seeds_for_seed  # noqa: E402
 
 
 def _write(root: Path, rel: str, text: str) -> str:
@@ -168,6 +169,20 @@ def test_export_all_models_native_schemas(tmp_path: Path) -> None:
     bio = json.loads((out_dir / "bioemu2/targets.json").read_text())
     assert [t["target_id"] for t in bio["targets"]] == ["t_mono", "t_het"]
     assert {t["target_id"] for t in bio["skipped_targets"]} == {"t_lig", "t_na"}
+
+    sf2_lig = json.loads((out_dir / "simplefold2/queries/t_lig.json").read_text())["queries"]["t_lig"]["chains"]
+    assert sf2_lig[0]["molecule_type"] == "protein"
+    assert sf2_lig[0]["main_msa_file_paths"][0].endswith("A_unpaired.a3m")
+    assert sf2_lig[1:] == [
+        {"molecule_type": "ligand", "chain_ids": ["B"], "ccd_codes": ["BEN"]},
+        {"molecule_type": "ligand", "chain_ids": ["C"], "smiles": "c1ccccc1C(=O)N"},
+        {"molecule_type": "ligand", "chain_ids": ["D"], "ccd_codes": ["ZN"]},
+    ]
+    sf2_na = json.loads((out_dir / "simplefold2/queries/t_na.json").read_text())["queries"]["t_na"]["chains"]
+    assert sf2_na[1:] == [
+        {"molecule_type": "dna", "chain_ids": ["B"], "sequence": "AATACC"},
+        {"molecule_type": "rna", "chain_ids": ["C"], "sequence": "CAAGGU"},
+    ]
 
 
 def test_seed_output_normalization_ranking_and_resume(tmp_path: Path) -> None:
@@ -418,3 +433,20 @@ def test_promera_merges_shared_sequence_paired_msas_and_skips_dummies(tmp_path: 
         ">UniRef100_U1\t99",
         "MKTAYIAR",
     ]
+
+
+def test_simplefold2_sample_collector(tmp_path: Path) -> None:
+    s_seeds = sample_seeds_for_seed(42, 2)
+    assert s_seeds == [4200, 4201]
+    for idx, s in enumerate(s_seeds):
+        sdir = tmp_path / "1ubq" / f"seed_{s}"
+        sdir.mkdir(parents=True)
+        (sdir / f"1ubq_seed_{s}_sample_0.cif").write_text(f"data_1ubq_{s}\n")
+        conf = {"ranking_score": 0.8 + 0.1 * idx, "ptm": 0.85, "iptm": None, "avg_plddt": 91.2}
+        (sdir / f"1ubq_seed_{s}_confidences.json").write_text(json.dumps(conf))
+
+    samples = collect_simplefold2_samples(tmp_path, "1ubq", sample_seeds=s_seeds)
+    assert [s.source_index for s in samples] == [0, 1]
+    assert [s.ranking_score for s in samples] == pytest.approx([0.8, 0.9])
+    assert samples[0].ptm == pytest.approx(0.85)
+    assert samples[0].mean_plddt == pytest.approx(91.2)
