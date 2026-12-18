@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 import zstandard as zstd
 
+from mufold import __version__
 from mufold.msa import parse_fasta
 from mufold.progress import ProgressObserver, active_progress, active_signal, check_aborted, progress_observer
 
@@ -40,7 +41,7 @@ __all__ = [
 
 DEFAULT_HOST_URL = os.environ.get("MMSEQS_SERVICE_HOST_URL", "https://api.colabfold.com")
 MSA_CACHE_ENV = "MUFOLD_MSA_CACHE"
-USER_AGENT = "mufold/0.1"
+USER_AGENT = f"mufold/{__version__}"
 
 
 def default_host_url() -> str:

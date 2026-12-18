@@ -8,6 +8,7 @@ from typing import Literal
 
 import httpx
 
+from mufold import __version__
 from mufold.alphabet import AMINO_ACIDS_WITH_X
 
 __all__ = [
@@ -90,7 +91,7 @@ def slice_sequence(sequence: str, residues: ResiduesLike, *, label: str = "seque
 def _client_ctx(client: httpx.Client | None) -> nullcontext[httpx.Client] | httpx.Client:
     if client is not None:
         return nullcontext(client)
-    return httpx.Client(timeout=30.0, follow_redirects=True, headers={"User-Agent": "mufold/0.1"})
+    return httpx.Client(timeout=30.0, follow_redirects=True, headers={"User-Agent": f"mufold/{__version__}"})
 
 
 def fetch_uniprot(accession: str, *, residues: ResiduesLike | None = None, client: httpx.Client | None = None) -> str:

@@ -11,8 +11,11 @@ from typing import Any
 import tensorferry as tf
 from tensorferry.cache import CacheLike
 
+from mufold import __version__
+
 __all__ = [
     "ENV",
+    "USER_AGENT",
     "Checkpoint",
     "checkpoint_path",
     "fetch_file",
@@ -25,6 +28,15 @@ __all__ = [
 ]
 
 ENV = "MUFOLD_WEIGHTS"
+USER_AGENT = f"mufold/{__version__} {tf.default_user_agent()}"
+
+
+def _configure_user_agent() -> None:
+    if not os.environ.get("TENSORFERRY_USER_AGENT", "").strip() and tf.user_agent() == tf.default_user_agent():
+        tf.set_user_agent(USER_AGENT)
+
+
+_configure_user_agent()
 
 
 DEFAULT_ROOT = "https://mufold.revanta.bio/v1/weights/"
@@ -95,7 +107,8 @@ def fetch_file(key: str, target: Path, *, sha256: str | None, local_only: bool =
             shutil.copyfile(Path(base) / key, partial)
         else:
             url = f"{base.rstrip('/')}/{key}"
-            with urllib.request.urlopen(url, timeout=180) as response, partial.open("wb") as output:
+            request = urllib.request.Request(url, headers={"User-Agent": tf.user_agent()})
+            with urllib.request.urlopen(request, timeout=180) as response, partial.open("wb") as output:
                 shutil.copyfileobj(response, output, length=1 << 20)
                 length = response.headers.get("Content-Length")
                 if length is not None and output.tell() != int(length):
