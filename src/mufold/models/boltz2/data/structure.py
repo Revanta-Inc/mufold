@@ -22,7 +22,7 @@ from mufold.requests import InputCapabilities, auto_ligand_code, collect_compone
 from mufold.templates import query_positions, template_chain
 
 if TYPE_CHECKING:
-    from biotite.structure import AtomArray
+    from mufold import AtomArray
 
 __all__ = [
     "ATOM",
@@ -401,7 +401,7 @@ def _protein_templates(
     assigned_ids: Sequence[tuple[str, ...]],
     explicit_names: set[str],
 ) -> list[BoltzTemplate]:
-    from biotite.structure import get_residue_starts
+    from mufold.atom_array import get_residue_starts
 
     out: list[BoltzTemplate] = []
     taken = set(explicit_names)
@@ -800,7 +800,7 @@ def with_coords(target: Target, coords: np.ndarray) -> Target:
 
 
 def to_atom_array(target: Target, coords: np.ndarray | None = None, *, store: MolStore | None = None) -> "AtomArray":
-    from biotite.structure import AtomArray
+    from mufold import AtomArray
 
     s = target.structure
     atoms = AtomArray(len(s.atoms))

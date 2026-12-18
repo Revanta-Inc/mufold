@@ -7,9 +7,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArrayStack
 
 import mufold.models.bioemu2.propagation as propagation
+from mufold.atom_array import AtomArrayStack
 from mufold.convert import load_weights
 from mufold.models.bioemu2._structure import atom_stack
 from mufold.models.bioemu2.config import tiny_config

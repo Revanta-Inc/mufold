@@ -1,8 +1,8 @@
 from enum import IntEnum
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.rfd4.constants import C_HB, C_HOT, C_HPHOB, C_MCOORD, C_PICATION, C_PISTACK, C_RAS, C_SALT
 
 

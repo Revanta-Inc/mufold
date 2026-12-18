@@ -8,9 +8,9 @@ from enum import StrEnum
 from pathlib import Path
 
 import numpy as np
-from biotite.structure import AtomArray
 from scipy.spatial import KDTree
 
+from mufold import AtomArray
 from mufold.models.bioemu2._geometry import (
     DEFAULT_BOND_TOLERANCE_ANGSTROM,
     covalent_length_bounds,

@@ -1,7 +1,8 @@
 from collections.abc import Sequence
 
 import numpy as np
-from biotite.structure import AtomArray, concatenate
+
+from mufold.atom_array import AtomArray, concatenate
 
 __all__ = ["ca_atom_array"]
 

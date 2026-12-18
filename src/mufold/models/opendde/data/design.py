@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray, get_residue_starts
 
+from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.models.opendde.data.constants import GAP_RESTYPE, N_RESTYPES, RES_ATOM_ORDER, STD_RESIDUES
 
 __all__ = [

@@ -10,9 +10,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray
 from jaxtyping import Array, Bool, Float, Int
 
+from mufold import AtomArray
 from mufold.sampling import StepInfo
 
 __all__ = [

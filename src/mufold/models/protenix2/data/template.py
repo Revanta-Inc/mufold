@@ -2,8 +2,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.protenix2.data.constants import (
     ATOM37_ORDER,
     DENSE_ATOM_TO_ATOM37,

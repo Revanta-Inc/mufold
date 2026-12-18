@@ -2,8 +2,8 @@ import json
 
 import numpy as np
 import pytest
-from biotite.structure import BondType
 
+from mufold.atom_array import BondType
 from mufold.ccd_store import SharedStore, build, shared_store
 
 # Ethanol, benzene (aromatic + flipped C6-C1 bond), zinc ion (missing formula/weight), and a quadruple-bonded dimer.

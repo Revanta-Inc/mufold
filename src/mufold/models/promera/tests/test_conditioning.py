@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
 
 from mufold import Assembly, Ligand, Modification, Protein
+from mufold.atom_array import Atom, array
 from mufold.models.promera.data.ccd import STD_AA, ResidueTemplate
 from mufold.models.promera.data.conditioning import DistanceConditioning
 

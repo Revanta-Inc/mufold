@@ -7,12 +7,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
 from tensorferry import Pending, exists
 
 import mufold.models.opendde.inference as predict_module
 import mufold.nn.stages as stages_module
 from mufold import Assembly, Ligand, Protein, Template
+from mufold.atom_array import Atom, array
 from mufold.convert import load_weights
 from mufold.models.opendde.config import ModelConfig, StageConfig, opendde_v1
 from mufold.models.opendde.data.ccd import get_component

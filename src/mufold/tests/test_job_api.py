@@ -3,9 +3,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from biotite.structure import Atom, AtomArray
-from biotite.structure.io import pdb as pdb_io
-from biotite.structure.io import pdbx
 
 from mufold import (
     DNA,
@@ -19,6 +16,8 @@ from mufold import (
     Template,
     fetch_msas,
 )
+from mufold import cif as pdbx
+from mufold.atom_array import Atom, AtomArray
 from mufold.job import has_chain_break, resolved_chain_ids
 from mufold.models.alphafold2.data.multimer import build_features as af2_build_features
 from mufold.models.alphafold2.data.multimer import chains_from_job as af2_chains_from_job
@@ -30,6 +29,7 @@ from mufold.models.promera.data import features_for_job as promera_features
 from mufold.models.protenix2.data import features_for_job as protenix_features
 from mufold.msa import has_pairing_keys, pairing_key
 from mufold.msa_server import ChainAlignments
+from mufold.pdb import write_pdb
 
 _PROT_A = "ACDEFGH"
 _PROT_B = "IKLMNPQ"
@@ -131,9 +131,7 @@ def test_template_from_file_supports_pdb_cif_bcif_and_gzip(tmp_path: Path):
     atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
 
     pdb_path = tmp_path / "tmpl.pdb"
-    pdb_file = pdb_io.PDBFile()
-    pdb_file.set_structure(atoms)
-    pdb_file.write(pdb_path)
+    write_pdb(atoms, pdb_path)
 
     cif_path = tmp_path / "tmpl.cif"
     cif_file = pdbx.CIFFile()

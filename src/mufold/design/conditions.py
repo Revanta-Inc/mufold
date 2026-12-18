@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 
 import numpy as np
-from biotite.structure import AtomArray
+
+from mufold import AtomArray
 
 __all__ = [
     "BinderDesign",

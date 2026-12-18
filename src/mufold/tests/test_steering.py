@@ -7,8 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.design import (
     BinderTargetContact,
     DistogramCE,

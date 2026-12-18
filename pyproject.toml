@@ -41,7 +41,6 @@ dependencies = [
   "numpy>=2.0",
   "scipy>=1.14",
   "rdkit>=2024.3",
-  "biotite>=2.0",
   "httpx>=0.28",
   "msgpack>=1.0",
   "chembl_structure_pipeline>=1.2.2",
@@ -80,8 +79,6 @@ conflicts = [
   [{ extra = "cuda13" }, { extra = "convert" }],
   [{ extra = "cuda13-fractional" }, { extra = "convert" }],
 ]
-# biotite's trajectory reader is unused by mufold
-exclude-dependencies = ["biotraj"]
 
 [tool.uv.workspace]
 members = ["benchmarks"]
@@ -145,6 +142,8 @@ exclude = ["**/tests/**"]
 [tool.ty.analysis]
 # These optional backend dependencies may be absent from the type-checking environment.
 allowed-unresolved-imports = [
+  "biotite",
+  "biotite.**",
   "highpairformer.kernels.cuda.**",
   "mlx.**",
   "safetensors",

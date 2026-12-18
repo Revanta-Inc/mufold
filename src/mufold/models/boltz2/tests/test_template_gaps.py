@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import Atom, array
 from mufold.models.boltz2.data.templates import (
     Template,
     read_template_chains,

@@ -3,10 +3,10 @@ import json
 from typing import Any
 
 import numpy as np
-from biotite.structure import get_residue_starts
-from biotite.structure.io import pdbx
 
 from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein, Template
+from mufold import cif as pdbx
+from mufold.atom_array import get_residue_starts
 from mufold.models.protenix2.data.template import EncodedTemplate
 from mufold.models.protenix2.tests._fixtures import ROOT
 

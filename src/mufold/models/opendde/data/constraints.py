@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray
+
+from mufold import AtomArray
 
 MAX_DISTANCE_ANGSTROM = 32.0
 N_DISTANCE_CONSTRAINT_CHANNELS = 5

@@ -4,8 +4,9 @@ from itertools import pairwise
 
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray, BondType, get_residue_starts
 from jaxtyping import Array
+
+from mufold.atom_array import AtomArray, BondType, get_residue_starts
 
 from ._topology import ProteinTopology
 from .blocks import BlockScorer

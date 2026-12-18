@@ -239,7 +239,7 @@ def test_unserialize_a3m_reads_genie3s_complex_msa():
 
 
 def _template_structure(cif_text: str):
-    from biotite.structure.io import pdbx
+    from mufold import cif as pdbx
 
     return pdbx.get_structure(pdbx.CIFFile.read(io.StringIO(cif_text)), model=1)
 

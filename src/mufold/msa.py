@@ -1,10 +1,7 @@
 import gzip
-import io
 import re
 from collections.abc import Sequence
 from pathlib import Path
-
-from biotite.sequence.io.fasta import FastaFile
 
 __all__ = ["has_pairing_keys", "pairing_key", "parse_fasta", "read_a3m", "split_insertions"]
 
@@ -36,9 +33,26 @@ def has_pairing_keys(headers: Sequence[str]) -> bool:
 
 
 def parse_fasta(text: str) -> tuple[list[str], list[str]]:
-    kept = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    records = list(FastaFile.read_iter(io.StringIO(kept)))
-    return [seq for _, seq in records], [header for header, _ in records]
+    sequences: list[str] = []
+    headers: list[str] = []
+    chunks: list[str] = []
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(">"):
+            if current is not None:
+                headers.append(current)
+                sequences.append("".join(chunks))
+            current = line[1:].strip()
+            chunks = []
+        elif current is not None:
+            chunks.append("".join(line.split()))
+    if current is not None:
+        headers.append(current)
+        sequences.append("".join(chunks))
+    return sequences, headers
 
 
 def read_a3m(path: Path | str) -> tuple[list[str], list[str]]:

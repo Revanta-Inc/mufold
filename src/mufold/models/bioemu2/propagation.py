@@ -7,9 +7,9 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArrayStack, connect_via_residue_names, filter_amino_acids
 from tensorferry import Pending
 
+from mufold.atom_array import AtomArrayStack, connect_via_residue_names, filter_amino_acids
 from mufold.job import Assembly as MuFoldAssembly
 from mufold.models.bioemu2._structure import Frames, atom_stack, frame_arrays
 from mufold.models.bioemu2.data import Assembly, JobFeatures

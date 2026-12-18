@@ -2,9 +2,9 @@ import io
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, concatenate
-from biotite.structure.io.pdbx import CIFFile, set_structure
 
+from mufold.atom_array import AtomArray, concatenate
+from mufold.cif import CIFFile, set_structure
 from mufold.models.genie3.evaluate import Criteria, score_prediction
 
 

@@ -9,9 +9,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray
 from jaxtyping import Array
 
+from mufold import AtomArray
 from mufold.models.bioemu2._geometry import (
     DEFAULT_ANGLE_TOLERANCE_DEGREES,
     DEFAULT_BOND_TOLERANCE_ANGSTROM,

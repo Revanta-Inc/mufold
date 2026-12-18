@@ -3,8 +3,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.ccd import Component
 from mufold.job import Assembly, Entry, Ligand, resolved_chain_ids
 from mufold.models.promera.data.ccd import (

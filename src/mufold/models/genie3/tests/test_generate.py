@@ -3,8 +3,8 @@ from typing import Any, cast
 import jax
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.design.conditions import BinderDesign, Range, Span
 from mufold.models.genie3.config import SamplerConfig
 from mufold.models.genie3.generate import generate

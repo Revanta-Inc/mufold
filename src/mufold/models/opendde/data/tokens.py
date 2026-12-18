@@ -2,10 +2,10 @@ import itertools
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 
-import biotite.structure as struc
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
+from mufold import atom_array as struc
 from mufold.models.opendde.data.constants import (
     ELEMENTS,
     NUCLEIC_BACKBONE_ATOMS,

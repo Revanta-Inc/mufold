@@ -2,10 +2,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.interface.rdkit import to_mol
 from rdkit import Chem
 from rdkit.Chem import rdForceFieldHelpers
 
+from mufold.atom_array import to_rdkit_mol as to_mol
 from mufold.models.bioemu2._geometry import uff_geometry
 from mufold.models.bioemu2._structure import atom_stack
 from mufold.models.bioemu2.data import Assembly, Protein, features_for_job

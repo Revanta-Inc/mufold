@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
-from biotite.interface.rdkit import to_mol
-from biotite.structure import AtomArray, BondList, BondType, connect_via_residue_names
 from rdkit import Chem
 from rdkit.Chem import rdForceFieldHelpers
+
+from mufold.atom_array import AtomArray, BondList, BondType, connect_via_residue_names
+from mufold.atom_array import to_rdkit_mol as to_mol
 
 DEFAULT_BOND_TOLERANCE_ANGSTROM = 0.25
 DEFAULT_ANGLE_TOLERANCE_DEGREES = 20.0
@@ -43,17 +44,17 @@ def uff_geometry(atoms: AtomArray) -> UFFGeometry:
     topology = atoms.copy()
     # Conversion creates a conformer; its coordinates do not enter parameter lookup.
     topology.coord = np.zeros((len(topology), 3), np.float32)
-    if topology.bonds is None:
-        topology.bonds = connect_via_residue_names(topology)
+    bond_list = topology.bonds if topology.bonds is not None else connect_via_residue_names(topology)
     # AtomArray cross-links may specify connectivity alone. Treat these as
     # single bonds for UFF typing without changing the caller's BondList.
-    bond_array = topology.bonds.as_array()
+    bond_array = bond_list.as_array()
     bond_array[bond_array[:, 2] == BondType.ANY, 2] = BondType.SINGLE
-    topology.bonds = BondList(len(topology), bond_array)
+    bond_list = BondList(len(topology), bond_array)
+    topology.bonds = bond_list
     molecule = to_mol(topology, kekulize=True)
     Chem.SanitizeMol(molecule)
     molecule = Chem.AddHs(molecule)
-    bonds = sorted({(min(int(i), int(j)), max(int(i), int(j))) for i, j, _ in topology.bonds.as_array()})
+    bonds = sorted({(min(int(i), int(j)), max(int(i), int(j))) for i, j, _ in bond_list.as_array()})
     neighbors: dict[int, set[int]] = defaultdict(set)
     lengths = []
     for i, j in bonds:

@@ -1,5 +1,6 @@
 import numpy as np
-from biotite.structure import AtomArray
+
+from mufold import AtomArray
 
 _C_OXT = (1.0, 1.7)
 _C_CA = (1.3, 1.7)

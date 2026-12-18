@@ -3,11 +3,10 @@ import io
 import msgpack
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList, BondType
-from biotite.structure.io import pdbx
 
 from mufold import bcif
-from mufold.cif import write_bcif
+from mufold.atom_array import AtomArray, BondList, BondType
+from mufold.cif import BinaryCIFFile, get_structure, write_bcif
 
 
 @pytest.mark.parametrize(
@@ -32,22 +31,33 @@ from mufold.cif import write_bcif
 def test_column_round_trip_and_biotite_interop(arr):
     raw = bcif.dumps({"blk": {"cat": {"col": arr}}})
     decoded = bcif.loads(raw)["blk"]["cat"]["col"]
-    bt = pdbx.BinaryCIFFile.read(io.BytesIO(raw))["blk"]["cat"]["col"]
 
     if arr.dtype.kind == "f":
         expected = arr.astype(np.float32 if arr.dtype.itemsize <= 4 else np.float64)
         bits = np.uint32 if expected.dtype == np.float32 else np.uint64
         np.testing.assert_array_equal(decoded.array.view(bits), expected.view(bits))
-        np.testing.assert_array_equal(bt.as_array(expected.dtype).view(bits), expected.view(bits))
     elif arr.dtype.kind == "U":
         np.testing.assert_array_equal(decoded.as_array("U"), arr)
-        np.testing.assert_array_equal(bt.as_array(str), arr)
     else:
         np.testing.assert_array_equal(decoded.array.astype(arr.dtype), arr)
+
+    try:
+        from biotite.structure.io import pdbx
+    except ImportError:
+        return
+    bt = pdbx.BinaryCIFFile.read(io.BytesIO(raw))["blk"]["cat"]["col"]
+    if arr.dtype.kind == "f":
+        expected = arr.astype(np.float32 if arr.dtype.itemsize <= 4 else np.float64)
+        bits = np.uint32 if expected.dtype == np.float32 else np.uint64
+        np.testing.assert_array_equal(bt.as_array(expected.dtype).view(bits), expected.view(bits))
+    elif arr.dtype.kind == "U":
+        np.testing.assert_array_equal(bt.as_array(str), arr)
+    else:
         np.testing.assert_array_equal(bt.as_array(arr.dtype), arr)
 
 
 def test_fixed_point_and_interval_quantization_match_biotite_above_2_24():
+    pdbx = pytest.importorskip("biotite.structure.io.pdbx")
     fp_raw = np.array([16_777_217, 16_777_219], dtype="<i4")
     iq_raw = np.array([16_777_217], dtype="<i4")
     for enc, raw_bytes in (
@@ -93,6 +103,7 @@ def test_fixed_point_and_interval_quantization_match_biotite_above_2_24():
 
 
 def test_read_biotite_compressed_file():
+    pdbx = pytest.importorskip("biotite.structure.io.pdbx")
     n = 200
     arr = AtomArray(n)
     arr.coord = np.round(np.linspace(-20.0, 20.0, 3 * n, dtype=np.float32).reshape(n, 3), 3)
@@ -104,7 +115,7 @@ def test_read_biotite_compressed_file():
     arr.hetero = np.zeros(n, dtype=bool)
 
     block = pdbx.BinaryCIFBlock()
-    pdbx.set_structure(block, arr)
+    pdbx.set_structure(block, arr.to_biotite())
     buf = io.BytesIO()
     pdbx.compress(pdbx.BinaryCIFFile({"bt": block})).write(buf)
     buf.seek(0)
@@ -135,9 +146,23 @@ def test_write_bcif_cross_verifies_exact_float32_and_compression_with_biotite():
     write_bcif(arr, ours_buf, name="bench")
     ours_size = ours_buf.tell()
 
+    # Always verify our own reader recovers bit-exact float32 coordinates and b_factors.
+    ours_buf.seek(0)
+    ours_read = get_structure(
+        BinaryCIFFile.read(ours_buf), model=1, extra_fields=["b_factor", "occupancy"], use_author_fields=True
+    )
+    np.testing.assert_array_equal(ours_read.coord.view(np.uint32), arr.coord.view(np.uint32))
+    np.testing.assert_array_equal(
+        ours_read.b_factor.astype(np.float32).view(np.uint32), arr.get_annotation("b_factor").view(np.uint32)
+    )
+
+    try:
+        from biotite.structure.io import pdbx
+    except ImportError:
+        return
     # Compare size against Biotite's uncompressed BinaryCIF and verify Biotite reads exact floats back.
     bt_block = pdbx.BinaryCIFBlock()
-    pdbx.set_structure(bt_block, arr)
+    pdbx.set_structure(bt_block, arr.to_biotite())
     bt_uncompressed = io.BytesIO()
     pdbx.BinaryCIFFile({"bench": bt_block}).write(bt_uncompressed)
     assert ours_size < bt_uncompressed.tell() * 0.5
@@ -170,8 +195,8 @@ def test_write_bcif_preserves_custom_ligand_bonds_charges_and_box():
     buf = io.BytesIO()
     write_bcif(arr, buf, name="lig")
     buf.seek(0)
-    read = pdbx.get_structure(
-        pdbx.BinaryCIFFile.read(buf), model=1, include_bonds=True, extra_fields=["charge"], use_author_fields=True
+    read = get_structure(
+        BinaryCIFFile.read(buf), model=1, include_bonds=True, extra_fields=["charge"], use_author_fields=True
     )
     assert read.bonds is not None
     assert read.bonds.as_array().tolist() == [[0, 1, BondType.SINGLE], [1, 2, BondType.DOUBLE]]

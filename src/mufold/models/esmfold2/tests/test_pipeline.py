@@ -3,10 +3,10 @@ import json
 
 import numpy as np
 import pytest
-from biotite.structure import get_residue_starts
-from biotite.structure.io import pdbx
 
 from mufold import Assembly, Ligand
+from mufold import cif as pdbx
+from mufold.atom_array import get_residue_starts
 from mufold.cif import cif_file
 from mufold.models.esmfold2.data import JobFeatures, features_for_job
 from mufold.models.esmfold2.data import constants as const

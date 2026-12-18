@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList
 
+from mufold.atom_array import AtomArray, BondList
 from mufold.models.protenix2.postprocess import fix_cterminal_carboxyl_oxygens
 from mufold.models.protenix2.tests._fixtures import load_fixture, needs
 

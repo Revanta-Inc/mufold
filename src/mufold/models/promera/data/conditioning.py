@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from biotite.structure import AtomArray, get_residue_starts
 
+from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.models.promera.data.ccd import PROTEIN, STD_AA, rname_to_letter
 from mufold.templates import place_residues
 

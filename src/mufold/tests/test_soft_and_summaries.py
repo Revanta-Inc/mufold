@@ -1,9 +1,8 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 from tensorferry import exists
 
-from mufold import RNA, Assembly, Ligand, Modification, Protein, RoundedResidue, SoftInputs, SoftSequence
+from mufold import RNA, Assembly, AtomArray, Ligand, Modification, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold.alphabet import AMINO_ACIDS
 from mufold.output import sample_summary
 from mufold.prediction import make_sample

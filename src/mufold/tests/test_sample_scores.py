@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.api import sample_scores
 from mufold.prediction import make_sample
 

@@ -31,7 +31,7 @@ oxygens first with `complete_atoms`, prepare a `beta2016` system, and run
 `fast_relax`:
 
 ```python
-from biotite.structure import get_residue_starts
+from mufold.atom_array import get_residue_starts
 from mufold.tmol import complete_atoms, fast_relax, prepare
 
 # Disambiguate neutral histidines ("HIS" vs "HIS_D") explicitly when present.
@@ -68,7 +68,7 @@ interface score is not a binding free energy or affinity):
 Pass `weights=` to override term weights, or call `system.scorer.interface(region_a, region_b)`
 with disjoint per-atom boolean masks to score cross-interface interactions only.
 
-`prepare` requires a complete all-atom Biotite `AtomArray` (every template atom,
+`prepare` requires a complete all-atom `AtomArray` (every template atom,
 including hydrogens and termini, at finite coordinates with positive occupancy).
 `complete_atoms` reconstructs missing hydrogens and backbone `O`/`OXT` from
 observed heavy atoms without moving them; all side-chain heavy atoms must be

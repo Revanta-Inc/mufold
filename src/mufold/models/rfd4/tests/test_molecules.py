@@ -8,10 +8,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList, BondType, concatenate, get_residue_starts
-from biotite.structure.info import residue
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import AtomArray, BondList, BondType, concatenate, get_residue_starts
+from mufold.atom_array import ccd_residue as residue
 from mufold.design import BatchLoss, beam_search
 from mufold.design.conditions import BinderDesign, Range, Span
 from mufold.models.rfd4 import (
@@ -256,7 +256,7 @@ def test_export_restores_atomized_residues_source_bonds_and_cif_labels(tmp_path)
     nonpolymer = np.isin(site["label_comp_id"].as_array(), ["TESTX", "CL", "ZN", "NAG", "BMA"])
     label_mask = site["label_seq_id"].mask
     assert label_mask is not None
-    assert (label_mask.array[nonpolymer] == pdbx.MaskValue.INAPPLICABLE).all()
+    assert (label_mask[nonpolymer] == pdbx.MaskValue.INAPPLICABLE).all()
     assert {"metalc", "covale"} <= set(block["struct_conn"]["conn_type_id"].as_array())
 
 

@@ -3,11 +3,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
-from biotite import structure as struc
-from biotite.structure.io import pdb as pdb_io
-from biotite.structure.io import pdbx
 
+from mufold import atom_array as struc
+from mufold.cif import read_bcif, read_cif
 from mufold.models.alphafold2.common import residue_constants
+from mufold.pdb import read_pdb
 from mufold.templates import query_positions, template_chain
 
 __all__ = [
@@ -33,9 +33,15 @@ def _read(structure: struc.AtomArray | Path | str) -> struc.AtomArray:
     if isinstance(structure, struc.AtomArray):
         return structure
     path = Path(structure)
-    if path.suffix.lower() in (".cif", ".mmcif", ".bcif"):
-        return pdbx.get_structure(pdbx.CIFFile.read(path), model=1)
-    return pdb_io.PDBFile.read(path).get_structure(model=1)
+    suffix = path.suffix.lower()
+    if suffix == ".bcif":
+        atoms = read_bcif(path, model=1)
+    elif suffix in (".cif", ".mmcif"):
+        atoms = read_cif(path, model=1)
+    else:
+        atoms = read_pdb(path, model=1)
+    assert isinstance(atoms, struc.AtomArray)
+    return atoms
 
 
 def chain_residues(
@@ -48,7 +54,7 @@ def chain_residues(
     positions = np.zeros((n, residue_constants.atom_type_num, 3), np.float32)
     mask = np.zeros((n, residue_constants.atom_type_num), np.float32)
     sequence = []
-    bounds = [*starts, atoms.array_length()]
+    bounds = [*starts, len(atoms)]
     order = residue_constants.atom_order
     for i, (start, stop) in enumerate(itertools.pairwise(bounds)):
         residue = atoms[start:stop]
@@ -88,23 +94,116 @@ def _check_residue_distances(numbers: np.ndarray, positions: np.ndarray, mask: n
         )
 
 
+_BLOSUM62_ALPHABET = "ACDEFGHIKLMNPQRSTVWYBZJX*"
+_BLOSUM62_INDEX = {c: i for i, c in enumerate(_BLOSUM62_ALPHABET)}
+_BLOSUM62 = np.array(
+    [
+        [4, 0, -2, -1, -2, 0, -2, -1, -1, -1, -1, -2, -1, -1, -1, 1, 0, 0, -3, -2, -2, -1, -1, 0, -4],
+        [0, 9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2, -3, -3, -1, -2, -4],
+        [-2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3, 4, 1, -3, -1, -4],
+        [-1, -4, 2, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -2, -3, -2, 1, 4, -3, -1, -4],
+        [-2, -2, -3, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -2, -2, -1, 1, 3, -3, -3, 0, -1, -4],
+        [0, -3, -1, -2, -3, 6, -2, -4, -2, -4, -3, 0, -2, -2, -2, 0, -2, -3, -2, -3, -1, -2, -4, -1, -4],
+        [-2, -3, -1, 0, -1, -2, 8, -3, -1, -3, -2, 1, -2, 0, 0, -1, -2, -3, -2, 2, 0, 0, -3, -1, -4],
+        [-1, -1, -3, -3, 0, -4, -3, 4, -3, 2, 1, -3, -3, -3, -3, -2, -1, 3, -3, -1, -3, -3, 3, -1, -4],
+        [-1, -3, -1, 1, -3, -2, -1, -3, 5, -2, -1, 0, -1, 1, 2, 0, -1, -2, -3, -2, 0, 1, -2, -1, -4],
+        [-1, -1, -4, -3, 0, -4, -3, 2, -2, 4, 2, -3, -3, -2, -2, -2, -1, 1, -2, -1, -4, -3, 3, -1, -4],
+        [-1, -1, -3, -2, 0, -3, -2, 1, -1, 2, 5, -2, -2, 0, -1, -1, -1, 1, -1, -1, -3, -1, 2, -1, -4],
+        [-2, -3, 1, 0, -3, 0, 1, -3, 0, -3, -2, 6, -2, 0, 0, 1, 0, -3, -4, -2, 3, 0, -3, -1, -4],
+        [-1, -3, -1, -1, -4, -2, -2, -3, -1, -3, -2, -2, 7, -1, -2, -1, -1, -2, -4, -3, -2, -1, -3, -2, -4],
+        [-1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1, 0, 3, -2, -1, -4],
+        [-1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2, -1, 0, -2, -1, -4],
+        [1, -1, 0, 0, -2, 0, -1, -2, 0, -2, -1, 1, -1, 0, -1, 4, 1, -2, -3, -2, 0, 0, -2, 0, -4],
+        [0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 5, 0, -2, -2, -1, -1, -1, 0, -4],
+        [0, -1, -3, -2, -1, -3, -3, 3, -2, 1, 1, -3, -2, -2, -3, -2, 0, 4, -3, -1, -3, -2, 2, -1, -4],
+        [-3, -2, -4, -3, 1, -2, -2, -3, -3, -2, -1, -4, -4, -2, -3, -3, -2, -3, 11, 2, -4, -3, -2, -2, -4],
+        [-2, -2, -3, -2, 3, -3, 2, -1, -2, -1, -1, -2, -3, -1, -2, -2, -2, -1, 2, 7, -3, -2, -1, -1, -4],
+        [-2, -3, 4, 1, -3, -1, 0, -3, 0, -4, -3, 3, -2, 0, -1, 0, -1, -3, -4, -3, 4, 1, -3, -1, -4],
+        [-1, -3, 1, 4, -3, -2, 0, -3, 1, -3, -1, 0, -1, 3, 0, 0, -1, -2, -3, -2, 1, 4, -3, -1, -4],
+        [-1, -1, -3, -3, 0, -4, -3, 3, -2, 3, 2, -3, -3, -2, -2, -2, -1, 2, -2, -1, -3, -3, 3, -1, -4],
+        [0, -2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -2, -1, -1, 0, 0, -1, -2, -1, -1, -1, -1, -1, -4],
+        [-4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, 1],
+    ],
+    dtype=np.int32,
+)
+
+
+def _align_semiglobal(query: str, template: str, gap_open: int = -10, gap_extend: int = -1) -> list[tuple[int, int]]:
+    """Gotoh affine-gap semi-global alignment (free terminal gaps), returning matched ``(q, t)`` index pairs."""
+    q_idx = np.array(
+        [_BLOSUM62_INDEX.get(c, _BLOSUM62_INDEX["X"]) for c in query.upper().replace("U", "C").replace("O", "K")]
+    )
+    t_idx = np.array(
+        [_BLOSUM62_INDEX.get(c, _BLOSUM62_INDEX["X"]) for c in template.upper().replace("U", "C").replace("O", "K")]
+    )
+    n, m = len(q_idx), len(t_idx)
+    if n == 0 or m == 0:
+        return []
+    neg_inf = -(1 << 29)
+    # States 0=M, 1=Ix (gap in template), 2=Iy (gap in query).
+    scores = np.full((3, n + 1, m + 1), neg_inf, dtype=np.int32)
+    trace = np.zeros((3, n + 1, m + 1), dtype=np.int8)
+    scores[0, 0, :] = 0
+    scores[0, :, 0] = 0
+    sub = _BLOSUM62[np.ix_(q_idx, t_idx)]
+
+    for i in range(1, n + 1):
+        # Vectorized Ix and M across the entire row i.
+        ix_cand = np.stack(
+            (scores[0, i - 1, 1:] + gap_open, scores[1, i - 1, 1:] + gap_extend, scores[2, i - 1, 1:] + gap_open)
+        )
+        trace[1, i, 1:] = np.argmax(ix_cand, axis=0)
+        scores[1, i, 1:] = ix_cand[trace[1, i, 1:], np.arange(m)]
+
+        m_cand = scores[:, i - 1, :-1]
+        trace[0, i, 1:] = np.argmax(m_cand, axis=0)
+        scores[0, i, 1:] = m_cand[trace[0, i, 1:], np.arange(m)] + sub[i - 1]
+
+        # Iy depends on j-1 within row i.
+        s0, s1, s2, t2 = scores[0, i], scores[1, i], scores[2, i], trace[2, i]
+        for j in range(1, m + 1):
+            c0, c1, c2 = int(s0[j - 1]) + gap_open, int(s1[j - 1]) + gap_open, int(s2[j - 1]) + gap_extend
+            if c0 >= c2 and c0 >= c1:
+                s2[j], t2[j] = c0, 0
+            elif c2 >= c1:
+                s2[j], t2[j] = c2, 2
+            else:
+                s2[j], t2[j] = c1, 1
+
+    # Free trailing gaps: include score-0 empty alignment at (0, 0).
+    row_best = int(scores[:, n, 1:].max())
+    col_best = int(scores[:, 1:, m].max())
+    if max(row_best, col_best) <= 0:
+        return []
+    if row_best >= col_best:
+        st, j = divmod(int(np.argmax(scores[:, n, 1:])), m)
+        i, j, state = n, j + 1, st
+    else:
+        st, i = divmod(int(np.argmax(scores[:, 1:, m])), n)
+        i, j, state = i + 1, m, st
+
+    pairs: list[tuple[int, int]] = []
+    while i > 0 and j > 0:
+        prev = int(trace[state, i, j])
+        if state == 0:
+            pairs.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif state == 1:
+            i -= 1
+        else:
+            j -= 1
+        state = prev
+    pairs.reverse()
+    return pairs
+
+
 def alignment_residue_map(
     query_sequence: str, structure: struc.AtomArray | Path | str, chain_id: str
 ) -> dict[int, int]:
     numbers, template_sequence, _, _ = chain_residues(structure, chain_id)
     if query_sequence == template_sequence:
         return {int(t): q for q, t in enumerate(numbers)}
-    from biotite.sequence import ProteinSequence
-    from biotite.sequence.align import SubstitutionMatrix, align_optimal
-
-    def seq(s: str) -> ProteinSequence:
-        return ProteinSequence(s.replace("U", "C").replace("O", "K"))
-
-    matrix = SubstitutionMatrix.std_protein_matrix()
-    alignment = align_optimal(
-        seq(query_sequence), seq(template_sequence), matrix, gap_penalty=(-10, -1), terminal_penalty=False
-    )[0]
-    return {int(numbers[t]): int(q) for q, t in alignment.trace if q >= 0 and t >= 0}
+    return {int(numbers[t]): q for q, t in _align_semiglobal(query_sequence, template_sequence)}
 
 
 def template_features(

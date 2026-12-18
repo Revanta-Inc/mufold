@@ -215,8 +215,7 @@ def test_a_chain_without_alignments_reads_its_query():
 
 
 def test_ligand_token_frames_reject_colinear_and_masked_atoms():
-    from biotite.structure import Atom, array
-
+    from mufold.atom_array import Atom, array
     from mufold.models.opendde.data.features import _token_frames, center_reference_conformers
     from mufold.models.opendde.data.tokens import Token
 

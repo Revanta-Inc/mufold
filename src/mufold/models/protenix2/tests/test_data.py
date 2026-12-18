@@ -1,8 +1,7 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
-from mufold import DNA, RNA, Assembly, Ligand, Modification, Protein, Template
+from mufold import DNA, RNA, Assembly, AtomArray, Ligand, Modification, Protein, Template
 from mufold.models.protenix2.data import (
     EncodedTemplate,
     encode_template,

@@ -6,10 +6,10 @@ from typing import NotRequired, TypedDict
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray
 from jax import Array
 from tensorferry import Pending
 
+from mufold import AtomArray
 from mufold.models.proton_potts.alphabet import (
     CANONICAL,
     DEP_MAP,

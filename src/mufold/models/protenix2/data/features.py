@@ -1,9 +1,9 @@
 from collections.abc import Mapping, Sequence
 
 import numpy as np
-from biotite.structure import AtomArray
 from scipy.spatial.transform import Rotation
 
+from mufold import AtomArray
 from mufold.models.protenix2.data.constants import GAP, STD_RESIDUES
 from mufold.models.protenix2.data.encoding import encode_atom_names, encode_elements, encode_restypes
 from mufold.models.protenix2.data.tokens import Token

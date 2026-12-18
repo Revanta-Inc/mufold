@@ -5,9 +5,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondType, concatenate, connect_via_residue_names
-from biotite.structure.info import one_letter_code
 
+from mufold.atom_array import AtomArray, BondType, concatenate, connect_via_residue_names
+from mufold.atom_array import ccd_one_letter_code as one_letter_code
 from mufold.models.rfd4.constants import C_CRDGRP, C_SEQ, RESIDUE_INDEX, RESIDUES
 from mufold.models.rfd4.tests.test_molecules import component, edges, identity, source_sample
 

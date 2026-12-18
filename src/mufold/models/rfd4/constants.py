@@ -2,9 +2,9 @@ import json
 from importlib.resources import files
 
 import numpy as np
-from biotite.sequence import ProteinSequence
 
 from mufold.alphabet import AMINO_ACIDS
+from mufold.atom_array import ccd_one_letter_code
 
 _VOCABULARY = json.loads(files("mufold.models.rfd4").joinpath("vocabulary.json").read_text())
 RESIDUES = tuple(row["name"] for row in _VOCABULARY)
@@ -23,7 +23,7 @@ PROBABILITY_RESIDUES = tuple(
 )
 PROBABILITY_KEYS = tuple(f"condition_sequence-probability-{name}_1_residue" for name in PROBABILITY_RESIDUES)
 # Decoder IDs 1-20 follow three-letter residue names, not one-letter alphabetical order.
-PROTEIN_ALPHABET = "".join(ProteinSequence.convert_letter_3to1(name) for name in RESIDUES[1:21])
+PROTEIN_ALPHABET = "".join(ccd_one_letter_code(name) or "X" for name in RESIDUES[1:21])
 PROTEIN_TO_SHARED = np.asarray([AMINO_ACIDS.index(aa) for aa in PROTEIN_ALPHABET])
 
 # AtomWorks' canonical annotation names; raw feature dictionaries retain them.

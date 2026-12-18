@@ -1,9 +1,9 @@
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray
 from rdkit.Chem import GetPeriodicTable
 
+from mufold import AtomArray
 from mufold.alphabet import AMINO_ACIDS
 from mufold.models.mpnn.alphabet import LEGACY_ALPHABET, RESTYPE_ALPHABET
 from mufold.models.mpnn.model import MPNNInput

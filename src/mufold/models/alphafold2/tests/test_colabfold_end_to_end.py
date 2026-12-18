@@ -50,8 +50,7 @@ def _inputs(name: str, meta: dict, data: dict) -> dict:
     if "template_cif" in meta:
         import io
 
-        from biotite.structure.io import pdbx
-
+        from mufold import cif as pdbx
         from mufold.models.alphafold2.data.templates import template_features
 
         structure = pdbx.get_structure(pdbx.CIFFile.read(io.StringIO(meta["template_cif"])), 1)

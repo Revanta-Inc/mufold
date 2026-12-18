@@ -182,7 +182,7 @@ write_cif(prepared, "prepared.cif")
 ```
 
 Both this helper and `mufold.structure.strip_terminal_oxygens(atoms)` return
-independent Biotite `AtomArray` copies. Adding fills missing OXT atoms at free
+independent `AtomArray` copies. Adding fills missing OXT atoms at free
 protein C termini; supply bonds to identify caps and cycles. Prediction
 confidence arrays and atom-to-token mappings still describe the original
 output. See [structure.py](structure.py) for geometry and annotation rules.

@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .alphabet import AMINO_ACIDS, AMINO_ACIDS_WITH_X
+    from .atom_array import AtomArray
     from .ccd import Component
     from .job import DNA, RNA, Assembly, Bond, Entry, Ligand, Modification, Polymer, Protein, Template
     from .msa_server import fetch_msas
@@ -16,6 +17,7 @@ __all__ = [
     "DNA",
     "RNA",
     "Assembly",
+    "AtomArray",
     "Bond",
     "Component",
     "ConfidenceOutputs",
@@ -36,6 +38,7 @@ _MODULES = {
     "AMINO_ACIDS": ".alphabet",
     "AMINO_ACIDS_WITH_X": ".alphabet",
     "Assembly": ".job",
+    "AtomArray": ".atom_array",
     "Bond": ".job",
     "Component": ".ccd",
     "ConfidenceOutputs": ".prediction",

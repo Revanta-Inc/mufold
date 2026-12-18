@@ -8,7 +8,10 @@ from types import MappingProxyType
 from typing import Literal
 
 import numpy as np
-from biotite.structure import AtomArray, filter_amino_acids, filter_polymer, get_residue_starts
+
+from mufold.atom_array import AtomArray, filter_amino_acids, filter_polymer, get_residue_starts
+from mufold.cif import read_bcif, read_cif
+from mufold.pdb import read_pdb
 
 __all__ = ["StructureFormat", "Template", "place_residues", "query_positions", "template_chain"]
 
@@ -24,9 +27,6 @@ def _read_structure_bytes(
     altloc: Literal["first", "occupancy", "all"] = "occupancy",
     use_author_fields: bool = True,
 ) -> AtomArray:
-    from biotite.structure.io import pdb as pdb_io
-    from biotite.structure.io import pdbx
-
     raw = bytes(data)
     fmt = format.strip().lower().lstrip(".")
     if fmt.endswith(".gz"):
@@ -36,14 +36,11 @@ def _read_structure_bytes(
         raw = gzip.decompress(raw)
 
     if fmt == "bcif":
-        bcif = pdbx.BinaryCIFFile.read(io.BytesIO(raw))
-        atoms = pdbx.get_structure(bcif, model=1, altloc=altloc, use_author_fields=use_author_fields)
+        atoms = read_bcif(raw, model=1, altloc=altloc, use_author_fields=use_author_fields)
     elif fmt in ("cif", "mmcif"):
-        cif = pdbx.CIFFile.read(io.StringIO(raw.decode("utf-8")))
-        atoms = pdbx.get_structure(cif, model=1, altloc=altloc, use_author_fields=use_author_fields)
+        atoms = read_cif(io.StringIO(raw.decode("utf-8")), model=1, altloc=altloc, use_author_fields=use_author_fields)
     elif fmt == "pdb":
-        pdb = pdb_io.PDBFile.read(io.StringIO(raw.decode("utf-8")))
-        atoms = pdb.get_structure(model=1, altloc=altloc)
+        atoms = read_pdb(io.StringIO(raw.decode("utf-8")), model=1, altloc=altloc)
     else:
         raise ValueError(
             f"unsupported template format {format!r}; expected one of 'pdb', 'cif', 'mmcif', 'bcif' (optionally '.gz')"
@@ -63,7 +60,10 @@ class Template:
 
     def __post_init__(self) -> None:
         if not isinstance(self.atoms, AtomArray):
-            raise TypeError(f"template atoms must be a biotite AtomArray, not {type(self.atoms).__name__}")
+            if type(self.atoms).__module__.startswith("biotite.") and type(self.atoms).__name__ == "AtomArray":
+                object.__setattr__(self, "atoms", AtomArray.from_biotite(self.atoms))
+            else:
+                raise TypeError(f"template atoms must be an AtomArray, not {type(self.atoms).__name__}")
         if not isinstance(self.chain_id, str) or not self.chain_id:
             raise ValueError("template chain_id must be a non-empty string")
         if self.residue_map is not None:

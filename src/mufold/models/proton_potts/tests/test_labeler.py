@@ -2,8 +2,8 @@ from typing import cast
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.proton_potts import from_atom_array
 from mufold.models.proton_potts.convert_labeler import convert
 from mufold.models.proton_potts.label_features import FeatureTable

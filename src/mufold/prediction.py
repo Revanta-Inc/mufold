@@ -5,8 +5,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.ccd import Component
 from mufold.distributions import DistanceDistribution
 

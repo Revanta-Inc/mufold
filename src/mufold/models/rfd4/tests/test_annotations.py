@@ -3,10 +3,10 @@ from io import StringIO
 import jax
 import numpy as np
 import pytest
-from biotite.structure import concatenate
-from biotite.structure.info import residue
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import ccd_residue as residue
+from mufold.atom_array import concatenate
 from mufold.design.conditions import BinderDesign, Gap, Motif, MotifScaffolding, Place, Range, Span
 from mufold.models.rfd4 import HBondEnum, RasaEnum, SaltBridgeEnum, annotate_atoms, features_from_structure
 from mufold.models.rfd4.annotations import ATOM_CONDITION_KEYS, ATOM_CONDITION_LIMITS

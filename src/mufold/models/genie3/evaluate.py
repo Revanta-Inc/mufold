@@ -10,8 +10,9 @@ from typing import Any
 
 import jax
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
+from mufold.cif import CIFFile, get_structure
 from mufold.models.mpnn import MPNN, DesignSettings, from_atom_array
 
 __all__ = ["Criteria", "DesignResult", "fold_local", "redesign_sequences", "score_prediction"]
@@ -156,9 +157,9 @@ def min_interface_pae(pae: np.ndarray, binder_length: int, target_length: int) -
 
 
 def _parse(structure_cif: str) -> AtomArray:
-    from biotite.structure.io.pdbx import CIFFile, get_structure
-
-    return get_structure(CIFFile.read(io.StringIO(structure_cif)), model=1)
+    atoms = get_structure(CIFFile.read(io.StringIO(structure_cif)), model=1)
+    assert isinstance(atoms, AtomArray)
+    return atoms
 
 
 def _ca_coords(atoms: AtomArray, chain: str) -> np.ndarray:

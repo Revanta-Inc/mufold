@@ -7,12 +7,12 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray
 from jax import Array
 from jax.core import Tracer
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
+from mufold import AtomArray
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.model import all_atom, all_atom_multimer, geometry
 from mufold.models.mpnn.alphabet import LEGACY_ALPHABET, LEGACY_TO_RESTYPE, RESTYPE_ALPHABET

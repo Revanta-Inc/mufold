@@ -6,11 +6,11 @@ from typing import Any, cast
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList
-from biotite.structure.io import pdbx
 
 from mufold import ConfidenceOutputs
+from mufold import cif as pdbx
 from mufold.api import write_result
+from mufold.atom_array import AtomArray, BondList
 from mufold.distributions import DistanceDistribution
 from mufold.output import write_distogram, write_prediction
 from mufold.prediction import Sample, StructurePrediction, make_sample

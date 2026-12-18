@@ -2,8 +2,8 @@ import itertools
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.protenix2.data.constants import ELEMENT_TOKENS, STD_RESIDUES
 from mufold.models.protenix2.data.structure import residue_starts
 

@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
-from biotite.structure import AtomArray, BondList
 
+from mufold.atom_array import AtomArray, BondList
 from mufold.ccd import Component
 from mufold.job import Assembly, Entry, Ligand, MolType, Protein, has_chain_break
 from mufold.models.esmfold2.data.constants import DNA_1TO3, PROTEIN_1TO3, RES_TYPE_TO_CCD, RNA_1TO3

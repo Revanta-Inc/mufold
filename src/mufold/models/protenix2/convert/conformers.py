@@ -1,13 +1,12 @@
 """Combine CCD records and a trusted conformer pickle into a NumPy store."""
 
 import argparse
-import warnings
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from mufold.ccd import ConformerStore
+from mufold.ccd import ComponentRecord, ConformerStore, read_components
 
 __all__ = ["CCD_FILES", "convert_conformers", "read_pickle"]
 
@@ -35,32 +34,20 @@ def read_pickle(path: Path) -> dict[str, Any]:
         return pickle.load(handle)
 
 
-def _item(block: Any, category: str, field: str) -> str:
-    if category not in block or field not in block[category]:
-        return "?"
-    return str(block[category][field].as_item())
-
-
-def _component(cif: Any, code: str) -> dict[str, np.ndarray] | None:
-    """``get_component_atom_array(code, keep_leaving_atoms=True, keep_hydrogens=False)``, as arrays."""
-    import biotite
-    import biotite.structure.io.pdbx as pdbx
-
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            comp = pdbx.get_component(cif, data_block=code, use_ideal_coord=True, allow_missing_coord=True)
-    except biotite.InvalidFileError:
+def _component(record: ComponentRecord) -> dict[str, np.ndarray] | None:
+    """Heavy-atom arrays matching ``get_component_atom_array(keep_leaving_atoms=True, keep_hydrogens=False)``."""
+    heavy = ~np.isin(record.element, _HYDROGENS)
+    if not heavy.any():
         return None
-    atoms = cif[code]["chem_comp_atom"]
-    leaving = atoms["pdbx_leaving_atom_flag"].as_array() == "Y"
-    heavy = ~np.isin(comp.element, _HYDROGENS)
-    comp, leaving = comp[heavy], leaving[heavy]
-    bonds = comp.bonds.as_array()[:, :2] if comp.bonds is not None else np.zeros((0, 2), np.int64)
+    names = np.asarray(record.atom_name[heavy], str)
+    pos = {str(name): i for i, name in enumerate(names)}
+    bonds = sorted(
+        {(min(pos[a], pos[b]), max(pos[a], pos[b])) for a, b in record.bonds if a in pos and b in pos and a != b}
+    )
     return {
-        "atom_name": np.asarray(comp.atom_name, str),
-        "element": np.asarray(comp.element, str),
-        "leaving": np.asarray(leaving, bool),
+        "atom_name": names,
+        "element": np.asarray(record.element[heavy], str),
+        "leaving": np.asarray(record.leaving[heavy], bool),
         "bonds": np.asarray(bonds, np.int32).reshape(-1, 2),
     }
 
@@ -83,22 +70,20 @@ def _conformer(mol: Any, names: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
 
 
 def convert_conformers(source: Path, destination: Path, *, components_cif: Path) -> ConformerStore:
-    import biotite.structure.io.pdbx as pdbx
-
     molecules = read_pickle(source)
-    cif = pdbx.CIFFile.read(str(components_cif))
+    records = read_components(components_cif)
 
     components: dict[str, dict[str, np.ndarray]] = {}
     chem_types, one_letter, has_conformer = [], [], []
-    for code in sorted(cif.keys()):
-        parts = _component(cif, code)
+    for code in sorted(records):
+        record = records[code]
+        parts = _component(record)
         if parts is None:
             continue
         coords, charges, mask, found = _conformer(molecules.get(code), parts["atom_name"])
         components[code] = {**parts, "coord": coords, "charge": charges, "mask": mask}
-        block = cif[code]
-        chem_types.append(_item(block, "chem_comp", "type").upper())
-        one_letter.append(_item(block, "chem_comp", "one_letter_code"))
+        chem_types.append((record.comp_type or "?").upper())
+        one_letter.append(record.one_letter_code or "?")
         has_conformer.append(found)
 
     store = ConformerStore.from_components(components)

@@ -6,11 +6,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray
 from jax.core import Tracer
 from jaxtyping import Array, PRNGKeyArray
 from tensorferry import Pending
 
+from mufold import AtomArray
 from mufold.design.conditions import Condition
 from mufold.design.search import DesignedSequence, _positive_integer
 from mufold.geometry import weighted_rigid_align

@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray, get_residue_starts
 
+from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.models.proton_potts._surface import psea_sse, shrake_rupley_sasa
 from mufold.models.proton_potts.hbonds import HBond, find_hbonds
 

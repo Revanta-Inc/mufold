@@ -3,12 +3,12 @@ from functools import lru_cache
 from itertools import pairwise, permutations
 
 import numpy as np
-from biotite.interface.rdkit import to_mol
-from biotite.structure import AtomArray, BondType, get_residue_starts
-from biotite.structure.info import residue
 from rdkit import Chem
 from scipy.spatial.transform import Rotation
 
+from mufold.atom_array import AtomArray, BondType, get_residue_starts
+from mufold.atom_array import ccd_residue as residue
+from mufold.atom_array import to_rdkit_mol as to_mol
 from mufold.models.rfd4.constants import C_CRD, C_CRDGRP, C_INTCRD
 
 _POLYHEDRA = {

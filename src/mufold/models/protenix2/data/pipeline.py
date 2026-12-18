@@ -1,8 +1,8 @@
 from dataclasses import dataclass
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.job import DNA, RNA, Assembly, Entry, Protein
 from mufold.models.protenix2.data.features import Rng, build_features
 from mufold.models.protenix2.data.msa import ChainMsa, assemble_msa, chain_msa, map_to_standard

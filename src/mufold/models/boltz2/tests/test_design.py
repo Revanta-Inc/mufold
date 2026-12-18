@@ -5,10 +5,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
 from tensorferry import exists
 
 from mufold import Assembly, Protein
+from mufold.atom_array import Atom, array
 from mufold.design import BinderTargetContact
 from mufold.models.boltz2.config import (
     Boltz2Config,
