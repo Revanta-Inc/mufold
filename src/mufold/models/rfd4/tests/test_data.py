@@ -6,9 +6,9 @@ import equinox as eqx
 import jax
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondType, connect_via_residue_names, get_residue_count, get_residue_starts
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import AtomArray, BondType, connect_via_residue_names, get_residue_count, get_residue_starts
 from mufold.design.conditions import BinderDesign, Gap, Motif, MotifScaffolding, Place, Range, Span
 from mufold.models.rfd4.config import SamplerConfig
 from mufold.models.rfd4.constants import (

@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from biotite.structure import AtomArray, get_residue_starts
-from biotite.structure.io import pdbx
 
+from mufold.atom_array import AtomArray, get_residue_starts
+from mufold.cif import read_bcif, read_cif
 from mufold.models.mpnn.input import BACKBONE, THREE_TO_ONE
 from mufold.models.mpnn.model import MPNNInput
 from mufold.models.proton_potts.alphabet import TOKENS, encode
@@ -108,6 +108,7 @@ def from_cif(
     designed_mask: np.ndarray | None = None,
     labeler: "ProtonLabeler | None" = None,
 ) -> ProtonInput:
-    reader = pdbx.BinaryCIFFile if str(path).endswith(".bcif") else pdbx.CIFFile
-    atoms = pdbx.get_structure(reader.read(path), model=1, extra_fields=["occupancy"])
+    reader = read_bcif if str(path).endswith(".bcif") else read_cif
+    atoms = reader(path, model=1, extra_fields=["occupancy"])
+    assert isinstance(atoms, AtomArray)
     return from_atom_array(atoms, design_chains, tokens=tokens, designed_mask=designed_mask, labeler=labeler)

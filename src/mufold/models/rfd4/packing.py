@@ -4,11 +4,11 @@ from itertools import pairwise
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray, BondList, concatenate, connect_via_residue_names, get_residue_starts
 from jaxtyping import PRNGKeyArray
 from rdkit import Chem
 from tensorferry import Pending
 
+from mufold.atom_array import AtomArray, BondList, concatenate, connect_via_residue_names, get_residue_starts
 from mufold.models.rfd4.config import SamplerConfig
 from mufold.models.rfd4.constants import ATOM_NAMES, RESIDUE_INDEX, RESIDUES
 from mufold.models.rfd4.generate import generate, to_atom_array

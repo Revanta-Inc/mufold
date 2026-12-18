@@ -2,9 +2,9 @@ import io
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList, get_residue_starts
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import AtomArray, BondList, get_residue_starts
 from mufold.cif import cif_file
 from mufold.structure import add_terminal_oxygens, strip_terminal_oxygens
 

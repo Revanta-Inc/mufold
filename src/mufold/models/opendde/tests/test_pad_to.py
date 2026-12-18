@@ -5,10 +5,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
 
 import mufold.models.opendde.inference as predict_module
 from mufold import Assembly, Ligand, PadTo, Protein, Template
+from mufold.atom_array import Atom, array
 from mufold.design import PairContacts
 from mufold.models.opendde.config import ModelConfig, StageConfig
 from mufold.models.opendde.data import JobFeatures, features_for_job, pad_features, unpad_features

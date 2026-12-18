@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 from tensorferry import exists
 
+from mufold import AtomArray
 from mufold.models.genie3.evaluate import redesign_sequences
 from mufold.models.mpnn.input import DesignSettings, from_atom_array
 from mufold.models.mpnn.model import DEFAULT_WEIGHTS

@@ -5,10 +5,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure.io import pdbx
 from tensorferry import exists
 
 from mufold import Assembly, Component, Ligand, PadTo, Protein
+from mufold import cif as pdbx
 from mufold.models import boltz2, esmfold2, mol1, opendde, promera, protenix2
 from mufold.output import write_prediction
 from mufold.weights import repo_path

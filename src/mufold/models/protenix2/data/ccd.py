@@ -112,7 +112,7 @@ def one_letter_code(code: str, *, namespace: str = "protenix2") -> str | None:
 
 @functools.cache
 def leaving_groups(code: str, *, namespace: str = "protenix2") -> dict[str, list[list[str]]] | None:
-    import biotite.structure as struc
+    from mufold import atom_array as struc
 
     comp = component(code, namespace=namespace)
     if comp is None:

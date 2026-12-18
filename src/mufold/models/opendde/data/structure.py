@@ -2,10 +2,10 @@ import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-import biotite.structure as struc
 import numpy as np
-from biotite.structure import AtomArray, BondList, BondType
 
+from mufold import atom_array as struc
+from mufold.atom_array import AtomArray, BondList, BondType
 from mufold.ccd import Component as CustomComponent
 from mufold.job import Assembly, Ligand, MolType, resolved_chain_ids
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups

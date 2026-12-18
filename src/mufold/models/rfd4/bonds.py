@@ -1,11 +1,11 @@
 from itertools import pairwise
 
 import numpy as np
-from biotite.structure import AtomArray
-from biotite.structure.info import bonds_in_residue
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, shortest_path
 
+from mufold import AtomArray
+from mufold.atom_array import ccd_bonds as bonds_in_residue
 from mufold.models.rfd4.constants import ATOM_NAMES, C_IDXGRP, RESIDUES
 
 

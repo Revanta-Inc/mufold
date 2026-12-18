@@ -1,5 +1,6 @@
 import numpy as np
-from biotite.structure import AtomArray
+
+from mufold import AtomArray
 
 
 def atoms():

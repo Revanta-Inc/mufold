@@ -100,7 +100,7 @@ write_prediction(result, "out/ubiquitin_aspirin")
 
 Exiting the `with` block unloads the model weights and frees device memory automatically (omit `with` to keep `model` loaded across repeated calls).
 
-`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its Biotite `AtomArray` in `best.atoms` and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
+`result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its `AtomArray` in `best.atoms` (call `best.atoms.to_biotite()` for Biotite interop) and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
 
 To add MSAs, call `fetch_msas(job, cache=True)` (or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for loading its ESM-C 6B backbone). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
@@ -270,7 +270,7 @@ Because structure predictors output heavy atoms only, `complete_atoms` first pla
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from biotite.structure import get_residue_starts
+from mufold.atom_array import get_residue_starts
 from mufold.tmol import complete_atoms, fast_relax, prepare
 
 # Extract chain A heavy atoms from a prediction (e.g., best.atoms from a fold)

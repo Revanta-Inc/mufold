@@ -149,9 +149,8 @@ def test_a_residue_without_atoms_has_no_token():
 def test_predict_accepts_mufold_job_for_monomer_multimer_and_colabfold(monkeypatch):
     from typing import Any
 
-    from biotite.structure import Atom, array
-
     from mufold import Assembly, Protein, Template
+    from mufold.atom_array import Atom, array
     from mufold.models.alphafold2.colabfold import config as cf_config
     from mufold.models.alphafold2.config import model_config
     from mufold.models.alphafold2.inference import Model, predict

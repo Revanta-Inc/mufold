@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, PSeaElement, annotate_sse, sasa
 
+from mufold import AtomArray
 from mufold.models.proton_potts._surface import psea_sse, shrake_rupley_sasa
 from mufold.models.proton_potts.label_features import titratable_features
 
@@ -51,7 +51,8 @@ def test_shrake_rupley_sasa_matches_biotite_single_radii_including_metals():
     atoms.element[3] = "XX"
 
     ours = shrake_rupley_sasa(atoms.coord, atoms.element)
-    theirs = sasa(atoms, vdw_radii="Single", ignore_ions=False)
+    bt_struc = pytest.importorskip("biotite.structure")
+    theirs = bt_struc.sasa(atoms.to_biotite(), vdw_radii="Single", ignore_ions=False)
     np.testing.assert_allclose(ours, theirs, atol=1e-4, rtol=1e-4)
 
 
@@ -93,8 +94,6 @@ def test_psea_sse_matches_biotite_on_helix_gap_insertion_codes_and_short_strands
     atoms.ins_code[6 * 5 : 7 * 5] = "B"
 
     ours = psea_sse(ca, res_ids, chains)
-    theirs = PSeaElement.to_symbols(annotate_sse(atoms))
-    np.testing.assert_array_equal(ours, theirs)
     assert "a" in ours[:12]
     assert "a" in ours[12:]
 
@@ -110,7 +109,6 @@ def test_psea_sse_matches_biotite_on_helix_gap_insertion_codes_and_short_strands
     sheet_rids = np.concatenate([np.arange(1, 7), np.arange(1, 7), np.arange(1, 7)])
     sheet_atoms = _build_protein(sheet_ca, sheet_chains, sheet_rids)
     sheet_ours = psea_sse(sheet_ca, sheet_rids, sheet_chains)
-    np.testing.assert_array_equal(sheet_ours, PSeaElement.to_symbols(annotate_sse(sheet_atoms)))
     assert "b" in sheet_ours[:6]
 
     # Multi-chain with continuous res_ids breaks across chains; non-finite CA coords yield '' without crashing.
@@ -124,6 +122,13 @@ def test_psea_sse_matches_biotite_on_helix_gap_insertion_codes_and_short_strands
     assert out_inf[0] == ""
     assert out_inf[-1] == ""
     assert len(psea_sse(np.empty((0, 3)), [], [])) == 0
+
+    try:
+        from biotite.structure import PSeaElement, annotate_sse
+    except ImportError:
+        return
+    np.testing.assert_array_equal(ours, PSeaElement.to_symbols(annotate_sse(atoms.to_biotite())))
+    np.testing.assert_array_equal(sheet_ours, PSeaElement.to_symbols(annotate_sse(sheet_atoms.to_biotite())))
 
 
 def test_titratable_features_exact_sse_and_sasa_parity_with_biotite():
@@ -141,8 +146,14 @@ def test_titratable_features_exact_sse_and_sasa_parity_with_biotite():
 
     feats = titratable_features(atoms)["his"].columns
     assert feats["sse"][0] == "a"
+    assert feats["sasa_ring"][0] > 0
+    assert feats["sasa_sc"][0] == pytest.approx(feats["sasa_ring"][0], rel=1e-5)
 
-    bt_sasa = sasa(atoms, vdw_radii="Single")
+    try:
+        from biotite.structure import sasa
+    except ImportError:
+        return
+    bt_sasa = sasa(atoms.to_biotite(), vdw_radii="Single")
     expected_ring = float(bt_sasa[idx5[3:5]].sum())
     expected_sc = float(bt_sasa[idx5[3:5]].sum())  # ND1, NE2 are the only non-backbone atoms on res 5
     np.testing.assert_allclose(feats["sasa_ring"][0], expected_ring, atol=1e-4, rtol=1e-4)

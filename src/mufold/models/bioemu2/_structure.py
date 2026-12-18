@@ -3,7 +3,8 @@ from dataclasses import dataclass, field
 from itertools import pairwise
 
 import numpy as np
-from biotite.structure import AtomArray, AtomArrayStack, connect_via_residue_names, get_residue_starts
+
+from mufold.atom_array import AtomArray, AtomArrayStack, connect_via_residue_names, get_residue_starts
 
 type Frames = AtomArray | AtomArrayStack | Sequence[AtomArray]
 

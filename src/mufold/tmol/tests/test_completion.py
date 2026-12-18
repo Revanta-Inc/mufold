@@ -3,8 +3,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import BondType
 
+from mufold.atom_array import BondType
 from mufold.tmol import complete_atoms, prepare
 from mufold.tmol.nonbonded import database
 

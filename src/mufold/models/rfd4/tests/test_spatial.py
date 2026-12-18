@@ -5,8 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import concatenate
 
+from mufold.atom_array import concatenate
 from mufold.design import ActualRadiusOfGyration, beam_search
 from mufold.models.rfd4 import (
     Guidance,

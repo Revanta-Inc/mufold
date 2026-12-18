@@ -4,9 +4,9 @@ from typing import NamedTuple
 
 import numpy as np
 import tensorferry as tf
-from biotite.structure import AtomArray
 from tensorferry.cache import CacheLike
 
+from mufold import AtomArray
 from mufold.models.proton_potts.label_features import FeatureTable, titratable_features
 from mufold.models.proton_potts.label_weights import CATEGORIES, FILENAME, KINDS, N_FOLDS, OPERATING_POINTS
 from mufold.weights import checkpoint_path

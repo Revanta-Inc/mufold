@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from biotite import structure as struc
 
+from mufold import atom_array as struc
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.data.templates import TemplateError, alignment_residue_map, template_features
 

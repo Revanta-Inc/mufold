@@ -289,7 +289,7 @@ class SharedStore:
         return self._a[col][self._span(f"{col}_offsets", code)].tobytes().decode("utf-8")
 
     def comp_type(self, code: str) -> str:
-        return self._text("comp_type", code)
+        return self._text("comp_type", code) if code in self._index else ""
 
     def chem_comp_meta(self, code: str) -> dict[str, str]:
         """``_chem_comp`` metadata fields used by mmCIF/BinaryCIF writers ('?' for unknown codes)."""

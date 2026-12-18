@@ -1,5 +1,6 @@
 import numpy as np
-from biotite.structure import AtomArray
+
+from mufold import AtomArray
 
 
 def fix_cterminal_carboxyl_oxygens(coords: np.ndarray, atom_array: AtomArray) -> np.ndarray:

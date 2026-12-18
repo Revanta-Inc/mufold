@@ -7,9 +7,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom, AtomArray, array
 
 from mufold import DNA, RNA, Assembly, Ligand, Protein, Template
+from mufold.atom_array import Atom, AtomArray, array
 from mufold.convert import load_weights, tree_keys
 from mufold.design import BinderTargetContact
 from mufold.models.opendde import (

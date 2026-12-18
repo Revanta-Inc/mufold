@@ -1,8 +1,8 @@
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.alphafold2.common import residue_constants
 
 __all__ = ["prediction_atoms"]

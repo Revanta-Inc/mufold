@@ -5,10 +5,10 @@ from typing import Any
 
 import jax
 import numpy as np
-from biotite.structure import AtomArray, BondList, connect_via_residue_names
 from jaxtyping import PRNGKeyArray
 from tensorferry import Pending
 
+from mufold.atom_array import AtomArray, BondList, connect_via_residue_names
 from mufold.cif import cif_file, write_cif
 from mufold.design.conditions import Condition
 from mufold.models.rfd4.config import SamplerConfig

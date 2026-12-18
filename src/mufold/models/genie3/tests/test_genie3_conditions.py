@@ -33,7 +33,7 @@ needs_structures = pytest.mark.skipif(
 
 
 def _structure(path: Path):
-    from biotite.structure.io.pdbx import CIFFile, get_structure
+    from mufold.cif import CIFFile, get_structure
 
     return get_structure(CIFFile.read(path), model=1)
 

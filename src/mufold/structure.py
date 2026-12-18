@@ -1,5 +1,13 @@
 import numpy as np
-from biotite.structure import AtomArray, BondList, BondType, filter_amino_acids, get_chain_starts, get_residue_starts
+
+from mufold.atom_array import (
+    AtomArray,
+    BondList,
+    BondType,
+    filter_amino_acids,
+    get_chain_starts,
+    get_residue_starts,
+)
 
 __all__ = ["add_terminal_oxygens", "strip_terminal_oxygens"]
 

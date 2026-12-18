@@ -3,9 +3,9 @@ from itertools import pairwise
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray, get_residue_starts
 from scipy.spatial.transform import Rotation
 
+from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.design.conditions import BinderDesign, Condition, MotifScaffolding, Place, sample_layout
 from mufold.models.rfd4.annotations import ATOM_CONDITION_LIMITS, atom_condition_values, import_atom_conditions
 from mufold.models.rfd4.bonds import add_protein_bonds

@@ -2,8 +2,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.alphafold2.common import residue_constants as rc
 from mufold.models.alphafold2.model import all_atom_multimer
 from mufold.models.mpnn import packer

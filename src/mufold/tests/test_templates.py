@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.templates import place_residues, query_positions, template_chain
 
 

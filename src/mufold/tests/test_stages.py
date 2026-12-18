@@ -8,9 +8,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 from highpairformer import jax as hpf_jax
 
+from mufold import AtomArray
 from mufold.design import PairContacts
 from mufold.distributions import DistanceDistribution
 from mufold.nn import attention, precision

@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
-from biotite.structure import Atom, AtomArray, array
 
 from mufold import Assembly, Ligand, Protein, Template
+from mufold.atom_array import Atom, AtomArray, array
 from mufold.models.opendde.data import EncodedTemplate, encode_template, features_for_job
 from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.constants import (

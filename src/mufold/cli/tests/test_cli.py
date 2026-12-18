@@ -5,8 +5,6 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-import biotite.structure as struc
-import biotite.structure.io.pdbx as pdbx
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -17,6 +15,8 @@ from pydantic import ValidationError
 from rich.console import Console
 from tensorferry import DownloadProgress, Pending
 
+from mufold import atom_array as struc
+from mufold import cif as pdbx
 from mufold.api import MODELS, LoadedModel, prepare_prediction, resolve_model, run_predict
 from mufold.cli import main
 from mufold.cli.predict import (

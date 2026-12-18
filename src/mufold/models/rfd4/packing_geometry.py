@@ -2,9 +2,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from biotite.structure import AtomArray, BondType
 from rdkit import Chem
 from scipy.spatial import KDTree
+
+from mufold.atom_array import AtomArray, BondType
 
 
 @dataclass(frozen=True)

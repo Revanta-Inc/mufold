@@ -2,9 +2,9 @@ import io
 
 import numpy as np
 import pytest
-from biotite.structure import AtomArray, BondList, BondType
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
+from mufold.atom_array import AtomArray, BondList, BondType
 from mufold.ccd import Component
 from mufold.cif import cif_file, write_bcif, write_cif
 
@@ -80,7 +80,7 @@ def test_write_bcif_round_trips_coordinates_labels_and_bonds(tmp_path):
     assert block["entry"]["id"].as_item() == "prediction"
     mask = block["entity"]["pdbx_description"].mask
     assert mask is not None
-    assert mask.array.tolist() == [pdbx.MaskValue.INAPPLICABLE] * 2
+    assert mask.tolist() == [pdbx.MaskValue.INAPPLICABLE] * 2
     assert block["entity_poly_seq"]["num"].as_array(int).tolist() == [3, 4]
     assert block["struct_asym"]["id"].as_array().tolist() == ["X", "Y"]
     assert block["atom_site"]["label_seq_id"].as_array(str).tolist() == ["3", "3", "4", "4", "."]

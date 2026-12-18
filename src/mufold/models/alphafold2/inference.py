@@ -11,10 +11,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tensorferry.jax as tfj
-from biotite.structure import AtomArray, get_residue_starts
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
+from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.cif import cif_file
 from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution

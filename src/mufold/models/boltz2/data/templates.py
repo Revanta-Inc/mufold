@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray, filter_amino_acids, get_residue_starts
-from biotite.structure.io import pdbx
 from scipy.optimize import linear_sum_assignment
 
+from mufold import cif as pdbx
+from mufold.atom_array import AtomArray, filter_amino_acids, get_residue_starts
 from mufold.models.boltz2.data import const
 from mufold.templates import query_positions
 
@@ -111,8 +111,7 @@ _LOCAL_GAP = -1000  # open == extend: Biopython runs linear-gap Smith-Waterman
 
 @dataclass(frozen=True)
 class Template:
-    """File inputs use label_asym_id for chain names. AtomArray inputs use chain_id and contain only observed residues.
-    """
+    """File inputs use label_asym_id for chain names; AtomArray inputs use chain_id and observed residues."""
 
     structure: str | os.PathLike | AtomArray
     chain_id: str | Sequence[str] | None = None

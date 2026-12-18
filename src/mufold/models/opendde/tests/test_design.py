@@ -5,9 +5,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom, array
 
 from mufold import DNA, Assembly, Bond, Ligand, Modification, Protein, Template
+from mufold.atom_array import Atom, array
 from mufold.design import (
     AMINO_ACIDS,
     BinderTargetContact,

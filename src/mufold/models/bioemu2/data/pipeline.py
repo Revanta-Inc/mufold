@@ -5,8 +5,8 @@ from importlib.resources import files
 from typing import Any
 
 import numpy as np
-from biotite.structure import AtomArray, connect_via_residue_names
 
+from mufold.atom_array import AtomArray, connect_via_residue_names
 from mufold.job import Assembly as MuFoldAssembly
 from mufold.models.bioemu2.data.job import Assembly, Protein, chains_for_job, coerce_job
 from mufold.msa import parse_fasta, split_insertions

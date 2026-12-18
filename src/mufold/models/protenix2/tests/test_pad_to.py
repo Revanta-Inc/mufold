@@ -5,9 +5,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import AtomArray
 
-from mufold import Assembly, Ligand, Protein
+from mufold import Assembly, AtomArray, Ligand, Protein
 from mufold.models.protenix2.data import JobFeatures, features_for_job, pad_features
 from mufold.models.protenix2.inference import PadTo, predict
 from mufold.models.protenix2.inputs import model_inputs, representative_atoms

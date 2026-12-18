@@ -5,14 +5,15 @@ import contextlib
 import gzip
 import hashlib
 import io
-import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from mufold._cif_io import iter_cif_blocks
 
 __all__ = [
     "ATOMIC_NUMBERS",
@@ -775,11 +776,6 @@ def components_from_cif(
     }
 
 
-_CIF_TOKEN_RE = re.compile(
-    r"#[^\n]*|'([^'\n]*(?:'(?![ \t]|$)[^'\n]*)*)'(?=[ \t]|$)"
-    r'|"([^"\n]*(?:"(?![ \t]|$)[^"\n]*)*)"(?=[ \t]|$)|([^ \t]+)',
-    re.ASCII,
-)
 _WANTED_CIF_FIELDS: dict[str, frozenset[str]] = {
     "chem_comp": frozenset(
         {"type", "name", "pdbx_synonyms", "formula", "formula_weight", "one_letter_code", "pdbx_release_status"}
@@ -800,107 +796,6 @@ _WANTED_CIF_FIELDS: dict[str, frozenset[str]] = {
     ),
     "chem_comp_bond": frozenset({"atom_id_1", "atom_id_2", "value_order", "pdbx_aromatic_flag"}),
 }
-
-
-def _tokenize_cif_line(line: str) -> Iterator[tuple[str, bool]]:
-    if line.isascii() and "'" not in line and '"' not in line and "#" not in line:
-        for tok in line.split():
-            yield tok, True
-        return
-    for m in _CIF_TOKEN_RE.finditer(line):
-        if m.lastindex is None:
-            break
-        yield m.group(m.lastindex), m.lastindex == 3
-
-
-def _iter_cif_tokens(lines: Iterable[str]) -> Iterator[tuple[str, bool]]:
-    """Yield ``(value, is_bare)`` tokens from CIF lines, handling quotes, comments, and ``;`` blocks."""
-    it = iter(lines)
-    for raw in it:
-        line = raw.rstrip("\r\n")
-        if not line or line[0] == "#":
-            continue
-        if line[0] == ";":
-            chunks = [line[1:]]
-            for nxt in it:
-                nl = nxt.rstrip("\r\n")
-                if nl == ";" or (len(nl) > 1 and nl[0] == ";" and nl[1] in " \t"):
-                    yield "\n".join(chunks), False
-                    if nl[1:].strip():
-                        yield from _tokenize_cif_line(nl[1:])
-                    break
-                chunks.append(nl)
-            continue
-        yield from _tokenize_cif_line(line)
-
-
-def _is_cif_keyword(tok: str) -> bool:
-    return tok[0] == "_" or tok.lower().startswith(("data_", "loop_"))
-
-
-def _iter_cif_blocks(
-    lines: Iterable[str], wanted: Mapping[str, frozenset[str]]
-) -> Iterator[tuple[str, dict[str, dict[str, list[str]]]]]:
-    """Stream ``(block_code, {category: {field: [values...]}})`` keeping only ``wanted`` fields."""
-    tokens = _iter_cif_tokens(lines)
-    code: str | None = None
-    block: dict[str, dict[str, list[str]]] = {}
-    pending: tuple[str, bool] | None = None
-
-    def next_tok() -> tuple[str, bool] | None:
-        nonlocal pending
-        if pending is not None:
-            item, pending = pending, None
-            return item
-        return next(tokens, None)
-
-    while (item := next_tok()) is not None:
-        tok, is_bare = item
-        if not is_bare:
-            continue
-        low = tok.lower()
-        if low.startswith("data_"):
-            if code is not None:
-                yield code, block
-            code, block = tok[5:], {}
-        elif code is None:
-            continue
-        elif low == "loop_":
-            cols: list[list[str] | None] = []
-            while (hdr := next_tok()) is not None:
-                htok, hbare = hdr
-                if not (hbare and htok[0] == "_"):
-                    pending = hdr
-                    break
-                if "." in htok:
-                    cat, field_name = htok[1:].lower().split(".", 1)
-                    if field_name in wanted.get(cat, ()):
-                        col: list[str] = []
-                        block.setdefault(cat, {})[field_name] = col
-                        cols.append(col)
-                        continue
-                cols.append(None)
-            ncols = len(cols)
-            if not ncols:
-                continue
-            keep = any(c is not None for c in cols)
-            idx = 0
-            while (val := next_tok()) is not None:
-                vtok, vbare = val
-                if vbare and _is_cif_keyword(vtok):
-                    pending = val
-                    break
-                if keep and (target := cols[idx]) is not None:
-                    target.append(vtok)
-                idx = (idx + 1) % ncols
-        elif tok[0] == "_":
-            val = next_tok()
-            if val is not None and "." in tok:
-                cat, field_name = tok[1:].lower().split(".", 1)
-                if field_name in wanted.get(cat, ()):
-                    block.setdefault(cat, {})[field_name] = [val[0]]
-    if code is not None:
-        yield code, block
 
 
 def _meta(category: Mapping[str, list[str]], field_name: str) -> str | None:
@@ -952,7 +847,7 @@ def parse_components(text: str) -> dict[str, ComponentRecord]:
 
 def _parse_component_lines(lines: Iterable[str]) -> dict[str, ComponentRecord]:
     out: dict[str, ComponentRecord] = {}
-    for code, block in _iter_cif_blocks(lines, _WANTED_CIF_FIELDS):
+    for code, block in iter_cif_blocks(lines, _WANTED_CIF_FIELDS, lowercase_names=True):
         atoms = block.get("chem_comp_atom")
         if atoms is None:
             continue

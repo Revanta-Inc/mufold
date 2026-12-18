@@ -1,10 +1,10 @@
 import itertools
 from collections.abc import Mapping, Sequence
 
-import biotite.structure as struc
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
+from mufold import atom_array as struc
 from mufold.models.opendde.data.constants import GAP_RESTYPE, N_RESTYPES, STD_RESIDUES
 from mufold.models.opendde.data.encoding import encode_atom_names, encode_elements, encode_restypes
 from mufold.models.opendde.data.tokens import StructuralToken, Token, tokenize, tokenize_structural

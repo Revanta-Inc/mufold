@@ -6,8 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import BondList, BondType, concatenate
 
+from mufold.atom_array import BondList, BondType, concatenate
 from mufold.design import ActualRadiusOfGyration, BatchLoss, beam_search
 from mufold.models.rfd4 import (
     Guidance,

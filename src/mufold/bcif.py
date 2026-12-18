@@ -52,6 +52,15 @@ class Column:
     array: np.ndarray
     mask: np.ndarray | None = None
 
+    def __len__(self) -> int:
+        return len(self.array)
+
+    def as_item(self) -> str:
+        arr = self.as_array(str)
+        if len(arr) != 1:
+            raise ValueError(f"Expected 1 item in Column, got {len(arr)}")
+        return str(arr[0])
+
     def as_array(self, dtype: Any = str, masked_value: Any = None) -> np.ndarray:
         """Return column values cast to `dtype`, substituting '.'/'?' for masked strings."""
         arr = np.asarray(self.array)
@@ -223,8 +232,12 @@ def loads(data: bytes | bytearray | memoryview) -> dict[str, dict[str, dict[str,
     return blocks
 
 
-def read(source: PathLike[str] | str | IO[bytes]) -> dict[str, dict[str, dict[str, Column]]]:
-    """Read a BinaryCIF file from a path or binary stream."""
+def read(
+    source: PathLike[str] | str | bytes | bytearray | memoryview | IO[bytes],
+) -> dict[str, dict[str, dict[str, Column]]]:
+    """Read a BinaryCIF file from a path, raw bytes, or binary stream."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return loads(bytes(source))
     if isinstance(source, (str, PathLike)):
         return loads(Path(source).read_bytes())
     return loads(source.read())

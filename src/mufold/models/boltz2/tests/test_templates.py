@@ -3,8 +3,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from biotite.structure.io import pdbx
 
+from mufold import cif as pdbx
 from mufold.models.boltz2.data.templates import (
     Template,
     dummy_template_features,

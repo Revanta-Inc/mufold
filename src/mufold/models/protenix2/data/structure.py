@@ -3,10 +3,10 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-import biotite.structure as struc
 import numpy as np
-from biotite.structure import AtomArray, BondList
 
+from mufold import atom_array as struc
+from mufold.atom_array import AtomArray, BondList
 from mufold.ccd import Component as CustomComponent
 from mufold.job import DNA, RNA, Assembly, Ligand, MolType, Polymer, Protein, resolved_chain_ids
 from mufold.models.protenix2.data import ccd

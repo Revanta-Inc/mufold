@@ -1,6 +1,6 @@
 import numpy as np
-from biotite.structure import AtomArray
 
+from mufold import AtomArray
 from mufold.models.genie3.features import ATOM_SYMBOLS, ATOM_TYPES, N_RESTYPE
 
 __all__ = ["AA_ATOM_NAMES", "PROTEIN_RESTYPES", "ResidueFeatures", "residue_features"]

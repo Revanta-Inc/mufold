@@ -9,8 +9,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from biotite.structure import AtomArray, BondList, BondType, get_residue_starts
 from jaxtyping import Array
+
+from mufold.atom_array import AtomArray, BondList, BondType, get_residue_starts
 
 from ._parameters import parameter_bytes
 from .nonbonded import REFERENCE_REVISION, database

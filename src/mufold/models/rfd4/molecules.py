@@ -3,13 +3,18 @@ from functools import lru_cache
 from itertools import pairwise
 
 import numpy as np
-from biotite.structure import AtomArray, connect_via_residue_names, get_residue_starts
-from biotite.structure.info import get_from_ccd, link_type
-from rdkit import Chem
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, shortest_path
 from scipy.spatial.transform import Rotation
 
+from mufold.atom_array import (
+    AtomArray,
+    ccd_chemistry,
+    ccd_type,
+    connect_via_residue_names,
+    get_residue_starts,
+)
+from mufold.ccd import ATOMIC_NUMBERS
 from mufold.models.rfd4.annotations import import_atom_conditions
 from mufold.models.rfd4.constants import (
     ATOM_NAMES,
@@ -47,32 +52,14 @@ def decode_names(values: np.ndarray) -> np.ndarray:
     return np.asarray([bytes(row).rstrip(b"\0").decode("utf-8") for row in values])
 
 
-@lru_cache(maxsize=1)
-def _element_numbers() -> dict[str, int]:
-    table = Chem.GetPeriodicTable()
-    return {**{table.GetElementSymbol(i).upper(): i for i in range(1, 119)}, "D": 1, "T": 1}
-
-
 @lru_cache(maxsize=512)
 def residue_chemistry(name: str) -> dict[str, tuple[int, int]]:
-    """CCD atom names to (atomic number, formal charge); no network access."""
-    category = get_from_ccd("chem_comp_atom", name)
-    if category is None:
-        return {}
-    numbers = _element_numbers()
-    return {
-        str(atom): (numbers.get(str(element).upper(), 0), int(charge))
-        for atom, element, charge in zip(
-            category["atom_id"].as_array(),
-            category["type_symbol"].as_array(),
-            category["charge"].as_array(int),
-            strict=True,
-        )
-    }
+    """CCD atom names to (atomic number, formal charge)."""
+    return ccd_chemistry(name)
 
 
 def molecule_type(name: str) -> int:
-    kind = (link_type(name) or "").upper()
+    kind = ccd_type(name).upper()
     if "PEPTIDE" in kind:
         return 1
     if "RNA" in kind:
@@ -168,8 +155,7 @@ def features_from_structure(
     pad_to: int | None = None,
     rng: np.random.Generator | None = None,
 ) -> dict[str, np.ndarray]:
-    """Masks and groups index input atoms before filtering. Sequence and context masks must be uniform within a token.
-    """
+    """Masks and groups index input atoms before filtering. Sequence and context masks must be uniform per token."""
     from mufold.models.rfd4.data import _empty, prepare_features
     from mufold.models.rfd4.stereochemistry import add_chirality
 
@@ -283,7 +269,7 @@ def features_from_structure(
         f[C_SEQ][row] = codes[row] if fixed else 0
     f["coords"][rows, slots] = atoms.coord
     f["atom37_mask"][rows, slots] = True
-    elements = _element_numbers()
+    elements = {**ATOMIC_NUMBERS, "D": 1, "T": 1}
     numbers = np.array([elements.get(str(e).strip().upper(), 0) for e in atoms.element], np.int32)
     if np.any((numbers < 1) | (numbers > 118)):
         raise ValueError("every heavy atom needs a valid element symbol")

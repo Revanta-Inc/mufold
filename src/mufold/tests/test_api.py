@@ -1,13 +1,13 @@
 from pathlib import Path
 
-import biotite.structure as struc
 import numpy as np
 import pytest
-from biotite.structure.io.pdb import PDBFile
 
 from mufold import Assembly
+from mufold import atom_array as struc
 from mufold.api import file_path, file_uri, prepare_prediction
 from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
+from mufold.pdb import write_pdb
 
 
 def test_assembly_component_ids():
@@ -134,9 +134,7 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
     atoms.atom_name = np.array(["N", "CA", "N", "CA"])
     atoms.element = np.array(["N", "C", "N", "C"])
     atoms.coord = np.zeros((4, 3), np.float32)
-    pdb = PDBFile()
-    pdb.set_structure(atoms)
-    pdb.write(str(tmp_path / "model.pdb"))
+    write_pdb(atoms, tmp_path / "model.pdb")
     (tmp_path / "model.pdb.tmp").write_bytes((tmp_path / "model.pdb").read_bytes())
     residue_map = [{"template_residue": 10, "position": 1}, {"template_residue": 11, "position": 2}]
 
