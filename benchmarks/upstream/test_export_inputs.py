@@ -157,7 +157,13 @@ def test_export_all_models_native_schemas(tmp_path: Path) -> None:
     assert pschema["A"]["entity_id"] == pschema["B"]["entity_id"] == 1
     assert pschema["C"]["entity_id"] == 2
     gz_p = out_dir / "promera/tinyprot_cache/msa" / f"{tinyprot_msa_cache_stem('MKTAYIAK')}.a3m.gz"
-    assert "MKTAYIAR" in gzip.decompress(gz_p.read_bytes()).decode()
+    promera_a3m = gzip.decompress(gz_p.read_bytes()).decode().splitlines()
+    assert promera_a3m == [
+        ">query", "MKTAYIAK",
+        ">UniRef100_AAA", "MKTAFIAK",
+        ">UniRef100_BBB", "MKTAYVAK",
+        ">UniRef100_U1", "MKTAYIAR",
+    ]
 
     bio = json.loads((out_dir / "bioemu2/targets.json").read_text())
     assert [t["target_id"] for t in bio["targets"]] == ["t_mono", "t_het"]
@@ -366,3 +372,49 @@ def test_bioemu2_build_system_and_msa_passes_paired_a3m(tmp_path: Path) -> None:
     ent_c_unp = {k: v for k, v in ent_c.items() if k != "msa_paired"}
     with pytest.raises(ValueError, match="paired MSAs"):
         _build_system_and_msa({"entities": [{**ent_a, "msa_paired": str(f["ap"])}, ent_c_unp]}, _FakeBioemu())
+
+
+def test_promera_merges_shared_sequence_paired_msas_and_skips_dummies(tmp_path: Path) -> None:
+    cache_dir, out_dir = tmp_path / "cache", tmp_path / "inputs"
+    seq = "MKTAYIAK"
+    u = _write(
+        cache_dir,
+        "msas/shared/unp.a3m",
+        f">101\n{seq}\n>UniRef100_U1\t99\nMKTAYIAR\n>UniRef100_DUP\nMKTAFIAK\n",
+    )
+    p1 = _write(
+        cache_dir,
+        "msas/t1/A_paired.a3m",
+        f">query\n{seq}\n>UniRef100_DUMMY_1/\t0\n--------\n>UniRef100_B1Q236-2_32/\t50\nMKTAFIAK\n",
+    )
+    p2 = _write(
+        cache_dir,
+        "msas/t2/A_paired.a3m",
+        f">query\n{seq}\n>UniRef100_B1Q236-2_1/\t50\nMKTAFIAK\n>UniRef100_EXTRA_2/\t48\nMKTAYVAK\n",
+    )
+    truth = _write(cache_dir, "truth/t.bcif", "stub")
+    e1 = EntitySpec("protein", ("A",), ("A",), sequence=seq, msa_unpaired=u, msa_paired=p1)
+    e2 = EntitySpec("protein", ("A",), ("A",), sequence=seq, msa_paired=p2)
+    manifest = Manifest(
+        1,
+        "https://example.invalid",
+        "test",
+        "v1",
+        (
+            _target("t1", "T1", "multimer", "anchor", True, 8, (e1,), truth),
+            _target("t2", "T2", "multimer", "anchor", True, 8, (e2,), truth),
+        ),
+    )
+    export_models(manifest, cache_dir=cache_dir, out_dir=out_dir, models=("promera",), seeds=(42,), local_only=True)
+    assert json.loads((out_dir / "promera/schemas/t2.json").read_text())["A"]["use_msa"] is True
+    gz = out_dir / "promera/tinyprot_cache/msa" / f"{tinyprot_msa_cache_stem(seq)}.a3m.gz"
+    assert gzip.decompress(gz.read_bytes()).decode().splitlines() == [
+        ">query",
+        seq,
+        ">UniRef100_B1Q236-2",
+        "MKTAFIAK",
+        ">UniRef100_EXTRA",
+        "MKTAYVAK",
+        ">UniRef100_U1\t99",
+        "MKTAYIAR",
+    ]
