@@ -112,6 +112,18 @@ def _split_condition(modulation: Array, gates: Array) -> tuple[Array, Array, Arr
     return jax.nn.sigmoid(scale1), shift1, gate1, jax.nn.sigmoid(scale2), shift2, gate2
 
 
+def dt_nvfp4_kwargs(dt: Any, use_nvfp4: bool | Array | None) -> dict[str, Any]:
+    """Return ``{"use_nvfp4": use_nvfp4}`` when the active ``highpairformer`` backend supports it."""
+    if use_nvfp4 is None:
+        return {}
+    try:
+        if "use_nvfp4" not in inspect.signature(dt.run_diffusion_transformer).parameters:
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    return {"use_nvfp4": use_nvfp4}
+
+
 def prepare_dt_bundle(
     *,
     num_heads: int,
@@ -565,6 +577,7 @@ class DiffusionTransformer(eqx.Module):
         bias_includes_mask: bool = False,
         pair_z: Array | None = None,
         pair_bias_proj: list[list] | Stacked | None = None,
+        use_nvfp4: bool | Array | None = None,
     ) -> Array:
         if not self.layers:
             return a
@@ -607,7 +620,9 @@ class DiffusionTransformer(eqx.Module):
             and (biases.ndim == 4 or (biases.ndim == 5 and biases.shape[1] in (1, s_batch)))
             and (mask.ndim == 1 or math.prod(mask.shape[:-1]) in (1, s_batch))
         ):
-            return self._call_dt_cuda(a, s, biases, mask, dt_bundle, dt, bias_includes_mask=bias_includes_mask)
+            return self._call_dt_cuda(
+                a, s, biases, mask, dt_bundle, dt, bias_includes_mask=bias_includes_mask, use_nvfp4=use_nvfp4
+            )
         # Each layer's precomputed bias (and conditioning) is scanned alongside
         # its parameters. When `biases` is None, project one layer's bias from `pair_z` on the fly.
         stacked, static = stack_blocks(self.layers, "transformer")
@@ -658,6 +673,7 @@ class DiffusionTransformer(eqx.Module):
         dt: Any,
         *,
         bias_includes_mask: bool,
+        use_nvfp4: bool | Array | None = None,
     ) -> Array:
         return dt.run_diffusion_transformer(
             a,
@@ -668,6 +684,7 @@ class DiffusionTransformer(eqx.Module):
             fp32_residual=self.fp32_residual,
             preserve_input_dtype=False,
             mask=None if bias_includes_mask else mask,
+            **dt_nvfp4_kwargs(dt, use_nvfp4),
         )
 
 

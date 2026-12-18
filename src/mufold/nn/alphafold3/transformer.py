@@ -12,6 +12,7 @@ from mufold.nn.attention import Attention, project_pair_bias
 from mufold.nn.diffusion_transformer import (
     FOLDED_CONDITION_BYTES,
     FoldedConditioning,
+    dt_nvfp4_kwargs,
     prepare_dt_bundle,
 )
 from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_rt_available
@@ -460,6 +461,7 @@ class DiffusionTransformer(eqx.Module):
         n_keys: int | None = None,
         extra_attn_bias: Float[Array, "... n n"] | None = None,
         prepared: Prepared | None = None,
+        use_nvfp4: bool | Array | None = None,
     ) -> Float[Array, "... n c_a"]:
         """`prepared` comes from `prepare`; its biases already include `extra_attn_bias`, which must then not be passed
         again.
@@ -481,7 +483,7 @@ class DiffusionTransformer(eqx.Module):
             and (prepared.bias.ndim == 4 or (prepared.bias.ndim == 5 and prepared.bias.shape[1] in (1, s_batch)))
             and math.prod(s.shape[:-2]) in (1, s_batch)
         ):
-            return self._call_dt_cuda(a, s, prepared.bias, prepared.dt_bundle, dt)
+            return self._call_dt_cuda(a, s, prepared.bias, prepared.dt_bundle, dt, use_nvfp4=use_nvfp4)
         # One block body, scanned over a stacked view of the blocks (the
         # denoiser runs 24 per evaluation; unrolled they dominated its compile
         # time). Prepared per-block tensors are scanned alongside.
@@ -517,9 +519,25 @@ class DiffusionTransformer(eqx.Module):
         a, _ = jax.lax.scan(step, a, (stacked, scan_prepared))
         return a
 
-    def _call_dt_cuda(self, a: Array, s: Array, biases: Array, bundle: DtWeights, dt: Any) -> Float[Array, "... n c_a"]:
+    def _call_dt_cuda(
+        self,
+        a: Array,
+        s: Array,
+        biases: Array,
+        bundle: DtWeights,
+        dt: Any,
+        *,
+        use_nvfp4: bool | Array | None = None,
+    ) -> Float[Array, "... n c_a"]:
         return dt.run_diffusion_transformer(
-            a, s, biases, bundle, ffn_mode=0, fp32_residual=True, preserve_input_dtype=True
+            a,
+            s,
+            biases,
+            bundle,
+            ffn_mode=0,
+            fp32_residual=True,
+            preserve_input_dtype=True,
+            **dt_nvfp4_kwargs(dt, use_nvfp4),
         )
 
 

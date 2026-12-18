@@ -9,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import dot_product_attention, project_pair_bias
 from mufold.nn.chunk import map_flat_rows, map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.diffusion_transformer import prepare_dt_bundle
+from mufold.nn.diffusion_transformer import dt_nvfp4_kwargs, prepare_dt_bundle
 from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
@@ -369,6 +369,7 @@ class DiffusionTransformer(eqx.Module):
         dt: Any,
         *,
         biases_padded: bool = False,
+        use_nvfp4: bool | Array | None = None,
     ) -> Array:
         return dt.run_diffusion_transformer(
             a,
@@ -380,6 +381,7 @@ class DiffusionTransformer(eqx.Module):
             preserve_input_dtype=True,
             mask=attention_mask,
             biases_padded=biases_padded,
+            **dt_nvfp4_kwargs(dt, use_nvfp4),
         )
 
     def __call__(
@@ -393,6 +395,7 @@ class DiffusionTransformer(eqx.Module):
         pair_biases_bf16: Float[Array, "blocks h n_pad n_pad"] | None = None,
         dt_bundle: DtWeights | None = None,
         remat: bool = False,
+        use_nvfp4: bool | Array | None = None,
     ) -> Float[Array, "n c"]:
         """Run the stack. Pass ``z`` (bias computed in the scan) or the hoisted ``pair_biases`` (``z`` may be None)."""
         if not self.attn_blocks:
@@ -417,6 +420,7 @@ class DiffusionTransformer(eqx.Module):
                 dt_bundle,
                 dt,
                 biases_padded=pair_biases_bf16 is not None,
+                use_nvfp4=use_nvfp4,
             )
         attn, attn_static = stack_blocks(self.attn_blocks, "DiffusionTransformer.attn_blocks")
         transition, transition_static = stack_blocks(self.transition_blocks, "DiffusionTransformer.transition_blocks")

@@ -187,6 +187,7 @@ class DiffusionModule(eqx.Module):
             pair_biases=prepared.pair_biases,
             pair_biases_bf16=prepared.pair_biases_bf16,
             dt_bundle=prepared.dt_bundle,
+            use_nvfp4=t_hat.astype(jnp.float32) > 2.0 * self.sigma_data,
         )
         a = self.token_norm(a)
         r_update, _ = self.atom_decoder(

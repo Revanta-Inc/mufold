@@ -259,3 +259,16 @@ def test_prepare_dt_weights_requests_bf16_and_skips_legacy_fp8_only_backend(monk
         assert seen == [False]
         monkeypatch.setattr(dt_mod, "cuda_dt", lambda: legacy)
         assert t.prepare_dt_weights() is None
+
+
+def test_dt_nvfp4_kwargs_guards_legacy_backend():
+    from types import SimpleNamespace
+
+    from mufold.nn.diffusion_transformer import dt_nvfp4_kwargs
+
+    modern = SimpleNamespace(run_diffusion_transformer=lambda a, s, b, bdl, *, use_nvfp4=None: a)
+    legacy = SimpleNamespace(run_diffusion_transformer=lambda a, s, b, bdl: a)
+    pred = jnp.asarray(True)
+    assert dt_nvfp4_kwargs(modern, pred) == {"use_nvfp4": pred}
+    assert dt_nvfp4_kwargs(modern, None) == {}
+    assert dt_nvfp4_kwargs(legacy, pred) == {}

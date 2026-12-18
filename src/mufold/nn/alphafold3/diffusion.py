@@ -356,6 +356,7 @@ class DiffusionModule(eqx.Module):
             None if token is not None else pair_z.astype(dt),
             extra_attn_bias=extra_attn_bias,
             prepared=token,
+            use_nvfp4=jnp.all(noise_level.astype(jnp.float32) > 2.0 * self.sigma_data),
         ).astype(jnp.float32)
         a_token = self.layernorm_a(a_token)
         return self.atom_attention_decoder(

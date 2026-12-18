@@ -185,7 +185,13 @@ class DiffusionModule(eqx.Module):
         )
 
     def __call__(
-        self, feats: Feats, ctx: ScoreContext, r_noisy: Float[Array, "S N 3"], times: Array
+        self,
+        feats: Feats,
+        ctx: ScoreContext,
+        r_noisy: Float[Array, "S N 3"],
+        times: Array,
+        *,
+        use_nvfp4: bool | Array | None = None,
     ) -> Float[Array, "S N 3"]:
         # `times` may be [1] (one noise level shared by every sample, as the
         # sampler passes it): the conditioning is then computed once and
@@ -219,6 +225,7 @@ class DiffusionModule(eqx.Module):
             feats["token_pad_mask"],
             dt_bundle=ctx.token_dt if use_dt else None,
             bias_includes_mask=use_dt,
+            use_nvfp4=use_nvfp4,
         )
         a = self.a_norm(a)
         return self.atom_attention_decoder(
@@ -251,5 +258,11 @@ class AtomDiffusion(eqx.Module):
         """`sigma` is per sample, or ``[1]`` for a level all samples share."""
         sd = self.sigma_data
         sig = sigma[:, None, None]
-        r_update = self.score_model(feats, ctx, edm_input(noised_atom_coords, sig, sd), edm_c_noise(sigma, sd))
+        r_update = self.score_model(
+            feats,
+            ctx,
+            edm_input(noised_atom_coords, sig, sd),
+            edm_c_noise(sigma, sd),
+            use_nvfp4=jnp.all(sigma.astype(jnp.float32) > 2.0 * sd),
+        )
         return edm_denoised(noised_atom_coords, r_update, sig, sd)
