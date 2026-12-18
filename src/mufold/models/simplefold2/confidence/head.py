@@ -55,25 +55,37 @@ class TriangleMultiplicativeUpdate(eqx.Module):
         *,
         kernel: TriangleKernel = "auto",
     ) -> Float[Array, "... t t c"]:
-        assert self.norm_in.weight is not None
-        assert self.norm_in.bias is not None
-        assert self.norm_out.weight is not None
-        assert self.norm_out.bias is not None
-        return triangle_multiplicative_update(
-            z,
-            mask,
-            outgoing=self.outgoing,
-            norm_in_weight=self.norm_in.weight,
-            norm_in_bias=self.norm_in.bias,
-            p_in_weight=jnp.concatenate([self.proj_a.weight, self.proj_b.weight], axis=0),
-            g_in_weight=jnp.concatenate([self.gate_a.weight, self.gate_b.weight], axis=0),
-            norm_out_weight=self.norm_out.weight,
-            norm_out_bias=self.norm_out.bias,
-            p_out_weight=self.proj_out.weight,
-            g_out_weight=self.gate_out.weight,
-            eps=1e-5,
-            kernel=kernel,
-        )
+        ni_w, ni_b = self.norm_in.weight, self.norm_in.bias
+        no_w, no_b = self.norm_out.weight, self.norm_out.bias
+        assert ni_w is not None
+        assert ni_b is not None
+        assert no_w is not None
+        assert no_b is not None
+        p_in = jnp.concatenate([self.proj_a.weight, self.proj_b.weight], axis=0)
+        g_in = jnp.concatenate([self.gate_a.weight, self.gate_b.weight], axis=0)
+
+        def _apply(zi: Array, mi: Array | None) -> Array:
+            return triangle_multiplicative_update(
+                zi,
+                mi,
+                outgoing=self.outgoing,
+                norm_in_weight=ni_w,
+                norm_in_bias=ni_b,
+                p_in_weight=p_in,
+                g_in_weight=g_in,
+                norm_out_weight=no_w,
+                norm_out_bias=no_b,
+                p_out_weight=self.proj_out.weight,
+                g_out_weight=self.gate_out.weight,
+                eps=1e-5,
+                kernel=kernel,
+            )
+
+        if z.ndim == 4:
+            if z.shape[0] == 1:
+                return _apply(z[0], None if mask is None else mask[0])[None]
+            return jax.vmap(_apply, in_axes=(0, None if mask is None else 0))(z, mask)
+        return _apply(z, mask)
 
 
 def distance_bin_index(
