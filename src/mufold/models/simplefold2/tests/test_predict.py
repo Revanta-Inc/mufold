@@ -1,9 +1,12 @@
+import dataclasses
 import subprocess
 import sys
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
 import numpy as np
+import pytest
 from tensorferry import Pending
 
 from mufold import cif as pdbx
@@ -11,7 +14,11 @@ from mufold.job import Assembly, Ligand, Protein
 from mufold.models import simplefold2
 from mufold.models.esmc.config import EsmcConfig
 from mufold.models.esmc.model import EsmcModel
-from mufold.models.simplefold2.confidence.head import ConfidenceHead
+from mufold.models.simplefold2.confidence.head import (
+    ConfidenceHead,
+    SimpleFold2Confidence,
+    TriangleMultiplicativeUpdate,
+)
 from mufold.models.simplefold2.config import (
     e1_600m,
     simplefold2_3b,
@@ -37,6 +44,7 @@ from mufold.models.simplefold2.tests._tiny import (
     tiny_e1_model,
     tiny_model,
 )
+from mufold.nn.kernels import highpairformer_available
 from mufold.output import write_prediction
 from mufold.padding import PadTo
 from mufold.registry import resolve_model
@@ -143,6 +151,40 @@ def test_released_configs_eval_shape_and_registry():
     for spec_name in ("simplefold2", "simplefold2:3b", "simplefold2:850m", "simplefold2:410m", "simplefold2:155m"):
         spec = resolve_model(spec_name)
         assert spec.family == "simplefold2"
+
+
+def test_confidence_head_highpairformer_kernel():
+    if not highpairformer_available():
+        pytest.skip("highpairformer backend unavailable on this device")
+    tm = TriangleMultiplicativeUpdate(64, outgoing=True, key=jax.random.key(0))
+    for batch in (1, 2):
+        z = jax.random.normal(jax.random.key(batch), (batch, 8, 8, 64), dtype=jnp.float32)
+        mask = jnp.ones((batch, 8, 8), dtype=jnp.float32)
+        got = jax.jit(lambda x, m: tm(x, m, kernel="highpairformer"))(z, mask)
+        ref = jax.jit(lambda x, m: tm(x, m, kernel="xla"))(z, mask)
+        np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-4, rtol=1e-4)
+
+    job = Assembly([Protein("MGAC", ids="A")])
+    prepared = simplefold2.features_for_job(job)
+    model = prepare(tiny_model(seed=0))
+    base_conf = tiny_confidence_model(seed=1)
+    conf = SimpleFold2Confidence.build(
+        base_conf.arch.config, dataclasses.replace(base_conf.head.config, pair_rank=64), key=jax.random.key(1)
+    )
+    esm = random_esm_layers(prepared.n_token, seed=2)
+    sampler = SamplerConfig(num_steps=2, num_samples=1)
+    pred = predict(
+        model,
+        job,
+        key=42,
+        sampler=sampler,
+        esm_layers=esm,
+        confidence_model=conf,
+        precision="bf16",
+        kernel="highpairformer",
+    )
+    assert pred.confidence is not None
+    assert np.all(np.isfinite(pred.confidence.pae))
 
 
 def test_runtime_does_not_import_torch():
