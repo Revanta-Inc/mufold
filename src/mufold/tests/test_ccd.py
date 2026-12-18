@@ -317,3 +317,66 @@ def test_component_validation_rejects_bad_arrays_and_negative_seed():
         Component(**(base | {"bonds": np.zeros((2, 3), np.int32)}))
     with pytest.raises(ValueError, match="non-negative"):
         Component.from_smiles("CCO", seed=-1)
+
+
+def test_parse_components_handles_cif_quotes_multiline_and_gzip(tmp_path):
+    import gzip
+
+    from mufold.ccd import read_components
+
+    tricky = (
+        "# leading comment\r\n"
+        "data_QT1\r\n"
+        "_CHEM_COMP.ID QT1\r\n"
+        "_chem_comp.name\r\n"
+        ";2'-deoxy\r\n"
+        ";still-in-text\r\n"
+        "line two\r\n"
+        "; # comment after closing semicolon\r\n"
+        "_chem_comp.pdbx_synonyms 'loop_'\r\n"
+        '_chem_comp.type "non-polymer #1" # inline comment\r\n'
+        '_chem_comp_atom.atom_id "O3\'"\r\n'
+        "_chem_comp_atom.type_symbol O\r\n"
+        "_chem_comp_atom.charge -1\r\n"
+        "_chem_comp_atom.pdbx_leaving_atom_flag Y\r\n"
+        "_chem_comp_atom.pdbx_model_cartn_x_ideal 1.0\r\n"
+        "_chem_comp_atom.pdbx_model_Cartn_y_ideal 2.0\r\n"
+        "_chem_comp_atom.pdbx_model_Cartn_z_ideal 3.0\r\n"
+        "loop_\r\n"
+        "_pdbx_chem_comp_descriptor.type\r\n"
+        "_pdbx_chem_comp_descriptor.descriptor\r\n"
+        "SMILES C#N\r\n"
+        "data_QT2\r\n"
+        "loop_\r\n"
+        "_chem_comp_atom.atom_id\r\n"
+        "_chem_comp_atom.type_symbol\r\n"
+        "'O3'' O\r\n"
+        '"C1\'" C\r\n'
+        "loop_\r\n"
+        "_chem_comp_bond.atom_id_1\r\n"
+        "_chem_comp_bond.atom_id_2\r\n"
+        "_chem_comp_bond.value_order\r\n"
+        "_chem_comp_bond.pdbx_aromatic_flag\r\n"
+        "'O3'' \"C1'\" DOUB Y\r\n"
+    )
+    gz = tmp_path / "tricky.cif.GZ"
+    with gzip.open(gz, "wt", encoding="utf-8") as fh:
+        fh.write(tricky)
+
+    for records in (parse_components(tricky), read_components(gz)):
+        assert set(records) == {"QT1", "QT2"}
+        qt1 = records["QT1"]
+        assert qt1.name == "2'-deoxy\n;still-in-text\nline two"
+        assert qt1.synonyms == "loop_"
+        assert qt1.comp_type == "non-polymer #1"
+        assert qt1.atom_name.tolist() == ["O3'"]
+        assert qt1.element.tolist() == ["O"]
+        assert qt1.charge.tolist() == [-1]
+        assert qt1.leaving.tolist() == [True]
+        np.testing.assert_allclose(qt1.ideal, [[1.0, 2.0, 3.0]])
+
+        qt2 = records["QT2"]
+        assert qt2.atom_name.tolist() == ["O3'", "C1'"]
+        assert qt2.bonds == (("O3'", "C1'"),)
+        assert qt2.bond_orders == ("DOUB",)
+        assert qt2.bond_aromatic == (True,)
