@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -96,10 +97,10 @@ _GK = "device hpf_backend model target_id binder_length seed"
 _GC = "schema_version:i model target_id binder_length:i seed:i"
 
 ACCURACY_TABLE = _table(
-    "accuracy", "runner device hpf_backend model precision kernel target_id seed sample_idx",
-    "schema_version:i runner model precision kernel scorer target_id pdb_id category tier smoke:b num_tokens:i seed:i "
-    "num_samples:i sample_idx:i rank:i is_top1:b is_best_of_k:b status error lddt_ca:f tm_score:f ca_rmsd:f dockq:f "
-    "i_lddt:f ligand_rmsd:f lddt_pli:f clash_count:i finite_coords:b ptm:f iptm:f mean_plddt:f wall_s:f", _JAX_META,
+    "accuracy", "device hpf_backend model precision target_id seed sample_idx",
+    "model precision hpf_backend device target_id category tier num_tokens:i seed:i sample_idx:i rank:i "
+    "lddt_ca:f tm_score:f ca_rmsd:f dockq:f i_lddt:f ligand_rmsd:f lddt_pli:f clash_count:i ptm:f iptm:f mean_plddt:f",
+    {},
 )
 ENSEMBLE_TABLE = _table(
     "ensemble", "engine device hpf_backend model target precision sampler_precision kernel seed sample_idx",
@@ -296,7 +297,8 @@ def publish_table(
 
         meta: dict[str, Any] = {
             "key": rel_key, "url": f"{pub_url}/{rel_key}", "rows": int(merged.height),
-            "size_bytes": len(payload), "updated_at": datetime.now(UTC).isoformat(),
+            "sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         for col in ("model", "device", "profile", "precision"):
             if col in merged.columns and (

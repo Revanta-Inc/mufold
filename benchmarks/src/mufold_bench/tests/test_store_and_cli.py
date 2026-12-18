@@ -77,28 +77,18 @@ def test_publish_table_merges_remote_hardware_and_updates_index(monkeypatch):
 
 
 def test_parquet_roundtrip_and_bench_cli_report(tmp_path: Path, capsys):
-    s0 = {"lddt_ca": 0.97, "tm_score": 0.96, "clash_count": 0, "finite_coords": True, "ptm": 0.91}
-    s1 = {"lddt_ca": 0.98, "tm_score": 0.97, "clash_count": 0, "finite_coords": True, "ptm": 0.92}
+    s0 = {"lddt_ca": 0.97, "tm_score": 0.96, "clash_count": 0, "ptm": 0.91}
+    s1 = {"lddt_ca": 0.98, "tm_score": 0.97, "clash_count": 0, "ptm": 0.92}
     acc_rec = {
-        "schema_version": 1,
-        "status": "ok",
         "target_id": "1ubq",
-        "pdb_id": "1UBQ",
         "category": "monomer",
         "tier": "anchor",
-        "smoke": True,
         "num_tokens": 76,
         "model": "boltz2",
         "precision": "bf16",
-        "kernel": "highpairformer",
-        "scorer": "builtin",
         "seed": 42,
-        "num_samples": 2,
-        "wall_s": 1.2,
         "device": "RTX 6000",
         "hpf_backend": "cuda_rt",
-        "top1": s0,
-        "best5": s1,
         "samples": [s0, s1],
         "ranking": [0, 1],
     }
@@ -121,12 +111,13 @@ def test_parquet_roundtrip_and_bench_cli_report(tmp_path: Path, capsys):
     }
 
     acc_pq, ens_pq = tmp_path / "accuracy.parquet", tmp_path / "ensemble.parquet"
-    upsert_parquet(acc_pq, accuracy_record_to_rows(acc_rec, runner="mufold"), ACCURACY_TABLE)
+    upsert_parquet(acc_pq, accuracy_record_to_rows(acc_rec), ACCURACY_TABLE)
     upsert_parquet(ens_pq, ensemble_record_to_rows(ens_rec), ENSEMBLE_TABLE)
 
     acc_df = read_table(acc_pq, table=ACCURACY_TABLE)
     rebuilt_acc = df_to_accuracy_records(acc_df)
     assert acc_df.height == 2
+    assert len(acc_df.columns) == 22
     assert len(rebuilt_acc) == 1
     assert rebuilt_acc[0]["top1"]["tm_score"] == 0.96
     assert rebuilt_acc[0]["best5"]["tm_score"] == 0.97

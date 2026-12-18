@@ -417,17 +417,19 @@ def score_structure(
     )
 
 
-def primary_rank_key(category: str, score: StructureScore) -> float:
+def primary_rank_key(category: str, score: StructureScore | Mapping[str, Any]) -> float:
     """Scalar key maximized when selecting the oracle ``best5`` sample for a target category."""
-    if not score.finite_coords:
+    get = score.get if isinstance(score, Mapping) else lambda k, d=None: getattr(score, k, d)
+    if not bool(get("finite_coords", True)):
         return -1e9
-    if category == "protein_ligand" and score.ligand_rmsd is not None:
-        return -score.ligand_rmsd
-    if category in ("multimer", "antibody_antigen") and score.dockq is not None:
-        return score.dockq
-    if category == "protein_nucleic" and score.i_lddt is not None:
-        return score.i_lddt
-    return score.tm_score
+    if category == "protein_ligand" and (val := get("ligand_rmsd")) is not None:
+        return -float(val)
+    if category in ("multimer", "antibody_antigen") and (val := get("dockq")) is not None:
+        return float(val)
+    if category == "protein_nucleic" and (val := get("i_lddt")) is not None:
+        return float(val)
+    tm = get("tm_score")
+    return float(tm) if tm is not None else -1e9
 
 
 def _find_prediction_groups(preds_dir: Path, target: TargetSpec) -> list[tuple[int | None, Path | None, list[Path]]]:
@@ -476,36 +478,24 @@ def _merge_confidence(
     return merged, top1_idx, meta
 
 
-def accuracy_record_to_rows(rec: Mapping[str, Any], *, runner: str | None = None) -> list[dict[str, Any]]:
+def accuracy_record_to_rows(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Flatten one target-seed accuracy record into sample-level rows for ``ACCURACY_TABLE``."""
-    from mufold_bench._store import meta_defaults
-
-    tid = str(rec["target_id"]).strip().lower()
     samples, status = rec.get("samples") or [], str(rec.get("status", "ok"))
-    base = {
-        **rec, **meta_defaults(rec),
-        "runner": runner or str(rec.get("runner") or ("upstream" if rec.get("kernel") is None else "mufold")),
-        "model": str(rec["model"]).strip().lower(), "precision": str(rec["precision"]).strip().lower(),
-        "scorer": str(rec.get("scorer") or "builtin"), "target_id": tid,
-        "pdb_id": str(rec.get("pdb_id") or tid.upper()), "category": str(rec.get("category") or ""),
-        "tier": str(rec.get("tier") or ""), "smoke": bool(rec.get("smoke", False)),
-        "num_samples": rec.get("num_samples") or len(samples), "status": status,
-    }
     if status != "ok" or not samples:
-        return [{**base, "sample_idx": -1, "is_top1": False, "is_best_of_k": False, "finite_coords": False}]
-
+        return []
+    base = {
+        **rec,
+        "model": str(rec["model"]).strip().lower(),
+        "precision": str(rec["precision"]).strip().lower(),
+        "hpf_backend": str(rec.get("hpf_backend") or ""),
+        "device": str(rec.get("device") or ""),
+        "target_id": str(rec["target_id"]).strip().lower(),
+        "category": str(rec.get("category") or ""),
+        "tier": str(rec.get("tier") or ""),
+    }
     rank_by_idx = {int(s_idx): r for r, s_idx in enumerate(rec.get("ranking") or range(len(samples)))}
-    best5, keys = rec.get("best5"), ("tm_score", "lddt_ca", "dockq", "ligand_rmsd")
-    best_idx = (
-        next((i for i, s in enumerate(samples) if all(s.get(k) == best5.get(k) for k in keys)), 0)
-        if isinstance(best5, Mapping) else 0
-    )
     return [
-        {
-            **base, **sample, "sample_idx": idx, "rank": rank_by_idx.get(idx, idx),
-            "is_top1": rank_by_idx.get(idx, idx) == 0, "is_best_of_k": idx == best_idx,
-            "finite_coords": bool(sample.get("finite_coords", True)),
-        }
+        {**base, **sample, "sample_idx": idx, "rank": rank_by_idx.get(idx, idx)}
         for idx, sample in enumerate(samples)
     ]
 
@@ -519,7 +509,6 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     p.add_argument("--targets", type=str, default=None)
     p.add_argument("--model", type=str, default="external")
     p.add_argument("--precision", type=str, default=None)
-    p.add_argument("--runner", type=str, default="upstream")
     p.add_argument("--local-only", action="store_true")
     return p
 
@@ -542,21 +531,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         for seed, conf_path, pred_files in groups:
             scores = [score_structure(truth_path, pf, target=target) for pf in pred_files]
             merged, top1_idx, meta = _merge_confidence(pred_files, scores, conf_path)
-            best_idx = max(range(len(scores)), key=lambda i: primary_rank_key(target.category, scores[i]))
             top1, rec_seed = merged[top1_idx], (seed if seed is not None else meta.get("seed"))
             record: dict[str, Any] = {
-                "schema_version": manifest.schema_version, "runner": args.runner, "status": "ok",
-                "target_id": target.target_id, "pdb_id": target.pdb_id, "category": target.category,
-                "tier": target.tier, "smoke": target.smoke, "num_tokens": target.num_tokens,
+                "target_id": target.target_id, "category": target.category,
+                "tier": target.tier, "num_tokens": target.num_tokens,
                 "model": args.model if args.model != "external" else str(meta.get("model", args.model)),
                 "precision": args.precision or meta.get("precision") or "unknown",
-                "kernel": None if args.runner == "upstream" else meta.get("kernel"),
-                "scorer": "builtin", "seed": int(rec_seed) if rec_seed is not None else 0,
-                "num_samples": len(scores), "top1": top1, "best5": merged[best_idx],
+                "seed": int(rec_seed) if rec_seed is not None else 0,
                 "samples": merged, "ranking": meta.get("ranking") or list(range(len(merged))),
-                **({"wall_s": meta["wall_s"]} if "wall_s" in meta else {}),
             }
-            all_rows.extend(accuracy_record_to_rows(record, runner=args.runner))
+            all_rows.extend(accuracy_record_to_rows(record))
             scored += 1
             seed_tag = f" s={rec_seed}" if rec_seed is not None else ""
             dq = f"{top1['dockq']:.4f}" if top1.get("dockq") is not None else "-"
