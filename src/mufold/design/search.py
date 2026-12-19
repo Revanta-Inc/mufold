@@ -9,6 +9,8 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
+from mufold.nn.stages import NO_TRITON_GEMM_OPTIONS
+
 from .losses import BatchLoss
 
 __all__ = [
@@ -381,14 +383,14 @@ def _init(trajectory: Trajectory, keys: Array) -> Any:
 
 
 # Each model-bearing search boundary compiles separately from reward scoring.
-@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+@hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
 def _advance(
     trajectory: Trajectory, states: Any, start: Array, stop: Array, keys: Array, batch_size: int | None
 ) -> Any:
     return _map(lambda state, k: trajectory.advance(state, start, stop, key=k), (states, keys), batch_size)
 
 
-@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+@hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
 def _denoised(trajectory: Trajectory, states: Any, step: Array, batch_size: int | None) -> Any:
     return _map(lambda state: trajectory.denoised(state, step), (states,), batch_size)
 
@@ -398,7 +400,7 @@ def _output(trajectory: Trajectory, states: Any, batch_size: int | None) -> Any:
     return _map(trajectory.output, (states,), batch_size)
 
 
-@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+@hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
 def _lookahead(
     trajectory: LookaheadTrajectory, states: Any, step: Array, keys: Array, num_steps: int, batch_size: int | None
 ) -> Any:
@@ -409,7 +411,7 @@ def _lookahead(
 
 # This top-level executable includes the reward's model forwards, so disable
 # costly Triton GEMM autotuning here as in design optimization.
-@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+@hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
 def _score(reward: Callable[..., tuple], samples: Any, keys: Array, batch_size: int | None) -> tuple:
     def evaluate(x: Any, key: Array) -> tuple:
         count = key.shape[0]

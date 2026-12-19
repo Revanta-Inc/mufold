@@ -34,6 +34,7 @@ from mufold.nn.embedding import wrap_cyclic_offset
 from mufold.nn.kernels import TriangleKernel, mlx_available
 from mufold.nn.precision import Precision, compute_dtype, with_precision
 from mufold.nn.recycling import resolve_recycling_steps
+from mufold.nn.stages import XLA_CUDA_COMPILER_OPTIONS
 from mufold.progress import stage_scope
 from mufold.weights import checkpoint_path
 
@@ -120,14 +121,7 @@ def _monomer_iteration(iteration: AlphaFoldIteration, batch: Batch, *, kernel: T
     return ret
 
 
-@partial(
-    with_precision,
-    jit=True,
-    compiler_options={
-        "xla_gpu_enable_triton_gemm": False,
-        "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
-    },
-)
+@partial(with_precision, jit=True, compiler_options=XLA_CUDA_COMPILER_OPTIONS)
 def _network_pass(
     network: AlphaFold | AlphaFoldMultimer,
     batch: Batch,

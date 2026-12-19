@@ -16,7 +16,7 @@ from mufold.models.promera.nn import (
     TriangleMultiplication,
     linear,
 )
-from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
 from mufold.nn.linear import Linear
 from mufold.nn.msa import msa_row_update
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
@@ -59,11 +59,9 @@ def _prepare_pair_layer(
     layer: "MSALayer | PairformerLayer",
     transition: Transition,
     plan: Any,
-    infer: Any,
 ) -> Any:
     return prepare_pair_block(
         plan,
-        infer,
         tri_mul_out=layer.tri_mul_out,
         tri_mul_in=layer.tri_mul_in,
         tri_att_start=layer.tri_att_start,
@@ -125,9 +123,7 @@ def _pair_stack(
         return pair_plan.apply(z, pair_mask, prepared_pair)
     tm_k, ta_k = split_triangle_kernels(kernel)
     if (plan := _plan_pair_layer(layer, transition, z, kernel)) is not None:
-        infer = cuda_infer(tm_k)
-        assert infer is not None
-        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, transition, plan, infer))
+        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, transition, plan))
     z_dt = z.dtype
 
     def _res(u: Array) -> Array:
@@ -208,9 +204,7 @@ def _prepare_pair_stack(
     plan = _plan_pair_layer(sample, getattr(sample, transition_attr), z_spec, kernel)
     prepared = None
     if plan is not None:
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked, getattr(stacked, transition_attr), plan, infer)
+        prepared = _prepare_pair_layer(stacked, getattr(stacked, transition_attr), plan)
     else:
         stacked = cast_stacked_bf16(
             stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", transition_attr

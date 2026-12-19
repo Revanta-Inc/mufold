@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import AttentionPairBias
-from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, cuda_rt_available, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, cuda_rt_available, split_triangle_kernels
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
@@ -39,10 +39,9 @@ def _plan_pair_layer(sample: "PairformerLayer | PairformerNoSeqLayer", z: Array,
     )
 
 
-def _prepare_pair_layer(layer: "PairformerLayer | PairformerNoSeqLayer", plan: Any, infer: Any) -> Any:
+def _prepare_pair_layer(layer: "PairformerLayer | PairformerNoSeqLayer", plan: Any) -> Any:
     return prepare_pair_block(
         plan,
-        infer,
         tri_mul_out=layer.tri_mul_out,
         tri_mul_in=layer.tri_mul_in,
         tri_att_start=layer.tri_att_start,
@@ -73,9 +72,7 @@ def _pair_stack(
         return pair_plan.apply(z, pair_mask, prepared_pair)
     tm_k, ta_k = split_triangle_kernels(kernel)
     if (plan := _plan_pair_layer(layer, z, kernel)) is not None:
-        infer = cuda_infer(tm_k)
-        assert infer is not None
-        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, plan, infer))
+        return plan.apply(z, pair_mask, _prepare_pair_layer(layer, plan))
     z_dt = z.dtype
 
     def _res(u: Array) -> Array:
@@ -162,9 +159,7 @@ def _prepare_pair_stack(
     plan = _plan_pair_layer(sample, z, kernel)
     prepared = None
     if plan is not None:
-        infer = cuda_infer(split_triangle_kernels(kernel)[0])
-        assert infer is not None
-        prepared = _prepare_pair_layer(stacked, plan, infer)
+        prepared = _prepare_pair_layer(stacked, plan)
     else:
         stacked = cast_stacked_bf16(
             stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", "transition_z"

@@ -11,7 +11,7 @@ from mufold.nn.alphafold3.pairformer import PairformerBlock, _plan_pair_block, _
 from mufold.nn.alphafold3.transition import INTERMEDIATE_BUDGET, Transition
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size
-from mufold.nn.kernels import TriangleKernel, cuda_infer, cuda_rt_available
+from mufold.nn.kernels import TriangleKernel, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.msa import resolve_opm_kernel, try_opm_proj_add
 from mufold.nn.norm import LayerNorm
@@ -563,7 +563,6 @@ class MSAModule(eqx.Module):
         if not self.blocks:
             return None, None
         *scanned, last = self.blocks
-        infer = cuda_infer(trimul_kernel)
         plan = None
         scanned_prep = None
         if scanned:
@@ -571,18 +570,12 @@ class MSAModule(eqx.Module):
             stacked = eqx.tree_at(lambda b: b.pair_stack, stacked, stacked.pair_stack.with_stacked_weights())
             sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static).pair_stack
             plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
-            prepared = None
-            if plan is not None:
-                assert infer is not None
-                prepared = _prepare_pair_block(stacked.pair_stack, plan, infer)
+            prepared = _prepare_pair_block(stacked.pair_stack, plan) if plan is not None else None
             scanned_prep = (stacked, static, plan, prepared)
         last_pair = last.pair_stack.with_stacked_weights()
         if plan is None:
             plan = _plan_pair_block(last_pair, z, trimul_kernel, triattn_kernel)
-        q_last = None
-        if plan is not None:
-            assert infer is not None
-            q_last = _prepare_pair_block(last_pair, plan, infer)
+        q_last = _prepare_pair_block(last_pair, plan) if plan is not None else None
         last_stacked = eqx.tree_at(lambda b: b.pair_stack, last, last_pair)
         return scanned_prep, (last_stacked, plan, q_last)
 

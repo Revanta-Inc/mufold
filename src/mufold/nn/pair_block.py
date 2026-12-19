@@ -236,7 +236,6 @@ def plan_pair_block(
 
 def prepare_pair_block(
     plan: Any,
-    infer: Any,
     *,
     tri_mul_out: TriMulModule,
     tri_mul_in: TriMulModule,
@@ -245,6 +244,8 @@ def prepare_pair_block(
     transition: Any | None = None,
 ) -> Any:
     """Prepare raw pair-block weights for ``plan.apply``."""
+    infer = cuda_infer()
+    assert infer is not None
     return plan.prepare(
         tri_mul_out=trimul_weights(tri_mul_out, infer),
         tri_mul_in=trimul_weights(tri_mul_in, infer),

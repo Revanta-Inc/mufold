@@ -15,7 +15,7 @@ from mufold.models.esmfold2.model.pair import (
 )
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel, try_opm_proj_add
 from mufold.nn.norm import LayerNorm
@@ -322,9 +322,7 @@ class _MSABlock(eqx.Module):
             if pair_plan is not None and prepared_pair is not None:
                 return pair_plan.apply(pair, pair_attention_mask, prepared_pair)
             if (plan := plan_pair_block(self, pair, kernel)) is not None:
-                infer = cuda_infer(kernel)
-                assert infer is not None
-                return plan.apply(pair, pair_attention_mask, prepare_pair_block(self, plan, infer))
+                return plan.apply(pair, pair_attention_mask, prepare_pair_block(self, plan))
         gate = _gate(msa_track_mask)
         pair = pair + gate(self.tri_mul_out(pair, pair_attention_mask, kernel=kernel))
         pair = pair + gate(self.tri_mul_in(pair, pair_attention_mask, kernel=kernel))
@@ -531,20 +529,15 @@ class MSAEncoder(_MSAEncoder):
         assert isinstance(last, MSAEncoderBlock)
         lead_prep = None
         plan = None
-        infer = cuda_infer(kernel)
         if leading:
             stacked, static = stack_blocks(leading, "MSAEncoder")
             sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
             plan = plan_pair_block(sample, z, kernel)
             if plan is not None:
-                assert infer is not None
-                lead_prep = (stacked, static, plan, prepare_pair_block(stacked, plan, infer))
+                lead_prep = (stacked, static, plan, prepare_pair_block(stacked, plan))
         if plan is None:
             plan = plan_pair_block(last, z, kernel)
-        last_prep = None
-        if plan is not None:
-            assert infer is not None
-            last_prep = (plan, prepare_pair_block(last, plan, infer))
+        last_prep = (plan, prepare_pair_block(last, plan)) if plan is not None else None
         return (lead_prep, last_prep) if (lead_prep is not None or last_prep is not None) else None
 
     def _run_blocks(
@@ -573,12 +566,7 @@ class MSAEncoder(_MSAEncoder):
                 stacked, static = stack_blocks(leading, "MSAEncoder")
                 sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
                 plan = plan_pair_block(sample, z, kernel)
-                if plan is not None:
-                    infer = cuda_infer(kernel)
-                    assert infer is not None
-                    q_stacked = prepare_pair_block(stacked, plan, infer)
-                else:
-                    q_stacked = None
+                q_stacked = prepare_pair_block(stacked, plan) if plan is not None else None
             if plan is not None and q_stacked is not None:
 
                 def step(

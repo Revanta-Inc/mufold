@@ -1,6 +1,6 @@
 import equinox as eqx
 import jax
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
@@ -10,7 +10,7 @@ from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
-@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed_inputs(model: Protenix, batch: dict) -> EmbeddedInputs:
     """Precompute constant input-embedder and initial-pair tensors once before steering."""
     with autocast(None):

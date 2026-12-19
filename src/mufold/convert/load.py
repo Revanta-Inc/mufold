@@ -14,6 +14,7 @@ from tensorferry.jax import state_dict_key
 from tensorferry.plan import Ignore
 
 from mufold.nn.kernels import is_stage_array, mlx_available
+from mufold.nn.stages import leaf_to_host_numpy
 
 __all__ = [
     "CheckpointMismatchError",
@@ -50,16 +51,7 @@ def default_backend() -> Any | None:
 
 def to_numpy(value: Any) -> np.ndarray:
     """Convert a JAX, MLX (including bfloat16), CUDA RT, or NumPy array leaf to a host NumPy array."""
-    if hpf_jax.is_mlx_array(value):
-        import ml_dtypes
-        import mlx.core as mx
-
-        if value.dtype == mx.bfloat16:
-            return np.asarray(value.view(mx.uint16)).view(ml_dtypes.bfloat16)
-    is_cuda = getattr(hpf_jax, "is_cuda_array", None)
-    if is_cuda is not None and is_cuda(value):
-        return value.to_numpy()
-    return np.asarray(value)
+    return np.asarray(leaf_to_host_numpy(value))
 
 
 type KeyFn = Callable[[tuple[Any, ...]], str]

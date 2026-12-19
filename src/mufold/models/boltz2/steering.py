@@ -1,6 +1,6 @@
 import equinox as eqx
 import jax
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
@@ -11,7 +11,7 @@ from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
-@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed_inputs(
     model: Boltz2,
     features: dict,

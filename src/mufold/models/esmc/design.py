@@ -9,6 +9,7 @@ from highpairformer import jax as hpf_jax
 from jaxtyping import Array, PRNGKeyArray
 from tensorferry import Pending
 
+from mufold.nn.stages import NO_TRITON_GEMM_OPTIONS
 from mufold.weights import resolve_model
 
 from .model import EsmcForMaskedLM, EsmcMaskedLMOutput, EsmcOutput
@@ -108,7 +109,7 @@ class EsmcDesigner(eqx.Module):
         self.model = resolve_model(model)
         self.layer = layer
 
-    @hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+    @hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
     def loss_and_grad(
         self,
         design: Array,

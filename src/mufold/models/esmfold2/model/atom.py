@@ -25,7 +25,7 @@ from mufold.models.esmfold2.model._atom_attention import (
 )
 from mufold.nn.atoms import mean_over_token_atoms
 from mufold.nn.attention import windowed_biased_attention
-from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, windowed_biased_attention_op
+from mufold.nn.kernels import cuda_dt_op, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
@@ -122,7 +122,6 @@ class SWA3DRoPEAttention(eqx.Module):
                 and n > 3 * self.half_window
                 and params.window_index is not None
                 and params.window_index.allowed_bias is not None
-                and windowed_biased_attention_op() is not None
             ):
                 wi = params.window_index
                 block = max(self.half_window, 1)
@@ -199,7 +198,6 @@ def _fused_swa_ops(
         and block.attn.out_proj.precision is None
         and block.ffn.w_up.precision is None
         and block.ffn.w_down.precision is None
-        and windowed_biased_attention_op() is not None
     ):
         return None
     pre_fn = cuda_dt_op("supports_swa_atom", "swa_atom_pre")
@@ -440,7 +438,6 @@ class SWAAtomTransformer(eqx.Module):
             and cuda_rt_available()
             and n_orig > 3 * self.half_window
             and self.head_dim == 32
-            and windowed_biased_attention_op() is not None
         )
         use_compact_pad = (
             use_compact

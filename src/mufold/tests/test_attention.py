@@ -156,7 +156,7 @@ def test_attention_windowed_fp32_dispatch(monkeypatch):
         return jnp.zeros_like(q)
 
     monkeypatch.setattr(mod, "stage_backend_available", lambda: True)
-    monkeypatch.setattr(mod, "windowed_biased_attention_op", lambda: fake_wba)
+    monkeypatch.setattr(mod.hpf_jax, "windowed_biased_attention", fake_wba)
     with jax.default_matmul_precision(None), autocast(None):
         out = attn(x, x, trunked_attn_bias=bias, n_queries=4, n_keys=8)
     assert calls == [jnp.float32]
