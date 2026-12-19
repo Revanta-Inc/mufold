@@ -18,8 +18,8 @@ from mufold.models.alphafold2.model.sampling import embedding_features
 from mufold.models.alphafold2.model.template import TemplateEmbedding, TemplateEmbeddingMultimer
 from mufold.models.alphafold2.nn import LayerNorm, Linear, bfloat16_params
 from mufold.nn.embedding import wrap_cyclic_offset
-from mufold.nn.kernels import TriangleKernel, mlx_available
-from mufold.nn.precision import compute_dtype
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
 
 __all__ = ["EmbeddingsAndEvoformer", "EmbeddingsAndEvoformerMultimer", "RelativeEncoding"]
 
@@ -259,80 +259,82 @@ class EmbeddingsAndEvoformerMultimer(_Recycling):
         )
         self.single_activations = Linear(c.msa_channel, c.seq_channel, key=keys[3])
 
-    def _use_bf16_stream(self) -> bool:
-        return self.bfloat16 and not mlx_available() and compute_dtype() != jnp.float32
-
-    def _cast[M](self, module: M) -> M:
-        return bfloat16_params(module) if self._use_bf16_stream() else module
-
     def __call__(self, batch: Batch, key: PRNGKeyArray, *, kernel: TriangleKernel = "auto") -> Representations:
-        # Keep recycling and scan carries in FP32 on MLX (or explicit FP32); projections apply the compute dtype.
-        dtype = jnp.bfloat16 if self._use_bf16_stream() else jnp.float32
-        cast = self._cast
-        batch, features, key = embedding_features(batch, key, self.config)
-        if "soft_mask" in batch:
-            soft_mask = batch["soft_mask"].astype(bool)
-            features["target_feat"] = jnp.where(
-                soft_mask[:, None], batch["soft_residues"].astype(jnp.float32), features["target_feat"]
-            )
-            msa_feat = features["msa_feat"]
-            q_row = msa_feat[0]
-            old_msa = q_row[:, :23]
-            new_msa = jnp.where(soft_mask[:, None], batch["soft_alignment"].astype(jnp.float32), old_msa)
-            old_prof = q_row[:, 25:48]
-            cluster_size = jnp.maximum(batch["cluster_count"][0], 1.0)
-            soft_prof = old_prof + (batch["soft_profile"].astype(jnp.float32) - old_msa) / cluster_size
-            new_prof = jnp.where(soft_mask[:, None], soft_prof, old_prof)
-            q_row = q_row.at[:, :23].set(new_msa).at[:, 25:48].set(new_prof)
-            features["msa_feat"] = msa_feat.at[0].set(q_row)
-
-        target_feat = features["target_feat"].astype(dtype)
-        msa = cast(self.preprocess_1d)(target_feat)[None]
-        msa = msa + cast(self.preprocess_msa)(features["msa_feat"].astype(dtype))
-        pair = cast(self.left_single)(target_feat)[:, None]
-        pair = pair + cast(self.right_single)(target_feat)[None]
-        mask_2d = (batch["seq_mask"][:, None] * batch["seq_mask"][None, :]).astype(dtype)
-        pair, msa = _recycled_pair_bias(cast(self), batch, pair, msa, dtype)
-
-        if self.relative_encoding is not None:
-            pair = pair + cast(self.relative_encoding)(batch, dtype)
-
-        if self.template_embedding is not None:
-            template_batch = {
-                k: batch[k]
-                for k in (
-                    "template_aatype",
-                    "template_all_atom_positions",
-                    "template_all_atom_mask",
+        run_bf16 = self.bfloat16 and compute_dtype() != jnp.float32
+        use_bf16 = run_bf16 and bf16_pair_carry(int(batch["seq_mask"].shape[0]), precision="bf16")
+        dtype = jnp.bfloat16 if use_bf16 else jnp.float32
+        cast = bfloat16_params if use_bf16 else (lambda x: x)
+        with autocast(jnp.bfloat16 if run_bf16 else compute_dtype()):
+            batch, features, key = embedding_features(batch, key, self.config)
+            if "soft_mask" in batch:
+                soft_mask = batch["soft_mask"].astype(bool)
+                features["target_feat"] = jnp.where(
+                    soft_mask[:, None], batch["soft_residues"].astype(jnp.float32), features["target_feat"]
                 )
+                msa_feat = features["msa_feat"]
+                q_row = msa_feat[0]
+                old_msa = q_row[:, :23]
+                new_msa = jnp.where(soft_mask[:, None], batch["soft_alignment"].astype(jnp.float32), old_msa)
+                old_prof = q_row[:, 25:48]
+                cluster_size = jnp.maximum(batch["cluster_count"][0], 1.0)
+                soft_prof = old_prof + (batch["soft_profile"].astype(jnp.float32) - old_msa) / cluster_size
+                new_prof = jnp.where(soft_mask[:, None], soft_prof, old_prof)
+                q_row = q_row.at[:, :23].set(new_msa).at[:, 25:48].set(new_prof)
+                features["msa_feat"] = msa_feat.at[0].set(q_row)
+
+            target_feat = features["target_feat"].astype(dtype)
+            msa = cast(self.preprocess_1d)(target_feat)[None]
+            msa = msa + cast(self.preprocess_msa)(features["msa_feat"].astype(dtype))
+            pair = cast(self.left_single)(target_feat)[:, None]
+            pair = pair + cast(self.right_single)(target_feat)[None]
+            mask_2d = (batch["seq_mask"][:, None] * batch["seq_mask"][None, :]).astype(dtype)
+            pair, msa = _recycled_pair_bias(cast(self), batch, pair, msa, dtype)
+
+            if self.relative_encoding is not None:
+                pair = pair + cast(self.relative_encoding)(batch, dtype)
+
+            if self.template_embedding is not None:
+                template_batch = {
+                    k: batch[k]
+                    for k in (
+                        "template_aatype",
+                        "template_all_atom_positions",
+                        "template_all_atom_mask",
+                    )
+                }
+                multichain_mask = batch["asym_id"][:, None] == batch["asym_id"][None, :]
+                pair = pair + cast(self.template_embedding)(
+                    pair, template_batch, mask_2d, multichain_mask, kernel=kernel
+                )
+
+            # Project the extra MSA in float32 before casting.
+            with autocast(None):
+                extra_msa = self.extra_msa_activations(features["extra_msa_feat"]).astype(dtype)
+            extra_mask = features["extra_msa_mask"].astype(dtype)
+            _, pair = run_evoformer_stack(
+                cast(self.extra_msa_stack), extra_msa, pair, extra_mask, mask_2d, kernel=kernel
+            )
+
+            num_msa_sequences = msa.shape[0]
+            msa_mask = batch["msa_mask"].astype(dtype)
+            if self.template_single_embedding is not None:
+                template_act, template_mask = self._template_embedding_1d(batch, dtype, use_bf16=use_bf16)
+                msa = jnp.concatenate([msa, template_act], axis=0)
+                msa_mask = jnp.concatenate([msa_mask, template_mask], axis=0)
+
+            msa, pair = run_evoformer_stack(cast(self.evoformer_iteration), msa, pair, msa_mask, mask_2d, kernel=kernel)
+            output = {
+                "single": cast(self.single_activations)(msa[0]),
+                "pair": pair,
+                "msa": msa[:num_msa_sequences],
+                "msa_first_row": msa[0],
             }
-            multichain_mask = batch["asym_id"][:, None] == batch["asym_id"][None, :]
-            pair = pair + cast(self.template_embedding)(pair, template_batch, mask_2d, multichain_mask, kernel=kernel)
+            return {k: v.astype(jnp.float32) for k, v in output.items()}
 
-        # Project the extra MSA in float32 before casting.
-        extra_msa = self.extra_msa_activations(features["extra_msa_feat"]).astype(dtype)
-        extra_mask = features["extra_msa_mask"].astype(dtype)
-        _, pair = run_evoformer_stack(cast(self.extra_msa_stack), extra_msa, pair, extra_mask, mask_2d, kernel=kernel)
-
-        num_msa_sequences = msa.shape[0]
-        msa_mask = batch["msa_mask"].astype(dtype)
-        if self.template_single_embedding is not None:
-            template_act, template_mask = self._template_embedding_1d(batch, dtype)
-            msa = jnp.concatenate([msa, template_act], axis=0)
-            msa_mask = jnp.concatenate([msa_mask, template_mask], axis=0)
-
-        msa, pair = run_evoformer_stack(cast(self.evoformer_iteration), msa, pair, msa_mask, mask_2d, kernel=kernel)
-        output = {
-            "single": cast(self.single_activations)(msa[0]),
-            "pair": pair,
-            "msa": msa[:num_msa_sequences],
-            "msa_first_row": msa[0],
-        }
-        return {k: v.astype(jnp.float32) for k, v in output.items()}
-
-    def _template_embedding_1d(self, batch: Batch, dtype: DTypeLike) -> tuple[Array, Array]:
+    def _template_embedding_1d(self, batch: Batch, dtype: DTypeLike, *, use_bf16: bool = False) -> tuple[Array, Array]:
         assert self.template_single_embedding is not None
         assert self.template_projection is not None
+        cast = bfloat16_params if use_bf16 else (lambda x: x)
         aatype_one_hot = jax.nn.one_hot(batch["template_aatype"], 22, axis=-1)
         chi_angles, chi_masks = [], []
         for i in range(batch["template_aatype"].shape[0]):
@@ -353,5 +355,5 @@ class EmbeddingsAndEvoformerMultimer(_Recycling):
             axis=-1,
         ).astype(dtype)
         template_mask = chi_mask[:, :, 0].astype(dtype)
-        act = jax.nn.relu(self._cast(self.template_single_embedding)(features))
-        return self._cast(self.template_projection)(act), template_mask
+        act = jax.nn.relu(cast(self.template_single_embedding)(features))
+        return cast(self.template_projection)(act), template_mask

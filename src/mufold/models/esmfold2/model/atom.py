@@ -1,8 +1,10 @@
+import functools
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from mufold.models.esmfold2.model._atom_attention import (
@@ -10,7 +12,6 @@ from mufold.models.esmfold2.model._atom_attention import (
     CHAR_VOCAB_SIZE,
     MAX_ATOMIC_NUMBER,
     MAX_CHARS,
-    RMS_EPS,
     XYZ_DIMS,
     AtomBase,
     AtomEncoding,
@@ -24,8 +25,6 @@ from mufold.models.esmfold2.model._atom_attention import (
     windowed_band_attention,
 )
 from mufold.nn.atoms import mean_over_token_atoms
-from mufold.nn.attention import windowed_biased_attention
-from mufold.nn.kernels import cuda_dt_op, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
@@ -71,6 +70,51 @@ class SwiGLUFFN(eqx.Module):
         return self.w_down(jax.nn.silu(x1) * x2)
 
 
+@functools.partial(jax.jit, inline=False)
+def hpf_rmsnorm_rope_3d_qkvg(qkvg: Array, cos_t: Array, sin_t: Array) -> tuple[Array, Array, Array, Array]:
+    q = apply_rotary_emb_3d(rms_norm(qkvg[..., 0, :, :]), cos_t, sin_t)
+    k = apply_rotary_emb_3d(rms_norm(qkvg[..., 1, :, :]), cos_t, sin_t)
+    return q, k, qkvg[..., 2, :, :], qkvg[..., 3, :, :]
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_swa_atom_pre(
+    a: Array, mod: Array, wqkvg: Array, cos_t: Array, sin_t: Array
+) -> tuple[Array, Array, Array, Array]:
+    d = a.shape[-1]
+    shift_a, scale_a = mod[..., :d], mod[..., d : 2 * d]
+    x = rms_norm(a) * (1 + scale_a) + shift_a
+    head_dim = 2 * cos_t.shape[-1]
+    n_heads = d // head_dim
+    qkvg = (x.astype(wqkvg.dtype) @ wqkvg.T).reshape(*a.shape[:-1], 4, n_heads, head_dim)
+    q = apply_rotary_emb_3d(rms_norm(qkvg[..., 0, :, :]), cos_t, sin_t)
+    k = apply_rotary_emb_3d(rms_norm(qkvg[..., 1, :, :]), cos_t, sin_t)
+    return q, k, qkvg[..., 2, :, :], qkvg[..., 3, :, :]
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_swa_atom_post(
+    attn_out: Array,
+    a: Array,
+    mod: Array,
+    valid_mask: Array,
+    wo: Array,
+    wup: Array,
+    wdn: Array,
+) -> Array:
+    d = a.shape[-1]
+    gate_a = mod[..., 2 * d : 3 * d]
+    shift_f = mod[..., 3 * d : 4 * d]
+    scale_f = mod[..., 4 * d : 5 * d]
+    gate_f = mod[..., 5 * d :]
+    out = jnp.where(valid_mask[:, None, None], attn_out, jnp.zeros((), attn_out.dtype)).reshape(*a.shape[:-1], d)
+    x = a + gate_a * (out.astype(wo.dtype) @ wo.T)
+    y = rms_norm(x) * (1 + scale_f) + shift_f
+    h1, h2 = jnp.split(y.astype(wup.dtype) @ wup.T, 2, axis=-1)
+    ffn = (jax.nn.silu(h1) * h2).astype(wdn.dtype) @ wdn.T
+    return x + gate_f * ffn
+
+
 class SWA3DRoPEAttention(eqx.Module):
     Wqkv: Linear
     out_proj: Linear
@@ -93,66 +137,24 @@ class SWA3DRoPEAttention(eqx.Module):
         return self.head_dim**-0.5
 
     def __call__(
-        self, x: Float[Array, "n c"], params: AttentionParams, *, windowed: bool = True, compacted: bool = False
+        self, x: Float[Array, "n c"], params: AttentionParams, *, windowed: bool = True
     ) -> Float[Array, "n c"]:
         n = x.shape[0]
         if (
-            cuda_rt_available()
-            and compute_dtype() == jnp.bfloat16
-            and self.head_dim == 32
-            and self.Wqkv.bias is None
+            self.Wqkv.bias is None
             and self.gate_proj.bias is None
             and self.Wqkv.precision is None
             and self.gate_proj.precision is None
-            and jax.config.jax_default_matmul_precision is None
         ):
-            w_qkvg = jnp.concatenate([self.Wqkv.weight, self.gate_proj.weight], axis=0).astype(jnp.bfloat16)
-            qkvg = (x.astype(jnp.bfloat16) @ w_qkvg.T).reshape(n, 4, self.n_heads, self.head_dim)
-            rope_fn = cuda_dt_op("supports_rmsnorm_rope_3d_qkvg", "rmsnorm_rope_3d_qkvg")
-            if rope_fn is not None:
-                q, k, v, g = rope_fn(qkvg, params.cos, params.sin, eps=RMS_EPS)
-            else:
-                q, k, v, g = qkvg[:, 0], qkvg[:, 1], qkvg[:, 2], qkvg[:, 3]
-                q = apply_rotary_emb_3d(rms_norm(q), params.cos, params.sin)
-                k = apply_rotary_emb_3d(rms_norm(k), params.cos, params.sin)
-
-            if (
-                compacted
-                and windowed
-                and n > 3 * self.half_window
-                and params.window_index is not None
-                and params.window_index.allowed_bias is not None
-            ):
-                wi = params.window_index
-                block = max(self.half_window, 1)
-                n_blocks = -(-n // block)
-                width = block + 2 * self.half_window
-                if wi.allowed.shape == (n_blocks, block, width):
-                    bias_h = wi.allowed_bias
-                    assert bias_h is not None
-                    if bias_h.shape[1] != self.n_heads:
-                        bias_h = jnp.broadcast_to(bias_h, (n_blocks, self.n_heads, block, width))
-                    out = windowed_biased_attention(
-                        q,
-                        k,
-                        v,
-                        bias_h,
-                        None,
-                        window_queries=block,
-                        window_keys=width,
-                        scale=self.scale,
-                        gate=g,
-                        pad_to_window=True,
-                    )
-                    out = jnp.where(wi.valid_compacted[:, None, None], out, jnp.zeros((), out.dtype))
-                    return self.out_proj(out.reshape(n, -1))
-            out_dtype = q.dtype
+            comp = compute_dtype() or jnp.result_type(x.dtype, self.Wqkv.weight.dtype)
+            w_qkvg = jnp.concatenate([self.Wqkv.weight, self.gate_proj.weight], axis=0).astype(comp)
+            qkvg = (x.astype(comp) @ w_qkvg.T).reshape(n, 4, self.n_heads, self.head_dim)
+            q, k, v, g = hpf_rmsnorm_rope_3d_qkvg(qkvg, params.cos, params.sin)
         else:
             q, k, v = jnp.moveaxis(self.Wqkv(x).reshape(n, 3, self.n_heads, self.head_dim), 1, 0)
             q, k = rms_norm(q), rms_norm(k)
             q = apply_rotary_emb_3d(q, params.cos, params.sin)
             k = apply_rotary_emb_3d(k, params.cos, params.sin)
-            out_dtype = q.dtype
             g = self.gate_proj(x)
 
         if windowed and n > 3 * self.half_window:
@@ -161,34 +163,12 @@ class SWA3DRoPEAttention(eqx.Module):
             )
         else:
             out = dense_band_attention(q, k, v, params.mask, self.half_window, self.scale)
-        return self.out_proj(out.astype(out_dtype).reshape(n, -1) * jax.nn.sigmoid(g.reshape(n, -1)))
+        return self.out_proj(out.astype(q.dtype).reshape(n, -1) * jax.nn.sigmoid(g.reshape(n, -1)))
 
 
-def _fused_swa_ops(
-    block: "SWAAtomBlock",
-    window_index: WindowIndex | None,
-    *,
-    d_atom: int,
-    n_orig: int,
-    windowed: bool,
-) -> tuple[Any, Any] | None:
-    """Return ``(pre_fn, post_fn)`` iff every fused SWA atom-block precondition holds."""
-    if not (
-        windowed
-        and window_index is not None
-        and window_index.allowed_bias is not None
-        and window_index.cos_compacted_pad is not None
-        and window_index.sin_compacted_pad is not None
-        and window_index.valid_compacted_pad is not None
-        and n_orig > 3 * block.attn.half_window
-        and compute_dtype() == jnp.bfloat16
-        and jax.config.jax_default_matmul_precision is None
-        and block.attn.n_heads == 4
-        and block.attn.head_dim == 32
-        and d_atom == 128
-        and block.ffn.w_up.weight.shape[-2:] == (512, 128)
-        and block.ffn.w_down.weight.shape[-2:] == (128, 256)
-        and block.attn.Wqkv.bias is None
+def _is_standard_swa_block(block: "SWAAtomBlock") -> bool:
+    return (
+        block.attn.Wqkv.bias is None
         and block.attn.gate_proj.bias is None
         and block.attn.out_proj.bias is None
         and block.ffn.w_up.bias is None
@@ -198,24 +178,7 @@ def _fused_swa_ops(
         and block.attn.out_proj.precision is None
         and block.ffn.w_up.precision is None
         and block.ffn.w_down.precision is None
-    ):
-        return None
-    pre_fn = cuda_dt_op("supports_swa_atom", "swa_atom_pre")
-    post_fn = cuda_dt_op("supports_swa_atom", "swa_atom_post")
-    if pre_fn is None or post_fn is None:
-        return None
-    return pre_fn, post_fn
-
-
-def _can_fuse_swa_block(
-    block: "SWAAtomBlock",
-    window_index: WindowIndex | None,
-    *,
-    d_atom: int,
-    n_orig: int,
-    windowed: bool,
-) -> bool:
-    return _fused_swa_ops(block, window_index, d_atom=d_atom, n_orig=n_orig, windowed=windowed) is not None
+    )
 
 
 class SWAAtomBlock(eqx.Module):
@@ -242,69 +205,12 @@ class SWAAtomBlock(eqx.Module):
         *,
         windowed: bool = True,
         modulation: Float[Array, "n m"] | None = None,
-        compacted: bool = False,
-        compacted_padded: bool = False,
-        w_qkvg: Float[Array, "4c c"] | None = None,
     ) -> Float[Array, "n c"]:
-        fused_ops = (
-            _fused_swa_ops(
-                self,
-                params.window_index,
-                d_atom=int(x.shape[-1]),
-                n_orig=int(params.window_index.source.shape[0]),
-                windowed=windowed,
-            )
-            if compacted_padded and modulation is not None and params.window_index is not None
-            else None
-        )
-        if fused_ops is not None:
-            pre_fn, post_fn = fused_ops
-            wi = params.window_index
-            assert wi is not None
-            assert wi.allowed_bias is not None
-            assert wi.cos_compacted_pad is not None
-            assert wi.sin_compacted_pad is not None
-            assert wi.valid_compacted_pad is not None
-            assert modulation is not None
-            n_blocks, block, width = wi.allowed.shape
-            bias_h = wi.allowed_bias
-            if bias_h.shape[1] != self.attn.n_heads:
-                bias_h = jnp.broadcast_to(bias_h, (n_blocks, self.attn.n_heads, block, width))
-            w_packed = (
-                w_qkvg
-                if w_qkvg is not None
-                else jnp.concatenate([self.attn.Wqkv.weight, self.attn.gate_proj.weight], axis=0).astype(jnp.bfloat16)
-            )
-            q, k, v, g = pre_fn(x, modulation, w_packed, wi.cos_compacted_pad, wi.sin_compacted_pad, eps=RMS_EPS)
-            out = windowed_biased_attention(
-                q,
-                k,
-                v,
-                bias_h,
-                None,
-                window_queries=int(block),
-                window_keys=int(width),
-                scale=self.attn.scale,
-                gate=g,
-            )
-            return post_fn(
-                out,
-                x,
-                modulation,
-                wi.valid_compacted_pad,
-                self.attn.out_proj.weight,
-                self.ffn.w_up.weight,
-                self.ffn.w_down.weight,
-                eps=RMS_EPS,
-            )
-
         if modulation is None:
             silu, projection = self.adaln_modulation
             modulation = projection(silu(c_l))
         shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = jnp.split(modulation, 6, axis=-1)
-        x = x + gate_a * self.attn(
-            rms_norm(x) * (1 + scale_a) + shift_a, params, windowed=windowed, compacted=compacted
-        )
+        x = x + gate_a * self.attn(rms_norm(x) * (1 + scale_a) + shift_a, params, windowed=windowed)
         return x + gate_f * self.ffn(rms_norm(x) * (1 + scale_f) + shift_f)
 
 
@@ -374,6 +280,18 @@ class SWAAtomTransformer(eqx.Module):
             return eqx.combine(self.blocks.params, self.blocks.static)
         return self.blocks[0]
 
+    def _can_use_windowed_block(self, wi: WindowIndex | None, n_orig: int, *, windowed: bool, comp: Any) -> bool:
+        return (
+            windowed
+            and wi is not None
+            and n_orig > 3 * self.half_window
+            and wi.allowed.shape[1] >= 2
+            and wi.allowed.shape[1] % 2 == 0
+            and wi.allowed.shape[2] % 2 == 0
+            and hpf_jax.supports_windowed_biased_attention(comp, self.head_dim)
+            and _is_standard_swa_block(self._sample_block())
+        )
+
     def precompute_modulations(
         self, c_l: Float[Array, "n c"], *, window_index: WindowIndex | None = None, windowed: bool = True
     ) -> Float[Array, "b n m"] | None:
@@ -385,35 +303,15 @@ class SWAAtomTransformer(eqx.Module):
             blocks = Stacked(*stack_blocks(blocks, "SWAAtomTransformer"))
         silu_c = jax.nn.silu(c_l)
         mods = blocks.map(lambda block: block.adaln_modulation[1](silu_c))
-        if _can_fuse_swa_block(
-            self._sample_block(),
-            window_index,
-            d_atom=int(c_l.shape[-1]),
-            n_orig=int(c_l.shape[0]),
-            windowed=windowed,
-        ):
+        comp = compute_dtype() or jnp.result_type(c_l.dtype, self._sample_block().attn.Wqkv.weight.dtype)
+        if self._can_use_windowed_block(window_index, int(c_l.shape[0]), windowed=windowed, comp=comp):
             assert window_index is not None
-            assert window_index.cos_compacted_pad is not None
+            n_padded = int(window_index.allowed.shape[0] * window_index.allowed.shape[1])
             mods = mods[:, window_index.source]
-            n_padded = int(window_index.cos_compacted_pad.shape[0])
-            pad_n = n_padded - int(mods.shape[1])
-            if pad_n > 0:
+            if (pad_n := n_padded - int(mods.shape[1])) > 0:
                 mods = jnp.pad(mods, ((0, 0), (0, pad_n), (0, 0)))
-            mods = mods.astype(jnp.bfloat16)
+            mods = mods.astype(comp)
         return mods
-
-    def precompute_w_qkvg(self) -> Float[Array, "b 4c c"] | None:
-        """Pre-pack ``[Wqkv.weight, gate_proj.weight]`` per block once across denoising steps."""
-        if not self.blocks or not cuda_rt_available() or compute_dtype() != jnp.bfloat16:
-            return None
-        blocks = self.blocks
-        if not isinstance(blocks, Stacked):
-            blocks = Stacked(*stack_blocks(blocks, "SWAAtomTransformer"))
-        return blocks.map(
-            lambda block: jnp.concatenate([block.attn.Wqkv.weight, block.attn.gate_proj.weight], axis=0).astype(
-                jnp.bfloat16
-            )
-        )
 
     def __call__(
         self,
@@ -424,66 +322,88 @@ class SWAAtomTransformer(eqx.Module):
         return_intermediates: bool = False,
         windowed: bool = True,
         modulations: Float[Array, "b n m"] | None = None,
-        w_qkvgs: Float[Array, "b 4c c"] | None = None,
+        modulations_compacted: bool = False,
     ) -> tuple[Float[Array, "n c"], Float[Array, "b n c"] | None]:
         if not self.blocks:
             return q_l, None
         n_blocks = len(self.blocks)
         n_orig = int(q_l.shape[0])
         wi = params.window_index
-        use_compact = (
-            windowed
-            and wi is not None
-            and wi.allowed_bias is not None
-            and cuda_rt_available()
-            and n_orig > 3 * self.half_window
-            and self.head_dim == 32
-        )
-        use_compact_pad = (
-            use_compact
-            and wi is not None
-            and wi.cos_compacted_pad is not None
-            and modulations is not None
-            and int(modulations.shape[1]) == int(wi.cos_compacted_pad.shape[0])
-            and _can_fuse_swa_block(
-                self._sample_block(),
-                wi,
-                d_atom=int(q_l.shape[-1]),
-                n_orig=n_orig,
-                windowed=windowed,
-            )
-        )
-        if use_compact_pad:
+        comp = compute_dtype() or jnp.result_type(q_l.dtype, self._sample_block().attn.Wqkv.weight.dtype)
+        if self._can_use_windowed_block(wi, n_orig, windowed=windowed, comp=comp):
             assert wi is not None
-            assert wi.cos_compacted_pad is not None
-            n_padded = int(wi.cos_compacted_pad.shape[0])
+            n_win, block, width = wi.allowed.shape
+            n_padded = n_win * block
             pad_n = n_padded - n_orig
-            q_l = q_l[wi.source]
+            q_pad = q_l[wi.source]
             if pad_n > 0:
-                q_l = jnp.pad(q_l, ((0, pad_n), (0, 0)))
-        elif use_compact:
-            assert wi is not None
-            q_l = q_l[wi.source]
-            c_l = c_l[wi.source]
-            params = AttentionParams(params.cos[wi.source], params.sin[wi.source], wi.valid_compacted, wi)
-            if modulations is not None and int(modulations.shape[1]) == n_orig:
-                modulations = modulations[:, wi.source]
+                q_pad = jnp.pad(q_pad, ((0, pad_n), (0, 0)))
+            if (
+                wi.cos_compacted_pad is not None
+                and wi.sin_compacted_pad is not None
+                and wi.valid_compacted_pad is not None
+                and wi.allowed_bias is not None
+            ):
+                cos_pad, sin_pad, valid_pad, base_bias = (
+                    wi.cos_compacted_pad,
+                    wi.sin_compacted_pad,
+                    wi.valid_compacted_pad,
+                    wi.allowed_bias,
+                )
+            else:
+                cos_pad = params.cos[wi.source]
+                sin_pad = params.sin[wi.source]
+                valid_pad = wi.valid_compacted
+                if pad_n > 0:
+                    cos_pad = jnp.pad(cos_pad, ((0, pad_n), (0, 0)))
+                    sin_pad = jnp.pad(sin_pad, ((0, pad_n), (0, 0)))
+                    valid_pad = jnp.pad(valid_pad, ((0, pad_n),))
+                base_bias = hpf_jax.prepare_attention_bias(
+                    jnp.zeros((n_win, 1, block, width), jnp.float32), wi.allowed[:, None, :, :], neg_inf=-1e9
+                )
+            if modulations is None:
+                mods_pad = self.precompute_modulations(c_l, window_index=wi, windowed=windowed)
+                assert mods_pad is not None
+            elif modulations_compacted:
+                mods_pad = modulations
+            else:
+                mods_pad = modulations[:, wi.source]
+                if pad_n > 0:
+                    mods_pad = jnp.pad(mods_pad, ((0, 0), (0, pad_n), (0, 0)))
+            bias_h = jnp.broadcast_to(base_bias, (n_win, self.n_heads, block, width))
+            stacked, static = stack_blocks(self.blocks, "SWAAtomTransformer")
+            wqkvgs = jnp.concatenate([stacked.attn.Wqkv.weight, stacked.attn.gate_proj.weight], axis=1).astype(comp)
+            wos = stacked.attn.out_proj.weight.astype(comp)
+            wups = stacked.ffn.w_up.weight.astype(comp)
+            wdns = stacked.ffn.w_down.weight.astype(comp)
+            scale = float(static.attn.scale)
 
-        def _uncompact(t: Array) -> Array:
-            assert wi is not None
-            return t[..., :n_orig, :][..., wi.position, :] if use_compact_pad else t[..., wi.position, :]
+            def _apply_swa(carry: Array, mod: Array, wqkvg: Array, wo: Array, wup: Array, wdn: Array) -> Array:
+                q, k, v, g = hpf_swa_atom_pre(carry, mod, wqkvg, cos_pad, sin_pad)
+                out = hpf_jax.windowed_biased_attention(
+                    q, k, v, bias_h, None, window_queries=int(block), window_keys=int(width), scale=scale, gate=g
+                )
+                return hpf_swa_atom_post(out, carry, mod, valid_pad, wo, wup, wdn)
 
-        def _run_block(block: SWAAtomBlock, carry: Array, mod: Array | None, wqkvg: Array | None) -> Array:
-            return block(
-                carry,
-                c_l,
-                params,
-                windowed=windowed,
-                modulation=mod,
-                compacted=use_compact,
-                compacted_padded=use_compact_pad,
-                w_qkvg=wqkvg,
-            )
+            if n_blocks <= 4:
+                outs: list[Array] | None = [] if return_intermediates else None
+                for i in range(n_blocks):
+                    q_pad = _apply_swa(q_pad, mods_pad[i], wqkvgs[i], wos[i], wups[i], wdns[i])
+                    if outs is not None:
+                        outs.append(q_pad)
+                intermediates = None if outs is None else jnp.stack(outs, axis=0)
+            else:
+
+                def swa_step(carry: Array, xs: tuple[Array, ...]) -> tuple[Array, Array | None]:
+                    carry = _apply_swa(carry, *xs)
+                    return carry, carry if return_intermediates else None
+
+                q_pad, intermediates = jax.lax.scan(swa_step, q_pad, (mods_pad, wqkvgs, wos, wups, wdns))
+
+            q_out = q_pad[:n_orig][wi.position]
+            if intermediates is not None:
+                intermediates = intermediates[:, :n_orig][:, wi.position]
+            return q_out, intermediates
 
         if n_blocks <= 4:
             if isinstance(self.blocks, Stacked):
@@ -491,27 +411,22 @@ class SWAAtomTransformer(eqx.Module):
                 blocks = [eqx.combine(jax.tree.map(lambda x, idx=i: x[idx], stacked), static) for i in range(n_blocks)]
             else:
                 blocks = self.blocks
-            outs: list[Array] | None = [] if return_intermediates else None
-            for i, block in enumerate(blocks):
-                q_l = _run_block(
-                    block, q_l, None if modulations is None else modulations[i], None if w_qkvgs is None else w_qkvgs[i]
-                )
-                if outs is not None:
-                    outs.append(q_l)
-            intermediates = None if outs is None else jnp.stack(outs, axis=0)
+            outs_fb: list[Array] | None = [] if return_intermediates else None
+            for i, blk in enumerate(blocks):
+                mod_i = None if modulations is None else modulations[i]
+                q_l = blk(q_l, c_l, params, windowed=windowed, modulation=mod_i)
+                if outs_fb is not None:
+                    outs_fb.append(q_l)
+            intermediates = None if outs_fb is None else jnp.stack(outs_fb, axis=0)
         else:
             stacked, static = stack_blocks(self.blocks, "SWAAtomTransformer")
 
-            def step(carry: Array, xs: tuple[SWAAtomBlock, Array | None, Array | None]) -> tuple[Array, Array | None]:
-                carry = _run_block(eqx.combine(xs[0], static), carry, xs[1], xs[2])
+            def step(carry: Array, xs: tuple[SWAAtomBlock, Array | None]) -> tuple[Array, Array | None]:
+                carry = eqx.combine(xs[0], static)(carry, c_l, params, windowed=windowed, modulation=xs[1])
                 return carry, carry if return_intermediates else None
 
-            q_l, intermediates = jax.lax.scan(step, q_l, (stacked, modulations, w_qkvgs))
+            q_l, intermediates = jax.lax.scan(step, q_l, (stacked, modulations))
 
-        if use_compact and wi is not None:
-            q_l = _uncompact(q_l)
-            if intermediates is not None:
-                intermediates = _uncompact(intermediates)
         return q_l, intermediates
 
 
@@ -623,26 +538,19 @@ class EsmFold2AtomEncoder(eqx.Module):
         cos, sin = self.atom_transformer.build_rope(ref_pos, ref_space_uid)
         mask = atom_attention_mask.astype(bool)
         hw = self.atom_transformer.half_window
+        comp = (
+            (compute_dtype() or self.atom_transformer._sample_block().attn.Wqkv.weight.dtype)
+            if self.atom_transformer.blocks
+            else jnp.float32
+        )
+        prepare_bias = bool(self.atom_transformer.blocks) and hpf_jax.supports_windowed_biased_attention(
+            comp, self.atom_transformer.head_dim
+        )
         window_index = (
-            build_window_index(mask, hw, n_heads=self.atom_transformer.n_heads)
+            build_window_index(mask, hw, cos=cos, sin=sin, prepare_bias=prepare_bias)
             if (windowed and hw > 0 and mask.shape[0] > 3 * hw)
             else None
         )
-        if window_index is not None and cuda_rt_available():
-            n_padded = int(window_index.allowed.shape[0]) * int(window_index.allowed.shape[1])
-            pad_n = n_padded - int(mask.shape[0])
-            cos_cp = cos[window_index.source]
-            sin_cp = sin[window_index.source]
-            val_cp = window_index.valid_compacted
-            if pad_n > 0:
-                cos_cp = jnp.pad(cos_cp, ((0, pad_n), (0, 0)))
-                sin_cp = jnp.pad(sin_cp, ((0, pad_n), (0, 0)))
-                val_cp = jnp.pad(val_cp, ((0, pad_n),))
-            window_index = window_index._replace(
-                valid_compacted_pad=val_cp,
-                cos_compacted_pad=cos_cp,
-                sin_compacted_pad=sin_cp,
-            )
         return AtomBase(self.atom_norm(self.atom_linear(feats)), AttentionParams(cos, sin, mask, window_index))
 
     def encode(
@@ -656,7 +564,7 @@ class EsmFold2AtomEncoder(eqx.Module):
         return_intermediates: bool = False,
         windowed: bool = True,
         modulations: Float[Array, "b n m"] | None = None,
-        w_qkvgs: Float[Array, "b 4c c"] | None = None,
+        modulations_compacted: bool = False,
         token_atom_index: Int[Array, "l slots"] | None = None,
         token_atom_mask: Float[Array, "l slots"] | None = None,
     ) -> AtomEncoding:
@@ -678,7 +586,7 @@ class EsmFold2AtomEncoder(eqx.Module):
             return_intermediates=return_intermediates,
             windowed=windowed,
             modulations=modulations,
-            w_qkvgs=w_qkvgs,
+            modulations_compacted=modulations_compacted,
         )
         q_proj = jax.nn.relu(self.atom_to_token_linear(q))
         if token_atom_index is not None and token_atom_mask is not None:
@@ -780,7 +688,7 @@ class EsmFold2AtomDecoder(eqx.Module):
         return_intermediates: bool = False,
         windowed: bool = True,
         modulations: Float[Array, "b n m"] | None = None,
-        w_qkvgs: Float[Array, "b 4c c"] | None = None,
+        modulations_compacted: bool = False,
     ) -> tuple[Float[Array, "n 3"], Float[Array, "b n c"] | None]:
         """``(r_update, intermediates)``; ``q_l``, ``c_l`` and ``p_lm`` are the encoder's skip outputs."""
         atom_to_token = jnp.where(p_lm.mask, atom_to_token, 0)
@@ -792,7 +700,7 @@ class EsmFold2AtomDecoder(eqx.Module):
             return_intermediates=return_intermediates,
             windowed=windowed,
             modulations=modulations,
-            w_qkvgs=w_qkvgs,
+            modulations_compacted=modulations_compacted,
         )
         with autocast(None):
             r_update = self.output_linear(self.norm(q_l))

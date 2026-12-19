@@ -54,8 +54,9 @@ def swiglu_transition(
         and jnp.dtype(stream_dtype) in (jnp.bfloat16, jnp.float32)
         and fused_swiglu_supported(comp, x.shape[-1], w12, w3)
     ):
-        return hpf_jax.swiglu_transition(
+        out = hpf_jax.swiglu_transition(
             x, norm_weight, norm_bias, w12, w3, eps=eps, residual=residual, update=update, matmul_dtype=comp
         )
+        return out if residual else out.astype(comp)
     x_s = x.astype(stream_dtype) if update is None else (x.astype(stream_dtype) + update.astype(stream_dtype))
     return swiglu_transition_reference(x_s, norm_weight, norm_bias, w12, w3, eps, residual, matmul_dtype=comp)

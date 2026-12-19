@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
@@ -37,10 +38,8 @@ from mufold.nn.stages import (
     StageCache,
     call_consuming,
     partition_params,
-    slice_stage_array,
     stage_compiler_options,
     staged_executables,
-    to_host_numpy,
 )
 from mufold.options import (
     PredictionOptions,
@@ -492,7 +491,7 @@ def predict(
     n_tokens = len(feats["token_pad_mask"])
     n_disto = unpadded.n_token if is_prefix_mask(unpadded.token_mask) else unpadded.n_allocated_token
     distogram = compact_token_pair(
-        np.asarray(to_host_numpy(slice_stage_array(trunk.distogram, slice(0, n_disto), slice(0, n_disto)))),
+        np.asarray(hpf_jax.to_numpy(trunk.distogram[:n_disto, :n_disto])),
         unpadded.token_mask,
     )
     if n_tokens > stream_above():
@@ -513,7 +512,7 @@ def predict(
         total=settings["sampling_steps"] * n_batches,
         unit="steps",
     )
-    coords = np.asarray(to_host_numpy(slice_stage_array(coords, slice(None), slice(0, unpadded.n_allocated_atom))))
+    coords = np.asarray(hpf_jax.to_numpy(coords[:, : unpadded.n_allocated_atom]))
     return Prediction(unpadded, coords, distogram, mode, lag, rounded_residues=rounded)
 
 

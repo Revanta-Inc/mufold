@@ -4,11 +4,12 @@ from typing import Any, ClassVar
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 
 from mufold.nn.alphafold3.pairformer import PairformerStack
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.kernels import TriangleKernel, is_differentiating
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
@@ -258,7 +259,7 @@ class ConfidenceHead(eqx.Module):
         )
         assert s_single is not None  # the confidence stack always carries `s`
         s_single = s_single.astype(jnp.float32)
-        is_diff = is_differentiating()
+        is_diff = hpf_jax.is_differentiating()
         bf16_logits = z_pair.dtype == jnp.bfloat16 and bf16_pair_carry(int(z_pair.shape[-2])) and not is_diff
         pair_logit_dtype = jnp.bfloat16 if bf16_logits else jnp.float32
 

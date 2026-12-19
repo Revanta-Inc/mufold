@@ -166,11 +166,11 @@ def test_track_progress_signal_nesting_and_cleanup() -> None:
 
 @pytest.mark.parametrize("use_mlx", [False, True])
 def test_mid_trunk_and_mid_diffusion_abort(monkeypatch: pytest.MonkeyPatch, use_mlx: bool) -> None:
-    from mufold.nn.kernels import mlx_available
+    from highpairformer import jax as hpf_jax
 
     if not use_mlx:
         monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
-    elif not mlx_available():
+    elif hpf_jax.active_backend() != "mlx":
         pytest.skip("requires Apple Silicon MLX backend")
 
     class Toy(eqx.Module):

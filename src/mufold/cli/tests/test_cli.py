@@ -154,11 +154,11 @@ def test_msa_disk_cache_avoids_second_network_call(monkeypatch, tmp_path: Path):
 
 @pytest.mark.parametrize("use_mlx", [False, True])
 def test_progress_context_emits_compile_and_per_step_callbacks(monkeypatch, use_mlx: bool):
-    from mufold.nn.kernels import mlx_available
+    from highpairformer import jax as hpf_jax
 
     if not use_mlx:
         monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
-    elif not mlx_available():
+    elif hpf_jax.active_backend() != "mlx":
         pytest.skip("requires Apple Silicon MLX backend")
 
     class Toy(eqx.Module):

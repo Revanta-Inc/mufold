@@ -1,3 +1,4 @@
+import functools
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -10,12 +11,10 @@ from jaxtyping import Array
 from mufold.models.bioemu2.config import BioEmu2Config
 from mufold.models.bioemu2.model.atoms import AtomAttentionEncoder, AtomContext
 from mufold.models.bioemu2.model.layers import (
-    AttentionLayer,
     ConditionedSlidingWindowTransformerLayer,
     ConditionedTransformerLayer,
     DampedHarmonicTimeEmbedding,
     FourierEmbedding,
-    SlidingWindowAttentionLayer,
     Transition,
     ada_ln,
     broadcast_tokens,
@@ -25,7 +24,6 @@ from mufold.models.bioemu2.model.layers import (
     sequential,
 )
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.kernels import cuda_dt_op, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -58,7 +56,6 @@ class StaticContext(NamedTuple):
     single_base: Array | None = None
     layer_modulations: LayerModulations | None = None
     padded_atom_ids: Array | None = None
-    packed_w_qkvg: tuple[Array, Array] | None = None
 
 
 class SingleConditioning(eqx.Module):
@@ -208,7 +205,7 @@ class DualStreamCoupling(eqx.Module):
 
         mixer = self.s_to_q_mixer
         if (
-            stage_backend_available()
+            hpf_jax.supports_factored_swiglu_gather()
             and q.ndim == 2
             and s.ndim == 2
             and jax.config.jax_default_matmul_precision is None
@@ -301,11 +298,9 @@ class DualStreamDiffusionLayer(eqx.Module):
         pair_biases: tuple[Array | None, Array | None] | None = None,
         modulations: LayerModulations | None = None,
         c_padded: Array | None = None,
-        packed_w_qkvg: tuple[Array, Array] | None = None,
         token_bias_includes_mask: bool = False,
     ) -> tuple[Array, Array]:
         token_bias, atom_bias = (None, None) if pair_biases is None else pair_biases
-        token_w_qkvg, atom_w_qkvg = (None, None) if packed_w_qkvg is None else packed_w_qkvg
         ids = (
             context.padded_atom_ids
             if context.padded_atom_ids is not None
@@ -326,7 +321,6 @@ class DualStreamDiffusionLayer(eqx.Module):
             pair_bias=atom_bias,
             modulation=atom_mod_tok,
             atom_ids=ids,
-            packed_w_qkvg=atom_w_qkvg,
         )
         s = self.token_block(
             s,
@@ -336,10 +330,18 @@ class DualStreamDiffusionLayer(eqx.Module):
             lns_scale=lns_scale,
             pair_bias=token_bias,
             modulation=None if modulations is None else modulations.token,
-            packed_w_qkvg=token_w_qkvg,
             bias_includes_mask=token_bias_includes_mask,
         )
         return self.coupling(s, q, c, context, lns_scale, modulations=modulations, c_padded=c_pad)
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_indexed_readout(h: Array, ah: Array, atom_tok: Array, atom_pad: Array, norm_w: Array, w_out: Array) -> Array:
+    q = h + broadcast_tokens(ah, atom_tok, atom_pad)
+    q32 = q.astype(jnp.float32)
+    centered = q32 - q32.mean(-1, keepdims=True)
+    normed = centered * jax.lax.rsqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True) + 1e-5)
+    return (normed * norm_w.astype(jnp.float32)) @ w_out.astype(jnp.float32).T
 
 
 class ReadoutSuperposition(eqx.Module):
@@ -354,28 +356,26 @@ class ReadoutSuperposition(eqx.Module):
         self.to_out = [LayerNorm(384, create_offset=False), Linear(384, 3, key=keys[2], use_bias=False)]
 
     def __call__(self, a: Array, q: Array, ids: Array, mask: Array) -> Array:
-        readout_tail = cuda_dt_op("supports_indexed_adaln", "indexed_adaln_readout")
         if (
-            readout_tail is not None
-            and compute_dtype() == jnp.bfloat16
-            and q.ndim == 2
+            q.ndim == 2
             and a.ndim == 2
             and self.q_to_hidden.out_features == 384
             and len(self.to_out) == 2
             and isinstance(self.to_out[0], LayerNorm)
             and self.to_out[0].weight is not None
             and self.to_out[0].bias is None
+            and self.to_out[0].eps == 1e-5
             and isinstance(self.to_out[1], Linear)
             and self.to_out[1].bias is None
             and self.to_out[1].precision is None
         ):
-            return readout_tail(
+            return hpf_indexed_readout(
                 self.q_to_hidden(q),
                 self.s_to_hidden(a),
                 ids,
                 mask,
                 self.to_out[0].weight,
-                self.to_out[1].weight,
+                self.to_out[1].weight.astype(jnp.float32),
             )
         q = self.q_to_hidden(q) + broadcast_tokens(self.s_to_hidden(a), ids, mask)
         return sequential(self.to_out, q)
@@ -439,7 +439,6 @@ class DualStreamDiffusionModule(eqx.Module):
         else:
             z = self.pairwise_conditioner(z_trunk, relative_position_encoding)
         biases = None
-        packed_w_qkvg = None
         if cache_conditioning:
             # Cache time-independent projections once per ensemble. Bound the
             # additional live memory and fall back for large token/atom axes.
@@ -456,7 +455,7 @@ class DualStreamDiffusionModule(eqx.Module):
 
             def project_tok(layer: DualStreamDiffusionLayer) -> Array:
                 tb = layer.token_block.compute_pair_bias(z, out_dtype=jnp.float32)
-                return jnp.where(tok_mask[None, None, :], tb, jnp.float32(-1e6))
+                return hpf_jax.prepare_attention_bias(tb, tok_mask[None, None, :], neg_inf=-1e6)
 
             if cache_token or cache_atom:
                 biases = (
@@ -465,23 +464,6 @@ class DualStreamDiffusionModule(eqx.Module):
                     if cache_atom
                     else None,
                 )
-            if (
-                compute_dtype() == jnp.bfloat16
-                and cuda_dt_op("supports_indexed_adaln", "indexed_adaln_atom_pre") is not None
-            ):
-
-                def pack_w(layer: DualStreamDiffusionLayer) -> tuple[Array, Array]:
-                    t_attn = layer.token_block.attention
-                    a_attn = layer.atom_block.transformer_layer.attention
-                    assert isinstance(t_attn, AttentionLayer)
-                    assert isinstance(a_attn, SlidingWindowAttentionLayer)
-                    ta = t_attn.pair_bias_attn
-                    aa = a_attn.attention_layer.pair_bias_attn
-                    tw = jnp.concatenate([ta.proj_qkv.weight, ta.proj_g.weight], axis=0).astype(jnp.bfloat16)
-                    aw = jnp.concatenate([aa.proj_qkv.weight, aa.proj_g.weight], axis=0).astype(jnp.bfloat16)
-                    return tw, aw
-
-                packed_w_qkvg = stacked.map(pack_w)
         padded_ids = jnp.where(
             feats["atom_pad_mask"], jnp.maximum(feats["token_idx_at_atom"], 0), len(feats["token_pad_mask"])
         )
@@ -503,7 +485,6 @@ class DualStreamDiffusionModule(eqx.Module):
             else None,
             None,
             padded_ids,
-            packed_w_qkvg,
         )
 
     def denoise(
@@ -553,14 +534,6 @@ class DualStreamDiffusionModule(eqx.Module):
                 if context.layer_modulations is None
                 else jax.tree.map(lambda x: x[index], context.layer_modulations)
             )
-            w_qkvg = (
-                None
-                if context.packed_w_qkvg is None
-                else (
-                    context.packed_w_qkvg[0][index],
-                    context.packed_w_qkvg[1][index],
-                )
-            )
             a, q = layer(
                 a,
                 q,
@@ -571,7 +544,6 @@ class DualStreamDiffusionModule(eqx.Module):
                 pair_biases=biases,
                 modulations=mods,
                 c_padded=c_pad,
-                packed_w_qkvg=w_qkvg,
                 token_bias_includes_mask=tb_all is not None,
             )
             return a, q, i + 1

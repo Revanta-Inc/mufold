@@ -433,10 +433,11 @@ def run_ensemble(
 ) -> dict[str, Any]:
     """Run BioEmu2 equilibrium trunk once + chunked deterministic diffusion sampling."""
     import jax
+    from highpairformer import jax as hpf_jax
 
     from mufold.models.bioemu2.predict import _inputs, _model_bundle, _sample_executable, embed, load_model
     from mufold.models.bioemu2.sampler import SamplerConfig
-    from mufold.nn.stages import partition_params, to_host_numpy
+    from mufold.nn.stages import partition_params
     from mufold_bench._store import collect_runtime_info
 
     if num_samples < 1 or batch_size < 1:
@@ -484,7 +485,7 @@ def run_ensemble(
             ckey,
             options | {"num_samples": min(batch_size, num_samples - start)},
         )
-        for xyz in np.asarray(to_host_numpy(exe(params, embedded.features, embedded.trunk, ckey)))[:, atom_mask]:
+        for xyz in np.asarray(hpf_jax.to_numpy(exe(params, embedded.features, embedded.trunk, ckey)))[:, atom_mask]:
             fin = bool(np.isfinite(xyz).all())
             pr, cr, ca_fin = score_ca_sample(ref_ca, xyz[ca_idx], construct)
             atoms = template_atoms.copy()

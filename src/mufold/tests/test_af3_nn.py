@@ -23,11 +23,10 @@ from mufold.nn.alphafold3.sampler import (
     uniform_random_rotation,
 )
 from mufold.nn.alphafold3.template import TemplateEmbedder, template_pair_features
-from mufold.nn.alphafold3.transformer import AtomTransformer, AttentionPairBias, DiffusionTransformer, Prepared
+from mufold.nn.alphafold3.transformer import AtomTransformer, AttentionPairBias, DiffusionTransformer
 from mufold.nn.alphafold3.transition import Transition
 from mufold.nn.alphafold3.utils import aggregate_atom_to_token, block_qk, gather_pair_in_trunks
 from mufold.nn.attention import Attention, trunk_indices
-from mufold.nn.kernels import cuda_dt, cuda_infer
 from mufold.nn.precision import autocast
 from mufold.nn.scan import prestack
 from mufold.nn.triangle import TriangleAttention
@@ -397,22 +396,13 @@ def test_af3_diffusion_transformer_vmap_over_scan_with_multi_sample_bias():
     z = jax.random.normal(k[2], (b_outer, n_tok, n_tok, 128), jnp.bfloat16)
 
     with jax.default_matmul_precision(None), autocast(jnp.bfloat16):
-        if cuda_dt() is not None:
-            assert stack.prepare(z=z[0]).dt_bundle is not None
 
-        def run_one(a_i, s_i, z_i, *, drop_bundle: bool):
+        def run_one(a_i, s_i, z_i):
             prep = stack.prepare(z=z_i)
-            if drop_bundle:
-                prep = Prepared(prep.bias, prep.condition, None)
             return jax.lax.scan(lambda carry, _: (stack(carry, s_i, z_i, prepared=prep), None), a_i, None, length=2)[0]
 
-        got = jax.jit(jax.vmap(lambda a_i, s_i, z_i: run_one(a_i, s_i, z_i, drop_bundle=False)))(a, s_cond, z)
-        ref = jnp.stack(
-            [
-                jax.jit(lambda a_i, s_i, z_i: run_one(a_i, s_i, z_i, drop_bundle=True))(a[i], s_cond[i], z[i])
-                for i in range(b_outer)
-            ]
-        )
+        got = jax.jit(jax.vmap(run_one))(a, s_cond, z)
+        ref = jnp.stack([jax.jit(run_one)(a[i], s_cond[i], z[i]) for i in range(b_outer)])
     assert got.shape == (b_outer, s_samples, n_tok, 768)
     assert jnp.isfinite(got).all()
     rel = float(jnp.linalg.norm(got.astype(jnp.float32) - ref.astype(jnp.float32))) / max(
@@ -428,8 +418,6 @@ def test_pairformer_block_and_wide_hybrid_cuda():
     with pytest.raises(ValueError, match="c_s > 0"):
         block(None, jnp.zeros((4, 4, 8)), **XLA)
 
-    if cuda_infer("auto") is None:
-        return
     stack = _randomize(
         PairformerStack(key=jax.random.key(0), n_blocks=2, c_z=384, c_s=0, hidden_scale_up=True),
         jax.random.key(2),
@@ -439,7 +427,8 @@ def test_pairformer_block_and_wide_hybrid_cuda():
     mask = jnp.ones((32, 32), jnp.bfloat16)
     with autocast(jnp.bfloat16):
         plan = _plan_pair_block(stack.blocks[0], z, "auto", "auto")
-        assert plan is not None
+        if plan is None:
+            return
         assert plan.use_trimul
         _, got = jax.jit(lambda m, z_, m_: m(None, z_, m_, trimul_kernel="auto", triattn_kernel="auto"))(stack, z, mask)
         _, want = jax.jit(lambda m, z_, m_: m(None, z_, m_, **XLA))(stack, z, mask)

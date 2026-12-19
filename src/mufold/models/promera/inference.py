@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
@@ -32,11 +33,8 @@ from mufold.nn.stages import (
     StageArgs,
     StageCache,
     partition_params,
-    slice_stage_array,
     stage_compiler_options,
     staged_executables,
-    to_host_numpy,
-    to_jax_arrays,
     widen_float32,
 )
 from mufold.options import (
@@ -532,7 +530,7 @@ def _predict(
     if objective is not None:
         from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
 
-        trunk = to_jax_arrays(trunk)
+        trunk = hpf_jax.to_jax(trunk)
         assert trunk.distogram_logits is not None
         distribution = _distogram_distribution(
             trunk.distogram_logits, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
@@ -569,14 +567,14 @@ def _predict(
     atom_s = slice(0, built.n_atom if a_idx is None else built.n_allocated_atom)
 
     def fetch_tok(arr: Any, dtype: Any = None) -> np.ndarray:
-        out = np.asarray(to_host_numpy(slice_stage_array(arr, slice(None), tok_s)), dtype=dtype)
+        out = np.asarray(hpf_jax.to_numpy(arr[:, tok_s]), dtype=dtype)
         return out if t_idx is None else out[:, t_idx]
 
     def fetch_pair(arr: Any, dtype: Any = None) -> np.ndarray:
-        out = np.asarray(to_host_numpy(slice_stage_array(arr, slice(None), tok_s, tok_s)), dtype=dtype)
+        out = np.asarray(hpf_jax.to_numpy(arr[:, tok_s, tok_s]), dtype=dtype)
         return out if t_idx is None else out[:, t_idx[:, None], t_idx[None, :]]
 
-    coords_np = np.asarray(to_host_numpy(slice_stage_array(coords, slice(None), atom_s)))
+    coords_np = np.asarray(hpf_jax.to_numpy(coords[:, atom_s]))
     if a_idx is not None:
         coords_np = coords_np[:, a_idx]
     pae = fetch_pair(conf_dev["pae"], np.float32)
@@ -587,7 +585,7 @@ def _predict(
     contact_logits = fetch_pair(contact_dev["contact_logits"])
     pred_dist = fetch_pair(contact_dev["pred_dist"])
     distogram_logits = compact_token_pair(
-        np.asarray(to_host_numpy(slice_stage_array(trunk.distogram_logits, tok_s, tok_s)), dtype=np.float32),
+        np.asarray(hpf_jax.to_numpy(trunk.distogram_logits[tok_s, tok_s]), dtype=np.float32),
         token_mask,
     )
     plddt_logits = fetch_tok(conf_dev["plddt_logits"]) if keep_logits else None

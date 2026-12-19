@@ -1,10 +1,10 @@
-import math
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.norm import AdaptiveLayerNorm
@@ -12,9 +12,10 @@ from mufold.nn.attention import Attention, project_pair_bias
 from mufold.nn.diffusion_transformer import (
     FOLDED_CONDITION_BYTES,
     FoldedConditioning,
-    prepare_dt_bundle,
+    hpf_dt_post_attn_ffn_0,
+    hpf_dt_pre_attn,
+    run_dt_attention,
 )
-from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention, cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -28,14 +29,12 @@ __all__ = [
     "ConditionedTransitionBlock",
     "DiffusionTransformer",
     "DiffusionTransformerBlock",
-    "DtWeights",
     "FoldedConditioning",
     "Prepared",
     "TransitionCondition",
 ]
 
 type Modulation = tuple[Array, Array]  # adaptive layer norm (scale, shift)
-type DtWeights = Any
 
 
 class AttentionCondition(NamedTuple):
@@ -54,14 +53,10 @@ class BlockCondition(NamedTuple):
     transition: TransitionCondition
 
 
-def _project_block_condition(folded: FoldedConditioning, s: Array, eps: float) -> BlockCondition:
+def _norm_s(s: Array, eps: float) -> Array:
     x = s.astype(jnp.float32)
     centered = x - x.mean(-1, keepdims=True)
-    normed = centered * jax.lax.rsqrt(jnp.mean(centered**2, -1, keepdims=True) + eps)
-    scale1, shift1, gate1, scale2, shift2, gate2 = folded.project_stacked(x, normed, out_dtype=s.dtype)
-    return BlockCondition(
-        AttentionCondition((scale1, shift1), None, gate1), TransitionCondition((scale2, shift2), gate2)
-    )
+    return centered * jax.lax.rsqrt(jnp.mean(centered**2, -1, keepdims=True) + eps)
 
 
 class Prepared(NamedTuple):
@@ -69,7 +64,6 @@ class Prepared(NamedTuple):
 
     bias: Array | None
     condition: BlockCondition | None
-    dt_bundle: DtWeights | None = None
     folded: FoldedConditioning | None = None  # projects `condition` for a new `s` when that is None
 
 
@@ -341,65 +335,6 @@ class DiffusionTransformer(eqx.Module):
             return self.blocks.static.n_heads
         return self.blocks[0].n_heads if self.blocks else 0
 
-    def _prepare_dt_weights(self) -> DtWeights | None:
-        if not self.blocks or cuda_dt() is None or compute_dtype() != jnp.bfloat16:
-            return None
-        stacked, static = stack_blocks(self.blocks, "Transformer")
-        sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
-        apb, ctb = sample.attention_pair_bias, sample.conditioned_transition_block
-        if (
-            not apb.has_s
-            or apb.cross_attention_mode
-            or apb.attention.linear_g is None
-            or apb.linear_a_last is None
-            or not isinstance(apb.layernorm_a, AdaptiveLayerNorm)
-            or apb.layernorm_a.linear_nobias_s.bias is not None
-            or apb.layernorm_a.layernorm_a.eps != 1e-5
-            or apb.layernorm_a.layernorm_s.eps != 1e-5
-            or ctb.adaln.linear_nobias_s.bias is not None
-            or ctb.adaln.layernorm_a.eps != 1e-5
-            or ctb.adaln.layernorm_s.eps != 1e-5
-        ):
-            return None
-        st: Any = stacked
-        return prepare_dt_bundle(
-            num_heads=apb.n_heads,
-            d_in=apb.attention.linear_q.in_features,
-            d_out=apb.attention.linear_q.out_features,
-            d_ffn=ctb.linear_nobias_b.in_features,
-            w_sn1=st.attention_pair_bias.layernorm_a.layernorm_s.weight,
-            w_sc1=st.attention_pair_bias.layernorm_a.linear_s.weight,
-            b_sc1=st.attention_pair_bias.layernorm_a.linear_s.bias,
-            w_sh1=st.attention_pair_bias.layernorm_a.linear_nobias_s.weight,
-            w_sn2=st.conditioned_transition_block.adaln.layernorm_s.weight,
-            w_sc2=st.conditioned_transition_block.adaln.linear_s.weight,
-            b_sc2=st.conditioned_transition_block.adaln.linear_s.bias,
-            w_sh2=st.conditioned_transition_block.adaln.linear_nobias_s.weight,
-            w_g1=st.attention_pair_bias.linear_a_last.weight,
-            b_g1=st.attention_pair_bias.linear_a_last.bias,
-            w_g2=st.conditioned_transition_block.linear_s.weight,
-            b_g2=st.conditioned_transition_block.linear_s.bias,
-            wqkvg=jnp.concatenate(
-                [
-                    st.attention_pair_bias.attention.linear_q.weight,
-                    st.attention_pair_bias.attention.linear_k.weight,
-                    st.attention_pair_bias.attention.linear_v.weight,
-                    st.attention_pair_bias.attention.linear_g.weight,
-                ],
-                axis=1,
-            ),
-            q_bias=st.attention_pair_bias.attention.linear_q.bias,
-            wo=st.attention_pair_bias.attention.linear_o.weight,
-            wup=jnp.concatenate(
-                [
-                    st.conditioned_transition_block.linear_nobias_a1.weight,
-                    st.conditioned_transition_block.linear_nobias_a2.weight,
-                ],
-                axis=1,
-            ),
-            wdn=st.conditioned_transition_block.linear_nobias_b.weight,
-        )
-
     def fold_conditioning(self) -> FoldedConditioning | None:
         """Every block's conditioning weights for folded projection; None when a block's do not fold."""
         if not self.blocks:
@@ -442,13 +377,12 @@ class DiffusionTransformer(eqx.Module):
         bias = condition = None
         if z is not None:
             bias = stack(lambda b: b.attention_pair_bias.pair_bias(z, local=local, extra_attn_bias=extra_attn_bias))
+            if not local:
+                bias = hpf_jax.prepare_attention_bias(bias)
         if s is not None:
             condition = stack(lambda b: b.condition(s))
-        dt_bundle = self._prepare_dt_weights() if (z is not None and not local and s is None) else None
-        if dt_bundle is not None and bias is not None and cuda_rt_available():
-            bias = bias.astype(jnp.float32)  # what the stage runtime's attention reads: widen here, not at every step
-        folded = self.fold_conditioning() if s is None and not local and dt_bundle is None else None
-        return Prepared(bias, condition, dt_bundle, folded)  # ty: ignore[invalid-argument-type]
+        folded = self.fold_conditioning() if s is None and not local else None
+        return Prepared(bias, condition, folded)
 
     def __call__(
         self,
@@ -468,43 +402,69 @@ class DiffusionTransformer(eqx.Module):
             extra_attn_bias = None  # folded into the prepared biases
         if not self.blocks:
             return a
-        s_batch = math.prod(a.shape[:-2])
-        if (
-            prepared is not None
-            and prepared.dt_bundle is not None
-            and prepared.bias is not None
-            and prepared.condition is None
-            and s is not None
-            and not (n_queries and n_keys)
-            and (dt := cuda_dt_for_attention(48)) is not None
-            and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
-            and (prepared.bias.ndim == 4 or (prepared.bias.ndim == 5 and prepared.bias.shape[1] in (1, s_batch)))
-            and math.prod(s.shape[:-2]) in (1, s_batch)
-        ):
-            return self._call_dt_cuda(a, s, prepared.bias, prepared.dt_bundle, dt)
-        # One block body, scanned over a stacked view of the blocks (the
-        # denoiser runs 24 per evaluation; unrolled they dominated its compile
-        # time). Prepared per-block tensors are scanned alongside.
         stacked, static = stack_blocks(self.blocks, "Transformer")
-        scan_prepared = None
-        if prepared is not None:
-            condition, folded = prepared.condition, prepared.folded
-            if (
-                condition is None
-                and folded is not None
-                and s is not None
-                and folded.nbytes(s) <= FOLDED_CONDITION_BYTES
-            ):
-                norm = static.attention_pair_bias.layernorm_a
-                assert isinstance(norm, AdaptiveLayerNorm)  # only adaLN blocks fold
-                condition = _project_block_condition(folded, s, norm.layernorm_s.eps)
-            scan_prepared = (prepared.bias, condition)
+        st = eqx.combine(stacked, static)
+        apb, ctb = st.attention_pair_bias, st.conditioned_transition_block
+        attn = apb.attention
+        condition = None if prepared is None else prepared.condition
+        folded = None if prepared is None else prepared.folded
+        if folded is None and condition is None and s is not None and not (n_queries and n_keys):
+            folded = self.fold_conditioning()
 
-        def step(a: Array, xs: tuple) -> tuple[Array, None]:
+        if (
+            not (n_queries and n_keys)
+            and s is not None
+            and condition is None
+            and folded is not None
+            and not apb.cross_attention_mode
+            and attn.linear_g is not None
+            and attn.linear_q.bias is not None
+            and isinstance(apb.layernorm_a, AdaptiveLayerNorm)
+            and apb.layernorm_a.layernorm_a.eps == 1e-5
+            and ctb.adaln.layernorm_a.eps == 1e-5
+        ):
+            comp = compute_dtype() or attn.linear_q.weight.dtype
+            wqkvg = jnp.concatenate(
+                [attn.linear_q.weight, attn.linear_k.weight, attn.linear_v.weight, attn.linear_g.weight], axis=1
+            ).astype(comp)
+            q_bias = attn.linear_q.bias.astype(comp)
+            wo = attn.linear_o.weight.astype(comp)
+            wup = jnp.concatenate([ctb.linear_nobias_a1.weight, ctb.linear_nobias_a2.weight], axis=1).astype(comp)
+            wdn = ctb.linear_nobias_b.weight.astype(comp)
+            normed_s = _norm_s(s, apb.layernorm_a.layernorm_s.eps)
+            if folded.nbytes(s) <= FOLDED_CONDITION_BYTES:
+                raw_conds: Any = folded.project_stacked(s, normed_s, apply_sigmoid=False)
+                step_folded: FoldedConditioning | None = None
+            else:
+                raw_conds = None
+                step_folded = folded
+            biases = None if prepared is None else prepared.bias
+
+            def fused_step(a_c: Array, xs: tuple) -> tuple[Array, None]:
+                params, w_qkvg, qb, w_o, w_up, w_dn, bias, rc, sf = xs
+                sc1, sh1, g1, sc2, sh2, g2 = sf.project_one(s, normed_s, apply_sigmoid=False) if rc is None else rc
+                q, k, v, g_sig = hpf_dt_pre_attn(a_c, sc1, sh1, w_qkvg, qb)
+                if bias is None:
+                    if z is None:
+                        raise ValueError("need either the pair representation or its bias")
+                    bias = eqx.combine(params, static).attention_pair_bias.pair_bias(z, extra_attn_bias=extra_attn_bias)
+                attn_out = run_dt_attention(q, k, v, bias, None, num_heads=apb.n_heads)
+                return hpf_dt_post_attn_ffn_0(attn_out, g_sig, a_c, g1, sc2, sh2, g2, w_o, w_up, w_dn), None
+
+            a_out, _ = jax.lax.scan(
+                fused_step,
+                a.astype(jnp.float32),
+                (stacked if biases is None else None, wqkvg, q_bias, wo, wup, wdn, biases, raw_conds, step_folded),
+            )
+            return a_out.astype(a.dtype)
+
+        scan_prepared = None if prepared is None else (prepared.bias, condition)
+
+        def step(a_c: Array, xs: tuple) -> tuple[Array, None]:
             params, this = xs
             block = eqx.combine(params, static)
             return block(
-                a,
+                a_c,
                 s,
                 z,
                 n_queries=n_queries,
@@ -514,13 +474,8 @@ class DiffusionTransformer(eqx.Module):
                 condition=None if this is None else this[1],
             ), None
 
-        a, _ = jax.lax.scan(step, a, (stacked, scan_prepared))
-        return a
-
-    def _call_dt_cuda(self, a: Array, s: Array, biases: Array, bundle: DtWeights, dt: Any) -> Float[Array, "... n c_a"]:
-        return dt.run_diffusion_transformer(
-            a, s, biases, bundle, ffn_mode=0, fp32_residual=True, preserve_input_dtype=True
-        )
+        a_out, _ = jax.lax.scan(step, a, (stacked, scan_prepared))
+        return a_out
 
 
 class AtomTransformer(eqx.Module):

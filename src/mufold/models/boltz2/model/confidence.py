@@ -1,6 +1,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.config import Boltz2Config
@@ -22,7 +23,7 @@ from mufold.models.boltz2.model.trunk import (
 )
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernelSpec, is_differentiating
+from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import bf16_pair_carry
@@ -193,7 +194,7 @@ class ConfidenceHeads(eqx.Module):
         """One sample. `d` is the representative-atom distance matrix; expectations run in float32."""
         asym = feats["asym_id"]
         n = int(z.shape[0])
-        is_diff = is_differentiating()
+        is_diff = hpf_jax.is_differentiating()
         if keep_pair_logits is None:
             keep_pair_logits = not (bf16_pair_carry(n) and not is_diff)
 

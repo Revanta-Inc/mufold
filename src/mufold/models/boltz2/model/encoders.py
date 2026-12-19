@@ -280,7 +280,6 @@ class AtomAttentionEncoder(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
-        atom_dt_bundle: Any = None,
     ) -> tuple[Array, Array]:
         """Returns the token aggregate `a` and the atom queries `q` (`[S, ...]` with `r`, unbatched without)."""
         if self.structure_prediction:
@@ -294,7 +293,6 @@ class AtomAttentionEncoder(eqx.Module):
             index.atom_pad_mask,
             conditions,
             bias_includes_mask=bias_includes_mask,
-            atom_dt_bundle=atom_dt_bundle,
         )
         q_to_a = _run(self.atom_to_token_trans, q).astype(jnp.float32)
         with autocast(None):
@@ -351,7 +349,6 @@ class AtomAttentionDecoder(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
-        atom_dt_bundle: Any = None,
     ) -> Float[Array, "S N 3"]:
         with autocast(None):
             a_to_q = self.a_to_q_trans(a.astype(jnp.float32))
@@ -364,7 +361,6 @@ class AtomAttentionDecoder(eqx.Module):
             index.atom_pad_mask,
             conditions,
             bias_includes_mask=bias_includes_mask,
-            atom_dt_bundle=atom_dt_bundle,
         )
         with autocast(None):
             return _run(self.atom_feat_to_atom_pos_update, q.astype(jnp.float32))

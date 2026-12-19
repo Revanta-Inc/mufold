@@ -7,6 +7,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending
 
 from mufold.atom_array import AtomArrayStack, connect_via_residue_names, filter_amino_acids
@@ -25,7 +26,7 @@ from mufold.models.bioemu2.predict import EmbeddedSystem, _inputs, _model_bundle
 from mufold.models.bioemu2.sampler import SamplerConfig, sampler_from_preset
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
-from mufold.nn.stages import partition_params, to_host_numpy
+from mufold.nn.stages import partition_params
 from mufold.padding import PadTo
 from mufold.soft import SoftInputs
 
@@ -205,7 +206,7 @@ def propagate_with_embeddings(
             loaded = model.result() if isinstance(model, Pending) else model
         params, _ = partition_params(_model_bundle(loaded, options))
         result = executable(params, features, embeddings.trunk, chunk_key)
-        result = np.asarray(to_host_numpy(result))[:, padded_prepared.atom_mask]
+        result = np.asarray(hpf_jax.to_numpy(result))[:, padded_prepared.atom_mask]
         if not np.isfinite(result).all():
             raise ValueError("propagation produced non-finite endpoint coordinates")
         endpoints.append(result)

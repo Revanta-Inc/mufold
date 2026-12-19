@@ -5,15 +5,16 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.pairformer import PairformerBlock, _plan_pair_block, _prepare_pair_block
 from mufold.nn.alphafold3.transition import INTERMEDIATE_BUDGET, Transition
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size
-from mufold.nn.kernels import TriangleKernel, cuda_rt_available
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
-from mufold.nn.msa import resolve_opm_kernel, try_opm_proj_add
+from mufold.nn.msa import MSA_INTERMEDIATE_BUDGET
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import stack_blocks
@@ -140,42 +141,35 @@ class OuterProductMean(eqx.Module):
             return (x.astype(lin.precision) @ lin.weight.astype(lin.precision).T).astype(x.dtype)
 
         def outer_for_ab(a_s: Array, b_s: Array, *, include_bias: bool, target: Array | None = None) -> Array:
-            if (
-                fused := try_opm_proj_add(
-                    a_s,
-                    b_s,
-                    lambda: (norm + jnp.float32(self.eps))[..., 0],
-                    self.linear_out,
-                    bias_div_num=True,
-                    include_bias=include_bias,
-                    add_to=target,
-                    allowed=(not lead and chunk_size in (None, 0)),
-                )
-            ) is not None:
-                return fused
-            opm_fn = resolve_opm_kernel(a_s, b_s, self.linear_out, allowed=not lead)
-
-            def outer_slab(a_i: Array, norm_i: Array) -> Array:
-                denom_i = norm_i + jnp.float32(self.eps)
-                if opm_fn is not None:
-                    flat = opm_fn(a_i, b_s, denom_i[..., 0])
-                    out = proj_out_linear(flat)
-                else:
-                    outer_i = jnp.einsum("...sic,...sje->...ijce", a_i, b_s, preferred_element_type=jnp.float32)
-                    flat = outer_i.reshape(*outer_i.shape[:-2], -1)
-                    out = proj_out_linear(flat / denom_i)
-                if include_bias and self.linear_out.bias is not None:
-                    out = out + (self.linear_out.bias.astype(jnp.float32) / denom_i).astype(out.dtype)
-                return out
-
-            elem_bytes = 2 if opm_fn is not None else a_s.dtype.itemsize
             i_chunk = row_chunk_size(
                 n_tok,
-                math.prod(lead) * n_tok * c_hidden * c_hidden * elem_bytes,
+                math.prod(lead) * n_tok * c_hidden * c_hidden * a_s.dtype.itemsize,
                 budget=INTERMEDIATE_BUDGET,
                 max_chunk=None,
                 chunk_size=chunk_size,
             )
+            if not lead and self.linear_out.precision is None and jax.config.jax_default_matmul_precision is None:
+                w_out, b_out = cast(self.linear_out.weight, self.linear_out.bias if include_bias else None)
+                return hpf_jax.outer_product_mean(
+                    a_s,
+                    b_s,
+                    (norm + jnp.float32(self.eps))[..., 0],
+                    proj_weight=w_out,
+                    proj_bias=b_out,
+                    bias_div_num=True,
+                    add_to=target,
+                    chunk_size=i_chunk if chunk_size is None else chunk_size,
+                )
+
+            def outer_slab(a_i: Array, norm_i: Array) -> Array:
+                denom_i = norm_i + jnp.float32(self.eps)
+                outer_i = jnp.einsum("...sic,...sje->...ijce", a_i, b_s, preferred_element_type=jnp.float32)
+                flat = outer_i.reshape(*outer_i.shape[:-2], -1)
+                out = proj_out_linear(flat / denom_i)
+                if include_bias and self.linear_out.bias is not None:
+                    out = out + (self.linear_out.bias.astype(jnp.float32) / denom_i).astype(out.dtype)
+                return out
+
             out = map_rows(
                 n_tok,
                 lambda i0, size: outer_slab(
@@ -315,15 +309,11 @@ class MSAPairWeightedAveraging(eqx.Module):
         ):
             w_vg = jnp.concatenate([self.linear_no_bias_mv.weight, self.linear_no_bias_mg.weight], axis=0)
             m_cast, w_cast = cast(m_c, w_vg)
-            v_flat, g_flat = jnp.split(m_cast @ w_cast.T, 2, axis=-1)
-            v = v_flat.reshape(*m_c.shape[:-1], *heads)
-            g = jax.nn.sigmoid(g_flat).reshape(*m_c.shape[:-1], *heads)
-        else:
-            v = self.linear_no_bias_mv(m_c).reshape(*m_c.shape[:-1], *heads)
-            g = jax.nn.sigmoid(self.linear_no_bias_mg(m_c)).reshape(*m_c.shape[:-1], *heads)
-        wv = jnp.einsum(eqn, w, v)
-        o = (g * wv).reshape(*m_c.shape[:-1], self.n_heads * self.c)
-        return self.linear_no_bias_out(o)
+            vg = (m_cast @ w_cast.T).reshape(*m_c.shape[:-1], 2, *heads)
+            return self.linear_no_bias_out(hpf_jax.pair_weighted_averaging(vg, w.astype(vg.dtype)))
+        v = self.linear_no_bias_mv(m_c).reshape(*m_c.shape[:-1], *heads)
+        g_logits = self.linear_no_bias_mg(m_c)
+        return self.linear_no_bias_out(hpf_jax.pair_weighted_averaging(v, w.astype(v.dtype), g_logits))
 
     def __call__(
         self,
@@ -386,8 +376,7 @@ class MSAStack(eqx.Module):
             * n_tok
             * (max(3 * inner, 2 * hidden) * jnp.dtype(v_dtype).itemsize + 2 * c_m * m.dtype.itemsize)
         )
-        budget = (512 << 20) if cuda_rt_available() else INTERMEDIATE_BUDGET
-        s_chunk = row_chunk_size(n_seq, per_seq, budget=budget, max_chunk=None, chunk_size=chunk_size)
+        s_chunk = row_chunk_size(n_seq, per_seq, budget=MSA_INTERMEDIATE_BUDGET, max_chunk=None, chunk_size=chunk_size)
         return _map_seq_chunks(update_chunk, m, (), s_chunk, active_seqs=active_seqs)
 
 

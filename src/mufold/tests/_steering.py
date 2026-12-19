@@ -1,8 +1,8 @@
 import jax
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.design import PairContacts
-from mufold.nn.kernels import mlx_available
 from mufold.steering import SteeringConfig
 
 
@@ -11,7 +11,7 @@ def check_prediction(predict, steered_predict, model, job, **options):
     key = jax.random.key(41)
     plain = predict(model, job, key=key, **options)
     zero, report = steered_predict(model, job, objective=objective, config=SteeringConfig(steps=0), key=key, **options)
-    if mlx_available():
+    if hpf_jax.active_backend() == "mlx":
         # Plain prediction runs the trunk on MLX GPU while steered_predict uses JAX autodiff on CPU.
         np.testing.assert_allclose(plain.coords, zero.coords, atol=1e-3, rtol=1e-3)
         np.testing.assert_allclose(
@@ -49,7 +49,7 @@ def check_prediction(predict, steered_predict, model, job, **options):
         key=key,
         **options,
     )
-    if mlx_available():
+    if hpf_jax.active_backend() == "mlx":
         # Metal scatter-add atomics have non-deterministic float reduction order (~1e-5 relative).
         np.testing.assert_allclose(result.coords, repeat.coords, atol=5e-3, rtol=1e-3)
     else:

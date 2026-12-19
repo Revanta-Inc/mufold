@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 from tensorferry import Pending, exists
 from tensorferry.cache import CacheLike
@@ -60,8 +61,6 @@ from mufold.nn.stages import (
     stage_compiler_options,
     staged_executables,
     streamed_coords_spec,
-    to_host_numpy,
-    to_jax_arrays,
     widen_float32,
 )
 from mufold.options import (
@@ -392,7 +391,9 @@ def _predict[M: Protenix](
         objective=objective,
         config=config,
     )
-    coords, raw_conf, distogram = to_host_numpy(compact_af3_outputs(coords, raw_conf, distogram, token_mask, atom_mask))
+    coords, raw_conf, distogram = hpf_jax.to_numpy(
+        compact_af3_outputs(coords, raw_conf, distogram, token_mask, atom_mask)
+    )
     summaries = _summarize(job, coords, raw_conf, distogram, statics["n_cycle"])
     return Prediction(
         coords=coords,
@@ -531,7 +532,7 @@ def _forward(
     if objective is not None:
         from mufold.models.protenix2.steering import SteeringAdapter, embed_inputs
 
-        trunk, distogram = to_jax_arrays((trunk, distogram))
+        trunk, distogram = hpf_jax.to_jax((trunk, distogram))
         distribution = _distogram_distribution(distogram, token_mask=batch["token_mask"], asym_id=batch["asym_id"])
         embedded = embed_inputs(model, batch)
         adapter = SteeringAdapter(
@@ -555,7 +556,7 @@ def _forward(
     distogram = offload_distogram(distogram, n_tokens, n_token)
     conf_offloaded: tuple[Any, Any, np.ndarray] | None = None
     if n_tokens > large_n_above():
-        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(to_host_numpy(conf_trunk.z)))
+        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(hpf_jax.to_numpy(conf_trunk.z)))
         conf_trunk = None
 
     def _run_diffusion() -> Any:

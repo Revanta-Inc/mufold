@@ -9,10 +9,9 @@ import pytest
 from highpairformer import jax as hpf_jax
 
 from mufold.convert.load import is_parameter, load_weights_async, to_numpy
-from mufold.nn.kernels import mlx_available
 from mufold.nn.stages import StageCache, partition_params, staged_executables
 
-requires_mlx = pytest.mark.skipif(not mlx_available(), reason="requires MLX on Apple Silicon GPU")
+requires_mlx = pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX on Apple Silicon GPU")
 
 
 class _TinyNet(eqx.Module):

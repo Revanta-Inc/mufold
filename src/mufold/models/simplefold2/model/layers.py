@@ -1,7 +1,6 @@
 import copy
 import math
 from collections.abc import Sequence
-from typing import Any
 
 import equinox as eqx
 import jax
@@ -11,8 +10,6 @@ from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, PRNGKeyArray
 
 from mufold.models.simplefold2.config import FourierConfig, TrunkConfig
-from mufold.nn.attention import dot_product_attention
-from mufold.nn.kernels import supports_biased_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -216,21 +213,12 @@ class SwiGLUFeedForward(eqx.Module):
         """Concatenate ``[w1; w3]`` along the output axis once and drop the separate ``w1``/``w3`` copies."""
         if self.stacked_w13 is not None or self.w1 is None or self.w3 is None:
             return self
-        is_mlx = hpf_jax.is_mlx_array(self.w1.weight)
-        mx = __import__("mlx.core", fromlist=["core"]) if is_mlx else None
-        cat: Any = (
-            mx.concatenate
-            if mx is not None
-            else (np.concatenate if isinstance(self.w1.weight, np.ndarray) else jnp.concatenate)
-        )
-        w13 = cat([self.w1.weight, self.w3.weight], axis=-2)
+        w13 = hpf_jax.concat_arrays([self.w1.weight, self.w3.weight], axis=-2)
         b13 = (
-            cat([self.w1.bias, self.w3.bias], axis=-1)
+            hpf_jax.concat_arrays([self.w1.bias, self.w3.bias], axis=-1)
             if self.w1.bias is not None and self.w3.bias is not None
             else None
         )
-        if mx is not None:
-            mx.eval(w13, b13) if b13 is not None else mx.eval(w13)
         new = copy.copy(self)
         object.__setattr__(new, "stacked_w13", w13)
         if b13 is not None:
@@ -279,15 +267,6 @@ class LinearProjector(eqx.Module):
         return self.norm(self.proj(x))
 
 
-def _can_use_hpf_flash(head_dim: int, *, has_bias: bool) -> bool:
-    work = compute_dtype()
-    if work is None or jnp.dtype(work).itemsize != 2 or jax.config.jax_default_matmul_precision is not None:
-        return False
-    if has_bias:
-        return supports_biased_attention(work, head_dim)
-    return hpf_jax.supports_unbiased_attention() and hpf_jax.supports_triangle_attention(work, head_dim)
-
-
 def local_attention(
     q: Float[Array, "b n h d"],
     k: Float[Array, "b n h d"],
@@ -320,16 +299,9 @@ def local_attention(
     if key_mask is not None:
         mask = mask & key_mask[:, idx][:, :, None, None, :]
 
-    if _can_use_hpf_flash(head_dim, has_bias=False):
-        out = hpf_jax.biased_attention(q_c, k_c, v_c, None, mask, scale=head_dim**-0.5).astype(q.dtype)
-        return out.reshape(b_sz, n_blocks * n_queries, n_heads, head_dim)[:, :n_seq]
-
-    scale = jnp.asarray(head_dim**-0.5, dtype=jnp.float32)
-    logits = jnp.einsum("bwqhd,bwkhd->bwhqk", q_c, k_c, preferred_element_type=jnp.float32) * scale
-    has_valid = jnp.any(mask, axis=-1, keepdims=True)
-    logits = jnp.where(has_valid, jnp.where(mask, logits, -jnp.inf), 0.0)
-    probs = jnp.where(has_valid, jax.nn.softmax(logits, axis=-1).astype(v_c.dtype), 0.0)
-    out = jnp.einsum("bwhqk,bwkhd->bwqhd", probs, v_c).astype(q.dtype)
+    out = hpf_jax.biased_attention(q_c, k_c, v_c, None, mask, scale=head_dim**-0.5).astype(q.dtype)
+    if key_mask is not None:
+        out = jnp.where(jnp.any(mask, axis=-1)[..., None], out, jnp.zeros((), out.dtype))
     return out.reshape(b_sz, n_blocks * n_queries, n_heads, head_dim)[:, :n_seq]
 
 
@@ -343,11 +315,8 @@ def _global_attention(
 ) -> Float[Array, "b n h d"]:
     head_dim = q.shape[-1]
     mask = None if key_mask is None else key_mask[:, None, None, :]
-    if _can_use_hpf_flash(head_dim, has_bias=attention_bias is not None):
-        q_c, k_c, v_c, b_c = cast(q, k, v, attention_bias)
-        return hpf_jax.biased_attention(q_c, k_c, v_c, b_c, mask, scale=head_dim**-0.5).astype(q.dtype)
-    out = dot_product_attention(q * jnp.asarray(head_dim**-0.5, dtype=q.dtype), k, v, bias=attention_bias, mask=mask)
-    return out.astype(q.dtype)
+    q_c, k_c, v_c, b_c = cast(q, k, v, attention_bias)
+    return hpf_jax.biased_attention(q_c, k_c, v_c, b_c, mask, scale=head_dim**-0.5).astype(q.dtype)
 
 
 class EfficientSelfAttentionLayer(eqx.Module):

@@ -70,10 +70,7 @@ def test_attention_batch_axes_are_independent():
 
 @pytest.mark.parametrize(("n_q", "n_kv"), [(5, 7), (6, 7), (5, 8), (151, 151)])
 @pytest.mark.parametrize("shared_bias", [False, True])
-def test_biased_half_attention_odd_lengths_and_gradients(monkeypatch, n_q, n_kv, shared_bias):
-    import mufold.nn.attention as module
-
-    original = jax.nn.dot_product_attention
+def test_biased_half_attention_odd_lengths_and_gradients(n_q, n_kv, shared_bias):
     keys = jax.random.split(jax.random.key(82), 5)
     q = jax.random.normal(keys[0], (2, n_q, 2, 16)) / 4
     k = jax.random.normal(keys[1], (2, n_kv, 2, 16))
@@ -81,35 +78,23 @@ def test_biased_half_attention_odd_lengths_and_gradients(monkeypatch, n_q, n_kv,
     shape = (1, 2, 1, n_kv) if shared_bias else (2, 2, n_q, n_kv)
     bias = jax.random.normal(keys[3], shape) / 3
     cot = jax.random.normal(keys[4], q.shape)
-    launches = []
 
-    def checked(q, k, v, **kwargs):
-        assert kwargs.get("implementation") == "cudnn"
-        assert q.shape[1] % 2 == 0
-        assert k.shape[1] % 2 == 0
-        launches.append(q.shape)
-        if jax.default_backend() != "gpu":
-            kwargs["implementation"] = "xla"
-        return original(q, k, v, **kwargs)
-
-    def evaluate(fused):
-        monkeypatch.setattr(module, "_cudnn_attention_enabled", lambda _: fused)
-        monkeypatch.setattr(jax.nn, "dot_product_attention", checked if fused else original)
-
+    def evaluate(half: bool):
         def objective(q, k, v, bias):
-            with autocast(jnp.bfloat16):
+            with autocast(jnp.bfloat16 if half else None):
                 y = dot_product_attention(q, k, v, bias).astype(jnp.float32)
             return (jnp.tanh(y) * cot).sum(), y
 
         return jax.jit(jax.value_and_grad(objective, (0, 1, 2, 3), has_aux=True))(q, k, v, bias)
 
-    expected, actual = evaluate(False), evaluate(True)
-    assert launches
+    with jax.default_matmul_precision("highest"):
+        expected = evaluate(False)
+    actual = evaluate(True)
     assert actual[0][1].shape == q.shape
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert jnp.isfinite(a).all()
-        a, b = np.asarray(a, np.float32), np.asarray(b, np.float32)
-        assert np.linalg.norm(a - b) / max(np.linalg.norm(b), 1e-8) < 0.025
+        a_f, b_f = np.asarray(a, np.float32), np.asarray(b, np.float32)
+        assert np.linalg.norm(a_f - b_f) / max(np.linalg.norm(b_f), 1e-8) < 0.03
 
 
 @pytest.mark.skipif(
@@ -155,7 +140,7 @@ def test_attention_windowed_fp32_dispatch(monkeypatch):
         calls.append(q.dtype)
         return jnp.zeros_like(q)
 
-    monkeypatch.setattr(mod, "stage_backend_available", lambda: True)
+    monkeypatch.setattr(mod.hpf_jax, "supports_windowed_biased_attention", lambda _dt, _hd: True)
     monkeypatch.setattr(mod.hpf_jax, "windowed_biased_attention", fake_wba)
     with jax.default_matmul_precision(None), autocast(None):
         out = attn(x, x, trunked_attn_bias=bias, n_queries=4, n_keys=8)

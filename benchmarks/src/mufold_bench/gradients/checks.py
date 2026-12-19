@@ -11,12 +11,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.design.evaluation import StructureDesignLoss
 from mufold.design.losses import BatchLoss
 from mufold.design.optimizers import simplex_APGM
 from mufold.design.validation import check_directional_derivatives, tangent_direction
-from mufold.nn.kernels import fast_inference, highpairformer_available
+from mufold.nn.kernels import highpairformer_available
 from mufold_bench.gradients import _adapters as ad
 from mufold_bench.gradients._adapters import AdapterConfig, ModelBundle
 
@@ -68,7 +69,7 @@ def _eval_vag(
 ) -> tuple[float, np.ndarray, float]:
     vag = jax.jit(jax.value_and_grad(lambda s: adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]))
     t0 = time.perf_counter()
-    with fast_inference(False):
+    with hpf_jax.allow_fp8(False):
         val_h, grad_h = jax.device_get(vag(sequence))
     return float(val_h), np.asarray(grad_h, dtype=np.float32), time.perf_counter() - t0
 
@@ -137,7 +138,7 @@ def check_path_fd(
     t0 = time.perf_counter()
     scalar_fwd = lambda s: adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]  # noqa: E731
     jitted_fwd = jax.jit(scalar_fwd)
-    with fast_inference(False):
+    with hpf_jax.allow_fp8(False):
         val_vag, g_vag = jax.jit(jax.value_and_grad(scalar_fwd))(sequence)
         g_jit = jax.grad(jitted_fwd)(sequence)
         val_h, g_vag_h, g_jit_h = jax.device_get((val_vag, g_vag, g_jit))
@@ -164,7 +165,7 @@ def check_path_fd(
     g_vag_arr, g_jit_arr = jnp.asarray(g_vag_h, jnp.float32), jnp.asarray(g_jit_h, jnp.float32)
     dir_reports, analytic_vec, fd_vec, best_rels = [], [], [], []
     all_fd_finite = True
-    with fast_inference(False):
+    with hpf_jax.allow_fp8(False):
         for idx, d_key in enumerate(jax.random.split(jax.random.fold_in(key, 7919), num_directions)):
             direction = tangent_direction(jax.random.normal(d_key, sequence.shape, dtype=jnp.float32))
             raw = check_directional_derivatives(
@@ -344,7 +345,7 @@ def check_descent_smoke(
 
     error, arrays = None, ()
     try:
-        with fast_inference(False):
+        with hpf_jax.allow_fp8(False):
             fx, bx, _ = simplex_APGM(
                 loss_function=loss,
                 x=init_sequence,

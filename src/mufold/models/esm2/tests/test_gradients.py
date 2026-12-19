@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.models.esm2 import (
     AMINO_ACIDS,
@@ -15,7 +16,6 @@ from mufold.models.esm2 import (
     embed_soft_sequence,
     load_esm2,
 )
-from mufold.nn.kernels import mlx_available
 
 from ._fixtures import load_fixture, needs
 from .test_parity import SMALL, key
@@ -80,7 +80,8 @@ def test_amino_acid_probabilities_scatter_is_differentiable():
 
 
 @pytest.mark.parametrize(
-    "precision", ["fp32", pytest.param("bf16", marks=pytest.mark.skipif(not mlx_available(), reason="requires MLX"))]
+    "precision",
+    ["fp32", pytest.param("bf16", marks=pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX"))],
 )
 def test_remat_preserves_the_gradient_within_compute_precision(precision):
     model = small_model()

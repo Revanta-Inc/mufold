@@ -1,6 +1,4 @@
-import contextlib
-import os
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Unpack, overload
@@ -9,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
@@ -44,7 +43,6 @@ from mufold.nn.stages import (
     release_device_weights,
     stage_compiler_options,
     staged_executables,
-    to_host_numpy,
 )
 from mufold.options import (
     PredictionOptions,
@@ -98,20 +96,7 @@ _MODEL_FEATURE_KEYS = (
 
 
 def _host_f32(x: Array) -> np.ndarray:
-    return np.asarray(to_host_numpy(x), dtype=np.float32)
-
-
-@contextlib.contextmanager
-def _pure_bf16_linear() -> Generator[None]:
-    """Disable cuda_rt's FP8/MXFP8 linear intercept during SimpleFold2 unless explicitly overridden."""
-    if "HIGHPAIRFORMER_CUDA_FP8_LINEAR" in os.environ:
-        yield
-        return
-    os.environ["HIGHPAIRFORMER_CUDA_FP8_LINEAR"] = "0"
-    try:
-        yield
-    finally:
-        os.environ.pop("HIGHPAIRFORMER_CUDA_FP8_LINEAR", None)
+    return np.asarray(hpf_jax.to_numpy(x), dtype=np.float32)
 
 
 def _without_plms(tree: Any) -> Any:
@@ -589,19 +574,20 @@ def _compile_stages(
     statics: Mapping[str, Any],
     target_tokens: int,
 ) -> tuple[Any, Any]:
-    return staged_executables(
-        compilation_cache,
-        shape,
-        (feats, esm_layers, key_spec),
-        statics,
-        bind=_bind_stages,
-        options=stage_compiler_options(2, tuned=1),
-        plan=lambda p, arrs: (
-            lambda _: (p, arrs[0], arrs[1]),
-            lambda outs: (p, arrs[0], outs[0][0], outs[0][1], arrs[2]),
-        ),
-        token_count=target_tokens,
-    )
+    with hpf_jax.allow_fp8(False):
+        return staged_executables(
+            compilation_cache,
+            shape,
+            (feats, esm_layers, key_spec),
+            statics,
+            bind=_bind_stages,
+            options=stage_compiler_options(2, tuned=1),
+            plan=lambda p, arrs: (
+                lambda _: (p, arrs[0], arrs[1]),
+                lambda outs: (p, arrs[0], outs[0][0], outs[0][1], arrs[2]),
+            ),
+            token_count=target_tokens,
+        )
 
 
 def precompile(
@@ -701,7 +687,7 @@ def predict(
     shared_layers = all(layer is per_sample_layers[0] for layer in per_sample_layers[1:])
     cached_enc: tuple[Array, Array] | None = None
     coords_list: list[np.ndarray] = []
-    with _pure_bf16_linear():
+    with hpf_jax.allow_fp8(False):
         for i in range(n_samples):
             if shared_layers and cached_enc is not None:
                 enc_latent, res_feat = cached_enc
@@ -729,22 +715,22 @@ def predict(
     conf_loading = isinstance(conf_model, Pending)
     conf_shape = conf_model.shape if conf_loading else conf_model
     n_atom_alloc = int(feats["ref_pos"].shape[1])
-    (conf_stage,) = staged_executables(
-        compilation_cache,
-        conf_shape,
-        (jax.ShapeDtypeStruct((n_atom_alloc, 3), jnp.float32), feats, per_sample_layers[0]),
-        {"precision": run.precision, "trimul_kernel": run.trimul_kernel, "padded": pad_to is not None},
-        bind=_bind_confidence,
-        options=stage_compiler_options(1, tuned=None),
-        plan=lambda p, arrs: (lambda _: (p, arrs[0], arrs[1], arrs[2]),),
-        token_count=target_tokens,
-    )
-    conf_params, _ = partition_params(conf_model.result() if conf_loading else conf_model)
+    with hpf_jax.allow_fp8(False):
+        (conf_stage,) = staged_executables(
+            compilation_cache,
+            conf_shape,
+            (jax.ShapeDtypeStruct((n_atom_alloc, 3), jnp.float32), feats, per_sample_layers[0]),
+            {"precision": run.precision, "trimul_kernel": run.trimul_kernel, "padded": pad_to is not None},
+            bind=_bind_confidence,
+            options=stage_compiler_options(1, tuned=None),
+            plan=lambda p, arrs: (lambda _: (p, arrs[0], arrs[1], arrs[2]),),
+            token_count=target_tokens,
+        )
+        conf_params, _ = partition_params(conf_model.result() if conf_loading else conf_model)
 
-    n_tok_real, n_atom_real = prepared.n_token, prepared.n_atom
-    is_poly_tok = prepared.features["is_protein"] | prepared.features["is_dna"] | prepared.features["is_rna"]
-    summaries, raw_logits, distos = [], [], []
-    with _pure_bf16_linear():
+        n_tok_real, n_atom_real = prepared.n_token, prepared.n_atom
+        is_poly_tok = prepared.features["is_protein"] | prepared.features["is_dna"] | prepared.features["is_rna"]
+        summaries, raw_logits, distos = [], [], []
         for i in range(n_samples):
             xyz_centered = coords[i] - coords[i].mean(axis=0, keepdims=True)
             xyz_in = np.zeros((n_atom_alloc, 3), dtype=np.float32) if n_atom_alloc > n_atom_real else xyz_centered

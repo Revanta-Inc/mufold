@@ -129,6 +129,28 @@ def test_confidence_head_highpairformer_kernel():
     assert np.all(np.isfinite(pred.confidence.pae))
 
 
+def test_compile_stages_and_confidence_disable_fp8(monkeypatch):
+    from highpairformer import jax as hpf_jax
+
+    import mufold.models.simplefold2.inference as sf2_inf
+
+    seen: list[bool] = []
+    orig = sf2_inf.staged_executables
+
+    def spy(*args, **kwargs):
+        seen.append(hpf_jax.fp8_allowed())
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(sf2_inf, "staged_executables", spy)
+    job = Assembly([Protein("MGAC", ids="A")])
+    model = tiny_model(seed=0)
+    conf = tiny_confidence_model(seed=1)
+    prepared = sf2_inf.features_for_job(job)
+    esm = random_esm_layers(prepared.n_token, seed=2)
+    predict(model, job, key=0, sampler=SamplerConfig(num_steps=1, num_samples=1), esm_layers=esm, confidence_model=conf)
+    assert seen == [False, False]
+
+
 def test_runtime_does_not_import_torch():
     code = (
         "import sys; import mufold.models.simplefold2 as sf2; from mufold.job import Assembly, Protein; "

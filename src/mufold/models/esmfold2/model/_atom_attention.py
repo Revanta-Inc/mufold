@@ -1,4 +1,3 @@
-import functools
 from typing import NamedTuple
 
 import jax
@@ -6,10 +5,6 @@ import jax.numpy as jnp
 import numpy as np
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, Int
-
-from mufold.nn.attention import _cudnn_attention_enabled
-from mufold.nn.kernels import cuda_rt_available, supports_biased_attention
-from mufold.nn.precision import compute_dtype
 
 CHAR_VOCAB_SIZE = 64
 MAX_CHARS = 4
@@ -30,10 +25,10 @@ class WindowIndex(NamedTuple):
     window: Int[Array, "blocks width"]
     allowed: Bool[Array, "blocks block width"]
     valid_compacted: Bool[Array, " n"]
-    allowed_bias: Float[Array, "blocks 1 block width"] | None = None
     valid_compacted_pad: Bool[Array, " n_padded"] | None = None
     cos_compacted_pad: Float[Array, "n_padded half"] | None = None
     sin_compacted_pad: Float[Array, "n_padded half"] | None = None
+    allowed_bias: Float[Array, "blocks 1 block width"] | None = None
 
 
 class AttentionParams(NamedTuple):
@@ -110,100 +105,14 @@ def rms_norm(x: Float[Array, "... c"]) -> Float[Array, "... c"]:
 # Banded attention
 
 
-@functools.cache
-def _cudnn_windowed_attend(scale: float):  # noqa: ANN202
-    def run(q: Array, k: Array, v: Array, allowed: Array) -> Array:
-        return jax.nn.dot_product_attention(
-            q, k, v, mask=allowed[:, None, :, :], scale=scale, implementation="cudnn"
-        ).astype(q.dtype)
-
-    fn = jax.custom_batching.custom_vmap(run)
-
-    @fn.def_vmap
-    def _vmap(
-        axis_size: int, in_batched: list[bool], q: Array, k: Array, v: Array, allowed: Array
-    ) -> tuple[Array, bool]:
-        q_b = q if in_batched[0] else jnp.broadcast_to(q, (axis_size, *q.shape))
-        k_b = k if in_batched[1] else jnp.broadcast_to(k, (axis_size, *k.shape))
-        v_b = v if in_batched[2] else jnp.broadcast_to(v, (axis_size, *v.shape))
-        a_b = allowed if in_batched[3] else jnp.broadcast_to(allowed, (axis_size, *allowed.shape))
-        lead = q_b.shape[:2]
-        flat = lead[0] * lead[1]
-        out = fn(
-            q_b.reshape(flat, *q_b.shape[2:]),
-            k_b.reshape(flat, *k_b.shape[2:]),
-            v_b.reshape(flat, *v_b.shape[2:]),
-            a_b.reshape(flat, *a_b.shape[2:]),
-        )
-        return out.reshape(*lead, *out.shape[1:]), True
-
-    return fn
-
-
-def _attend_reference(
-    q: Float[Array, "... q h d"],
-    k: Float[Array, "... k h d"],
-    v: Float[Array, "... k h d"],
-    allowed: Bool[Array, "... q k"],
-    scale: float,
-) -> Float[Array, "... q h d"]:
-    s = jnp.einsum("...qhd,...khd->...hqk", q, k, preferred_element_type=jnp.float32) * jnp.float32(scale)
-    s = jnp.where(allowed[..., None, :, :], s, -jnp.inf)
-    e = jnp.exp(s - jnp.max(s, axis=-1, keepdims=True))
-    total = jnp.sum(e, axis=-1)
-    out = jnp.einsum("...hqk,...khd->...qhd", e.astype(q.dtype), v, preferred_element_type=jnp.float32)
-    return (out / jnp.swapaxes(total, -1, -2)[..., None]).astype(q.dtype)
-
-
-@functools.partial(jax.custom_vjp, nondiff_argnums=(4,))
-def _attend_cudnn_op(q: Array, k: Array, v: Array, allowed: Array, scale: float) -> Array:
-    return _cudnn_windowed_attend(scale)(q, k, v, allowed)
-
-
-def _attend_cudnn_fwd(q: Array, k: Array, v: Array, allowed: Array, scale: float) -> tuple[Array, tuple[Array, ...]]:
-    return _cudnn_windowed_attend(scale)(q, k, v, allowed), (q, k, v, allowed)
-
-
-def _attend_cudnn_bwd(scale: float, res: tuple[Array, ...], cotangent: Array) -> tuple[Array, Array, Array, None]:
-    q, k, v, allowed = res
-    _, vjp_fn = jax.vjp(lambda q_, k_, v_: _attend_reference(q_, k_, v_, allowed, scale), q, k, v)
-    dq, dk, dv = vjp_fn(cotangent)
-    return dq, dk, dv, None
-
-
-_attend_cudnn_op.defvjp(_attend_cudnn_fwd, _attend_cudnn_bwd)
-
-
 def _attend(
     q: Float[Array, "... q h d"],
     k: Float[Array, "... k h d"],
     v: Float[Array, "... k h d"],
     allowed: Bool[Array, "... q k"],
     scale: float,
-    *,
-    allowed_bias: Float[Array, "... 1 q k"] | None = None,
 ) -> Float[Array, "... q h d"]:
-    if (
-        compute_dtype() == jnp.bfloat16
-        and jax.config.jax_default_matmul_precision is None
-        and q.dtype == jnp.bfloat16
-        and q.ndim == 4
-        and allowed.ndim == 3
-        and allowed.shape[0] == q.shape[0]
-        and q.shape[-3] % 2 == 0
-        and k.shape[-3] % 2 == 0
-    ):
-        if _cudnn_attention_enabled(int(q.shape[-1])):
-            return _attend_cudnn_op(q, k, v, allowed, float(scale))
-        if supports_biased_attention(q.dtype, int(q.shape[-1]), allow_mlx=False):
-            bias_1 = (
-                allowed_bias
-                if allowed_bias is not None
-                else jnp.where(allowed[:, None, :, :], jnp.float32(0.0), jnp.float32(-1e9))
-            )
-            bias = jnp.broadcast_to(bias_1, (q.shape[0], q.shape[2], q.shape[1], k.shape[1]))
-            return hpf_jax.biased_attention(q, k, v, bias, None, scale=float(scale)).astype(q.dtype)
-    return _attend_reference(q, k, v, allowed, scale)
+    return hpf_jax.biased_attention(q, k, v, None, allowed[..., None, :, :], scale=float(scale)).astype(q.dtype)
 
 
 def dense_band_attention(
@@ -224,7 +133,13 @@ def dense_band_attention(
 
 
 def build_window_index(
-    valid: Bool[Array, " n"], half_window: int, block: int | None = None, *, n_heads: int | None = None
+    valid: Bool[Array, " n"],
+    half_window: int,
+    block: int | None = None,
+    *,
+    cos: Float[Array, "n half"] | None = None,
+    sin: Float[Array, "n half"] | None = None,
+    prepare_bias: bool = False,
 ) -> WindowIndex:
     """Precompute the compaction permutation and banded key-window mask for :func:`windowed_band_attention`."""
     n = valid.shape[0]
@@ -245,14 +160,19 @@ def build_window_index(
         & (q_pos[:, :, None] < n_valid)
     ) | (q_pos[:, :, None] == k_pos[:, None, :])
     valid_compacted = jnp.arange(n) < n_valid
-    allowed_bias: Array | None = None
-    if cuda_rt_available():
-        base_bias = jnp.where(allowed[:, None, :, :], jnp.float32(0.0), jnp.float32(-1e9))
-        if n_heads is not None:
-            allowed_bias = jnp.broadcast_to(base_bias, (n_blocks, n_heads, block, width))
-        else:
-            allowed_bias = base_bias
-    return WindowIndex(position, source, window, allowed, valid_compacted, allowed_bias)
+    if not (prepare_bias and cos is not None and sin is not None):
+        return WindowIndex(position, source, window, allowed, valid_compacted)
+    pad_n = n_blocks * block - n
+    valid_pad = jnp.pad(valid_compacted, ((0, pad_n),)) if pad_n > 0 else valid_compacted
+    cos_pad = cos[source]
+    sin_pad = sin[source]
+    if pad_n > 0:
+        cos_pad = jnp.pad(cos_pad, ((0, pad_n), (0, 0)))
+        sin_pad = jnp.pad(sin_pad, ((0, pad_n), (0, 0)))
+    allowed_bias = hpf_jax.prepare_attention_bias(
+        jnp.zeros((n_blocks, 1, block, width), jnp.float32), allowed[:, None, :, :], neg_inf=-1e9
+    )
+    return WindowIndex(position, source, window, allowed, valid_compacted, valid_pad, cos_pad, sin_pad, allowed_bias)
 
 
 def windowed_band_attention(
@@ -283,8 +203,6 @@ def windowed_band_attention(
     k_blocks = jnp.pad(k[window_index.source], pad_keys)[window_index.window]
     v_blocks = jnp.pad(v[window_index.source], pad_keys)[window_index.window]
 
-    out = _attend(
-        q_blocks, k_blocks, v_blocks, window_index.allowed, scale, allowed_bias=window_index.allowed_bias
-    ).reshape(n_padded, h, d)[:n]
+    out = _attend(q_blocks, k_blocks, v_blocks, window_index.allowed, scale).reshape(n_padded, h, d)[:n]
     out = jnp.where(window_index.valid_compacted[:, None, None], out, jnp.zeros((), out.dtype))
     return out[window_index.position]

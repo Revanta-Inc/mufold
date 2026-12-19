@@ -13,9 +13,6 @@ from tensorferry.cache import CacheLike
 from tensorferry.jax import state_dict_key
 from tensorferry.plan import Ignore
 
-from mufold.nn.kernels import is_stage_array, mlx_available
-from mufold.nn.stages import leaf_to_host_numpy
-
 __all__ = [
     "CheckpointMismatchError",
     "KeyFn",
@@ -37,21 +34,17 @@ __all__ = [
 
 
 def is_parameter(leaf: Any) -> bool:
-    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf)
+    return eqx.is_inexact_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_stage_array(leaf)
 
 
 def default_backend() -> Any | None:
-    """Return ``MlxBackend()`` when MLX is active so weights load directly without a host copy."""
-    if not mlx_available():
-        return None
-    from tensorferry.mlx import MlxBackend
-
-    return MlxBackend()
+    """Return the active TensorFerry backend (e.g. ``MlxBackend()`` on MLX) so weights load directly."""
+    return hpf_jax.tensorferry_backend()
 
 
 def to_numpy(value: Any) -> np.ndarray:
     """Convert a JAX, MLX (including bfloat16), CUDA RT, or NumPy array leaf to a host NumPy array."""
-    return np.asarray(leaf_to_host_numpy(value))
+    return np.asarray(hpf_jax.to_numpy(value))
 
 
 type KeyFn = Callable[[tuple[Any, ...]], str]
@@ -147,22 +140,7 @@ def cast_projections[T](tree: T, dtype: Any, *, skip: Callable[[Any], bool] | No
     target = jnp.dtype(dtype)
 
     def _cast_leaf(x: Any) -> Any:
-        if x is None:
-            return None
-        if isinstance(x, jax.ShapeDtypeStruct):
-            if x.dtype != target and jnp.issubdtype(x.dtype, jnp.floating):
-                return jax.ShapeDtypeStruct(x.shape, target, sharding=x.sharding)
-            return x
-        if hpf_jax.is_mlx_array(x):
-            import mlx.core as mx
-
-            mx_target = mx.bfloat16 if target == jnp.dtype(jnp.bfloat16) else mx.float32
-            if x.dtype != mx_target and mx.issubdtype(x.dtype, mx.floating):
-                return x.astype(mx_target)
-            return x
-        if eqx.is_inexact_array(x) and x.dtype != target:
-            return x.astype(target)
-        return x
+        return hpf_jax.cast_array(x, target)
 
     def _apply(sub: Any, skip_ids: frozenset[int]) -> Any:
         def _is_skipped(node: Any) -> bool:

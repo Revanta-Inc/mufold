@@ -18,9 +18,8 @@ from highpairformer import jax as hpf_jax
 from mufold.design.evaluation import StructureDesignLoss
 from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.job import Protein
-from mufold.nn.kernels import TriangleKernel, fast_inference
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
-from mufold.nn.stages import to_jax_arrays
 from mufold_bench._common import resolve_csv
 from mufold_bench._store import PERF_GRADIENTS_TABLE, read_table, upsert_parquet
 from mufold_bench.gradients import _adapters, checks
@@ -52,7 +51,7 @@ def _design_value_and_grad(
     adapter: StructureDesignLoss, seq: jax.Array, key: jax.Array, coords: jax.Array | None
 ) -> tuple[jax.Array, jax.Array]:
     def scalar_loss(s: jax.Array) -> jax.Array:
-        with fast_inference(False):
+        with hpf_jax.allow_fp8(False):
             return adapter.evaluate_one(s, key=key, coordinates=coords)[0]
 
     return jax.value_and_grad(scalar_loss)(seq)
@@ -60,7 +59,7 @@ def _design_value_and_grad(
 
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def _sample_frozen_coords(adapter: StructureDesignLoss, seq: jax.Array, key: jax.Array) -> jax.Array:
-    with fast_inference(False):
+    with hpf_jax.allow_fp8(False):
         return _adapters.frozen_coordinates(adapter, seq, key=key)
 
 
@@ -109,27 +108,28 @@ def _run_design_case(bundle: _adapters.ModelBundle, base: dict[str, Any], *, run
     )
     adapter = _adapters.build_design_loss(bundle, loss_obj, cfg)
     seq, key = bundle.task.init_sequence, jax.random.key(base["seed"])
-    coords = to_jax_arrays(_sample_frozen_coords(adapter, seq, key)) if case == "design_confidence" else None
-    if coords is not None:
-        _accel.sync_device(coords)
+    with hpf_jax.allow_fp8(False):
+        coords = hpf_jax.to_jax(_sample_frozen_coords(adapter, seq, key)) if case == "design_confidence" else None
+        if coords is not None:
+            _accel.sync_device(coords)
 
-    _accel.reset_peak_memory()
-    _accel.sync_device()
-    t0 = time.perf_counter()
-    val, grad = _design_value_and_grad(adapter, seq, key, coords)
-    _accel.sync_device((val, grad))
-    compile_s, warm_runs = time.perf_counter() - t0, []
-    for i in range(runs):
+        _accel.reset_peak_memory()
         _accel.sync_device()
-        t1 = time.perf_counter()
-        val, grad = _design_value_and_grad(adapter, seq, jax.random.fold_in(key, i + 1), coords)
+        t0 = time.perf_counter()
+        val, grad = _design_value_and_grad(adapter, seq, key, coords)
         _accel.sync_device((val, grad))
-        warm_runs.append(time.perf_counter() - t1)
+        compile_s, warm_runs = time.perf_counter() - t0, []
+        for i in range(runs):
+            _accel.sync_device()
+            t1 = time.perf_counter()
+            val, grad = _design_value_and_grad(adapter, seq, jax.random.fold_in(key, i + 1), coords)
+            _accel.sync_device((val, grad))
+            warm_runs.append(time.perf_counter() - t1)
 
-    g_arr = to_jax_arrays(grad)
+    g_arr = hpf_jax.to_jax(grad)
     gm = checks.gradient_metrics(g_arr, g_arr)
     grad_norm = None if gm["cand_norm"] is None else round(gm["cand_norm"], 6)
-    finite = math.isfinite(float(np.asarray(to_jax_arrays(val)))) and bool(gm["finite"])
+    finite = math.isfinite(float(np.asarray(hpf_jax.to_jax(val)))) and bool(gm["finite"])
     return _make_record(
         base,
         tokens=tokens,

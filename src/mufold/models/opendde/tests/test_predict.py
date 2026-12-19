@@ -4,6 +4,7 @@ import equinox as eqx
 import jax
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending, exists
 
 import mufold.models.opendde.inference as predict_module
@@ -16,7 +17,6 @@ from mufold.models.opendde.inference import load_model, predict, prepare
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.models.opendde.tests._tiny import needs_store, tiny_model
 from mufold.nn.alphafold3.sampler import SamplerConfig
-from mufold.nn.kernels import mlx_available
 from mufold.tests._helpers import synthetic_backbone_template
 from mufold.weights import repo_path
 
@@ -189,7 +189,7 @@ def test_bf16_follows_the_reference_policy(model, peptide, monkeypatch):
 
 
 @released
-@pytest.mark.skipif(jax.default_backend() == "cpu" and not mlx_available(), reason="requires GPU inference")
+@pytest.mark.skipif(jax.default_backend() == "cpu" and not hpf_jax.is_stage_backend(), reason="requires GPU inference")
 def test_bf16_prediction_stays_close_to_fp32(model, peptide):
     fp32, bf16 = (_fold(model, peptide, precision=p) for p in ("fp32", "bf16"))
     assert bf16.coords.dtype == bf16.distogram_logits.dtype == np.float32

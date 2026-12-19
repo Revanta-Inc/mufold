@@ -5,9 +5,7 @@ import numpy as np
 import pytest
 from highpairformer import jax as hpf_jax
 
-from mufold.nn.kernels import mlx_available
-
-requires_mlx = pytest.mark.skipif(not mlx_available(), reason="requires MLX on Apple Silicon GPU")
+requires_mlx = pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX on Apple Silicon GPU")
 
 
 @requires_mlx
@@ -183,7 +181,7 @@ def test_value_and_grad_with_remat_scan_and_top_k():
 
 def test_disable_env_falls_back_to_jax(monkeypatch):
     monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
-    assert not mlx_available()
+    assert hpf_jax.active_backend() != "mlx"
     x = jnp.ones((4,), jnp.float32)
     out = hpf_jax.jit(lambda a: a + 1)(x)
     np.testing.assert_allclose(np.asarray(out), np.full((4,), 2.0))

@@ -20,9 +20,7 @@ from mufold.design.structure import (
     check_distogram_cutoffs,
 )
 from mufold.distributions import DistanceDistribution
-from mufold.nn.kernels import fast_inference, is_differentiating
 from mufold.nn.recycling import RecyclingState
-from mufold.nn.stages import to_jax_arrays
 from mufold.prediction import StructurePrediction
 from mufold.progress import check_aborted
 
@@ -290,7 +288,7 @@ def _validate_objective(objective: OutputLoss, distribution: DistanceDistributio
 
 def bypass_report(objective: OutputLoss, distribution: DistanceDistribution) -> SteeringReport:
     """Describe a zero-step prediction without running another trunk pass."""
-    distribution = to_jax_arrays(distribution)
+    distribution = hpf_jax.to_jax(distribution)
     _validate_objective(objective, distribution)
     rows = jnp.asarray(np.flatnonzero(distribution.token_mask))
     loss, metrics = objective(jnp.zeros((rows.size, 20)), _output(distribution, rows), key=jax.random.key(0))
@@ -352,7 +350,7 @@ def _jsd_distogram(ref_probs: jax.Array, logits: jax.Array | np.ndarray, weights
 
 def _advance_body(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) -> TrunkState:
     # Probe and release with the same differentiable kernels as the gradient.
-    with fast_inference(False):
+    with hpf_jax.allow_fp8(False):
         return adapter.advance(carry, key=key)
 
 
@@ -502,7 +500,7 @@ class _RoundLoss(eqx.Module):
         advance: Callable[[SteeringAdapter, RecyclingState, jax.Array], TrunkState] = _advance_body,
     ) -> _RoundEvaluation:
         masked = _materialize_offset(offset, self.pair_mask)
-        step = eqx.filter_checkpoint(advance) if len(keys) > 1 and is_differentiating() else advance
+        step = eqx.filter_checkpoint(advance) if len(keys) > 1 and hpf_jax.is_differentiating() else advance
         first = step(adapter, RecyclingState(anchor.s, anchor.z + self.scale * masked), keys[0])
         task_loss, satisfied = self.task(first, keys[0])
         last = first
@@ -547,7 +545,7 @@ def steer(
     key: jax.Array,
     config: SteeringConfig = DEFAULT_STEERING_CONFIG,
 ) -> tuple[TrunkState, SteeringReport]:
-    initial = to_jax_arrays(initial)
+    initial = hpf_jax.to_jax(initial)
     _validate_objective(objective, initial.distribution)
     mask = np.asarray(initial.distribution.token_mask, bool)
     if not mask.any():
@@ -583,156 +581,157 @@ def steer(
 
     release_metrics = {}
     if config.steps:
-        n_rounds = min(config.rounds, config.steps)
-        base_steps, rem = divmod(config.steps, n_rounds)
-        round_steps = [base_steps + (1 if r < rem else 0) for r in range(n_rounds)]
-        lookaheads = config.lookahead_for(n_rounds)
+        with hpf_jax.allow_fp8(False):
+            n_rounds = min(config.rounds, config.steps)
+            base_steps, rem = divmod(config.steps, n_rounds)
+            round_steps = [base_steps + (1 if r < rem else 0) for r in range(n_rounds)]
+            lookaheads = config.lookahead_for(n_rounds)
 
-        # Keep one unsteered carry indexed by depth so curriculum lookaheads stay depth-matched.
-        depth = max(r + la for r, la in enumerate(lookaheads))
-        probe_keys = tuple(jax.random.fold_in(probe_key, d) for d in range(depth)) if depth > 1 else (probe_key,)
-        zero_states: list[TrunkState] = [initial]
+            # Keep one unsteered carry indexed by depth so curriculum lookaheads stay depth-matched.
+            depth = max(r + la for r, la in enumerate(lookaheads))
+            probe_keys = tuple(jax.random.fold_in(probe_key, d) for d in range(depth)) if depth > 1 else (probe_key,)
+            zero_states: list[TrunkState] = [initial]
 
-        def zero_at(target_depth: int) -> TrunkState:
-            while len(zero_states) <= target_depth:
-                check_aborted()
-                zero_states.append(_advance(adapter, zero_states[-1].carry, probe_keys[len(zero_states) - 1]))
-            return zero_states[target_depth]
+            def zero_at(target_depth: int) -> TrunkState:
+                while len(zero_states) <= target_depth:
+                    check_aborted()
+                    zero_states.append(_advance(adapter, zero_states[-1].carry, probe_keys[len(zero_states) - 1]))
+                return zero_states[target_depth]
 
-        weights = (
-            _jsd_weights(initial.distribution, config.jsd_entropy_weighting, config.jsd_interchain_weight)
-            if config.jsd_weight > 0
-            else None
-        )
-        cur_anchor = anchor0
-        probed = initial
-        zero_state = initial
-        stopped_early = False
-        deterministic = bool(getattr(adapter, "deterministic", False))
-        param_mask = opt_pair_mask if config.rank is None else token_mask[:, None, None]
-
-        for rnd, (n_steps, la) in enumerate(zip(round_steps, lookaheads, strict=True)):
-            fixed_keys = probe_keys[rnd : rnd + la]
-            zero_state = zero_at(rnd + la)
-            reference = None if weights is None else (jnp.asarray(zero_state.distribution.probabilities), weights)
-            loss = _RoundLoss(
-                objective,
-                rows,
-                opt_pair_mask,
-                scale,
-                opt_elem_count,
-                reference,
-                config.pass1_weight,
-                config.jsd_weight,
-                config.reg_weight,
+            weights = (
+                _jsd_weights(initial.distribution, config.jsd_entropy_weighting, config.jsd_interchain_weight)
+                if config.jsd_weight > 0
+                else None
             )
-            r_key = key if n_rounds == 1 else jax.random.fold_in(key, 1000 + rnd)
+            cur_anchor = anchor0
+            probed = initial
+            zero_state = initial
+            stopped_early = False
+            deterministic = bool(getattr(adapter, "deterministic", False))
+            param_mask = opt_pair_mask if config.rank is None else token_mask[:, None, None]
 
-            offset = _init_params(z0, token_mask, config.rank, jax.random.fold_in(r_key, 0))
-            m_buf = jax.tree.map(jnp.zeros_like, offset)
-            v_buf = jax.tree.map(lambda _: jnp.zeros((), dtype=jnp.float32), offset)
-            best_offset = offset
-            best_total = float("inf")
-            best_is_last = True
-            fixed_eval = None
-            round_updates = 0
+            for rnd, (n_steps, la) in enumerate(zip(round_steps, lookaheads, strict=True)):
+                fixed_keys = probe_keys[rnd : rnd + la]
+                zero_state = zero_at(rnd + la)
+                reference = None if weights is None else (jnp.asarray(zero_state.distribution.probabilities), weights)
+                loss = _RoundLoss(
+                    objective,
+                    rows,
+                    opt_pair_mask,
+                    scale,
+                    opt_elem_count,
+                    reference,
+                    config.pass1_weight,
+                    config.jsd_weight,
+                    config.reg_weight,
+                )
+                r_key = key if n_rounds == 1 else jax.random.fold_in(key, 1000 + rnd)
 
-            for step in range(n_steps):
-                check_aborted()
-                began = time.perf_counter()
-                step_key = jax.random.fold_in(r_key, step + 1)
-                step_keys = tuple(jax.random.fold_in(step_key, i) for i in range(la)) if la > 1 else (step_key,)
-                total, task_loss, satisfied, g_norm, grad = _gradient(loss, adapter, cur_anchor, offset, step_keys)
-                total_h, task_h, sat_h, norm_h = jax.device_get((total, task_loss, satisfied, g_norm))
-                timings.append(time.perf_counter() - began)
-                total_f, task_f, norm = float(total_h), float(task_h), float(norm_h)
-                if not math.isfinite(total_f) or not math.isfinite(task_f) or not math.isfinite(norm):
-                    raise FloatingPointError("nonfinite steering loss or gradient")
-                curve.append(task_f)
-                if total_f < best_total:
-                    best_total = total_f
-                    best_offset = offset
-                    best_is_last = True
+                offset = _init_params(z0, token_mask, config.rank, jax.random.fold_in(r_key, 0))
+                m_buf = jax.tree.map(jnp.zeros_like, offset)
+                v_buf = jax.tree.map(lambda _: jnp.zeros((), dtype=jnp.float32), offset)
+                best_offset = offset
+                best_total = float("inf")
+                best_is_last = True
+                fixed_eval = None
+                round_updates = 0
 
-                at_tolerance = config.tolerance is not None and task_f <= config.tolerance
-                reached_margin = bool(sat_h)
-                if reached_margin or at_tolerance:
-                    if deterministic:
-                        stopped_early = at_tolerance
+                for step in range(n_steps):
+                    check_aborted()
+                    began = time.perf_counter()
+                    step_key = jax.random.fold_in(r_key, step + 1)
+                    step_keys = tuple(jax.random.fold_in(step_key, i) for i in range(la)) if la > 1 else (step_key,)
+                    total, task_loss, satisfied, g_norm, grad = _gradient(loss, adapter, cur_anchor, offset, step_keys)
+                    total_h, task_h, sat_h, norm_h = jax.device_get((total, task_loss, satisfied, g_norm))
+                    timings.append(time.perf_counter() - began)
+                    total_f, task_f, norm = float(total_h), float(task_h), float(norm_h)
+                    if not math.isfinite(total_f) or not math.isfinite(task_f) or not math.isfinite(norm):
+                        raise FloatingPointError("nonfinite steering loss or gradient")
+                    curve.append(task_f)
+                    if total_f < best_total:
+                        best_total = total_f
+                        best_offset = offset
                         best_is_last = True
+
+                    at_tolerance = config.tolerance is not None and task_f <= config.tolerance
+                    reached_margin = bool(sat_h)
+                    if reached_margin or at_tolerance:
+                        if deterministic:
+                            stopped_early = at_tolerance
+                            best_is_last = True
+                            break
+                        probe = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
+                        stopped_early = (
+                            at_tolerance and config.tolerance is not None and float(probe.task) <= config.tolerance
+                        )
+                        if stopped_early or (reached_margin and bool(probe.satisfied)):
+                            fixed_eval = probe
+                            best_is_last = True
+                            break
+                        del probe
+                    if norm == 0.0:
+                        if reached_margin:  # The optimization draw cleared the margin but the fixed probe missed.
+                            continue
                         break
-                    probe = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
-                    stopped_early = (
-                        at_tolerance and config.tolerance is not None and float(probe.task) <= config.tolerance
+
+                    round_updates += 1
+                    cosine = 0.5 * (1.0 + math.cos(math.pi * step / n_steps))
+                    lr_t = config.lr * (config.lr_floor + (1 - config.lr_floor) * cosine)
+                    offset, m_buf, v_buf = _opt_step(
+                        offset,
+                        grad,
+                        m_buf,
+                        v_buf,
+                        param_mask,
+                        opt_pair_mask,
+                        jnp.asarray(round_updates, jnp.float32),
+                        jnp.asarray(lr_t, jnp.float32),
+                        config.max_pair_norm,
                     )
-                    if stopped_early or (reached_margin and bool(probe.satisfied)):
-                        fixed_eval = probe
-                        best_is_last = True
-                        break
-                    del probe
-                if norm == 0.0:
-                    if reached_margin:  # The optimization draw cleared the margin but the fixed probe missed.
-                        continue
+                    best_is_last = False
+
+                if fixed_eval is None:
+                    check_aborted()
+                    fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
+                chosen_off = offset
+                if not best_is_last and (not deterministic or best_total < float(fixed_eval.total)):
+                    check_aborted()
+                    candidate = loss(adapter, cur_anchor, best_offset, fixed_keys, advance=_advance)
+                    if float(candidate.total) < float(fixed_eval.total):
+                        fixed_eval = candidate
+                        chosen_off = best_offset
+                    del candidate
+
+                chosen_delta = _materialize_offset(chosen_off, opt_pair_mask)
+                off_rms_sq.append(float(jnp.square(chosen_delta).sum() / valid_elem_count))
+                max_pair_rms = max(max_pair_rms, float(jnp.sqrt(jnp.max(jnp.mean(jnp.square(chosen_delta), axis=-1)))))
+                probed = fixed_eval.last
+                cur_anchor = jax.tree.map(jax.lax.stop_gradient, fixed_eval.first.carry)
+                del fixed_eval
+                updates += round_updates
+                if stopped_early:
                     break
 
-                round_updates += 1
-                cosine = 0.5 * (1.0 + math.cos(math.pi * step / n_steps))
-                lr_t = config.lr * (config.lr_floor + (1 - config.lr_floor) * cosine)
-                offset, m_buf, v_buf = _opt_step(
-                    offset,
-                    grad,
-                    m_buf,
-                    v_buf,
-                    param_mask,
-                    opt_pair_mask,
-                    jnp.asarray(round_updates, jnp.float32),
-                    jnp.asarray(lr_t, jnp.float32),
-                    config.max_pair_norm,
+            loss_at_zero = float(evaluate(zero_state)[0])
+            pre_release, metrics_pre = evaluate(probed)
+            probe_state = released = probed
+            for step in range(max((config.release, *config.probe_releases))):
+                check_aborted()
+                release_key = jax.random.fold_in(probe_key, max(200, depth) + step)
+                probe_state = _advance(adapter, probe_state.carry, release_key)
+                if step < config.release:
+                    zero_state = _advance(adapter, zero_state.carry, release_key)
+                    released = probe_state
+                if step + 1 in config.probe_releases:
+                    release_metrics[step + 1] = jax.device_get(evaluate(probe_state)[1])
+            after, metrics_after = evaluate(released)
+            distogram_jsd = float(
+                _jsd_distogram(
+                    jnp.asarray(zero_state.distribution.probabilities),
+                    released.distribution.logits,
+                    valid_pair_mask[..., 0] / valid_pair_count,
                 )
-                best_is_last = False
-
-            if fixed_eval is None:
-                check_aborted()
-                fixed_eval = loss(adapter, cur_anchor, offset, fixed_keys, advance=_advance)
-            chosen_off = offset
-            if not best_is_last and (not deterministic or best_total < float(fixed_eval.total)):
-                check_aborted()
-                candidate = loss(adapter, cur_anchor, best_offset, fixed_keys, advance=_advance)
-                if float(candidate.total) < float(fixed_eval.total):
-                    fixed_eval = candidate
-                    chosen_off = best_offset
-                del candidate
-
-            chosen_delta = _materialize_offset(chosen_off, opt_pair_mask)
-            off_rms_sq.append(float(jnp.square(chosen_delta).sum() / valid_elem_count))
-            max_pair_rms = max(max_pair_rms, float(jnp.sqrt(jnp.max(jnp.mean(jnp.square(chosen_delta), axis=-1)))))
-            probed = fixed_eval.last
-            cur_anchor = jax.tree.map(jax.lax.stop_gradient, fixed_eval.first.carry)
-            del fixed_eval
-            updates += round_updates
-            if stopped_early:
-                break
-
-        loss_at_zero = float(evaluate(zero_state)[0])
-        pre_release, metrics_pre = evaluate(probed)
-        probe_state = released = probed
-        for step in range(max((config.release, *config.probe_releases))):
-            check_aborted()
-            release_key = jax.random.fold_in(probe_key, max(200, depth) + step)
-            probe_state = _advance(adapter, probe_state.carry, release_key)
-            if step < config.release:
-                zero_state = _advance(adapter, zero_state.carry, release_key)
-                released = probe_state
-            if step + 1 in config.probe_releases:
-                release_metrics[step + 1] = jax.device_get(evaluate(probe_state)[1])
-        after, metrics_after = evaluate(released)
-        distogram_jsd = float(
-            _jsd_distogram(
-                jnp.asarray(zero_state.distribution.probabilities),
-                released.distribution.logits,
-                valid_pair_mask[..., 0] / valid_pair_count,
             )
-        )
     else:
         loss_at_zero = before
         released = initial

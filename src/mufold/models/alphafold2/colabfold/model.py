@@ -31,8 +31,8 @@ from mufold.models.alphafold2.nn import bfloat16_params, haiku_key
 from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
 from mufold.msa_server import fetch_msas as fetch_job_msas
 from mufold.nn.embedding import wrap_cyclic_offset
-from mufold.nn.kernels import TriangleKernel, mlx_available
-from mufold.nn.precision import Precision, compute_dtype, with_precision
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, compute_dtype, with_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import XLA_CUDA_COMPILER_OPTIONS
 from mufold.progress import stage_scope
@@ -58,55 +58,58 @@ def embed_monomer(
 ) -> dict[str, jax.Array]:
     if module.template_embedding is not None:
         raise NotImplementedError("the ColabFold monomer path does not support templates")
-    use_bf16 = not mlx_available() and compute_dtype() != jnp.float32
+    run_bf16 = compute_dtype() != jnp.float32
+    use_bf16 = run_bf16 and bf16_pair_carry(int(batch["seq_mask"].shape[0]), precision="bf16")
     dtype = jnp.bfloat16 if use_bf16 else jnp.float32
     cast = bfloat16_params if use_bf16 else (lambda x: x)
-    target_feat = batch["target_feat"].astype(dtype)
-    msa_feat = batch["msa_feat"].astype(dtype)
-    msa = cast(module.preprocess_1d)(target_feat)[None] + cast(module.preprocess_msa)(msa_feat)
-    pair = cast(module.left_single)(target_feat)[:, None]
-    pair = pair + cast(module.right_single)(target_feat)[None]
-    mask_2d = (batch["seq_mask"][:, None] * batch["seq_mask"][None, :]).astype(dtype)
-    pair, msa = _recycled_pair_bias(cast(module), batch, pair, msa, dtype)
+    with autocast(jnp.bfloat16 if run_bf16 else compute_dtype()):
+        target_feat = batch["target_feat"].astype(dtype)
+        msa_feat = batch["msa_feat"].astype(dtype)
+        msa = cast(module.preprocess_1d)(target_feat)[None] + cast(module.preprocess_msa)(msa_feat)
+        pair = cast(module.left_single)(target_feat)[:, None]
+        pair = pair + cast(module.right_single)(target_feat)[None]
+        mask_2d = (batch["seq_mask"][:, None] * batch["seq_mask"][None, :]).astype(dtype)
+        pair, msa = _recycled_pair_bias(cast(module), batch, pair, msa, dtype)
 
-    if module.max_relative_feature:
-        max_rel = module.max_relative_feature
-        pos = batch["residue_index"]
-        diff = pos[:, None] - pos[None, :]
-        if "cyclic_period" in batch:
-            diff = wrap_cyclic_offset(diff, batch["cyclic_period"])
-        offset = jnp.clip(diff + max_rel, 0, 2 * max_rel)
-        if "asym_id" in batch:
-            o = batch["asym_id"][:, None] - batch["asym_id"][None, :]
-            offset = jnp.where(o == 0, offset, jnp.where(o > 0, 2 * max_rel, 0))
-        rel_pos = jax.nn.one_hot(offset, 2 * max_rel + 1).astype(dtype)
-        pair = pair + cast(module.pair_activiations)(rel_pos)
+        if module.max_relative_feature:
+            max_rel = module.max_relative_feature
+            pos = batch["residue_index"]
+            diff = pos[:, None] - pos[None, :]
+            if "cyclic_period" in batch:
+                diff = wrap_cyclic_offset(diff, batch["cyclic_period"])
+            offset = jnp.clip(diff + max_rel, 0, 2 * max_rel)
+            if "asym_id" in batch:
+                o = batch["asym_id"][:, None] - batch["asym_id"][None, :]
+                offset = jnp.where(o == 0, offset, jnp.where(o > 0, 2 * max_rel, 0))
+            rel_pos = jax.nn.one_hot(offset, 2 * max_rel + 1).astype(dtype)
+            pair = pair + cast(module.pair_activiations)(rel_pos)
 
-    extra_msa = module.extra_msa_activations(create_extra_msa_feature(batch)).astype(dtype)
-    _, pair = run_evoformer_stack(
-        cast(module.extra_msa_stack),
-        extra_msa,
-        pair,
-        batch["extra_msa_mask"].astype(dtype),
-        mask_2d,
-        kernel=kernel,
-    )
-    msa, pair = run_evoformer_stack(
-        cast(module.evoformer_iteration),
-        msa,
-        pair,
-        batch["msa_mask"].astype(dtype),
-        mask_2d,
-        kernel=kernel,
-    )
-    num_sequences = batch["msa_feat"].shape[0]
-    output = {
-        "single": cast(module.single_activations)(msa[0]),
-        "pair": pair,
-        "msa": msa[:num_sequences],
-        "msa_first_row": msa[0],
-    }
-    return {k: v.astype(jnp.float32) for k, v in output.items()}
+        with autocast(None):
+            extra_msa = module.extra_msa_activations(create_extra_msa_feature(batch)).astype(dtype)
+        _, pair = run_evoformer_stack(
+            cast(module.extra_msa_stack),
+            extra_msa,
+            pair,
+            batch["extra_msa_mask"].astype(dtype),
+            mask_2d,
+            kernel=kernel,
+        )
+        msa, pair = run_evoformer_stack(
+            cast(module.evoformer_iteration),
+            msa,
+            pair,
+            batch["msa_mask"].astype(dtype),
+            mask_2d,
+            kernel=kernel,
+        )
+        num_sequences = batch["msa_feat"].shape[0]
+        output = {
+            "single": cast(module.single_activations)(msa[0]),
+            "pair": pair,
+            "msa": msa[:num_sequences],
+            "msa_first_row": msa[0],
+        }
+        return {k: v.astype(jnp.float32) for k, v in output.items()}
 
 
 def _monomer_iteration(iteration: AlphaFoldIteration, batch: Batch, *, kernel: TriangleKernel) -> dict[str, Any]:
