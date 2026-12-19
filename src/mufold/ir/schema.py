@@ -173,7 +173,6 @@ class StageCallParams(_IRModel):
         strict=True,
         json_schema_extra=_STAGE_CALL_PARAMS_SCHEMA_EXTRA,
     )
-    fast_inference: bool | SkipJsonSchema[None] = Field(default=None, json_schema_extra=_strip_null_default)
 
     @model_validator(mode="before")
     @classmethod
@@ -184,14 +183,9 @@ class StageCallParams(_IRModel):
             raise ValueError(f"stage params count {len(data)} exceeds 64")
         out: dict[str, Any] = {}
         for k, v in data.items():
-            if k == "fast_inference":
-                if v is None:
-                    raise ValueError("stage param 'fast_inference' cannot be None")
-                out[k] = v
-            else:
-                if not isinstance(k, str) or not _STAGE_PARAM_KEY_RE.fullmatch(k):
-                    raise ValueError(f"invalid stage param name {k!r}")
-                out[k] = _normalize_stage_param(v)
+            if not isinstance(k, str) or not _STAGE_PARAM_KEY_RE.fullmatch(k):
+                raise ValueError(f"invalid stage param name {k!r}")
+            out[k] = _normalize_stage_param(v)
         return out
 
 

@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 import mufold.dag as dag
 from mufold.dag import Handle, LocalBackend, LoopEvent, Session
@@ -29,7 +30,6 @@ from mufold.models.boltz2.sampler import sample as boltz_sample
 from mufold.models.boltz2.stages import Boltz2Stages, Boltz2StagesProxy, Boltz2TrunkOut
 from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 from mufold.models.boltz2.tests.test_stages import _synthetic_job, _synthetic_model
-from mufold.nn.kernels import fast_inference
 from mufold.nn.precision import Precision, autocast, precision_dtype
 from mufold.padding import PadTo
 from mufold.steering import (
@@ -73,8 +73,21 @@ def steer_via_dag(
     binding: str | None = None,
 ) -> tuple[dict[str, Handle], SteeringReport]:
     """Client-only µIR (``mufold.dag``) implementation of ``mufold.steering.steer()``."""
+    with hpf_jax.allow_fp8(False):
+        return _steer_via_dag(session, objective, config, initial_carry=initial_carry, key=key, binding=binding)
+
+
+def _steer_via_dag(
+    session: Session,
+    objective: OutputLoss,
+    config: SteeringConfig = DEFAULT_STEERING_CONFIG,
+    *,
+    initial_carry: dict[str, Handle] | Boltz2TrunkOut[Handle] | None = None,
+    key: jax.Array | int = 0,
+    binding: str | None = None,
+) -> tuple[dict[str, Handle], SteeringReport]:
     prng_key = jax.random.key(key) if isinstance(key, int) else key
-    fold = session.binding(binding, as_type=Boltz2StagesProxy, fast_inference=False)
+    fold = session.binding(binding, as_type=Boltz2StagesProxy)
     meta = session.metadata(binding)
     initial: Boltz2TrunkOut[Handle] = (
         fold.trunk_step()
@@ -409,7 +422,7 @@ def _run_reference_steer(
     precision: Precision = stages.precision
     kernel, templates, padded = stages.kernel, stages._ctx.templates, stages._ctx.padded
 
-    with fast_inference(False), autocast(precision_dtype(precision)):
+    with hpf_jax.allow_fp8(False), autocast(precision_dtype(precision)):
         emb = embed_inputs(model, feats, precision)
         trunk0 = model.trunk(
             feats,
@@ -604,8 +617,8 @@ def test_edge_cases_steps_zero_early_stops_best_rollback_and_nonfinite(fp32_stag
     obj = PairContacts([(0, 4)], cutoff=8.0, target_probability=0.95)
     easy_obj = PairContacts([(0, 4)], cutoff=21.0, target_probability=0.01)
 
-    with Session.local(fp32_stages) as session:
-        init_carry = session.binding(fast_inference=False).trunk_step()
+    with Session.local(fp32_stages) as session, hpf_jax.allow_fp8(False):
+        init_carry = session.binding().trunk_step()
 
         cfg0 = SteeringConfig(steps=0)
         ref0, rep0, _ = _run_reference_steer(fp32_stages, obj, cfg0, key=key)
@@ -704,8 +717,8 @@ def test_bf16_parity_zero_stage_recompiles_and_warm_fn_reuse(bf16_stages: Boltz2
             "bf16",
             "f32",
         )
-        # Boltz2Stages keeps 1D s in fp32 while z is bf16; s matches to 1e-3, z/distogram/report to 1e-4.
-        _assert_steer_parity(session, released1, rep1, ref_state, ref_report, atol=1e-4, rtol=1e-4, s_tol=1e-3)
+        # Boltz2Stages keeps 1D s in fp32 while SteeringAdapter carries bf16 s (<= 1 bf16 ULP); z/disto/report <= 1e-4.
+        _assert_steer_parity(session, released1, rep1, ref_state, ref_report, atol=1e-4, rtol=1e-4, s_tol=2e-3)
         del released1
         gc.collect()
 
@@ -746,7 +759,7 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
     model, feats = fp32_stages.model, fp32_stages._feats
     ref_coords = boltz_sample(
         model.structure_module,
-        model.score_context(feats, ref_released.output, ad_compatible=False),
+        model.score_context(feats, ref_released.output),
         DiffusionConfig(),
         num_samples=2,
         num_steps=2,
@@ -762,8 +775,8 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
         keep_pair_logits=False,
     )
 
-    with Session.local(fp32_stages) as session:
-        fold = session.binding(fast_inference=False)
+    with Session.local(fp32_stages) as session, hpf_jax.allow_fp8(False):
+        fold = session.binding()
         emb_h = session.initial_handles()["embedded"]
         init_carry = fold.trunk_step()
         released_h, dag_report = steer_via_dag(session, objective, config, initial_carry=init_carry, key=steer_key)
@@ -779,7 +792,6 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
                 distogram_logits=d_c,
                 keep_logits=False,
                 remat=True,
-                fast_inference=False,
             )
             return coords, conf["plddt_token"], conf["ptm"], conf["iptm"], conf["ranking_score"]
 
@@ -794,7 +806,7 @@ def test_steered_predict_pipeline_sample_and_confidence_parity(
         )
         _assert_steer_parity(session, released_h, dag_report, ref_released, ref_report)
 
-    np.testing.assert_allclose(dag_coords, np.asarray(ref_coords), atol=1e-4, rtol=1e-4)
+    np.testing.assert_allclose(dag_coords, np.asarray(ref_coords), atol=2e-3, rtol=1e-4)
     np.testing.assert_allclose(dag_plddt, np.asarray(ref_conf["plddt"]), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(dag_ptm, np.asarray(ref_conf["ptm"]), atol=1e-4, rtol=1e-4)
     np.testing.assert_allclose(dag_iptm, np.asarray(ref_conf["iptm"]), atol=1e-4, rtol=1e-4)

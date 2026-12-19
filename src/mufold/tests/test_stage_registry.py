@@ -1,18 +1,16 @@
-"""Unit tests for ``mufold.stages``: registry, ``2F + 1B`` HLO verification, and fast-inference routing."""
+"""Unit tests for ``mufold.stages``: registry, ``2F + 1B`` HLO verification, and unified ``filter_jit`` routing."""
 
 import json
 from collections.abc import Callable, Hashable, Mapping
-from contextlib import contextmanager
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold import stages as stages_mod
-from mufold.nn import kernels as nn_kernels
-from mufold.nn.kernels import cuda_rt_available, fast_inference_state
 from mufold.nn.precision import Precision
 from mufold.stages import (
     OpaqueHandle,
@@ -34,8 +32,7 @@ class _ToyScannedStages:
         self.binding = binding
         self.bucket_key: Hashable = (layers, dim)
         self.weights = 0.2 * jax.random.normal(jax.random.key(0), (layers, dim, dim))
-        self.seen_fast: list[bool] = []
-        self.seen_rt: list[bool] = []
+        self.seen_fp8: list[bool] = []
 
     def stages(self) -> dict[str, StageSpec]:
         dim = int(self.weights.shape[-1])
@@ -50,7 +47,7 @@ class _ToyScannedStages:
                     PortSpec("y", shape=(dim,), dtype="f32", differentiable=True),
                     PortSpec("aux", shape=(dim,), dtype="f32", differentiable=True),
                 ),
-                default_params={"fast_inference": True},
+                default_params={"scale": 1.0},
             )
         }
 
@@ -58,12 +55,12 @@ class _ToyScannedStages:
         self, name: str, *, params: Mapping[str, Any] | None = None
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         assert name == "scan_block"
-        weights, binding, seen, seen_rt = self.weights, self.binding, self.seen_fast, self.seen_rt
+        weights, binding, seen_fp8 = self.weights, self.binding, self.seen_fp8
+        scale = float((params or {}).get("scale", 1.0))
 
         def run(args: dict[str, Any]) -> dict[str, Any]:
-            seen.append(fast_inference_state())
-            seen_rt.append(cuda_rt_available())
-            x = args["x"]
+            seen_fp8.append(hpf_jax.fp8_allowed())
+            x = args["x"] * scale
             if "ctx" in args:
                 x = x + unwrap_opaque(args["ctx"], kind="toy_ctx", binding=binding)["bias"]
             y, _ = jax.lax.scan(jax.checkpoint(lambda carry, w: (jnp.tanh(carry @ w) + carry, None)), x, weights)
@@ -105,76 +102,32 @@ def test_2f_1b_hlo_scan_count_and_gradient_parity() -> None:
     assert cache.lower_remat_vjp(stages, "scan_block", args, {"y": ct_y}).as_text().count("stablehlo.while") == 2
 
 
-def test_fast_inference_and_cuda_rt_kernel_gating(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(nn_kernels, "_has_fast_inference_backend", lambda: True)
+def test_filter_jit_all_modes_and_allow_fp8_gating(monkeypatch: pytest.MonkeyPatch) -> None:
     stages, cache = _ToyScannedStages(layers=2, dim=4), StageExecutorCache()
     x, ct = jax.random.normal(jax.random.key(4), (4,)), jnp.ones((4,), jnp.float32)
 
-    cache.run_fwd_fast(stages, "scan_block", {"x": x})
-    assert stages.seen_fast[-1] is True
-    cache.run_fwd_fast(stages, "scan_block", {"x": x}, params={"fast_inference": False})
-    assert stages.seen_fast[-1] is False
-    _, handle = cache.run_fwd_with_res(stages, "scan_block", {"x": x})
-    assert stages.seen_fast[-1] is False
-    before = len(stages.seen_fast)
-    cache.run_bwd_from_res(handle, {"y": ct})
-    assert len(stages.seen_fast) == before  # pullback never retraces stage_callable
-    cache.run_remat_vjp(stages, "scan_block", {"x": x}, {"y": ct})
-    assert stages.seen_fast[-1] is False
-
-    # Verify cuda_rt routes only fwd_fast(fast_inference=True) through filter_jit; AD paths use jax.jit.
-    monkeypatch.setattr(stages_mod.hpf_jax, "active_backend", lambda: "cuda_rt")
     compilers: list[str] = []
-    orig_fjit, orig_jit = stages_mod.hpf_jax.filter_jit, stages_mod.jax.jit
-    in_fjit = [False]
-
-    @contextmanager
-    def _mark_fjit():
-        in_fjit[0] = True
-        try:
-            yield
-        finally:
-            in_fjit[0] = False
+    orig_fjit = stages_mod.hpf_jax.filter_jit
 
     def spy_fjit(fn: Any = None, *, compiler_options: Any = None) -> Any:
         compilers.append("filter_jit")
-        with _mark_fjit():
-            wrapped = orig_fjit(fn, compiler_options=compiler_options)
-
-        def run(*a: Any, **kw: Any) -> Any:
-            with _mark_fjit():
-                return wrapped(*a, **kw)
-
-        return run
-
-    def spy_jit(fn: Any, *a: Any, **kw: Any) -> Any:
-        if in_fjit[0]:
-            return orig_jit(fn, *a, **kw)
-        compilers.append("jax.jit")
-
-        def checked(*fa: Any, **fkw: Any) -> Any:
-            assert not cuda_rt_available()
-            return fn(*fa, **fkw)
-
-        return orig_jit(checked, *a, **kw)
+        return orig_fjit(fn, compiler_options=compiler_options)
 
     monkeypatch.setattr(stages_mod.hpf_jax, "filter_jit", spy_fjit)
-    monkeypatch.setattr(stages_mod.jax, "jit", spy_jit)
-    stages2, cache2 = _ToyScannedStages(layers=2, dim=4), StageExecutorCache()
 
-    cache2.run_fwd_fast(stages2, "scan_block", {"x": x})
-    assert (compilers[-1], stages2.seen_rt[-1]) == ("filter_jit", True)
-    cache2.run_fwd_fast(stages2, "scan_block", {"x": x}, params={"fast_inference": False})
-    assert (compilers[-1], stages2.seen_rt[-1]) == ("jax.jit", False)
-    _, h2 = cache2.run_fwd_with_res(stages2, "scan_block", {"x": x})
-    assert (compilers[-1], stages2.seen_rt[-1]) == ("jax.jit", False)
-    n_traces = len(stages2.seen_rt)
-    cache2.run_bwd_from_res(h2, {"y": ct})
-    assert compilers[-1] == "jax.jit"
-    assert len(stages2.seen_rt) == n_traces
-    cache2.run_remat_vjp(stages2, "scan_block", {"x": x}, {"y": ct})
-    assert (compilers[-1], stages2.seen_rt[-1]) == ("jax.jit", False)
-    assert compilers == ["filter_jit", "jax.jit", "jax.jit", "jax.jit", "jax.jit"]
+    cache.run_fwd_fast(stages, "scan_block", {"x": x})
+    assert stages.seen_fp8[-1] is True
+    with hpf_jax.allow_fp8(False):
+        cache.run_fwd_fast(stages, "scan_block", {"x": x})
+        assert stages.seen_fp8[-1] is False
+    _, handle = cache.run_fwd_with_res(stages, "scan_block", {"x": x})
+    assert stages.seen_fp8[-1] is False
+    before = len(stages.seen_fp8)
+    cache.run_bwd_from_res(handle, {"y": ct})
+    assert len(stages.seen_fp8) == before  # pullback never retraces stage_callable
+    cache.run_remat_vjp(stages, "scan_block", {"x": x}, {"y": ct})
+    assert stages.seen_fp8[-1] is False
+    assert compilers == ["filter_jit", "filter_jit", "filter_jit", "filter_jit", "filter_jit"]
 
 
 def test_cache_eviction_opaque_guards_and_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,7 +152,7 @@ def test_cache_eviction_opaque_guards_and_registry(monkeypatch: pytest.MonkeyPat
     with pytest.raises(ValueError, match="kind"):
         unwrap_opaque(OpaqueHandle("wrong_kind", "toy", {}), kind="toy_ctx", binding="toy")
 
-    cache.run_fwd_fast(stages, "scan_block", {"x": x1}, params={"fast_inference": False})
+    cache.run_fwd_fast(stages, "scan_block", {"x": x1}, params={"scale": 2.0})
     assert (cache.eviction_count, len(cache), len(trims)) == (1, 1, 1)
 
     parsed = json.loads(json.dumps({k: s.document() for k, s in stages.stages().items()}))

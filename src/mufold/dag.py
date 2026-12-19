@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol, Self, cast, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jax._src import core as jax_core
 
 from mufold._dag_prims import (
@@ -34,7 +35,6 @@ from mufold.ir._encode_ops import _jax_dtype_to_ir
 from mufold.ir.decode import FunctionCache
 from mufold.ir.encode import _check_and_normalize_input_leaf, _is_tensor_leaf
 from mufold.ir.schema import DagIR
-from mufold.nn.stages import to_host_numpy, to_jax_arrays
 from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSpec
 
 __all__ = [
@@ -202,6 +202,9 @@ def _normalize_bindings(bindings: ModelStages | Mapping[str, ModelStages]) -> di
 def _describe_handle(hid: str, val: Any) -> Handle:
     if isinstance(val, OpaqueHandle):
         return Handle(id=hid, shape=None, dtype=None, opaque_kind=val.kind, binding=val.binding)
+    if hpf_jax.is_stage_array(val):
+        av = hpf_jax.to_abstract(val)
+        return Handle(id=hid, shape=tuple(int(d) for d in av.shape), dtype=_jax_dtype_to_ir(av.dtype))
     arr = val if isinstance(val, jax.Array) else jnp.asarray(val)
     return Handle(id=hid, shape=tuple(int(d) for d in arr.shape), dtype=_jax_dtype_to_ir(arr.dtype))
 
@@ -244,8 +247,6 @@ class LocalBackend:
 
     def _store(self, val: Any, *, prefix: str = "h") -> Handle:
         hid = f"{prefix}_{next(self._handle_counter)}"
-        if not isinstance(val, OpaqueHandle):
-            val = to_jax_arrays(val)
         self._handles[hid] = val
         return _describe_handle(hid, val)
 
@@ -278,6 +279,13 @@ class LocalBackend:
             raise TypeError("put expects a concrete array, scalar, or OpaqueHandle, not ShapeDtypeStruct")
         if isinstance(value, OpaqueHandle):
             return self._store(value)
+        if hpf_jax.is_stage_array(value):
+            raw_dt = str(getattr(value, "dtype", ""))
+            if any(b in raw_dt for b in ("float64", "complex", "int64", "uint64")):
+                norm = _check_and_normalize_input_leaf(hpf_jax.to_numpy(value))
+                return self._store(norm if isinstance(norm, jax.Array) else jnp.asarray(norm))
+            _check_and_normalize_input_leaf(hpf_jax.to_abstract(value))
+            return self._store(value)
         norm = _check_and_normalize_input_leaf(value)
         return self._store(norm if isinstance(norm, jax.Array) else jnp.asarray(norm))
 
@@ -287,7 +295,7 @@ class LocalBackend:
         val = self._handles[handle_id]
         if isinstance(val, OpaqueHandle):
             raise ValueError(f"cannot host-fetch opaque handle {handle_id!r}")
-        return to_host_numpy(val)
+        return hpf_jax.to_numpy(val)
 
     def release(self, handle_ids: Sequence[str]) -> tuple[str, ...]:
         return tuple(hid for hid in handle_ids if self._handles.pop(hid, None) is not None)
@@ -341,7 +349,9 @@ class _DynSlot:
 
 
 def _is_dynamic_kw_leaf(obj: Any) -> bool:
-    return isinstance(obj, (Handle, OpaqueHandle, jax.Array, np.ndarray, np.generic, jax.ShapeDtypeStruct))
+    return isinstance(
+        obj, (Handle, OpaqueHandle, jax.Array, np.ndarray, np.generic, jax.ShapeDtypeStruct)
+    ) or hpf_jax.is_stage_array(obj)
 
 
 def _bind_kwargs(
@@ -378,11 +388,15 @@ def _upload_tree(pytree: Any, backend: SessionBackend, *, on_put: Callable[[Hand
     def upload(leaf: Any) -> Any:
         if isinstance(leaf, Handle):
             return leaf
-        if _is_tensor_leaf(leaf) or isinstance(leaf, OpaqueHandle):
+        if _is_tensor_leaf(leaf) or isinstance(leaf, OpaqueHandle) or hpf_jax.is_stage_array(leaf):
             return on_put(backend.put(leaf))
         return leaf
 
-    return jax.tree.map(upload, pytree, is_leaf=lambda x: isinstance(x, (Handle, OpaqueHandle)) or _is_tensor_leaf(x))
+    return jax.tree.map(
+        upload,
+        pytree,
+        is_leaf=lambda x: isinstance(x, (Handle, OpaqueHandle)) or _is_tensor_leaf(x) or hpf_jax.is_stage_array(x),
+    )
 
 
 def _enqueue_handle_release(sess_ref: weakref.ref["Session"], hid: str) -> None:

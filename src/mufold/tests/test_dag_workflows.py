@@ -83,7 +83,7 @@ def test_soft_sequence_binder_design_map_and_grad_parity(boltz2_stages: Boltz2St
                 emb = fold.embed_sequence(
                     res_probs=res_probs, rows=tuple(binder_rows.tolist()), straight_through=("residues",)
                 )["embedded"]
-                t = fold.trunk_step(embedded=emb, recycles=1, remat=True, fast_inference=False)
+                t = fold.trunk_step(embedded=emb, recycles=1, remat=True)
                 conf = fold.confidence(
                     s=t["s"],
                     z=t["z"],
@@ -92,7 +92,6 @@ def test_soft_sequence_binder_design_map_and_grad_parity(boltz2_stages: Boltz2St
                     distogram_logits=t["distogram_logits"],
                     keep_logits=False,
                     remat=True,
-                    fast_inference=False,
                 )
                 return jnp.sum(t["distogram_logits"] * w_disto) + jnp.sum(conf["plddt_token"] * w_plddt)
 
@@ -264,7 +263,7 @@ def test_combinators_jit_aliasing_and_kwargs_edge_cases(boltz2_stages: Boltz2Sta
 
         def grad_fn(a: Any, b: Any) -> Any:
             def f(x: Any, y: Any) -> tuple[jax.Array, jax.Array]:
-                t = fold.trunk_step(embedded=emb_h, fast_inference=False)
+                t = fold.trunk_step(embedded=emb_h)
                 d = fold.distogram(z=t["z"] + x + y)["distogram_logits"]
                 return jnp.sum(jnp.square(d)), jnp.mean(d)
 
@@ -638,21 +637,20 @@ def test_model_agnostic_ergonomics_gc_reclamation_and_session_guards(boltz2_stag
     assert seen_during_op == {"h_dead_present": False, "h_used_present": True}
     assert not store
 
-    class _NoFastStages(_DummyGenericStages):
+    class _NoParamsStages(_DummyGenericStages):
         def stages(self) -> dict[str, StageSpec]:
             return {
                 "plain": StageSpec(
                     "plain",
                     args=(PortSpec("x", shape=(4,), dtype="f32"),),
                     out=(PortSpec("y", shape=(4,), dtype="f32"),),
-                    supports_fast_inference=False,
                 )
             }
 
-    with Session.local(_NoFastStages()) as s_nf:
+    with Session.local(_NoParamsStages()) as s_np:
         with pytest.raises(ValueError, match="no stage parameter"):
-            s_nf.binding(fast_inference=False)
-        with pytest.raises(ValueError, match="no stage parameter"), s_nf.stage_proxy.options(fast_inference=False):
+            s_np.binding(unknown_opt=False)
+        with pytest.raises(ValueError, match="no stage parameter"), s_np.stage_proxy.options(unknown_opt=False):
             pass
 
     meta = boltz2_stages.metadata()
@@ -738,7 +736,7 @@ def test_dag_ref_and_typed_binding(boltz2_stages: Boltz2Stages) -> None:
 
     # Typed Boltz-2 proxy via session.binding(..., as_type=Boltz2StagesProxy).
     with Session.local(boltz2_stages) as session:
-        fold = session.binding(as_type=Boltz2StagesProxy, fast_inference=False)
+        fold = session.binding(as_type=Boltz2StagesProxy)
         eager_trunk = fold.trunk_step()
         assert isinstance(eager_trunk["z"], Handle)
 

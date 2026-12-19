@@ -1,5 +1,6 @@
 """Task-agnostic DAG, ``grad``, ``loop``, ``map``, and active-path ``2F + 1B`` VJP execution engine."""
 
+import contextlib
 import math
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -9,12 +10,22 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.ir.decode import CompiledFunction, FunctionCache
 from mufold.ir.schema import CallFnOp, CallStageOp, DagBody, DagIR, DagOp, FunctionIR, GradOp, LoopOp, MapOp
-from mufold.nn.stages import to_host_numpy, to_jax_arrays
 from mufold.progress import check_aborted
-from mufold.stages import ModelStages, OpaqueHandle, StageExecutorCache, StageSpec, StageVjpHandle, _is_opaque
+from mufold.stages import (
+    ModelStages,
+    OpaqueHandle,
+    StageExecutorCache,
+    StageSpec,
+    StageVjpHandle,
+    _aval,
+    _is_device_array,
+    _is_inexact_leaf,
+    _is_opaque,
+)
 
 __all__ = ["DagResult", "LoopEvent", "MissingFunctionsError", "execute_dag"]
 
@@ -325,26 +336,49 @@ def _analyze_ad(body: DagBody, ctx: _ExecCtx, wrt: set[str], targets: set[str], 
     return _AdPlan(frozenset(active), remat, wrt_ports, subs, frozenset(bwd))
 
 
+_ADD_CACHE: tuple[Any, Callable[[Any, Any], Any]] | None = None
+
+
+def _stage_add(x: Any, y: Any) -> Any:
+    global _ADD_CACHE
+    jit_fn = hpf_jax.jit
+    if _ADD_CACHE is None or _ADD_CACHE[0] is not jit_fn:
+        _ADD_CACHE = (jit_fn, jit_fn(jnp.add))
+    return _ADD_CACHE[1](x, y)
+
+
 def _has_opaque(val: Any) -> bool:
     return any(isinstance(x, OpaqueHandle) for x in jax.tree.leaves(val, is_leaf=_is_opaque))
+
+
+def _add_leaf(x: Any, y: Any) -> Any:
+    if x is None or y is None:
+        return y if x is None else x
+    return _stage_add(x, y) if (hpf_jax.is_stage_array(x) or hpf_jax.is_stage_array(y)) else jnp.add(x, y)
 
 
 def _add_ct(a: Any, b: Any) -> Any:
     if a is None or b is None:
         return b if a is None else a
-    if isinstance(a, jax.Array) and isinstance(b, jax.Array):
-        return jnp.add(a, b)
-    return jax.tree.map(
-        lambda x, y: y if x is None else (x if y is None else jnp.add(x, y)), a, b, is_leaf=lambda v: v is None
-    )
+    if _is_device_array(a) and _is_device_array(b):
+        return _add_leaf(a, b)
+    return jax.tree.map(_add_leaf, a, b, is_leaf=lambda v: v is None)
 
 
 def _zero_template(val: Any) -> Any:
-    return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype) if eqx.is_inexact_array(x) else None, val)
+    def to_spec(x: Any) -> jax.ShapeDtypeStruct | None:
+        if not _is_inexact_leaf(x):
+            return None
+        av = _aval(x)
+        return jax.ShapeDtypeStruct(tuple(int(d) for d in av.shape), av.dtype)
+
+    return jax.tree.map(to_spec, val)
 
 
 def _wrt_zero_template(var: str, val: Any) -> Any:
-    if isinstance(val, OpaqueHandle) or (isinstance(val, (jax.Array, np.ndarray)) and eqx.is_inexact_array(val)):
+    if isinstance(val, OpaqueHandle) or (
+        (isinstance(val, np.ndarray) or _is_device_array(val)) and _is_inexact_leaf(val)
+    ):
         return _zero_template(val)
     raise ValueError(
         f"grad_wrt variable {var!r} must be a floating-point array or OpaqueHandle, "
@@ -363,8 +397,15 @@ def _slice_axis(tree: Any, axis: int, key: int | slice) -> Any:
 
 
 def _combine_trees(items: Sequence[Any], *, stack: bool, axis: int = 0) -> Any:
-    fn = jnp.stack if stack else jnp.concatenate
-    return jax.tree.map(lambda *xs: fn(xs, axis=axis), *items)
+    def combine(*xs: Any) -> Any:
+        if not any(hpf_jax.is_stage_array(x) for x in xs):
+            return (jnp.stack if stack else jnp.concatenate)(xs, axis=axis)
+        if stack:
+            ax = axis + xs[0].ndim + 1 if axis < 0 else axis
+            xs = tuple(x[(slice(None),) * ax + (None,)] for x in xs)
+        return hpf_jax.concat_arrays(xs, axis=axis)
+
+    return jax.tree.map(combine, *items)
 
 
 def _is_better(score: float, best: float | None, mode: str) -> bool:
@@ -398,7 +439,7 @@ def _exec_loop(
         for hv in op.history:
             history[hv].append(body_env[hv])
         if op.track_best is not None:
-            arr = np.asarray(to_host_numpy(body_env[op.track_best.var]))
+            arr = np.asarray(hpf_jax.to_numpy(body_env[op.track_best.var]))
             if arr.ndim != 0 or not np.issubdtype(arr.dtype, np.number):
                 raise ValueError(f"track_best {op.track_best.var!r} must be a 0-D numeric tensor")
             score = float(arr.item())
@@ -406,7 +447,7 @@ def _exec_loop(
                 best_score, best_carry, best_iter = score, dict(next_carry), iteration
         stopped = False
         if op.stop_if is not None:
-            s_arr = np.asarray(to_host_numpy(body_env[op.stop_if]))
+            s_arr = np.asarray(hpf_jax.to_numpy(body_env[op.stop_if]))
             if s_arr.ndim != 0 or s_arr.dtype != np.bool_:
                 raise ValueError(f"stop_if {op.stop_if!r} must be a 0-D bool tensor")
             stopped = bool(s_arr.item())
@@ -553,7 +594,7 @@ def _exec_body(
                 )
                 tape.append(_StageTape(op, rstage, handle=handle))
             else:
-                r_params = {**rstage.params, "fast_inference": False} if active else (rstage.params or None)
+                r_params = rstage.params or None
                 s_outs = ctx.stage_cache.run_fwd_fast(
                     rstage.stages, op.stage, s_args, params=r_params, out_ports=out_ports
                 )
@@ -608,6 +649,13 @@ def _align_fn_ct(ct: Any, fl: bool, dt: str) -> Any:
     if not fl or ct is None:
         return None
     target = _FLOAT_DTYPES[dt]
+    if hpf_jax.is_stage_array(ct):
+        av = hpf_jax.to_abstract(ct)
+        return (
+            hpf_jax.cast_array(ct, target)
+            if (av.dtype != target and jnp.issubdtype(av.dtype, jnp.floating))
+            else ct
+        )
     arr = ct if isinstance(ct, jax.Array) else jnp.asarray(ct, dtype=target)
     return arr.astype(target) if (arr.dtype != target and jnp.issubdtype(arr.dtype, jnp.floating)) else arr
 
@@ -737,7 +785,7 @@ def _validate_seed_cotangent(target: str, t_val: Any, s_val: Any) -> Any:
                 f"cotangent for {target!r} OpaqueHandle mismatch: "
                 f"expected ({t_val.kind!r}, {t_val.binding!r}), got ({s_val.kind!r}, {s_val.binding!r})"
             )
-        t_tree, s_tree = eqx.partition(t_val, eqx.is_inexact_array)[0], eqx.partition(s_val, eqx.is_inexact_array)[0]
+        t_tree, s_tree = eqx.partition(t_val, _is_inexact_leaf)[0], eqx.partition(s_val, _is_inexact_leaf)[0]
     else:
         if _has_opaque(t_val) or _has_opaque(s_val):
             raise ValueError(f"cotangent for {target!r} cannot mix nested OpaqueHandle and tensor values")
@@ -747,16 +795,17 @@ def _validate_seed_cotangent(target: str, t_val: Any, s_val: Any) -> Any:
     s_leaves, s_def = jax.tree.flatten(s_tree)
     if t_def != s_def or not t_leaves:
         raise ValueError(f"cotangent for {target!r} does not match target structure")
-    conv: list[jax.Array] = []
+    conv: list[Any] = []
     for tl, sl in zip(t_leaves, s_leaves, strict=True):
-        ta = tl if isinstance(tl, jax.Array) else jnp.asarray(tl)
-        sa = sl if isinstance(sl, jax.Array) else jnp.asarray(sl)
-        if not is_opaque and (not eqx.is_inexact_array(ta) or not eqx.is_inexact_array(sa)):
+        ta = tl if _is_device_array(tl) else jnp.asarray(tl)
+        sa = sl if _is_device_array(sl) else jnp.asarray(sl)
+        tav, sav = _aval(ta), _aval(sa)
+        if not is_opaque and (not _is_inexact_leaf(ta) or not _is_inexact_leaf(sa)):
             raise ValueError(
-                f"cotangent for {target!r} requires floating-point tensors, got target={ta.dtype}, seed={sa.dtype}"
+                f"cotangent for {target!r} requires floating-point tensors, got target={tav.dtype}, seed={sav.dtype}"
             )
-        if tuple(int(d) for d in sa.shape) != tuple(int(d) for d in ta.shape):
-            raise ValueError(f"cotangent shape mismatch for {target!r}: got {sa.shape}, expected {ta.shape}")
+        if tuple(int(d) for d in sav.shape) != tuple(int(d) for d in tav.shape):
+            raise ValueError(f"cotangent shape mismatch for {target!r}: got {sav.shape}, expected {tav.shape}")
         conv.append(sa)
     return jax.tree.unflatten(s_def, conv)
 
@@ -768,12 +817,19 @@ def _seed_cotangents(
         val = env[grad_of]
         if _has_opaque(val):
             raise ValueError(f"grad_of {grad_of!r} cannot be or contain an OpaqueHandle")
-        arr = val if isinstance(val, jax.Array) else jnp.asarray(val)
-        if arr.ndim != 0 or not eqx.is_inexact_array(arr):
-            raise ValueError(f"grad_of {grad_of!r} must be a 0-D floating tensor, got {arr.dtype}{list(arr.shape)}")
-        return {grad_of: jnp.ones_like(arr)}
+        arr = val if _is_device_array(val) else jnp.asarray(val)
+        av = _aval(arr)
+        if av.ndim != 0 or not _is_inexact_leaf(arr):
+            raise ValueError(f"grad_of {grad_of!r} must be a 0-D floating tensor, got {av.dtype}{list(av.shape)}")
+        return {grad_of: jnp.ones((), dtype=av.dtype)}
     assert cotangents is not None
     return {t: _validate_seed_cotangent(t, env[t], env[s]) for t, s in cotangents.items()}
+
+
+def _dag_has_grad(body: DagBody) -> bool:
+    return (isinstance(body, DagIR) and bool(body.grad_wrt)) or any(
+        isinstance(op, GradOp) or (isinstance(op, (LoopOp, MapOp)) and _dag_has_grad(op.body)) for op in body.ops
+    )
 
 
 def _run_ad_block(
@@ -839,7 +895,7 @@ def execute_dag(
         raise KeyError(f"missing input handles: {', '.join(missing_h)}")
 
     ctx = _resolve_dag(parsed, bindings, fn_cache, stage_cache, on_event, max_saved_vjp_stages)
-    env: dict[str, Any] = {var: to_jax_arrays(inputs[hid]) for var, hid in parsed.inputs.items()}
+    env: dict[str, Any] = {var: inputs[hid] for var, hid in parsed.inputs.items()}
     keep_out = set(parsed.outputs) | set(parsed.fetch)
 
     referenced = set(parsed.inputs.values())
@@ -853,26 +909,27 @@ def execute_dag(
 
     _do_release(tuple(hid for hid in parsed.release if hid not in referenced))
 
-    if parsed.grad_wrt:
-        kept, grads = _run_ad_block(
-            parsed,
-            env,
-            owned=set(env),
-            keep_out=keep_out,
-            grad_of=parsed.grad_of,
-            cotangents=parsed.cotangents,
-            grad_wrt=parsed.grad_wrt,
-            ctx=ctx,
-        )
-    else:
-        body_env, _ = _exec_body(parsed, env, owned=set(env), keep=keep_out, ctx=ctx, ad_plan=None)
-        kept, grads = {v: body_env[v] for v in keep_out}, {}
-        body_env.clear()
+    with hpf_jax.allow_fp8(False) if _dag_has_grad(parsed) else contextlib.nullcontext():
+        if parsed.grad_wrt:
+            kept, grads = _run_ad_block(
+                parsed,
+                env,
+                owned=set(env),
+                keep_out=keep_out,
+                grad_of=parsed.grad_of,
+                cotangents=parsed.cotangents,
+                grad_wrt=parsed.grad_wrt,
+                ctx=ctx,
+            )
+        else:
+            body_env, _ = _exec_body(parsed, env, owned=set(env), keep=keep_out, ctx=ctx, ad_plan=None)
+            kept, grads = {v: body_env[v] for v in keep_out}, {}
+            body_env.clear()
 
     outputs = {v: kept[v] for v in parsed.outputs}
     for v in parsed.fetch:
         if _has_opaque(kept[v]):
             raise ValueError(f"cannot host-fetch OpaqueHandle variable {v!r}")
-    fetched = {v: to_host_numpy(kept[v]) for v in parsed.fetch}
+    fetched = {v: hpf_jax.to_numpy(kept[v]) for v in parsed.fetch}
     _do_release(tuple(hid for hid in parsed.release if hid in referenced))
     return DagResult(outputs, fetched, grads, ctx.cached_fns, tuple(parsed.release))

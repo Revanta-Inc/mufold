@@ -104,7 +104,7 @@ _OPAQUE_AVAL = jax_core.ShapedArray((), jnp.dtype(jnp.float32))
 
 
 def _allowed_stage_params(spec: StageSpec) -> set[str]:
-    return set(spec.default_params) | ({"fast_inference"} if spec.supports_fast_inference else set())
+    return set(spec.default_params)
 
 
 def _is_opaque_token(obj: Any) -> bool:

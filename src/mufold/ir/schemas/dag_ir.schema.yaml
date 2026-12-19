@@ -316,9 +316,7 @@ $defs:
         maxItems: 65536
         type: array
     maxProperties: 64
-    properties:
-      fast_inference:
-        type: boolean
+    properties: {}
     propertyNames:
       $ref: '#/$defs/PortName'
     type: object

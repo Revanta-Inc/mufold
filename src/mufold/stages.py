@@ -15,9 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 from highpairformer import jax as hpf_jax
 
-from mufold.nn.kernels import fast_inference, fast_inference_state, stage_backend_available
 from mufold.nn.precision import Precision, compute_dtype, threshold_cache_key
-from mufold.nn.stages import stage_compiler_options, to_jax_arrays, trim_host_memory
+from mufold.nn.stages import stage_compiler_options, trim_host_memory
 
 __all__ = [
     "ModelStages",
@@ -78,7 +77,6 @@ class StageSpec:
     args: tuple[PortSpec, ...] = ()
     out: tuple[PortSpec, ...] = ()
     deterministic: bool = True
-    supports_fast_inference: bool = True
     supports_vjp: bool = True
     default_params: PortDict = field(default_factory=dict)
 
@@ -96,7 +94,6 @@ class StageSpec:
             "args": [p.document() for p in self.args],
             "out": [p.document() for p in self.out],
             "deterministic": self.deterministic,
-            "supports_fast_inference": self.supports_fast_inference,
             "supports_vjp": self.supports_vjp,
             "default_params": _jsonify(self.default_params),
         }
@@ -214,34 +211,57 @@ def _freeze(v: Any) -> Any:
     return v.item() if isinstance(v, np.generic) else v
 
 
+def _aval(leaf: Any) -> Any:
+    return hpf_jax.to_abstract(leaf) if hpf_jax.is_stage_array(leaf) else leaf
+
+
+def _is_device_array(leaf: Any) -> bool:
+    return isinstance(leaf, jax.Array) or hpf_jax.is_stage_array(leaf)
+
+
 def _is_array_leaf(leaf: Any) -> bool:
-    return isinstance(leaf, (jax.Array, np.ndarray, jax.ShapeDtypeStruct)) or eqx.is_array(leaf)
+    return isinstance(leaf, (np.ndarray, jax.ShapeDtypeStruct)) or _is_device_array(leaf) or eqx.is_array(leaf)
+
+
+def _is_inexact_leaf(leaf: Any) -> bool:
+    if hpf_jax.is_stage_array(leaf):
+        return bool(jnp.issubdtype(_aval(leaf).dtype, jnp.inexact))
+    return eqx.is_inexact_array(leaf)
 
 
 def _tree_signature(tree: Any) -> tuple[Any, tuple[Any, ...]]:
     leaves, treedef = jax.tree.flatten(tree)
-    return treedef, tuple(
-        ("arr", tuple(int(d) for d in x.shape), str(x.dtype))
-        if _is_array_leaf(x)
-        else ("py", type(x).__qualname__, _freeze(x))
-        for x in leaves
-    )
+    sig = []
+    for x in leaves:
+        if _is_array_leaf(x):
+            av = _aval(x)
+            sig.append(("arr", tuple(int(d) for d in av.shape), str(av.dtype)))
+        else:
+            sig.append(("py", type(x).__qualname__, _freeze(x)))
+    return treedef, tuple(sig)
 
 
 def _extract_inexact_specs(tree: Any) -> Any:
-    return jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), eqx.partition(tree, eqx.is_inexact_array)[0])
+    def to_spec(x: Any) -> jax.ShapeDtypeStruct:
+        av = _aval(x)
+        return jax.ShapeDtypeStruct(tuple(int(d) for d in av.shape), av.dtype)
+
+    return jax.tree.map(to_spec, eqx.partition(tree, _is_inexact_leaf)[0])
 
 
 def _align_cotangent(port: str, ct: Any, expected_specs: Any) -> Any:
-    got_leaves, got_def = jax.tree.flatten(eqx.partition(ct, eqx.is_inexact_array)[0])
+    got_leaves, got_def = jax.tree.flatten(eqx.partition(ct, _is_inexact_leaf)[0])
     exp_leaves, exp_def = jax.tree.flatten(expected_specs)
     if got_def != exp_def or len(got_leaves) != len(exp_leaves):
         raise ValueError(f"cotangent for port {port!r} does not match expected differentiable output structure")
     aligned = []
     for got, exp in zip(got_leaves, exp_leaves, strict=True):
-        if tuple(int(d) for d in got.shape) != tuple(int(d) for d in exp.shape):
-            raise ValueError(f"cotangent shape mismatch on port {port!r}: got {got.shape}, expected {exp.shape}")
-        aligned.append(got.astype(exp.dtype) if got.dtype != exp.dtype else got)
+        av = _aval(got)
+        if tuple(int(d) for d in av.shape) != tuple(int(d) for d in exp.shape):
+            raise ValueError(f"cotangent shape mismatch on port {port!r}: got {av.shape}, expected {exp.shape}")
+        if av.dtype != exp.dtype:
+            got = hpf_jax.cast_array(got, exp.dtype) if hpf_jax.is_stage_array(got) else got.astype(exp.dtype)
+        aligned.append(got)
     return jax.tree.unflatten(exp_def, aligned)
 
 
@@ -296,9 +316,7 @@ def _prep_cts(
         ct = cts[p]
         _validate_port(stage, binding, out_map[p], ct)
         ct = _retag_opaque(ct, "") if norm else ct
-        out.append(
-            _align_cotangent(p, ct, align[p]) if align is not None else eqx.partition(ct, eqx.is_inexact_array)[0]
-        )
+        out.append(_align_cotangent(p, ct, align[p]) if align is not None else eqx.partition(ct, _is_inexact_leaf)[0])
     return present, tuple(out)
 
 
@@ -357,7 +375,7 @@ class StageExecutorCache:
             self._entries.clear()
         trim_host_memory()
 
-    def _jit(self, key: Hashable, fn: Callable[..., Any], *, use_stage_backend: bool = False) -> Any:
+    def _jit(self, key: Hashable, fn: Callable[..., Any]) -> Any:
         evicted = False
         with self._lock:
             if (hit := self._entries.get(key)) is not None:
@@ -365,11 +383,7 @@ class StageExecutorCache:
                 self.hit_count += 1
                 return hit
             opts = self._compiler_options if self._compiler_options is not None else stage_compiler_options(1)[0]
-            compiled = (
-                hpf_jax.filter_jit(fn, compiler_options=opts)
-                if use_stage_backend
-                else jax.jit(fn, compiler_options=opts)
-            )
+            compiled = hpf_jax.filter_jit(fn, compiler_options=opts)
             self._entries[key] = compiled
             self.compile_count += 1
             while len(self._entries) > self._max_entries:
@@ -400,9 +414,7 @@ class StageExecutorCache:
             name,
             stages.bucket_key,
             stages.precision,
-            fast_inference_state(),
-            hpf_jax.active_backend(),
-            jax.config.jax_default_matmul_precision,
+            hpf_jax.cache_key(),
             None if dt is None else str(jnp.dtype(dt)),
             threshold_cache_key(),
             _freeze(params),
@@ -419,14 +431,14 @@ class StageExecutorCache:
         return spec, {**spec.default_params, **(params or {})}
 
     def _lower(self, jitted: Any, call_args: tuple[Any, ...]) -> Any:
-        with fast_inference(False):
+        with hpf_jax.allow_fp8(False):
             return jitted.lower(*call_args)
 
     def _exec_bwd(
         self, jitted: Any, call_args: tuple[Any, ...], wrt: tuple[str, ...], binding: str, norm: bool
     ) -> dict[str, Any]:
-        with fast_inference(False):
-            in_cts = to_jax_arrays(jitted(*call_args))
+        with hpf_jax.allow_fp8(False):
+            in_cts = jitted(*call_args)
         return dict(zip(wrt, _retag_opaque(in_cts, binding) if norm else in_cts, strict=True))
 
     def _plan_vjp(
@@ -447,11 +459,10 @@ class StageExecutorCache:
             raise ValueError(f"stage {name!r} has no differentiable input ports in wrt={wrt!r}")
         wrt_port_set = set(wrt_ports)
         non_wrt = tuple(p for p in present if p not in wrt_port_set)
-        effective_ad = {**effective, "fast_inference": False}
 
-        with fast_inference(False):
-            stage_fn, dyn_state, norm_args, prefix, norm = self._bind_key(stages, name, effective_ad, present, args)
-            diff_ins, wrt_nd = eqx.partition(tuple(norm_args[p] for p in wrt_ports), eqx.is_inexact_array)
+        with hpf_jax.allow_fp8(False):
+            stage_fn, dyn_state, norm_args, prefix, norm = self._bind_key(stages, name, effective, present, args)
+            diff_ins, wrt_nd = eqx.partition(tuple(norm_args[p] for p in wrt_ports), _is_inexact_leaf)
             static_arrs, static_py = eqx.partition(
                 (dyn_state, wrt_nd, tuple(norm_args[p] for p in non_wrt)), _is_array_leaf
             )
@@ -482,20 +493,14 @@ class StageExecutorCache:
         hook = getattr(stages, "stream_fwd_fast", None)
         if callable(hook) and (streamed := hook(self, name, args, params=effective, out_ports=out_ports)) is not None:
             return streamed
-        want_fast = bool(effective.get("fast_inference", True)) and spec.supports_fast_inference
-        use_stage_backend = want_fast and stage_backend_available()
-        with fast_inference(want_fast):
-            stage_fn, dyn_state, norm_args, prefix, norm = self._bind_key(stages, name, effective, present, args)
-            arr_args, py_args = eqx.partition((dyn_state, tuple(norm_args[p] for p in present)), _is_array_leaf)
+        stage_fn, dyn_state, norm_args, prefix, norm = self._bind_key(stages, name, effective, present, args)
+        arr_args, py_args = eqx.partition((dyn_state, tuple(norm_args[p] for p in present)), _is_array_leaf)
 
-            def raw_fwd(dyn: Any) -> dict[str, Any]:
-                st, ins = eqx.combine(dyn, py_args)
-                return stage_fn(st, dict(zip(present, ins, strict=True)))
+        def raw_fwd(dyn: Any) -> dict[str, Any]:
+            st, ins = eqx.combine(dyn, py_args)
+            return stage_fn(st, dict(zip(present, ins, strict=True)))
 
-            compiled = self._jit(
-                (*prefix, "fwd_fast", want_fast, use_stage_backend), raw_fwd, use_stage_backend=use_stage_backend
-            )
-            outs = to_jax_arrays(compiled(arr_args))
+        outs = self._jit((*prefix, "fwd_fast"), raw_fwd)(arr_args)
         outs = _retag_opaque(outs, stages.binding) if norm else outs
         return outs if out_ports is None else {k: v for k, v in outs.items() if k in set(out_ports)}
 
@@ -536,9 +541,8 @@ class StageExecutorCache:
         out_ports: Ports = None,
     ) -> tuple[dict[str, Any], StageVjpHandle]:
         jitted, call_args, plan = self._prep_fwd_res(stages, name, args, params, wrt, out_ports)
-        with fast_inference(False):
+        with hpf_jax.allow_fp8(False):
             full_outs, vjp_fn = jitted(*call_args)
-        full_outs = to_jax_arrays(full_outs)
         diff_specs = {
             o: _extract_inexact_specs(full_outs[o])
             for o, s in plan.out_map.items()

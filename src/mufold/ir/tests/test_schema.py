@@ -215,7 +215,7 @@ def test_dag_ir_roundtrip_and_cotangents() -> None:
                 "binding": "fold",
                 "stage": "trunk_step",
                 "args": {"s": "s0", "z": "z_pert", "embedded": "emb", "key": "k0"},
-                "params": {"fast_inference": False},
+                "params": {"remat": False},
                 "out": {"s": "s1", "z": "z1", "distogram_logits": "d1"},
             },
             {"op": "call_fn", "fn": "local_scale", "args": ["d1"], "out": ["d_scaled"]},

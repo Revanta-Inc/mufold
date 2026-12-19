@@ -2,6 +2,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.models.boltz2.config import Dims, ScoreModelConfig
 from mufold.models.boltz2.model.diffusion import (
@@ -17,6 +18,7 @@ from mufold.models.boltz2.model.diffusion_conditioning import (
     _project,
 )
 from mufold.nn.conditioning import SingleConditioning
+from mufold.nn.precision import autocast
 from mufold.nn.scan import Stacked, prestack
 from mufold.tests._fixtures import highest_precision as highest_precision
 
@@ -148,3 +150,25 @@ def test_prestacked_diffusion_conditioning_matches() -> None:
     g_ref = jax.grad(lambda z: jnp.sum(_project(module.token_trans_proj_z, z)))(z_trunk)
     g_got = jax.grad(lambda z: jnp.sum(_project(stacked.token_trans_proj_z, z)))(z_trunk)
     np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), atol=1e-5, rtol=1e-5)
+
+
+def test_score_context_universal_pytree_and_vjp() -> None:
+    wq, wk, nt, na = DIMS.atoms_per_window_queries, DIMS.atoms_per_window_keys, 4, 16
+    m, ks, nw, o = AtomDiffusion(DIMS, SCORE, key=KEY), jax.random.split(KEY, 2), na // wq, jnp.ones
+    ft = {"atom_to_token": jnp.arange(na) % nt, "atom_pad_mask": o(na), "token_pad_mask": o(nt)}
+    enc_c = SCORE.atom_encoder_depth * SCORE.atom_encoder_heads
+    dec_c = SCORE.atom_decoder_depth * SCORE.atom_decoder_heads
+    tok_c = SCORE.token_transformer_depth * SCORE.token_transformer_heads
+    s, c0_ = o((nt, TOKEN_S)), (o((na, DIMS.atom_s)), o((na, DIMS.atom_s)), o((nw, wq, wk, enc_c)))
+    cond = DiffusionConditioningOutput(*c0_, o((nw, wq, wk, dec_c)), o((nt, nt, tok_c)))
+    with jax.default_matmul_precision(None), autocast(jnp.bfloat16), hpf_jax.allow_fp8(True):
+        ct = m.context(ft, s, s, cond)
+    with jax.default_matmul_precision(None), autocast(jnp.bfloat16), hpf_jax.allow_fp8(False):
+        c0 = m.context(ft, s, s, cond)
+    sig = lambda c: (jax.tree.structure(c), [(a.shape, a.dtype) for a in jax.tree.leaves(c)])  # noqa: E731
+    assert sig(ct) == sig(c0)
+    xn, sg, cot = jax.random.normal(ks[0], (2, na, 3)), jnp.array([1.2, 2.5]), jax.random.normal(ks[1], (2, na, 3))
+    primal, (gx, gs) = (p := jax.vjp(lambda x, t: m.denoise(ct, x, t), xn, sg))[0], p[1](cot)
+    gxr, gsr = jax.grad(lambda x, t: jnp.sum(m.denoise(ct, x, t) * cot), argnums=(0, 1))(xn, sg)
+    assert all(np.isfinite(np.asarray(a)).all() for a in (primal, gx, gs))
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-5), (gx, gs), (gxr, gsr))
