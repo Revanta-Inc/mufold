@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mufold.models.protenix2.data.constants import GAP, MSA_DNA_TO_ID, MSA_PROTEIN_TO_ID, MSA_RNA_TO_ID, N_RESTYPES
-from mufold.msa import has_pairing_keys, pairing_key
+from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
 
 __all__ = [
     "MAX_MSA_SIZE",
@@ -33,21 +33,6 @@ class ChainMsa:
     chain_id: str
     unpaired: str = ""
     paired: str = ""
-
-
-def parse_fasta(text: str) -> tuple[list[str], list[str]]:
-    sequences: list[str] = []
-    descriptions: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith(">"):
-            descriptions.append(line[1:])
-            sequences.append("")
-        elif sequences:
-            sequences[-1] += line
-    return sequences, descriptions
 
 
 def species_ids(descriptions: Sequence[str]) -> list[str]:

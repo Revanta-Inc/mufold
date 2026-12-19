@@ -15,8 +15,7 @@ from upstream._common import (
     PrecisionMode,
     SampleOutput,
     add_common_args,
-    coerce_float,
-    load_first_json,
+    collect_cif_samples,
     run_per_seed_batch,
 )
 
@@ -30,14 +29,39 @@ _FP32_SHIM = (
 
 
 def build_boltz_command(
-    input_path: Path, work_dir: Path, *, precision: PrecisionMode, seed: int, num_samples: int,
-    recycling_steps: int, sampling_steps: int, boltz_bin: str | None = None, python_bin: str | None = None,
-    no_kernels: bool = False, cache_dir: Path | None = None,
+    input_path: Path,
+    work_dir: Path,
+    *,
+    precision: PrecisionMode,
+    seed: int,
+    num_samples: int,
+    recycling_steps: int,
+    sampling_steps: int,
+    boltz_bin: str | None = None,
+    python_bin: str | None = None,
+    no_kernels: bool = False,
+    cache_dir: Path | None = None,
 ) -> list[str]:
     args = [
-        "predict", str(input_path), "--out_dir", str(work_dir), "--model", "boltz2", "--accelerator", "gpu",
-        "--recycling_steps", str(recycling_steps), "--sampling_steps", str(sampling_steps),
-        "--diffusion_samples", str(num_samples), "--seed", str(seed), "--output_format", "mmcif", "--override",
+        "predict",
+        str(input_path),
+        "--out_dir",
+        str(work_dir),
+        "--model",
+        "boltz2",
+        "--accelerator",
+        "gpu",
+        "--recycling_steps",
+        str(recycling_steps),
+        "--sampling_steps",
+        str(sampling_steps),
+        "--diffusion_samples",
+        str(num_samples),
+        "--seed",
+        str(seed),
+        "--output_format",
+        "mmcif",
+        "--override",
         *(("--no_kernels",) if no_kernels else ()),
         *(("--cache", str(cache_dir)) if cache_dir is not None else ()),
     ]
@@ -48,20 +72,14 @@ def build_boltz_command(
 
 def collect_boltz_samples(work_dir: Path, target_id: str) -> list[SampleOutput]:
     pred_dirs = sorted(work_dir.glob(f"boltz_results_*/predictions/{target_id}"))
-    if pred_dirs:
-        cifs = sorted(pred_dirs[0].rglob("*.cif"))
-    else:
-        cifs = sorted(p for p in work_dir.rglob("*.cif") if p.stem.startswith(f"{target_id}_"))
-    out: list[SampleOutput] = []
-    for i, cif in enumerate(cifs):
-        m = _MODEL_IDX_RE.search(cif.stem)
-        conf = load_first_json((cif.parent / f"confidence_{cif.stem}.json",))
-        out.append(SampleOutput(
-            cif, int(m.group(1)) if m else i,
-            coerce_float(conf.get("confidence_score")), coerce_float(conf.get("ptm")),
-            coerce_float(conf.get("iptm")), coerce_float(conf.get("complex_plddt")),
-        ))
-    return out
+    cifs = (
+        sorted(pred_dirs[0].rglob("*.cif"))
+        if pred_dirs
+        else sorted(p for p in work_dir.rglob("*.cif") if p.stem.startswith(f"{target_id}_"))
+    )
+    return collect_cif_samples(
+        cifs, lambda cif, _: (cif.parent / f"confidence_{cif.stem}.json",), index_re=_MODEL_IDX_RE
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -72,10 +90,17 @@ def run(args: argparse.Namespace) -> int:
         src_key="yaml_path",
         ext=".yaml",
         build_cmd=lambda stage, work, prec, seed: build_boltz_command(
-            stage, work, precision=prec, seed=seed, num_samples=args.num_samples,
-            recycling_steps=args.recycling_steps, sampling_steps=args.sampling_steps,
-            boltz_bin=args.boltz_bin, python_bin=args.python_bin,
-            no_kernels=args.no_kernels, cache_dir=args.boltz_cache,
+            stage,
+            work,
+            precision=prec,
+            seed=seed,
+            num_samples=args.num_samples,
+            recycling_steps=args.recycling_steps,
+            sampling_steps=args.sampling_steps,
+            boltz_bin=args.boltz_bin,
+            python_bin=args.python_bin,
+            no_kernels=args.no_kernels,
+            cache_dir=args.boltz_cache,
         ),
         run_cmd=lambda cmd: subprocess.run(cmd, check=True),
         collect=collect_boltz_samples,

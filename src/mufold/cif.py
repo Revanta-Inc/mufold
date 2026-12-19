@@ -9,6 +9,7 @@ import numpy as np
 
 from mufold import bcif
 from mufold._cif_io import BlockFile, CIFBlock, CIFCategory, CIFColumn, CIFFile, MaskValue
+from mufold._standard_ccd import STANDARD_AMINO_ACIDS
 from mufold.atom_array import (
     AtomArray,
     AtomArrayStack,
@@ -30,9 +31,7 @@ __all__ = [
     "CIFColumn",
     "CIFFile",
     "MaskValue",
-    "chem_comp_category",
     "cif_file",
-    "entity_categories",
     "get_structure",
     "read_bcif",
     "read_cif",
@@ -41,38 +40,7 @@ __all__ = [
     "write_cif",
 ]
 
-_STANDARD = frozenset(
-    (
-        "ALA",
-        "ARG",
-        "ASN",
-        "ASP",
-        "CYS",
-        "GLN",
-        "GLU",
-        "GLY",
-        "HIS",
-        "ILE",
-        "LEU",
-        "LYS",
-        "MET",
-        "PHE",
-        "PRO",
-        "SER",
-        "THR",
-        "TRP",
-        "TYR",
-        "VAL",
-        "A",
-        "C",
-        "G",
-        "U",
-        "DA",
-        "DC",
-        "DG",
-        "DT",
-    )
-)
+_STANDARD = STANDARD_AMINO_ACIDS | frozenset(("A", "C", "G", "U", "DA", "DC", "DG", "DT"))
 _CANONICAL_LINKS = _STANDARD | frozenset(("PYL", "SEC"))
 POLY_TYPE = {"protein": "polypeptide(L)", "dna": "polydeoxyribonucleotide", "rna": "polyribonucleotide"}
 _BOND_ORDER = {
@@ -143,15 +111,6 @@ def _chem_comp_columns(
         for field in fields:
             rows[field].append(meta[field])
     return {k: rows[k] for k in ("id", "type", "mon_nstd_flag", *fields[1:])}
-
-
-def chem_comp_category(
-    codes: Sequence[str],
-    standard: Container[str],
-    *,
-    components: Mapping[str, Component] | None = None,
-) -> CIFCategory:
-    return CIFCategory(_chem_comp_columns(codes, standard, components=components))
 
 
 def _component_type(code: str, components: Mapping[str, Component] | None) -> str:
@@ -235,10 +194,6 @@ def _entity_columns(
         seq["num"] += res_num[starts].tolist()
     blocks["entity_poly_seq"] = seq
     return blocks
-
-
-def entity_categories(atoms: AtomArray, *, components: Mapping[str, Component] | None = None) -> dict[str, CIFCategory]:
-    return {name: CIFCategory(cols) for name, cols in _entity_columns(atoms, components=components).items()}
 
 
 def _prepare_atoms(atoms: AtomArray) -> AtomArray:
@@ -579,14 +534,23 @@ def _clean_missing(values: np.ndarray) -> np.ndarray:
     return out
 
 
+def _resolve_model_index(model: int, count: int) -> int:
+    if model == 0:
+        raise ValueError("Model index is 1-based; model=0 is invalid")
+    idx = model - 1 if model > 0 else count + model
+    if not (0 <= idx < count):
+        raise ValueError(f"Model {model} out of range for {count} model(s)")
+    return idx
+
+
 def _select_altloc_mask(
-    altlocs: np.ndarray,
+    altlocs: np.ndarray | Sequence[str],
     group_keys: Sequence[tuple[object, ...]],
-    occupancies: np.ndarray | None,
+    occupancies: np.ndarray | Sequence[float] | None,
     altloc: Literal["first", "occupancy", "all"],
 ) -> np.ndarray:
     n = len(altlocs)
-    if altloc == "all" or not (_clean_missing(altlocs) != "").any():
+    if altloc == "all" or n == 0 or not (_clean_missing(np.asarray(altlocs)) != "").any():
         return np.ones(n, dtype=bool)
     chosen: dict[tuple[object, ...], tuple[int, float]] = {}
     for i, key in enumerate(group_keys):
@@ -743,11 +707,7 @@ def get_structure(
     _, first_idx = np.unique(model_nums, return_index=True)
     unique_models = model_nums[np.sort(first_idx)]
     if model is not None:
-        if model == 0:
-            raise ValueError("Model index is 1-based; model=0 is invalid")
-        pos = model - 1 if model > 0 else len(unique_models) + model
-        if not (0 <= pos < len(unique_models)):
-            raise ValueError(f"Model {model} out of range for {len(unique_models)} model(s)")
+        pos = _resolve_model_index(model, len(unique_models))
         selected_models = [np.flatnonzero(model_nums == unique_models[pos])]
     else:
         selected_models = [np.flatnonzero(model_nums == m) for m in unique_models]

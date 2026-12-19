@@ -9,6 +9,15 @@ from typing import Any
 
 import numpy as np
 
+from mufold.benchmark import (
+    common_sweep_args,
+    design_bench_parser,
+    design_inputs,
+    design_objective,
+    random_model_tree,
+    run_design_bench,
+    synthetic_design_job,
+)
 from mufold.benchmark import sweep as sweep_benchmark
 
 KERNELS = ("xla", "highpairformer")
@@ -17,53 +26,38 @@ VARIANTS = {"fp32": "fp32", "bf16": "bf16"}  # name -> trunk precision
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    from mufold.nn.precision import default_precision
-
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", choices=("protenix2", "mol1"), default="protenix2")
-    parser.add_argument("--sweep", action="store_true", help="every kernel, objective and variant, cold then warm")
-    parser.add_argument("--kernel", choices=(*KERNELS, "auto"), default="xla")
-    parser.add_argument("--kernels", default=",".join(KERNELS), help="--sweep: comma-separated kernels")
-    parser.add_argument("--objective", choices=OBJECTIVES, default="contact")
-    parser.add_argument("--objectives", default=",".join(OBJECTIVES), help="--sweep: comma-separated objectives")
-    parser.add_argument(
-        "--precision",
-        choices=("fp32", "bf16"),
-        default=default_precision(non_mlx="fp32"),
-        help="the trunk's precision",
+    parser = design_bench_parser(
+        __doc__,
+        kernels=(*KERNELS, "auto"),
+        objectives=OBJECTIVES,
+        precision=True,
+        microbatch=True,
+        microbatch_default=None,
+        microbatch_help="designs differentiated at once (default: the loss's, one)",
+        recycling_steps=1,
+        sampling_steps=1,
+        sweep_kernels=KERNELS,
+        sweep_variants=tuple(VARIANTS),
+        sweep_help="every kernel, objective and variant, cold then warm",
+        triton_cache_dir=True,
     )
-    parser.add_argument("--variants", default=",".join(VARIANTS), help="--sweep: comma-separated of fp32,bf16")
-    parser.add_argument("--tiny", action="store_true", help="a tiny model (a smoke test of this script)")
+    parser.add_argument("--model", choices=("protenix2", "mol1"), default="protenix2")
     parser.add_argument("--released", action="store_true", help="load the selected model's released weights")
     parser.add_argument(
         "--compare-precision", action="store_true", help="fp32 against bf16 gradients (cosine), same inputs"
     )
     parser.add_argument("--compare-kernels", action="store_true", help="XLA against highpairformer gradients")
-    parser.add_argument("--target-length", type=int, default=150)
-    parser.add_argument("--binder-length", type=int, default=100)
-    parser.add_argument("--designs", type=int, default=1, help="designs per step (the leading axis of [B, L, 20])")
-    parser.add_argument(
-        "--microbatch", type=int, default=None, help="designs differentiated at once (default: the loss's, one)"
-    )
-    parser.add_argument("--recycling-steps", type=int, default=1)
-    parser.add_argument("--sampling-steps", type=int, default=1)
-    parser.add_argument("--no-remat", action="store_true")
     parser.add_argument("--full-recycling-gradient", action="store_true", help="differentiate every recycle")
-    parser.add_argument("--runs", type=int, default=5, help="steady-state calls to time")
     parser.add_argument(
         "--transition-budget", type=int, default=None, help="bytes per transition row chunk (0: unchunked)"
     )
     parser.add_argument("--breakdown", action="store_true", help="time each trunk component's forward and backward")
-    parser.add_argument("--cache-dir", default=None, help="JAX compilation cache directory (this process)")
     parser.add_argument("--profile-dir", default=None, help="record one steady design step's JAX profile")
-    parser.add_argument("--triton-cache-dir", default=None)
-    parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args(argv)
 
 
 def random_model(tiny: bool, key: Any, *, model: str = "protenix2") -> Any:
     import equinox as eqx
-    import jax
     import jax.numpy as jnp
 
     from mufold.models.protenix2.inference import prepare
@@ -79,22 +73,12 @@ def random_model(tiny: bool, key: Any, *, model: str = "protenix2") -> Any:
         from mufold.models.protenix2.tests._tiny import TINY
 
         config = TINY if tiny else protenix_v2()
-    shape = eqx.filter_eval_shape(Protenix, config, key=key)
-    bins = (shape.confidence_head.lower_bins, shape.confidence_head.upper_bins)
-    leaves, structure = jax.tree.flatten(shape)
-    keys = jax.random.split(key, len(leaves))
-    filled = [
-        (1.0 / max(1, leaf.shape[-1]) ** 0.5 + 0.3 * (len(leaf.shape) == 1)) * jax.random.normal(k, leaf.shape)
-        if isinstance(leaf, jax.ShapeDtypeStruct) and jnp.issubdtype(leaf.dtype, jnp.floating)
-        else leaf
-        for leaf, k in zip(leaves, keys, strict=True)
-    ]
-    model = jax.tree.unflatten(structure, filled)
+    net = random_model_tree(Protenix, config, key=key)
     lower = jnp.arange(3.25, 52.0, 1.25)
     upper = jnp.concatenate([lower[1:], jnp.array([1e6])])
-    assert lower.shape == bins[0].shape
-    model = eqx.tree_at(lambda m: (m.confidence_head.lower_bins, m.confidence_head.upper_bins), model, (lower, upper))
-    return prepare(model)
+    assert lower.shape == net.confidence_head.lower_bins.shape
+    net = eqx.tree_at(lambda m: (m.confidence_head.lower_bins, m.confidence_head.upper_bins), net, (lower, upper))
+    return prepare(net)
 
 
 def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
@@ -105,9 +89,6 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
 
         transition.INTERMEDIATE_BUDGET = args.transition_budget or 1 << 62
 
-    from mufold import Assembly, Protein
-    from mufold.alphabet import AMINO_ACIDS
-    from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
     from mufold.design.evaluation import Unset
     from mufold.models.protenix2.design import ProtenixDesignLoss
     from mufold.models.protenix2.design_features import ProtenixDesignFeatures
@@ -119,26 +100,17 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         from mufold.models.protenix2.data import features_for_job
         from mufold.models.protenix2.inference import load_model
 
-    key = jax.random.key(args.seed)
-    k_model, k_x = jax.random.split(key)
-    if args.released:
-        model = load_model().result()
-    else:
-        model = random_model(args.tiny, k_model, model=args.model)
-    rng = np.random.default_rng(args.seed)
-    target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = features_for_job(Assembly((Protein("G" * args.binder_length), Protein(target))), ref_pos_augment=False)
-    rows = np.flatnonzero(np.asarray(job.features["asym_id"]) == 0)
-    features = ProtenixDesignFeatures(job, rows)
-    objective = (
-        BinderTargetContact() + WithinBinderContact()
-        if args.objective == "contact"
-        else PLDDTLoss() + BinderTargetPAE() + IPTMLoss()
+    k_model, k_x = jax.random.split(jax.random.key(args.seed))
+    model = load_model().result() if args.released else random_model(args.tiny, k_model, model=args.model)
+    job = features_for_job(
+        synthetic_design_job(args.binder_length, args.target_length, args.seed, ids=None),
+        ref_pos_augment=False,
     )
+    rows = np.flatnonzero(np.asarray(job.features["asym_id"]) == 0)
     loss = ProtenixDesignLoss(
         model,
-        features,
-        output_loss=objective,
+        ProtenixDesignFeatures(job, rows),
+        output_loss=design_objective(args.objective),
         kernel=args.kernel,
         trunk_precision=args.precision,
         remat=not args.no_remat,
@@ -148,27 +120,27 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         batch_size=Unset.DEFAULT if args.microbatch is None else args.microbatch,
         stop_recycling_gradient=not args.full_recycling_gradient,
     )
-    x = jax.nn.softmax(jax.random.normal(k_x, (args.designs, args.binder_length, 20)))
-    return loss, x, jax.random.split(jax.random.key(args.seed + 1), args.designs)
+    x, keys = design_inputs(k_x, args.designs, args.binder_length, args.seed)
+    return loss, x, keys
 
 
 def run_one(args: argparse.Namespace) -> dict[str, Any]:
-    from mufold.benchmark import time_design_step
-
-    _, report = time_design_step(
-        lambda: build(args), runs=args.runs, cache_dir=args.cache_dir, profile_dir=args.profile_dir
+    return run_design_bench(
+        build,
+        args,
+        fields=(
+            "model",
+            "kernel",
+            "objective",
+            "precision",
+            "target_length",
+            "binder_length",
+            "designs",
+            "recycling_steps",
+            "sampling_steps",
+        ),
+        profile_dir=args.profile_dir,
     )
-    return {
-        "model": args.model,
-        "kernel": args.kernel,
-        "objective": args.objective,
-        "precision": args.precision,
-        "target_length": args.target_length,
-        "binder_length": args.binder_length,
-        "designs": args.designs,
-        "recycling_steps": args.recycling_steps,
-        "sampling_steps": args.sampling_steps,
-    } | report
 
 
 def breakdown(args: argparse.Namespace) -> dict[str, Any]:
@@ -369,24 +341,12 @@ def _with(args: argparse.Namespace, **changes: Any) -> argparse.Namespace:
 
 def sweep(args: argparse.Namespace) -> None:
     forwarded = [
+        *common_sweep_args(args),
         *("--model", args.model),
-        *("--target-length", str(args.target_length)),
-        *("--binder-length", str(args.binder_length)),
-        *("--designs", str(args.designs)),
-        *("--recycling-steps", str(args.recycling_steps)),
-        *("--sampling-steps", str(args.sampling_steps)),
-        *("--runs", str(args.runs)),
-        *("--seed", str(args.seed)),
+        *(("--transition-budget", str(args.transition_budget)) if args.transition_budget is not None else ()),
+        *(("--released",) if args.released else ()),
+        *(("--full-recycling-gradient",) if args.full_recycling_gradient else ()),
     ]
-    if args.transition_budget is not None:
-        forwarded += ["--transition-budget", str(args.transition_budget)]
-    for flag, on in (("--no-remat", args.no_remat), ("--tiny", args.tiny), ("--released", args.released)):
-        if on:
-            forwarded.append(flag)
-    if args.full_recycling_gradient:
-        forwarded.append("--full-recycling-gradient")
-    if args.microbatch is not None:
-        forwarded += ["--microbatch", str(args.microbatch)]
     sweep_benchmark(
         "mufold.models.protenix2.bench",
         args,

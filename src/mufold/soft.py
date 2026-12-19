@@ -28,7 +28,6 @@ __all__ = [
     "resolve_soft_rows",
     "rounded",
     "rounded_metadata",
-    "sequence_input",
     "straight_through",
     "straight_through_inputs",
     "update_profile_query",
@@ -55,22 +54,12 @@ def _straight_through_jvp(primals: tuple, tangents: tuple) -> tuple:
     return rounded(x), dx
 
 
-_apply_straight_through = straight_through
-
-
 def straight_through_inputs(names: Any) -> frozenset[str]:
     """Validated names of the sequence inputs to feed straight-through (rounded forward, soft gradient)."""
     found = frozenset(names)
     if unknown := sorted(found - set(SEQUENCE_INPUTS)):
         raise ValueError(f"unknown sequence inputs {unknown}; choose from {SEQUENCE_INPUTS}")
     return found
-
-
-def sequence_input(
-    probabilities: jax.Array, name: str, straight_through_inputs: frozenset[str], columns: Any, width: int
-) -> jax.Array:
-    """`[L, width]`: the design's sequence as the model's input `name` (one of `SEQUENCE_INPUTS`)."""
-    return encode_soft_channel(probabilities, name, straight_through_inputs, columns, width)
 
 
 type AtomTopology = Literal["argmax", "base_sequence"]
@@ -216,6 +205,27 @@ def _update_a3m_query(a3m: str | None, sequence: str) -> str | None:
     return "".join(out)
 
 
+def _collect_soft_overrides(
+    soft: SoftInputs,
+    resolve_positions: Callable[[SoftSequence], Sequence[int]],
+) -> tuple[tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray], dict[str, dict[int, str]]]:
+    probs_by_pos: dict[tuple[str, int], np.ndarray] = {}
+    rounded_residues: list[RoundedResidue] = []
+    overrides_by_chain: dict[str, dict[int, str]] = {}
+    for item in soft.sequence:
+        positions = resolve_positions(item)
+        chain_map = overrides_by_chain.setdefault(item.chain_id, {})
+        for pos, row in zip(positions, item.probabilities, strict=True):
+            key = (item.chain_id, pos)
+            if key in probs_by_pos:
+                raise ValueError(f"duplicate soft sequence override at chain {item.chain_id!r}, position {pos}")
+            probs_by_pos[key] = row
+            letter = AMINO_ACIDS[int(np.argmax(row))]
+            chain_map[pos] = letter
+            rounded_residues.append(RoundedResidue(item.chain_id, pos, letter))
+    return tuple(rounded_residues), probs_by_pos, overrides_by_chain
+
+
 def materialize_soft_job(
     job: Assembly, soft: SoftInputs
 ) -> tuple[Assembly, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray]]:
@@ -229,11 +239,7 @@ def materialize_soft_job(
         for cid in cids:
             chain_owner[cid] = (entry_idx, entry)
 
-    probs_by_pos: dict[tuple[str, int], np.ndarray] = {}
-    rounded: list[RoundedResidue] = []
-    overrides_by_chain: dict[str, dict[int, str]] = {}
-
-    for item in soft.sequence:
+    def _positions_for_assembly(item: SoftSequence) -> tuple[int, ...]:
         if item.chain_id not in chain_owner:
             raise ValueError(f"soft sequence references unknown chain {item.chain_id!r}")
         _, entry = chain_owner[item.chain_id]
@@ -250,24 +256,19 @@ def materialize_soft_job(
         else:
             positions = item.positions
         modified = {mod.position for mod in entry.modifications}
-        chain_map = overrides_by_chain.setdefault(item.chain_id, {})
-        for pos, row in zip(positions, item.probabilities, strict=True):
+        for pos in positions:
             if not 1 <= pos <= seq_len:
                 raise ValueError(f"soft sequence position {pos} is outside chain {item.chain_id!r} (length {seq_len})")
             if pos in modified:
                 raise ValueError(
                     f"soft sequence position {pos} on chain {item.chain_id!r} overlaps a residue modification"
                 )
-            key = (item.chain_id, pos)
-            if key in probs_by_pos:
-                raise ValueError(f"duplicate soft sequence override at chain {item.chain_id!r}, position {pos}")
-            probs_by_pos[key] = row
-            letter = AMINO_ACIDS[int(np.argmax(row))]
-            chain_map[pos] = letter
-            rounded.append(RoundedResidue(item.chain_id, pos, letter))
+        return positions
+
+    rounded_tuple, probs_by_pos, overrides_by_chain = _collect_soft_overrides(soft, _positions_for_assembly)
 
     if soft.atom_topology == "base_sequence":
-        return job, tuple(rounded), probs_by_pos
+        return job, rounded_tuple, probs_by_pos
 
     new_entries = []
     for entry, cids in zip(job.components, assigned, strict=True):
@@ -303,7 +304,7 @@ def materialize_soft_job(
                         paired_msa=_update_a3m_query(entry.paired_msa, seq),
                     )
                 )
-    return replace(job, components=tuple(new_entries)), tuple(rounded), probs_by_pos
+    return replace(job, components=tuple(new_entries)), rounded_tuple, probs_by_pos
 
 
 def prepare_soft_inputs[P: PreparedJob](
@@ -314,9 +315,8 @@ def prepare_soft_inputs[P: PreparedJob](
     if isinstance(job, PreparedJob):
         if soft.atom_topology == "argmax":
             raise ValueError("soft_inputs with atom_topology='argmax' requires an Assembly, not a prebuilt JobFeatures")
-        probs_by_pos: dict[tuple[str, int], np.ndarray] = {}
-        rounded: list[RoundedResidue] = []
-        for item in soft.sequence:
+
+        def _positions_for_prepared(item: SoftSequence) -> tuple[int, ...]:
             chain_rows = np.flatnonzero(job.token_chain_id == item.chain_id)
             if len(chain_rows) == 0:
                 raise ValueError(f"soft sequence references unknown chain {item.chain_id!r}")
@@ -331,16 +331,11 @@ def prepare_soft_inputs[P: PreparedJob](
                         f"full-chain soft sequence for {item.chain_id!r} has {len(item.probabilities)} rows "
                         f"but prepared chain has {len(chain_rows)} tokens"
                     )
-                positions = tuple(int(r) for r in job.token_res_id[chain_rows])
-            else:
-                positions = item.positions
-            for pos, row in zip(positions, item.probabilities, strict=True):
-                key = (item.chain_id, pos)
-                if key in probs_by_pos:
-                    raise ValueError(f"duplicate soft sequence override at chain {item.chain_id!r}, position {pos}")
-                probs_by_pos[key] = row
-                rounded.append(RoundedResidue(item.chain_id, pos, AMINO_ACIDS[int(np.argmax(row))]))
-        return job, tuple(rounded), probs_by_pos
+                return tuple(int(r) for r in job.token_res_id[chain_rows])
+            return item.positions
+
+        rounded_tuple, probs_by_pos, _ = _collect_soft_overrides(soft, _positions_for_prepared)
+        return job, rounded_tuple, probs_by_pos
     materialized, rounded_tuple, probs_by_pos = materialize_soft_job(job, soft)
     return featurize(materialized), rounded_tuple, probs_by_pos
 
@@ -365,7 +360,7 @@ class SoftChannels(NamedTuple):
 def encode_soft_channel(
     probs: jax.Array | np.ndarray,
     channel: str,
-    straight_through: Collection[str],
+    rounded_channels: Collection[str],
     aa_columns: Sequence[int] | jax.Array | np.ndarray,
     vocab_size: int,
 ) -> jax.Array:
@@ -375,8 +370,8 @@ def encode_soft_channel(
     p = jnp.asarray(probs)
     if not jnp.issubdtype(p.dtype, jnp.floating):
         p = p.astype(jnp.float32)
-    if channel in straight_through:
-        p = _apply_straight_through(p)
+    if channel in rounded_channels:
+        p = straight_through(p)
     return jnp.zeros((p.shape[0], vocab_size), dtype=p.dtype).at[:, jnp.asarray(aa_columns, dtype=jnp.int32)].set(p)
 
 

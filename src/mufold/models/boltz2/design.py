@@ -32,9 +32,8 @@ from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_pr
 from mufold.soft import (
     DEFAULT_STRAIGHT_THROUGH,
     SEQUENCE_INPUTS,
-    SoftChannels,
+    encode_soft_channels,
     inject_soft_sequence,
-    sequence_input,
     straight_through_inputs,
 )
 from mufold.weights import resolve_model
@@ -46,9 +45,7 @@ def sequence_features(
     """Replace mutable query positions, retaining fixed MSA rows and gap counts."""
     rounded_inputs = straight_through_inputs(straight_through)
     columns = jnp.asarray([const.token_ids[const.prot_letter_to_token[a]] for a in AMINO_ACIDS])
-    channels = SoftChannels(
-        *(sequence_input(probabilities, name, rounded_inputs, columns, const.num_tokens) for name in SEQUENCE_INPUTS)
-    )
+    channels = encode_soft_channels(probabilities, rounded_inputs, columns, const.num_tokens)
     msa_mask = features.get("msa_mask")
     denom = (
         jnp.maximum(jnp.asarray(msa_mask, dtype=jnp.float32)[:, rows].sum(axis=0), 1.0)

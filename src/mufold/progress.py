@@ -169,9 +169,7 @@ class ProgressObserver:
     def on_msa_download(self, received: int, total: int | None) -> None:
         pass
 
-    def on_msa_complete(
-        self, num_sequences: int | None = None, *, cached: bool = False, skipped: bool = False
-    ) -> None:
+    def on_msa_complete(self, num_sequences: int | None = None, *, cached: bool = False, skipped: bool = False) -> None:
         pass
 
     def on_compile_start(self, stage_names: Sequence[str], *, cached: bool = False, lazy: bool = False) -> None:
@@ -362,6 +360,16 @@ def _step_dependency(tree: Any) -> Any | None:
     return None
 
 
+def _emit_anchored(callback: Callable[..., None], *args: Any, dep: Any = None) -> None:
+    import jax
+
+    wait = None if dep is None else _step_dependency(dep)
+    if wait is None:
+        jax.debug.callback(callback, *args)
+    else:
+        jax.debug.callback(lambda *cb_args: callback(*cb_args[:-1]), *args, wait)
+
+
 def emit_step(stage: str, step_index: Any, total: int, dep: Any = None) -> None:
     """Emit a per-step progress callback from inside a traced JAX loop when observed.
 
@@ -370,13 +378,7 @@ def emit_step(stage: str, step_index: Any, total: int, dep: Any = None) -> None:
     """
     if not step_callbacks_enabled():
         return
-    import jax
-
-    wait = None if dep is None else _step_dependency(dep)
-    if wait is None:
-        jax.debug.callback(lambda index: _notify_step(stage, index, total), step_index)
-    else:
-        jax.debug.callback(lambda index, _wait: _notify_step(stage, index, total), step_index, wait)
+    _emit_anchored(lambda index: _notify_step(stage, index, total), step_index, dep=dep)
 
 
 def emit_trunk_block(block_index: Any, total_blocks: int, dep: Any = None, *, offset: int = 0) -> None:
@@ -384,23 +386,13 @@ def emit_trunk_block(block_index: Any, total_blocks: int, dep: Any = None, *, of
     ctx = active_recycle()
     if ctx is None or total_blocks <= 0:
         return
-    import jax
-
     pass_index, total_passes = ctx
-    wait = None if dep is None else _step_dependency(dep)
-    if wait is None:
-        jax.debug.callback(
-            lambda p, b: _notify_trunk_block(p, b, offset, total_blocks, total_passes),
-            pass_index,
-            block_index,
-        )
-    else:
-        jax.debug.callback(
-            lambda p, b, _wait: _notify_trunk_block(p, b, offset, total_blocks, total_passes),
-            pass_index,
-            block_index,
-            wait,
-        )
+    _emit_anchored(
+        lambda p, b: _notify_trunk_block(p, b, offset, total_blocks, total_passes),
+        pass_index,
+        block_index,
+        dep=dep,
+    )
 
 
 @contextmanager

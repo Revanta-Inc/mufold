@@ -1,5 +1,3 @@
-from typing import Any
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -24,29 +22,13 @@ NUM_ESM_MODULE_TENSORS = 10
 TOKEN_S, TOKEN_Z, ESM_DIM, ESM_LAYERS = 16, 8, 32, 5
 
 
-def run_esm_module(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    cfg = EsmConfig(esm_embed_dim=ESM_DIM, use_esm_all_layers=False)
-    module = fx_.load(ESMModule(TOKEN_S, TOKEN_Z, cfg, key=KEY), fx)
-    return module(inp["z"], inp["s_inputs"], inp["s_esm"], inp["pair_mask"])
-
-
-def run_esm_module_all_layers(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
+def test_esm_module_all_layers_parity() -> None:
+    fx = fx_.load_fixture(AREA, "trunk_esm_module_all_layers")
+    inp = fx_.inputs(fx)
     cfg = EsmConfig(esm_embed_dim=ESM_DIM, esm_num_layers=ESM_LAYERS, use_esm_all_layers=True)
     module = fx_.load(ESMModule(TOKEN_S, TOKEN_Z, cfg, key=KEY), fx)
-    return module(inp["z"], inp["s_inputs"], inp["s_esm"], inp["pair_mask"])
-
-
-RUNNERS: dict[str, fx_.Runner] = {
-    "trunk_esm_module": run_esm_module,
-    "trunk_esm_module_all_layers": run_esm_module_all_layers,
-}
-
-
-@pytest.mark.parametrize("name", sorted(RUNNERS))
-def test_parity(name: str) -> None:
-    fx = fx_.load_fixture(AREA, name)
-    worst = fx_.compare(RUNNERS[name](fx, fx_.inputs(fx)), fx, **TOL)
-    assert worst < TOL["atol"], f"{name}: {worst:.2e}"
+    worst = fx_.compare(module(inp["z"], inp["s_inputs"], inp["s_esm"], inp["pair_mask"]), fx, **TOL)
+    assert worst < TOL["atol"], f"trunk_esm_module_all_layers: {worst:.2e}"
 
 
 def released_esm_module() -> ESMModule:

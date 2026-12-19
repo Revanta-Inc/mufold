@@ -2,7 +2,7 @@ import equinox as eqx
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.atoms import indexing_matrix, single_to_keys
+from mufold.nn.atoms import single_to_keys
 from mufold.nn.diffusion_transformer import (
     AdaLN,
     ConditionedTransitionBlock,
@@ -21,7 +21,6 @@ __all__ = [
     "DiffusionTransformerLayer",
     "LayerCondition",
     "TransitionCondition",
-    "indexing_matrix",
     "single_to_keys",
     "swiglu",
 ]
@@ -78,7 +77,6 @@ class AtomTransformer(eqx.Module):
         c: Float[Array, "S N D"] | None,
         biases: Array,
         mask: Float[Array, " N"],
-        matrix: Array,
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
@@ -95,7 +93,7 @@ class AtomTransformer(eqx.Module):
         mask_w = mask.reshape(K, W).astype(jnp.float32)
 
         def to_keys(x: Array) -> Array:
-            return single_to_keys(x.reshape(*x.shape[:-3], N, x.shape[-1]), matrix, W, H)
+            return single_to_keys(x.reshape(*x.shape[:-3], N, x.shape[-1]), W, H)
 
         q = self.diffusion_transformer(
             q,

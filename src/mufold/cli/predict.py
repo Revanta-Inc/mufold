@@ -20,7 +20,6 @@ from rich.console import Console
 from rich.table import Table
 from tensorferry import track_downloads
 
-from mufold.alphabet import AMINO_ACIDS_WITH_X
 from mufold.api import (
     DEFAULT_MODEL,
     file_path,
@@ -63,7 +62,6 @@ from mufold.nn.precision import Precision
 from mufold.progress import Aborted, AbortSignal, active_signal, track_progress
 from mufold.sequences import ResolvedInput, resolve_component
 
-_VALID_AA = frozenset(AMINO_ACIDS_WITH_X)
 _CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 
 
@@ -100,21 +98,6 @@ class PredictRequest:
     api_url: str | None = None
 
 
-def parse_chains(raw: Sequence[str]) -> tuple[str, ...]:
-    if isinstance(raw, str):
-        raw = (raw,)
-    parts = [part.strip().upper() for part in raw]
-    if not parts or any(not part for part in parts):
-        raise ValueError("sequences must contain at least one non-empty amino-acid sequence")
-    for index, chain in enumerate(parts):
-        if invalid := sorted(set(chain) - _VALID_AA):
-            raise ValueError(
-                f"chain {index + 1} contains unsupported amino-acid characters {''.join(invalid)!r}; "
-                "use standard one-letter codes (A-Y, X)"
-            )
-    return tuple(parts)
-
-
 def resolve_chains(raw: Sequence[str], *, client: httpx.Client | None = None) -> list[ResolvedInput]:
     """Resolve raw sequences, ``uniprot:`` / ``pdb:``, and ``dna:`` / ``rna:`` / ``smiles:`` / ``ccd:`` specs."""
     if isinstance(raw, str):
@@ -122,13 +105,6 @@ def resolve_chains(raw: Sequence[str], *, client: httpx.Client | None = None) ->
     if not raw:
         raise ValueError("sequences must contain at least one non-empty component")
     return [item for spec in raw for item in resolve_component(spec, client=client)]
-
-
-def _normalize_inputs(items: Sequence[ResolvedInput | tuple[str, str | None]]) -> list[ResolvedInput]:
-    return [
-        item if isinstance(item, ResolvedInput) else ResolvedInput(kind="protein", sequence=item[0], source=item[1])
-        for item in items
-    ]
 
 
 def resolve_run_dir(out: str, name: str | None) -> tuple[Path, str]:
@@ -393,7 +369,7 @@ def run_predict_command(
     out_console = console or Console(stderr=True)
     if request.remote:
         return _run_remote_command(request, out_console)
-    resolved_inputs = _normalize_inputs(resolve_chains(request.sequences))
+    resolved_inputs = resolve_chains(request.sequences)
     spec = resolve_model(request.model)
     if request.msa and not spec.supports_msa:
         raise ValueError(f"model {spec.spec!r} does not use MSA features; omit --msa")
@@ -500,7 +476,7 @@ def _run_remote_command(request: PredictRequest, console: Console) -> Prediction
     api_url = resolve_api_url(request.api_url)
     with remote.new_client() as client:
         access_token(client, api_url)  # Fail before searching MSAs or creating the run folder when not signed in.
-        resolved_inputs = _normalize_inputs(resolve_chains(request.sequences))
+        resolved_inputs = resolve_chains(request.sequences)
         # The API checks the model against its own catalog, which can differ from this machine's.
         job_input = _job_input(request.model.strip().lower(), resolved_inputs, request)
         msa_kinds = remote.msa_kinds(client, api_url, job_input.model) if request.msa else []

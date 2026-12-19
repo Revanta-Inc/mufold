@@ -165,12 +165,15 @@ class RichProgress(ProgressObserver):
         cap: float = 1.0,
         detail: str,
         detail_style: str = "cyan",
+        skip_if_regressed: bool = False,
     ) -> None:
         """Update a bar monotonically using the Rich task's own ``completed / total`` state."""
         task = self._progress.tasks[task_id]
         prev_frac = min(task.completed / task.total, 1.0) if task.total else 0.0
         if total is not None and total > 0:
             raw = 0.0 if completed is None else min(max(completed, 0.0) / total, cap)
+            if skip_if_regressed and raw < prev_frac:
+                return
             self._progress.update(
                 task_id, total=total, completed=max(prev_frac, raw) * total, detail=detail, detail_style=detail_style
             )
@@ -178,6 +181,10 @@ class RichProgress(ProgressObserver):
             self._progress.update(task_id, detail=detail, detail_style=detail_style)
         else:
             self._progress.update(task_id, total=None, detail=detail, detail_style=detail_style)
+
+    def _compile_total(self) -> int:
+        prev_total = int(self._progress.tasks[self._compile_id].total or 1)
+        return max(prev_total, self._compile_active, self._compile_done, 1)
 
     def track_weights(self, pendings: Sequence[Pending[Any]], downloads: DownloadProgress) -> None:
         if self._quiet:
@@ -390,8 +397,7 @@ class RichProgress(ProgressObserver):
         with self._lock:
             self._compile_active += 1
             if self._live:
-                prev_total = int(self._progress.tasks[self._compile_id].total or 1)
-                total = max(prev_total, self._compile_active, self._compile_done, 1)
+                total = self._compile_total()
                 self._update_bar(
                     self._compile_id,
                     completed=self._compile_done,
@@ -403,8 +409,7 @@ class RichProgress(ProgressObserver):
         with self._lock:
             self._compile_done += 1
             if self._live:
-                prev_total = int(self._progress.tasks[self._compile_id].total or 1)
-                total = max(prev_total, self._compile_active, self._compile_done, 1)
+                total = self._compile_total()
                 self._update_bar(
                     self._compile_id,
                     completed=self._compile_done,
@@ -417,8 +422,7 @@ class RichProgress(ProgressObserver):
             return
         with self._lock:
             self._compile_finished = True
-            prev_total = int(self._progress.tasks[self._compile_id].total or 1)
-            total = max(prev_total, self._compile_active, self._compile_done, 1)
+            total = self._compile_total()
             if self._live:
                 self._progress.update(
                     self._compile_id, total=total, completed=total, detail=f"{total}/{total}", detail_style="green"
@@ -463,19 +467,15 @@ class RichProgress(ProgressObserver):
         with self._lock:
             if (task_id := self._stage_ids.get(stage)) is None:
                 return
-            task = self._progress.tasks[task_id]
             safe_total = max(total, 1)
             clamped: int | float = min(max(completed, 0), safe_total)
-            prev_frac = min(task.completed / task.total, 1.0) if task.total else 0.0
-            if clamped / safe_total < prev_frac:
-                return
             unit = self._stage_units.get(stage, "")
-            self._progress.update(
+            self._update_bar(
                 task_id,
-                total=safe_total,
                 completed=clamped,
+                total=safe_total,
                 detail=f"{int(clamped)}/{safe_total} {unit}".strip(),
-                detail_style="cyan",
+                skip_if_regressed=True,
             )
 
     def on_stage_done(self, stage: str) -> None:

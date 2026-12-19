@@ -6,8 +6,7 @@ import argparse
 import contextlib
 import importlib
 import re
-import tempfile
-import time
+import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -17,12 +16,9 @@ from upstream._common import (
     PrecisionMode,
     SampleOutput,
     add_common_args,
-    coerce_float,
-    first_float,
-    is_seed_complete,
     load_first_json,
-    prepare_run,
-    write_seed_outputs,
+    run_inprocess_targets,
+    sample_from_conf,
 )
 
 _SEED_DIR_RE = re.compile(r"^seed_(\d+)$")
@@ -64,16 +60,7 @@ def collect_simplefold2_samples(
                 cif.with_name(f"{cif.stem.removesuffix('_sample_0')}_confidences.json"),
             )
         )
-        samples.append(
-            SampleOutput(
-                source_path=cif,
-                source_index=idx,
-                ranking_score=coerce_float(conf.get("ranking_score")),
-                ptm=coerce_float(conf.get("ptm")),
-                iptm=coerce_float(conf.get("iptm")),
-                mean_plddt=first_float(conf, "avg_plddt", "mean_plddt", "plddt"),
-            )
-        )
+        samples.append(sample_from_conf(cif, idx, conf))
     return samples
 
 
@@ -92,19 +79,17 @@ def _bf16_autocast_override(torch: Any, layers_mod: Any, enabled: bool) -> Itera
             dtype = torch.bfloat16
         return orig_ac(device_type, dtype, *args, **kwargs)
 
-    def _patched_sdpa(q: Any, k: Any, v: Any, *args: Any, **kwargs: Any) -> Any:
-        if q.dtype != v.dtype or k.dtype != v.dtype:
-            q, k = q.to(v.dtype), k.to(v.dtype)
-        return orig_sdpa(q, k, v, *args, **kwargs)
+    def _align_qkv(fn: Any) -> Any:
+        def _wrapped(q: Any, k: Any, v: Any, *args: Any, **kwargs: Any) -> Any:
+            if q.dtype != v.dtype or k.dtype != v.dtype:
+                q, k = q.to(v.dtype), k.to(v.dtype)
+            return fn(q, k, v, *args, **kwargs)
 
-    def _patched_flex(q: Any, k: Any, v: Any, *args: Any, **kwargs: Any) -> Any:
-        if q.dtype != v.dtype or k.dtype != v.dtype:
-            q, k = q.to(v.dtype), k.to(v.dtype)
-        return orig_flex(q, k, v, *args, **kwargs)
+        return _wrapped
 
     torch.autocast = _patched_ac
-    torch.nn.functional.scaled_dot_product_attention = _patched_sdpa
-    layers_mod._flex_local_attention = _patched_flex
+    torch.nn.functional.scaled_dot_product_attention = _align_qkv(orig_sdpa)
+    layers_mod._flex_local_attention = _align_qkv(orig_flex)
     try:
         yield
     finally:
@@ -114,100 +99,76 @@ def _bf16_autocast_override(torch: Any, layers_mod: Any, enabled: bool) -> Itera
 
 
 def run(args: argparse.Namespace) -> int:
-    precision: PrecisionMode
-    precision, _, seeds, targets, out_dir = prepare_run("simplefold2", args)
+    def _load(prec: PrecisionMode) -> tuple[Any, Any, Any, PrecisionMode]:
+        # Prevent benchmarks/upstream/simplefold2.py from shadowing the installed simplefold2 package.
+        here = str(Path(__file__).resolve().parent)
+        sys.path = [p for p in sys.path if p != here]
+        torch = importlib.import_module("torch")
+        sf2_mod = importlib.import_module("simplefold2.model.sf2")
+        layers_mod = importlib.import_module("simplefold2.model.layers")
+        pred_mod = importlib.import_module("simplefold2.predict")
+        scorer_mod = importlib.import_module("simplefold2.confidence.scorer")
 
-    if args.dry_run:
-        for t in targets:
-            tid = str(t["target_id"])
-            for s in seeds:
-                done = args.resume and is_seed_complete(out_dir, tid, s, args.num_samples)
-                s_seeds = sample_seeds_for_seed(s, args.num_samples)
-                msg = "SKIP (complete)" if done else f"model={args.model_name}, sample_seeds={s_seeds}"
-                print(f"[DRY-RUN] simplefold2({precision}) {tid} seed={s}: {msg}")
-        return 0
+        print(
+            f"=== Loading upstream {args.model_name} (precision={prec}, "
+            f"matmul={args.matmul_precision}, device={args.device}, confidence={not args.no_confidence}) ===",
+            flush=True,
+        )
+        confidence_model = None
+        if not args.no_confidence:
+            confidence_model = scorer_mod.ConfidenceScorer.from_pretrained(
+                args.confidence_model or scorer_mod.DEFAULT_CONFIDENCE_MODEL,
+                device="cpu" if args.offload_plm else args.device,
+                cache_dir=args.cache_dir,
+                matmul_precision=args.matmul_precision,
+            )
+            if args.atom_attention is not None:
+                confidence_model.set_atom_attention(args.atom_attention)
 
-    import sys
-
-    # Prevent benchmarks/upstream/simplefold2.py from shadowing the installed simplefold2 package.
-    here = str(Path(__file__).resolve().parent)
-    sys.path = [p for p in sys.path if p != here]
-    torch = importlib.import_module("torch")
-    sf2_mod = importlib.import_module("simplefold2.model.sf2")
-    layers_mod = importlib.import_module("simplefold2.model.layers")
-    pred_mod = importlib.import_module("simplefold2.predict")
-    scorer_mod = importlib.import_module("simplefold2.confidence.scorer")
-
-    print(
-        f"=== Loading upstream {args.model_name} (precision={precision}, "
-        f"matmul={args.matmul_precision}, device={args.device}, confidence={not args.no_confidence}) ===",
-        flush=True,
-    )
-    confidence_model = None
-    if not args.no_confidence:
-        confidence_model = scorer_mod.ConfidenceScorer.from_pretrained(
-            args.confidence_model or scorer_mod.DEFAULT_CONFIDENCE_MODEL,
-            device="cpu" if args.offload_plm else args.device,
+        model = sf2_mod.SF2Model.from_pretrained(
+            args.model_name,
+            device=args.device,
+            esmc=args.esmc,
+            e1=args.e1,
             cache_dir=args.cache_dir,
             matmul_precision=args.matmul_precision,
+            offload_plm=args.offload_plm,
         )
         if args.atom_attention is not None:
-            confidence_model.set_atom_attention(args.atom_attention)
+            model.set_atom_attention(args.atom_attention)
+        model.sampler.progress = False
+        predictor = pred_mod.Predictor(model, offload_plm=args.offload_plm, confidence_model=confidence_model)
+        return torch, layers_mod, predictor, prec
 
-    model = sf2_mod.SF2Model.from_pretrained(
-        args.model_name,
-        device=args.device,
-        esmc=args.esmc,
-        e1=args.e1,
-        cache_dir=args.cache_dir,
-        matmul_precision=args.matmul_precision,
-        offload_plm=args.offload_plm,
+    def _run_seed(
+        rt: tuple[Any, Any, Any, PrecisionMode], qpath: Path, target: dict[str, Any], seed: int, wdir: Path
+    ) -> list[SampleOutput]:
+        torch, layers_mod, predictor, prec = rt
+        tid, s_seeds = str(target["target_id"]), sample_seeds_for_seed(seed, args.num_samples)
+        with _bf16_autocast_override(torch, layers_mod, prec == "bf16"):
+            results = predictor.run(
+                qpath,
+                wdir,
+                seeds=s_seeds,
+                msa_mode="auto",
+                force=True,
+                overwrite=True,
+                smiles_to_ccd=True,
+            )
+        if tid in results and "error" in results[tid]:
+            raise RuntimeError(f"upstream simplefold2 failed on {tid}: {results[tid]['error']}")
+        return collect_simplefold2_samples(wdir, tid, sample_seeds=s_seeds)
+
+    return run_inprocess_targets(
+        "simplefold2",
+        args,
+        dry_run_msg=lambda _t, s, _p: (
+            f"model={args.model_name}, sample_seeds={sample_seeds_for_seed(s, args.num_samples)}"
+        ),
+        load_runtime=_load,
+        prepare_target=lambda _rt, t: Path(t["query_path"]),
+        run_seed=_run_seed,
     )
-    if args.atom_attention is not None:
-        model.set_atom_attention(args.atom_attention)
-    model.sampler.progress = False
-    predictor = pred_mod.Predictor(model, offload_plm=args.offload_plm, confidence_model=confidence_model)
-
-    for i, target in enumerate(targets, start=1):
-        tid = str(target["target_id"])
-        qpath = Path(target["query_path"])
-        for seed in seeds:
-            if args.resume and is_seed_complete(out_dir, tid, seed, args.num_samples):
-                print(f"[{i:02d}/{len(targets):02d}] simplefold2({precision}) {tid} seed={seed}: SKIP (complete)")
-                continue
-            s_seeds = sample_seeds_for_seed(seed, args.num_samples)
-            with tempfile.TemporaryDirectory(prefix=f"simplefold2_{tid}_s{seed}_") as tmp:
-                wdir = Path(tmp)
-                t0 = time.perf_counter()
-                with _bf16_autocast_override(torch, layers_mod, precision == "bf16"):
-                    results = predictor.run(
-                        qpath,
-                        wdir,
-                        seeds=s_seeds,
-                        msa_mode="auto",
-                        force=True,
-                        overwrite=True,
-                        smiles_to_ccd=True,
-                    )
-                wall_s = time.perf_counter() - t0
-                if tid in results and "error" in results[tid]:
-                    raise RuntimeError(f"upstream simplefold2 failed on {tid}: {results[tid]['error']}")
-                samples = collect_simplefold2_samples(wdir, tid, sample_seeds=s_seeds)
-                write_seed_outputs(
-                    out_dir,
-                    target_id=tid,
-                    model="simplefold2",
-                    precision=precision,
-                    seed=seed,
-                    wall_s=wall_s,
-                    samples=samples,
-                )
-                print(
-                    f"[{i:02d}/{len(targets):02d}] simplefold2({precision}) {tid} s={seed} "
-                    f"{wall_s:.1f}s ({len(samples)} samples)",
-                    flush=True,
-                )
-    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

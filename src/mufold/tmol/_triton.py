@@ -295,14 +295,34 @@ def _hb_poly_vd(x, kind: tl.constexpr, hb_idx, active, hb_polys_ptr):
     b0 = tl.load(hb_polys_ptr + base + 15, mask=active, other=0.0)
     b1 = tl.load(hb_polys_ptr + base + 16, mask=active, other=0.0)
 
-    val = tl.load(hb_polys_ptr + base + 0, mask=active, other=0.0)
-    dval = 0.0 * x
-    for k in tl.static_range(1, 11):
-        dval = dval * x + val
-        val = val * x + tl.load(hb_polys_ptr + base + k, mask=active, other=0.0)
+    below = x < lo
+    above = x > hi
+    span = r1 - r0
+    safe_span = tl.where(span > 0.0, span, 1.0)
+    inv_span = tl.where(span > 0.0, 1.0 / safe_span, 0.0)
+    clipped = tl.where(below, r0, tl.where(above, r1, x))
+    sc = (2.0 * clipped - r0 - r1) * inv_span
 
-    in_bounds = (x >= lo) & (x <= hi) & (r1 > r0)
-    return tl.where(x < lo, b0, tl.where(x > hi, b1, val)), tl.where(in_bounds, dval, 0.0)
+    c1 = 0.0 * x
+    c2 = 0.0 * x
+    dc1 = 0.0 * x
+    dc2 = 0.0 * x
+    for i in tl.static_range(0, 10):
+        k = 10 - i
+        coeff = tl.load(hb_polys_ptr + base + k, mask=active, other=0.0)
+        nc1 = 2.0 * sc * c1 - c2 + coeff
+        ndc1 = 2.0 * c1 + 2.0 * sc * dc1 - dc2
+        c2 = c1
+        c1 = nc1
+        dc2 = dc1
+        dc1 = ndc1
+
+    c0 = tl.load(hb_polys_ptr + base + 0, mask=active, other=0.0)
+    val = sc * c1 - c2 + c0
+    dval = (c1 + sc * dc1 - dc2) * (2.0 * inv_span)
+
+    in_bounds = (~below) & (~above) & (span > 0.0)
+    return tl.where(below, b0, tl.where(above, b1, val)), tl.where(in_bounds, dval, 0.0)
 
 
 @_jit
@@ -327,10 +347,20 @@ def _angle_vd(ux, uy, uz, vx, vy, vz):
 
 @_jit
 def _base_angle_vd(bx, by, bz, ax, ay, az, hx, hy, hz, hb_idx, active, hb_polys_ptr):
-    ang, gux, guy, guz, gvx, gvy, gvz = _angle_vd(bx - ax, by - ay, bz - az, hx - ax, hy - ay, hz - az)
-    e, de = _hb_poly_vd(ang, 2, hb_idx, active, hb_polys_ptr)
-    gbx, gby, gbz, ghx, ghy, ghz = de * gux, de * guy, de * guz, de * gvx, de * gvy, de * gvz
-    return e, gbx, gby, gbz, -(gbx + ghx), -(gby + ghy), -(gbz + ghz), ghx, ghy, ghz
+    ahx, ahy, ahz = hx - ax, hy - ay, hz - az
+    bax, bay, baz = ax - bx, ay - by, az - bz
+    ahn = tl.sqrt(ahx * ahx + ahy * ahy + ahz * ahz)
+    ban = tl.sqrt(bax * bax + bay * bay + baz * baz)
+    ahn_s = tl.where(ahn > 0.0, ahn, 1.0)
+    ban_s = tl.where(ban > 0.0, ban, 1.0)
+    cosv = (ahx * bax + ahy * bay + ahz * baz) / (ahn_s * ban_s)
+    e, de = _hb_poly_vd(cosv, 2, hb_idx, active, hb_polys_ptr)
+    inv_ab = de / (ahn_s * ban_s)
+    c_ah = de * cosv / (ahn_s * ahn_s)
+    c_ba = de * cosv / (ban_s * ban_s)
+    gahx, gahy, gahz = inv_ab * bax - c_ah * ahx, inv_ab * bay - c_ah * ahy, inv_ab * baz - c_ah * ahz
+    gbax, gbay, gbaz = inv_ab * ahx - c_ba * bax, inv_ab * ahy - c_ba * bay, inv_ab * ahz - c_ba * baz
+    return e, -gbax, -gbay, -gbaz, gbax - gahx, gbay - gahy, gbaz - gahz, gahx, gahy, gahz
 
 
 @_jit

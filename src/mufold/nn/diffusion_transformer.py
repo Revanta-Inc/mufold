@@ -693,7 +693,6 @@ def prepare_atom_transformers(
     ):
         key_mask = single_to_keys(
             atom_pad_mask.astype(jnp.float32)[..., None],
-            None,
             encoder.attn_window_queries,
             encoder.attn_window_keys,
         )[..., 0]

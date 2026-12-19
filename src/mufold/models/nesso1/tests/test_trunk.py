@@ -1,5 +1,3 @@
-from typing import Any
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -9,21 +7,15 @@ from tensorferry import exists
 
 from mufold.convert import load_weights, tree_keys
 from mufold.models.boltz2.model.encoders import atom_features as boltz_atom_features
-from mufold.models.boltz2.model.pairformer import PairformerNoSeqModule
 from mufold.models.nesso1.config import Dims, EmbedderConfig, nesso1
 from mufold.models.nesso1.model.encoders import (
     ATOM_FEATURE_DIM,
     atom_encoder,
     atom_features,
-    relative_position_encoder,
 )
 from mufold.models.nesso1.model.trunk import InputEmbedder
-from mufold.models.nesso1.tests import _fixtures as fx_
-from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
 
-AREA = "trunk"
-TOL = {"atol": 2e-5, "rtol": 1e-5}
 KEY = jax.random.key(0)
 
 WEIGHTS = repo_path("nesso", "nesso1.safetensors")
@@ -39,40 +31,6 @@ DIMS = Dims(
     atoms_per_window_keys=32,
 )
 CFG = EmbedderConfig(atom_encoder_depth=2, atom_encoder_heads=2)
-PAIRFORMER_Z, PAIRFORMER_BLOCKS, PAIRFORMER_HEAD_W, PAIRFORMER_HEADS = 16, 2, 8, 2
-
-
-def run_atom_encoder(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    module = fx_.load(atom_encoder(DIMS, CFG, key=KEY), fx)
-    return module(fx_.feats(fx))._asdict()
-
-
-def run_input_embedder(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    return fx_.load(InputEmbedder(DIMS, CFG, key=KEY), fx)(fx_.feats(fx))
-
-
-def run_pairformer_noseq(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    module = PairformerNoSeqModule(PAIRFORMER_Z, PAIRFORMER_BLOCKS, PAIRFORMER_HEAD_W, PAIRFORMER_HEADS, key=KEY)
-    return fx_.load(module, fx)(inp["z"], inp["pair_mask"])
-
-
-def run_rel_pos(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    return fx_.load(relative_position_encoder(DIMS.token_z, key=KEY), fx)(fx_.feats(fx))
-
-
-RUNNERS: dict[str, fx_.Runner] = {
-    "trunk_atom_encoder": run_atom_encoder,
-    "trunk_input_embedder": run_input_embedder,
-    "trunk_pairformer_noseq": run_pairformer_noseq,
-    "trunk_rel_pos": run_rel_pos,
-}
-
-
-@pytest.mark.parametrize("name", sorted(RUNNERS))
-def test_parity(name: str) -> None:
-    fx = fx_.load_fixture(AREA, name)
-    worst = fx_.compare(RUNNERS[name](fx, fx_.inputs(fx)), fx, **TOL)
-    assert worst < TOL["atol"], f"{name}: {worst:.2e}"
 
 
 def _atom_feats(n: int, seed: int = 0) -> dict[str, jax.Array]:

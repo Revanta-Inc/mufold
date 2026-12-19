@@ -10,10 +10,9 @@ from mufold.models.promera.model.confidence import ConfidenceModule, ContactModu
 from mufold.models.promera.model.diffusion import AtomDiffusion
 from mufold.models.promera.model.encoders import RelativePositionEncoder
 from mufold.models.promera.model.trunk import DistogramModule, InputEmbedder, MSAModule, PairformerModule
-from mufold.models.promera.nn import linear
 from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.linear import Linear
+from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
 

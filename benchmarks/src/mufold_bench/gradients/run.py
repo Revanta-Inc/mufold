@@ -20,7 +20,9 @@ from mufold_bench.gradients.checks import run_bundle_tier
 SCHEMA_VERSION = 1
 TIER_NAMES: dict[int, str] = {1: "fd", 2: "parity", 3: "descent"}
 TIER_TABLES: dict[int, TableSpec] = {
-    1: store.GRADIENTS_FD_TABLE, 2: store.GRADIENTS_PARITY_TABLE, 3: store.GRADIENTS_DESCENT_TABLE,
+    1: store.GRADIENTS_FD_TABLE,
+    2: store.GRADIENTS_PARITY_TABLE,
+    3: store.GRADIENTS_DESCENT_TABLE,
 }
 
 
@@ -69,7 +71,8 @@ def gradient_record_to_rows(rec: Mapping[str, Any]) -> tuple[TableSpec, list[dic
     }
     if tier in (1, 3):
         table, container, col = (
-            (store.GRADIENTS_FD_TABLE, "paths", "path") if tier == 1
+            (store.GRADIENTS_FD_TABLE, "paths", "path")
+            if tier == 1
             else (store.GRADIENTS_DESCENT_TABLE, "modes", "mode")
         )
         items = rec.get(container) or {}
@@ -89,23 +92,42 @@ def gradient_record_to_rows(rec: Mapping[str, Any]) -> tuple[TableSpec, list[dic
     for pname, p in paths.items():
         comps = p.get("comparisons") or {}
         if not comps:
-            rows.append({
-                **common, "path": pname, "comparison": "skip" if p.get("status") == "skip" else "error",
-                "status": p.get("status", "skip"), "passed": bool(p.get("passed", p.get("status") == "skip")),
-                "error": p.get("error") or p.get("reason"),
-            })
+            rows.append(
+                {
+                    **common,
+                    "path": pname,
+                    "comparison": "skip" if p.get("status") == "skip" else "error",
+                    "status": p.get("status", "skip"),
+                    "passed": bool(p.get("passed", p.get("status") == "skip")),
+                    "error": p.get("error") or p.get("reason"),
+                }
+            )
         for cname, c in comps.items():
-            rows.append({
-                **common, **c, "path": pname, "comparison": cname,
-                "status": c.get("status", "error"), "passed": bool(c.get("passed", False)),
-            })
+            rows.append(
+                {
+                    **common,
+                    **c,
+                    "path": pname,
+                    "comparison": cname,
+                    "status": c.get("status", "error"),
+                    "passed": bool(c.get("passed", False)),
+                }
+            )
     return store.GRADIENTS_PARITY_TABLE, rows
 
 
 def run_suite(
-    *, models: Sequence[str], tiers: Sequence[int], task: DesignTask, out_dir: Path,
-    seed: int = 42, resume: bool = False, weights: str | Path | None = None,
-    num_directions: int = 2, descent_steps: int = 5, fail_fast: bool = False,
+    *,
+    models: Sequence[str],
+    tiers: Sequence[int],
+    task: DesignTask,
+    out_dir: Path,
+    seed: int = 42,
+    resume: bool = False,
+    weights: str | Path | None = None,
+    num_directions: int = 2,
+    descent_steps: int = 5,
+    fail_fast: bool = False,
     bundle_loader: Callable[[str, DesignTask], ModelBundle] | None = None,
     tier_runner: Callable[[ModelBundle, int], dict[str, Any]] | None = None,
     env_info: dict[str, str] | None = None,
@@ -128,10 +150,16 @@ def run_suite(
 
     def _emit(model_name: str, tier: int, payload: dict[str, Any]) -> None:
         rec = {
-            "schema_version": SCHEMA_VERSION, "timestamp": datetime.now(UTC).isoformat(),
-            "model": model_name, "tier": tier, "tier_name": TIER_NAMES[tier],
-            "target_id": task.target_id, "binder_length": task.binder_length, "seed": seed,
-            **info, **payload,
+            "schema_version": SCHEMA_VERSION,
+            "timestamp": datetime.now(UTC).isoformat(),
+            "model": model_name,
+            "tier": tier,
+            "tier_name": TIER_NAMES[tier],
+            "target_id": task.target_id,
+            "binder_length": task.binder_length,
+            "seed": seed,
+            **info,
+            **payload,
         }
         table, rows = gradient_record_to_rows(rec)
         store.upsert_parquet(out_dir / table.filename, rows, table)
@@ -169,8 +197,10 @@ def run_suite(
                     if fail_fast:
                         raise
                     payload = {
-                        "status": "error", "passed": False,
-                        "wall_s": round(time.perf_counter() - t0, 3), "error": f"{type(exc).__name__}: {exc}",
+                        "status": "error",
+                        "passed": False,
+                        "wall_s": round(time.perf_counter() - t0, 3),
+                        "error": f"{type(exc).__name__}: {exc}",
                     }
                 else:
                     completed.add((model_name, tier, task.target_id, seed))
@@ -205,14 +235,25 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     task = ad.build_design_task(
-        args.target, binder_length=args.binder_length, use_msa=not args.no_msa, local_only=args.local_only,
-        cache_dir=default_cache_dir() if args.cache_dir is None else args.cache_dir.expanduser(),
-        manifest_path=args.manifest, seed=args.seed,
+        args.target,
+        binder_length=args.binder_length,
+        use_msa=not args.no_msa,
+        local_only=args.local_only,
+        cache_dir=default_cache_dir(args.cache_dir),
+        manifest_path=args.manifest,
+        seed=args.seed,
     )
     records = run_suite(
-        models=ad.resolve_model_names(args.models), tiers=parse_tiers(args.tiers), task=task, out_dir=args.out_dir,
-        seed=args.seed, resume=args.resume, weights=args.weights, num_directions=args.num_directions,
-        descent_steps=args.descent_steps, fail_fast=args.fail_fast,
+        models=ad.resolve_model_names(args.models),
+        tiers=parse_tiers(args.tiers),
+        task=task,
+        out_dir=args.out_dir,
+        seed=args.seed,
+        resume=args.resume,
+        weights=args.weights,
+        num_directions=args.num_directions,
+        descent_steps=args.descent_steps,
+        fail_fast=args.fail_fast,
     )
     return 1 if any(r.get("status") in ("fail", "error") for r in records) else 0
 

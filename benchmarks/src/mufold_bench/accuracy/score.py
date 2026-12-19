@@ -16,6 +16,7 @@ from rdkit import Chem
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import KDTree
 
+from mufold_bench._common import parse_csv
 from mufold_bench.accuracy._parsing import (
     LigandChain,
     ParsedStructure,
@@ -42,13 +43,44 @@ _LDDT_THRESHOLDS = (0.5, 1.0, 2.0, 4.0)
 _LDDT_RADIUS, _LDDT_PLI_RADIUS, _POCKET_RADIUS = 15.0, 6.0, 10.0
 _FNAT_CUTOFF, _IRMSD_CUTOFF = 5.0, 10.0
 _COVALENT_RADII: dict[str, float] = {
-    "H": 0.31, "B": 0.84, "C": 0.76, "N": 0.71, "O": 0.66, "F": 0.57,
-    "P": 1.07, "S": 1.05, "CL": 1.02, "BR": 1.20, "I": 1.39, "SI": 1.11, "SE": 1.20,
+    "H": 0.31,
+    "B": 0.84,
+    "C": 0.76,
+    "N": 0.71,
+    "O": 0.66,
+    "F": 0.57,
+    "P": 1.07,
+    "S": 1.05,
+    "CL": 1.02,
+    "BR": 1.20,
+    "I": 1.39,
+    "SI": 1.11,
+    "SE": 1.20,
 }
 _ATOMIC_NUMBERS: dict[str, int] = {
-    "H": 1, "B": 5, "C": 6, "N": 7, "O": 8, "F": 9, "NA": 11, "MG": 12, "SI": 14, "P": 15,
-    "S": 16, "CL": 17, "K": 19, "CA": 20, "MN": 25, "FE": 26, "CO": 27, "NI": 28, "CU": 29,
-    "ZN": 30, "SE": 34, "BR": 35, "I": 53,
+    "H": 1,
+    "B": 5,
+    "C": 6,
+    "N": 7,
+    "O": 8,
+    "F": 9,
+    "NA": 11,
+    "MG": 12,
+    "SI": 14,
+    "P": 15,
+    "S": 16,
+    "CL": 17,
+    "K": 19,
+    "CA": 20,
+    "MN": 25,
+    "FE": 26,
+    "CO": 27,
+    "NI": 28,
+    "CU": 29,
+    "ZN": 30,
+    "SE": 34,
+    "BR": 35,
+    "I": 53,
 }
 
 
@@ -93,12 +125,20 @@ class StructureScore:
     ligands: tuple[LigandScore, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        out = _round4({
-            "lddt_ca": self.lddt_ca, "tm_score": self.tm_score, "ca_rmsd": self.ca_rmsd,
-            "dockq": self.dockq, "i_lddt": self.i_lddt, "ligand_rmsd": self.ligand_rmsd,
-            "lddt_pli": self.lddt_pli, "clash_count": self.clash_count,
-            "finite_coords": self.finite_coords, "chain_map": dict(self.chain_map),
-        })
+        out = _round4(
+            {
+                "lddt_ca": self.lddt_ca,
+                "tm_score": self.tm_score,
+                "ca_rmsd": self.ca_rmsd,
+                "dockq": self.dockq,
+                "i_lddt": self.i_lddt,
+                "ligand_rmsd": self.ligand_rmsd,
+                "lddt_pli": self.lddt_pli,
+                "clash_count": self.clash_count,
+                "finite_coords": self.finite_coords,
+                "chain_map": dict(self.chain_map),
+            }
+        )
         if self.interfaces:
             out["interfaces"] = [_round4(item._asdict()) for item in self.interfaces]
         if self.ligands:
@@ -147,8 +187,7 @@ def compute_tm_score(true_coords: np.ndarray, pred_coords: np.ndarray, *, norm_l
         return min(1.0, best_tm), global_rmsd
 
     seeds = [(0, n)] + [
-        (s, s + fl) for fl in (n // 2, n // 4, min(n, 16)) if 4 <= fl < n
-        for s in range(0, n - fl + 1, max(4, fl // 2))
+        (s, s + fl) for fl in (n // 2, n // 4, min(n, 16)) if 4 <= fl < n for s in range(0, n - fl + 1, max(4, fl // 2))
     ]
     for start, stop in seeds:
         tm, dists = tm_from_rt(*kabsch_align(pred_coords[start:stop], true_coords[start:stop]))
@@ -204,9 +243,12 @@ def _compute_interface_pair(
         return None
 
     preserved = sum(
-        1 for r1, r2 in contacts
-        if (pr1 := map1.get(r1)) is not None and (pr2 := map2.get(r2)) is not None
-        and (a1 := p1.res_atoms.get(pr1)) is not None and (a2 := p2.res_atoms.get(pr2)) is not None
+        1
+        for r1, r2 in contacts
+        if (pr1 := map1.get(r1)) is not None
+        and (pr2 := map2.get(r2)) is not None
+        and (a1 := p1.res_atoms.get(pr1)) is not None
+        and (a2 := p2.res_atoms.get(pr2)) is not None
         and float(np.min(np.sum((a1[:, None, :] - a2[None, :, :]) ** 2, axis=-1))) < _FNAT_CUTOFF**2
     )
     fnat = preserved / len(contacts)
@@ -223,8 +265,10 @@ def _compute_interface_pair(
     else:
         irmsd = 99.0
 
-    rec, lig = ((t1, p1, map1), (t2, p2, map2)) if len(t1.rep_coords) >= len(t2.rep_coords) else (
-        (t2, p2, map2), (t1, p1, map1)
+    rec, lig = (
+        ((t1, p1, map1), (t2, p2, map2))
+        if len(t1.rep_coords) >= len(t2.rep_coords)
+        else ((t2, p2, map2), (t1, p1, map1))
     )
     t_rec, p_rec = _chain_bb(*rec)
     t_lig, p_lig = _chain_bb(*lig)
@@ -340,7 +384,8 @@ def _compute_ligand_scores(
             continue
         pocket = (
             np.min(np.linalg.norm(t_arr[:, None, :] - tl.coords[None, :, :], axis=-1), axis=1) <= _POCKET_RADIUS
-            if len(t_arr) > 0 else np.zeros(0, dtype=bool)
+            if len(t_arr) > 0
+            else np.zeros(0, dtype=bool)
         )
         n_pk = int(pocket.sum())
         R_pk, t_pk = kabsch_align(p_arr[pocket], t_arr[pocket]) if n_pk >= 3 else (R_glob, t_glob)
@@ -376,17 +421,21 @@ def score_structure(
     t_p, p_p = parse_structure(truth), parse_structure(pred)
     if not p_p.finite_coords:
         return StructureScore(
-            0.0, 0.0, float("inf"),
-            dockq=0.0 if len(t_p.polymers) > 1 else None, i_lddt=0.0 if len(t_p.polymers) > 1 else None,
-            ligand_rmsd=99.0 if t_p.ligands else None, lddt_pli=0.0 if t_p.ligands else None,
-            clash_count=0, finite_coords=False,
+            0.0,
+            0.0,
+            float("inf"),
+            dockq=0.0 if len(t_p.polymers) > 1 else None,
+            i_lddt=0.0 if len(t_p.polymers) > 1 else None,
+            ligand_rmsd=99.0 if t_p.ligands else None,
+            lddt_pli=0.0 if t_p.ligands else None,
+            clash_count=0,
+            finite_coords=False,
         )
 
     chain_map = map_polymer_chains(t_p, p_p, target=target)
     total_res = sum(len(c.rep_coords) for c in t_p.polymers.values())
     pairs = [
-        p for tc, pc in chain_map.items()
-        if len((p := shared_rep_arrays(t_p.polymers[tc], p_p.polymers[pc]))[0]) > 0
+        p for tc, pc in chain_map.items() if len((p := shared_rep_arrays(t_p.polymers[tc], p_p.polymers[pc]))[0]) > 0
     ]
     if pairs:
         t_all, p_all = np.concatenate([a for a, _ in pairs]), np.concatenate([b for _, b in pairs])
@@ -397,23 +446,34 @@ def score_structure(
 
     t_ids = list(t_p.polymers)
     ifaces = [
-        sc for i, c1 in enumerate(t_ids) for c2 in t_ids[i + 1 :]
-        if c1 in chain_map and c2 in chain_map
-        and (sc := _compute_interface_pair(
-            t_p.polymers[c1], t_p.polymers[c2], p_p.polymers[chain_map[c1]], p_p.polymers[chain_map[c2]]
-        )) is not None
+        sc
+        for i, c1 in enumerate(t_ids)
+        for c2 in t_ids[i + 1 :]
+        if c1 in chain_map
+        and c2 in chain_map
+        and (
+            sc := _compute_interface_pair(
+                t_p.polymers[c1], t_p.polymers[c2], p_p.polymers[chain_map[c1]], p_p.polymers[chain_map[c2]]
+            )
+        )
+        is not None
     ]
     ligs = _compute_ligand_scores(t_p, p_p, chain_map)
     prim = [s for s in ligs if not s.is_ion] or list(ligs)
 
     return StructureScore(
-        lddt_ca=lddt_ca, tm_score=tm_score, ca_rmsd=ca_rmsd,
+        lddt_ca=lddt_ca,
+        tm_score=tm_score,
+        ca_rmsd=ca_rmsd,
         dockq=float(np.mean([s.dockq for s in ifaces])) if ifaces else None,
         i_lddt=float(np.mean([s.i_lddt for s in ifaces])) if ifaces else None,
         ligand_rmsd=float(np.median([s.rmsd for s in prim])) if prim else None,
         lddt_pli=float(np.mean([s.lddt_pli for s in prim])) if prim else None,
-        clash_count=count_clashes(p_p.atoms), finite_coords=True,
-        chain_map=chain_map, interfaces=tuple(ifaces), ligands=ligs,
+        clash_count=count_clashes(p_p.atoms),
+        finite_coords=True,
+        chain_map=chain_map,
+        interfaces=tuple(ifaces),
+        ligands=ligs,
     )
 
 
@@ -440,7 +500,9 @@ def _find_prediction_groups(preds_dir: Path, target: TargetSpec) -> list[tuple[i
             continue
         for sub in sorted(child.iterdir()):
             if (
-                sub.is_dir() and sub.name.startswith("seed_") and sub.name[5:].lstrip("-").isdigit()
+                sub.is_dir()
+                and sub.name.startswith("seed_")
+                and sub.name[5:].lstrip("-").isdigit()
                 and (cifs := sorted(p for p in sub.iterdir() if p.is_file() and p.suffix.lower() in (".bcif", ".cif")))
             ):
                 conf = sub / "confidence.json"
@@ -449,10 +511,13 @@ def _find_prediction_groups(preds_dir: Path, target: TargetSpec) -> list[tuple[i
         return [(s, c, files) for s, (c, files) in sorted(seed_groups.items())]
 
     flat = [
-        p for p in sorted(preds_dir.rglob("*"))
-        if p.is_file() and p.suffix.lower() in (".bcif", ".cif")
+        p
+        for p in sorted(preds_dir.rglob("*"))
+        if p.is_file()
+        and p.suffix.lower() in (".bcif", ".cif")
         and (
-            p.stem.lower() in stems or p.parent.name.lower() in stems
+            p.stem.lower() in stems
+            or p.parent.name.lower() in stems
             or any(p.stem.lower().startswith((f"{s}_", f"{s}-")) for s in stems)
         )
     ]
@@ -495,8 +560,7 @@ def accuracy_record_to_rows(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
     }
     rank_by_idx = {int(s_idx): r for r, s_idx in enumerate(rec.get("ranking") or range(len(samples)))}
     return [
-        {**base, **sample, "sample_idx": idx, "rank": rank_by_idx.get(idx, idx)}
-        for idx, sample in enumerate(samples)
+        {**base, **sample, "sample_idx": idx, "rank": rank_by_idx.get(idx, idx)} for idx, sample in enumerate(samples)
     ]
 
 
@@ -518,8 +582,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
     manifest: Manifest = load_manifest(args.manifest)
-    cache_dir = default_cache_dir() if args.cache_dir is None else args.cache_dir.expanduser()
-    wanted = [t.strip() for t in args.targets.split(",") if t.strip()] if args.targets else None
+    cache_dir = default_cache_dir(args.cache_dir)
+    wanted = parse_csv(args.targets) or None
 
     all_rows, scored = [], 0
     for target in manifest.select(suite="full", targets=wanted):
@@ -533,12 +597,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             merged, top1_idx, meta = _merge_confidence(pred_files, scores, conf_path)
             top1, rec_seed = merged[top1_idx], (seed if seed is not None else meta.get("seed"))
             record: dict[str, Any] = {
-                "target_id": target.target_id, "category": target.category,
-                "tier": target.tier, "num_tokens": target.num_tokens,
+                "target_id": target.target_id,
+                "category": target.category,
+                "tier": target.tier,
+                "num_tokens": target.num_tokens,
                 "model": args.model if args.model != "external" else str(meta.get("model", args.model)),
                 "precision": args.precision or meta.get("precision") or "unknown",
                 "seed": int(rec_seed) if rec_seed is not None else 0,
-                "samples": merged, "ranking": meta.get("ranking") or list(range(len(merged))),
+                "samples": merged,
+                "ranking": meta.get("ranking") or list(range(len(merged))),
             }
             all_rows.extend(accuracy_record_to_rows(record))
             scored += 1

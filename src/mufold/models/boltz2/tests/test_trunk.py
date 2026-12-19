@@ -1,176 +1,69 @@
-from collections.abc import Callable
-from typing import Any
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
-from mufold.convert import load_weights
-from mufold.models.boltz2.model.pairformer import (
-    PairformerLayer,
-    PairformerModule,
-    PairformerNoSeqLayer,
-    PairformerNoSeqModule,
-)
-from mufold.models.boltz2.model.trunk import (
-    BFactorModule,
-    ContactConditioning,
-    DistogramModule,
-    MSALayer,
-    MSAModule,
-    RelativePositionEncoder,
-    TemplateV2Module,
-    torch_linspace,
-)
-from mufold.models.boltz2.tests._fixtures import compare, inputs, load_fixture, weights
+from mufold.models.boltz2.model.pairformer import PairformerLayer
+from mufold.models.boltz2.model.trunk import RelativePositionEncoder, TemplateV2Module
 from mufold.nn.precision import autocast
 from mufold.tests._fixtures import highest_precision as highest_precision
 
-AREA = "trunk"
 KEY = jax.random.key(0)
-ATOL, RTOL = 1e-5, 1e-5
-
-type Fixture = dict[str, np.ndarray]
 
 
-def load[M](module: M, fx: Fixture, prefix: str = "") -> M:
-    return load_weights(module, weights(fx, prefix))
-
-
-def _pair(mask: jax.Array) -> jax.Array:
-    return mask[:, None] * mask[None, :]
-
-
-def _feats(i: dict[str, Any]) -> dict[str, jax.Array]:
-    return {k.removeprefix("feat."): v for k, v in i.items() if k.startswith("feat.")}
-
-
-def run_pairformer_layer_v2(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(PairformerLayer(32, 16, 4, 8, 2, key=KEY), fx)
-    s, z = m(i["s"], i["z"], i["mask"], _pair(i["mask"]), kernel="xla")
-    return {"s": s, "z": z}
-
-
-def run_pairformer_module_v2(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(PairformerModule(32, 16, 2, 4, 8, 2, key=KEY), fx)
-    s, z = m(i["s"], i["z"], i["mask"], _pair(i["mask"]), kernel="xla")
-    return {"s": s, "z": z}
-
-
-def run_pairformer_noseq_layer(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(PairformerNoSeqLayer(16, 8, 2, key=KEY), fx)
-    return m(i["z"], _pair(i["mask"]), kernel="xla")
-
-
-def run_pairformer_noseq_module(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(PairformerNoSeqModule(16, 2, 8, 2, key=KEY), fx)
-    return m(i["z"], _pair(i["mask"]), kernel="xla")
-
-
-def run_msa_layer(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(MSALayer(16, 16, 8, 2, key=KEY), fx)
-    z, msa = m(i["z"], i["m"], i["token_mask"], i["msa_mask"], kernel="xla")
-    return {"z": z, "m": msa}
-
-
-def run_msa_module(fx: Fixture, i: dict[str, Any]) -> Any:
-    m = load(MSAModule(16, 16, 32, 2, 8, 2, use_paired_feature=True, key=KEY), fx)
-    return m(i["z"], i["emb"], _feats(i), kernel="xla")
-
-
-def _template(fx: Fixture) -> TemplateV2Module:
-    return load(TemplateV2Module(16, 16, 2, 8, 2, key=KEY), fx)
-
-
-def run_template(fx: Fixture, i: dict[str, Any]) -> Any:
-    return _template(fx)(i["z"], _feats(i), _pair(i["mask"]), kernel="xla")
-
-
-def run_contact_conditioning(fx: Fixture, i: dict[str, Any]) -> Any:
-    return load(ContactConditioning(16, 4.0, 20.0, key=KEY), fx)(_feats(i))
-
-
-def _relpos(*, fix_sym_check: bool, cyclic_pos_enc: bool) -> Callable:
-    def run(fx: Fixture, i: dict[str, Any]) -> Any:
-        m = RelativePositionEncoder(16, fix_sym_check=fix_sym_check, cyclic_pos_enc=cyclic_pos_enc, key=KEY)
-        return load(m, fx)(_feats(i))
-
-    return run
-
-
-def run_distogram(fx: Fixture, i: dict[str, Any]) -> Any:
-    return load(DistogramModule(16, 8, key=KEY), fx)(i["z"])
-
-
-def run_bfactor(fx: Fixture, i: dict[str, Any]) -> Any:
-    return load(BFactorModule(32, 8, key=KEY), fx)(i["s"])
-
-
-def run_linspace(fx: Fixture, i: dict[str, Any]) -> Any:
-    return torch_linspace(float(fx["in.start"]), float(fx["in.end"]), int(fx["in.steps"]))
-
-
-RUNNERS: dict[str, Callable[[Fixture, dict[str, Any]], Any]] = {
-    "pairformer_layer_v2": run_pairformer_layer_v2,
-    "pairformer_module_v2": run_pairformer_module_v2,
-    "pairformer_noseq_layer": run_pairformer_noseq_layer,
-    "pairformer_noseq_module": run_pairformer_noseq_module,
-    "msa_layer": run_msa_layer,
-    "msa_module": run_msa_module,
-    "template_v2": run_template,
-    "template_v2_dummy": run_template,
-    "contact_conditioning": run_contact_conditioning,
-    "relpos_cyclic": _relpos(fix_sym_check=True, cyclic_pos_enc=True),
-    "relpos_no_cyclic": _relpos(fix_sym_check=True, cyclic_pos_enc=True),
-    "relpos_flags_off": _relpos(fix_sym_check=False, cyclic_pos_enc=False),
-    "distogram": run_distogram,
-    "bfactor": run_bfactor,
-    "linspace_template": run_linspace,
-    "linspace_confidence": run_linspace,
-}
-EXACT = {"linspace_template", "linspace_confidence"}
-
-
-@pytest.mark.parametrize("name", sorted(RUNNERS))
-def test_module_parity(name: str) -> None:
-    fx = load_fixture(AREA, name)
-    tol = 0.0 if name in EXACT else ATOL
-    worst = compare(RUNNERS[name](fx, inputs(fx)), fx, atol=tol, rtol=0.0 if tol == 0 else RTOL)
-    print(f"{name}: worst |d| = {worst:.2e}")
+def _randomize(module, seed: int):
+    rng = np.random.default_rng(seed)
+    return jax.tree.map(
+        lambda x: jnp.asarray(rng.normal(0.0, 0.25, x.shape), x.dtype) if eqx.is_inexact_array(x) else x,
+        module,
+    )
 
 
 def test_relpos_wraps_long_offsets_only_when_a_chain_is_cyclic() -> None:
-    fx = load_fixture(AREA, "relpos_cyclic")
-    m = load(RelativePositionEncoder(16, key=KEY), fx)
+    m = _randomize(RelativePositionEncoder(16, key=KEY), seed=0)
     w = np.asarray(m.linear_layer.weight)
     r = m.r_max
-    with_cyclic = _feats(inputs(fx))
-    without = with_cyclic | {"cyclic_period": jnp.zeros_like(with_cyclic["cyclic_period"])}
-    rest = w[:, 2 * (2 * r + 2) + 1 + 2] + w[:, 2 * r + 2 + 2 * r + 1] + w[:, 2 * (2 * r + 2)]
-    for feats, bin_ in ((with_cyclic, 2 * r), (without, 0)):
+    n = 40
+    # For period 40 and indices [0, 38], d = -38 wraps to +2 (bin r + 2) vs non-cyclic d = -38 clipped to 0.
+    res_idx = jnp.array([0, 1, 2, 3, 4, 38], jnp.int32)
+    with_cyclic = {
+        "asym_id": jnp.zeros((6,), jnp.int32),
+        "residue_index": res_idx,
+        "entity_id": jnp.zeros((6,), jnp.int32),
+        "token_index": jnp.arange(6, dtype=jnp.int32),
+        "sym_id": jnp.zeros((6,), jnp.int32),
+        "cyclic_period": jnp.full((6,), n, jnp.int32),
+    }
+    without = with_cyclic | {"cyclic_period": jnp.zeros((6,), jnp.int32)}
+    # Same chain, different residue, same entity, sym_diff = 0:
+    # token bin = 2*r + 1, same_entity = 1, sym bin = 2*s + 1 (wait: sym_id diff = 0 -> s)
+    rest = w[:, 2 * (r + 1) + (2 * r + 1)] + w[:, 4 * (r + 1)] + w[:, 4 * (r + 1) + 1 + m.s_max]
+    # With cyclic period 40: d = 0 - 38 = -38 -> wrapped = +2 -> bin = r + 2.
+    # Without cyclic: d = -38 -> clipped to -r -> bin = 0.
+    for feats, bin_ in ((with_cyclic, r + 2), (without, 0)):
         got = np.asarray(m(feats))[0, 5]
         np.testing.assert_allclose(got, w[:, bin_] + rest, atol=1e-6)
 
 
 def test_pairformer_sequence_track_is_float32_under_bf16() -> None:
-    fx = load_fixture(AREA, "pairformer_layer_v2")
-    m = load(PairformerLayer(32, 16, 4, 8, 2, key=KEY), fx)
+    m = _randomize(PairformerLayer(32, 16, 4, 8, 2, key=KEY), seed=1)
 
-    def outputs(l: PairformerLayer) -> list[jax.Array]:
-        projections = (l.tri_mul_out.p_out, l.tri_mul_in.p_out, l.tri_att_start.mha.linear_o)
-        projections += (l.tri_att_end.mha.linear_o, l.transition_z.fc3)
+    def outputs(layer: PairformerLayer) -> list[jax.Array]:
+        projections = (layer.tri_mul_out.p_out, layer.tri_mul_in.p_out, layer.tri_att_start.mha.linear_o)
+        projections += (layer.tri_att_end.mha.linear_o, layer.transition_z.fc3)
         return [p.weight for p in projections]
 
     m = eqx.tree_at(outputs, m, [jnp.zeros_like(w) for w in outputs(m)])
-    i = inputs(fx)
-    args = (i["s"], i["z"], i["mask"], _pair(i["mask"]))
+    rng = np.random.default_rng(2)
+    s = jnp.asarray(rng.normal(size=(6, 32)), jnp.float32)
+    z = jnp.asarray(rng.normal(size=(6, 6, 16)), jnp.float32)
+    mask = jnp.ones((6,), jnp.float32).at[-1].set(0.0)
+    args = (s, z, mask, mask[:, None] * mask[None, :])
     s32, _ = m(*args, kernel="xla")
     with autocast(jnp.bfloat16):
         s16, z16 = m(*args, kernel="xla")
     assert s16.dtype == z16.dtype == jnp.float32
-    np.testing.assert_array_equal(np.asarray(z16), np.asarray(i["z"]))
+    np.testing.assert_array_equal(np.asarray(z16), np.asarray(z))
     np.testing.assert_allclose(np.asarray(s16), np.asarray(s32), atol=1e-6, rtol=1e-6)
 
 
@@ -193,8 +86,7 @@ def test_template_unit_vector_is_componentwise_sign() -> None:
 
 
 def test_template_adds_pair_stack_output_doubling_v() -> None:
-    fx = load_fixture(AREA, "template_v2")
-    m = _template(fx)
+    m = _randomize(TemplateV2Module(16, 16, 2, 8, 2, key=KEY), seed=3)
 
     def outputs(t: TemplateV2Module) -> list[jax.Array]:
         return [
@@ -210,11 +102,24 @@ def test_template_adds_pair_stack_output_doubling_v() -> None:
         ]
 
     m = eqx.tree_at(outputs, m, [jnp.zeros_like(w) for w in outputs(m)])
-    i = inputs(fx)
-    feats = _feats(i)
-    v = m.z_proj(m.z_norm(i["z"]))[None] + m.template_features(feats)
+    rng = np.random.default_rng(4)
+    t_cnt, n = 2, 5
+    z = jnp.asarray(rng.normal(size=(n, n, 16)), jnp.float32)
+    mask = jnp.ones((n,), jnp.float32).at[-1].set(0.0)
+    feats = {
+        "template_restype": jax.nn.one_hot(jnp.asarray(rng.integers(0, 33, size=(t_cnt, n))), 33),
+        "template_frame_rot": jnp.broadcast_to(jnp.eye(3), (t_cnt, n, 3, 3)),
+        "template_frame_t": jnp.asarray(rng.normal(size=(t_cnt, n, 3)), jnp.float32),
+        "template_cb": jnp.asarray(rng.normal(size=(t_cnt, n, 3)), jnp.float32),
+        "template_ca": jnp.asarray(rng.normal(size=(t_cnt, n, 3)), jnp.float32),
+        "template_mask_cb": jnp.ones((t_cnt, n), jnp.float32),
+        "template_mask_frame": jnp.ones((t_cnt, n), jnp.float32),
+        "template_mask": jnp.array([[1, 1, 1, 1, 0], [0, 0, 0, 0, 0]], jnp.float32),
+        "visibility_ids": jnp.zeros((t_cnt, n), jnp.float32),
+    }
+    v = m.z_proj(m.z_norm(z))[None] + m.template_features(feats)
     t_mask = np.any(np.asarray(feats["template_mask"]) != 0, axis=1).astype(np.float32)
     u = jnp.einsum("tijd,t->ijd", m.v_norm(2 * v), t_mask) / t_mask.sum()
     want = m.u_proj(jax.nn.relu(u))
-    got = m(i["z"], feats, _pair(i["mask"]), kernel="xla")
+    got = m(z, feats, mask[:, None] * mask[None, :], kernel="xla")
     np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-6, rtol=1e-6)

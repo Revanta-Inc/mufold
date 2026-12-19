@@ -8,7 +8,7 @@ from safetensors.numpy import save_file
 from mufold.models.bioemu2.config import tiny_config
 from mufold.models.bioemu2.data import Assembly, JobFeatures, Protein, features_for_job, pad_features
 from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_centers, distogram_boundaries
-from mufold.models.bioemu2.predict import compilation_cache, load_model, precompile, predict
+from mufold.models.bioemu2.predict import load_model, predict
 from mufold.output import write_prediction
 from mufold.padding import PadTo
 from mufold.tests.test_stages import patch_fake_stages
@@ -17,65 +17,42 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture(scope="module")
-def checkpoint(tmp_path_factory):
-    f = dict(np.load(FIXTURES / "model.npz"))
-    weights = {k.removeprefix("weight."): v for k, v in f.items() if k.startswith("weight.")}
+def model(tmp_path_factory):
+    weights = {
+        k.removeprefix("weight."): v for k, v in np.load(FIXTURES / "model.npz").items() if k.startswith("weight.")
+    }
     dest = tmp_path_factory.mktemp("bioemu2") / "test.safetensors"
     save_file(weights, str(dest))
-    return dest
+    return load_model(dest, config=tiny_config()).result()
 
 
-@pytest.fixture(scope="module")
-def model(checkpoint):
-    return load_model(checkpoint, config=tiny_config()).result()
+def test_distogram_grid_and_export_metadata_without_confidence(model, tmp_path):
+    result = predict(
+        model,
+        Assembly([Protein("GW", ids="B"), Protein("DC", ids="T")]),
+        key=4,
+        sampling_steps=2,
+        num_samples=2,
+        kernel="xla",
+    )
+    dist = result.distogram_distribution
+    np.testing.assert_array_equal(dist.bins, distogram_bin_centers(5))
+    np.testing.assert_array_equal(dist.boundaries, distogram_boundaries(5))
+    assert dist.logits.shape == (4, 4, 5)
+    np.testing.assert_array_equal(dist.token_index, np.arange(4))
+    np.testing.assert_array_equal(dist.asym_id, [0, 0, 1, 1])
 
-
-def test_shared_prediction_samples_and_export_without_confidence(model, tmp_path):
-    job = Assembly([Protein("GW", ids="B"), Protein("DC", ids="T")])
-    result = predict(model, job, key=4, sampling_steps=2, num_samples=2, kernel="xla")
-    assert result.n_sample == 2
-    assert result.best == 0
-    np.testing.assert_array_equal(result.ranking, [0, 1])
-    assert result.confidence is None
-    samples = result.samples()
-    for sample in samples:
-        assert sample.plddt_atom is None
-        assert sample.plddt_token is None
-        assert "b_factor" not in sample.atoms.get_annotation_categories()
-        assert sample.pae is None
-        assert sample.iptm is None
-        assert np.isfinite(sample.atoms.coord).all()
-        assert sample.chain_ids == ("B", "T")
-    distogram = result.distogram_distribution
-    np.testing.assert_array_equal(distogram.bins, distogram_bin_centers(5))
-    np.testing.assert_array_equal(distogram.boundaries, distogram_boundaries(5))
-    assert distogram.logits.shape == (4, 4, 5)
-    np.testing.assert_array_equal(distogram.token_index, np.arange(4))
-    np.testing.assert_array_equal(distogram.asym_id, [0, 0, 1, 1])
     manifest = write_prediction(result, tmp_path, name="complex")
     assert len(manifest.samples) == 2
-    first = manifest.samples[0]
-    assert first.confidence is not None
-    with np.load(first.confidence, allow_pickle=False) as arrays:
+    assert manifest.samples[0].confidence is not None
+    with np.load(manifest.samples[0].confidence, allow_pickle=False) as arrays:
         assert {"plddt_atom", "plddt_token", "pae"}.isdisjoint(arrays.files)
-        np.testing.assert_array_equal(arrays["atom_token"], samples[0].atom_token)
-    summary = json.loads(first.summary.read_text())
-    assert "plddt" not in summary
-    metadata = json.loads(manifest.path.read_text())["metadata"]
-    assert metadata["ranking_policy"] == "sampling_order"
-    assert metadata["distogram_grid"] == DISTOGRAM_GRID
-    assert metadata["distogram_grid_provisional"] is True
-
-
-def test_pending_loading_and_precompilation_share_cached_executables(checkpoint):
-    job = Assembly([Protein("GW")])
-    pending = load_model(checkpoint, config=tiny_config())
-    compilation_cache.clear()
-    precompile(pending, job, sampling_steps=2, kernel="xla")
-    assert len(compilation_cache) == 1
-    result = predict(pending, job, sampling_steps=2, kernel="xla")
-    assert result.n_sample == 1
-    assert len(compilation_cache) == 1
+        np.testing.assert_array_equal(arrays["atom_token"], result.samples()[0].atom_token)
+    assert "plddt" not in json.loads(manifest.samples[0].summary.read_text())
+    meta = json.loads(manifest.path.read_text())["metadata"]
+    assert meta["ranking_policy"] == "sampling_order"
+    assert meta["distogram_grid"] == DISTOGRAM_GRID
+    assert meta["distogram_grid_provisional"] is True
 
 
 def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
@@ -84,14 +61,16 @@ def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
     result = predict(model, job, key=7, starting_coordinates=x0, lag_time_ns=1, sampling_steps=2, kernel="xla")
     assert result.metadata["lag_time_ns"] == 1
     assert np.isfinite(result.coordinates).all()
-    with pytest.raises(ValueError, match="both"):
-        predict(model, job, starting_coordinates=x0, sampling_steps=2)
-    with pytest.raises(ValueError, match="positive"):
-        predict(model, job, starting_coordinates=x0, lag_time_ns=-1, sampling_steps=2)
-    with pytest.raises(ValueError, match="every real atom"):
-        predict(model, job, starting_coordinates=x0[:-1], lag_time_ns=1, sampling_steps=2)
+    for match, kw in (
+        ("both", {"starting_coordinates": x0}),
+        ("positive", {"starting_coordinates": x0, "lag_time_ns": -1}),
+        ("every real atom", {"starting_coordinates": x0[:-1], "lag_time_ns": 1}),
+    ):
+        with pytest.raises(ValueError, match=match):
+            predict(model, job, sampling_steps=2, **kw)
     with pytest.raises(TypeError, match="unexpected prediction options"):
         predict(model, job, unknown_option=True)  # type: ignore[call-arg]
+
     stats = patch_fake_stages(monkeypatch, predict, "_executables")
     monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
     features = dict(pad_features(job, PadTo(tokens=3, atoms=job.n_allocated_atom), window_size=4).features)

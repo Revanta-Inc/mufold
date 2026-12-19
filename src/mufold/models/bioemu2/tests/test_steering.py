@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from mufold.models.bioemu2 import steering
 from mufold.models.bioemu2.config import tiny_config
 from mufold.models.bioemu2.potentials import Potential
 from mufold.models.bioemu2.sampler import SamplerConfig, SamplerDraws, sample_structures, sampler_from_preset
@@ -56,15 +57,28 @@ def _inputs(fixture):
         "atom_mask": jnp.asarray(fixture["atom_mask"]),
         "template_coords": jnp.zeros((4, 3)),
     }
-    draws = SamplerDraws(*(jnp.asarray(fixture[name]) for name in SamplerDraws._fields))
-    return features, draws
+    return features, SamplerDraws(*(jnp.asarray(fixture[name]) for name in SamplerDraws._fields))
+
+
+def _sample(features, draws, sampler, *, seed: int = 1, potentials=()):
+    return eqx.filter_jit(
+        lambda m, f, d: sample_structures(
+            m,
+            f,
+            None,
+            key=jax.random.key(seed),
+            num_samples=5,
+            sampling_steps=5,
+            sampler=sampler,
+            draws=d,
+            potentials=potentials,
+        )
+    )(ToyModel(), features, draws)
 
 
 @pytest.mark.parity
 @pytest.mark.parametrize("case", ["gd", "fk", "fkc_guidance", "fkc_smc"])
 def test_upstream_sampler_coordinates_and_resampling_weights(fixture, monkeypatch, case):
-    from mufold.models.bioemu2 import steering
-
     recorded = []
 
     def identity(weights, group_size, *, key):
@@ -87,20 +101,7 @@ def test_upstream_sampler_coordinates_and_resampling_weights(fixture, monkeypatc
         sampler = replace(sampler, resampling_interval=2)
     if case == "fkc_smc":
         sampler = replace(sampler, resampling_interval=2, ess_threshold=None, weight_update="smc", reheat="gamma")
-    features, draws = _inputs(fixture)
-    result = eqx.filter_jit(
-        lambda model, f, d: sample_structures(
-            model,
-            f,
-            None,
-            key=jax.random.key(7),
-            num_samples=5,
-            sampling_steps=5,
-            sampler=sampler,
-            draws=d,
-            potentials=(Quadratic(),),
-        )
-    )(ToyModel(), features, draws)
+    result = _sample(*_inputs(fixture), sampler, seed=7, potentials=(Quadratic(),))
     result.block_until_ready()
     jax.effects_barrier()
     np.testing.assert_allclose(result, fixture[f"expected.{case}"], atol=2e-5, rtol=2e-5)
@@ -112,29 +113,20 @@ def test_upstream_sampler_coordinates_and_resampling_weights(fixture, monkeypatc
 
 def test_empty_guided_terms_reduce_bitwise_to_edm(fixture):
     features, draws = _inputs(fixture)
-    model = ToyModel()
-
-    def evaluate(algorithm):
-        sampler = replace(sampler_from_preset(algorithm), rho=3, cache_conditioning=False)
-        return eqx.filter_jit(
-            lambda f, d: sample_structures(
-                model, f, None, key=jax.random.key(1), num_samples=5, sampling_steps=5, sampler=sampler, draws=d
-            )
-        )(features, draws)
-
-    np.testing.assert_array_equal(evaluate("edm_gd"), evaluate("edm"))
-    np.testing.assert_array_equal(evaluate("edm_fk"), evaluate("edm"))
+    ref = _sample(features, draws, replace(sampler_from_preset("edm"), rho=3, cache_conditioning=False))
+    for algo in ("edm_gd", "edm_fk"):
+        np.testing.assert_array_equal(
+            _sample(features, draws, replace(sampler_from_preset(algo), rho=3, cache_conditioning=False)), ref
+        )
 
 
 def test_grouped_weights_and_systematic_offspring_never_cross_groups():
     weights = grouped_softmax(jnp.asarray([-1000, 1000, 1000, -1000, 50], jnp.float32), 2)
     np.testing.assert_array_equal(weights, [0, 1, 1, 0, 1])
-    indices = systematic_resample(weights, 2, key=jax.random.key(0))
-    np.testing.assert_array_equal(indices, [1, 1, 2, 2, 4])
-    weights = jnp.asarray([0.2, 0.3, 0.5], jnp.float32)
-    indices = systematic_resample(weights, None, key=jax.random.key(1))
-    counts = np.bincount(np.asarray(indices), minlength=3)
-    assert np.all((counts == np.floor(3 * weights)) | (counts == np.ceil(3 * weights)))
+    np.testing.assert_array_equal(systematic_resample(weights, 2, key=jax.random.key(0)), [1, 1, 2, 2, 4])
+    w = jnp.asarray([0.2, 0.3, 0.5], jnp.float32)
+    counts = np.bincount(np.asarray(systematic_resample(w, None, key=jax.random.key(1))), minlength=3)
+    assert np.all((counts == np.floor(3 * w)) | (counts == np.ceil(3 * w)))
 
 
 @pytest.mark.parametrize(
@@ -162,21 +154,8 @@ def test_fkc_rejects_nonfinite_energy(fixture):
         def energy(self, coords, t):
             return jnp.sum(coords) * jnp.nan
 
-    features, draws = _inputs(fixture)
     sampler = replace(
         sampler_from_preset("edm_fkc"), cache_conditioning=False, rho=3, weight_update="smc", resampling_group_size=2
     )
     with pytest.raises(eqx.EquinoxRuntimeError, match="Non-finite FKC"):
-        eqx.filter_jit(
-            lambda f: sample_structures(
-                ToyModel(),
-                f,
-                None,
-                key=jax.random.key(1),
-                num_samples=5,
-                sampling_steps=5,
-                sampler=sampler,
-                draws=draws,
-                potentials=(Nonfinite(),),
-            )
-        )(features).block_until_ready()
+        _sample(*_inputs(fixture), sampler, potentials=(Nonfinite(),)).block_until_ready()

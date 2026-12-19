@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import pickle
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from mufold.ccd import ConformerStore
+from mufold.ccd import read_conformer_pickle as read_pickle
 
 __all__ = ["CCD_FILENAME", "CCD_REPO", "component_arrays", "convert_conformers", "default_pickle_path", "verify_store"]
 
@@ -22,11 +22,6 @@ def default_pickle_path() -> Path:
     if source := os.environ.get("ESMCFOLD_CCD_PATH"):
         return Path(source)
     raise FileNotFoundError("Supply a local CCD pickle with --source or ESMCFOLD_CCD_PATH for verification.")
-
-
-def read_pickle(path: Path) -> dict[str, Any]:
-    with Path(path).open("rb") as handle:
-        return pickle.load(handle) or {}
 
 
 def _name(atom: Any) -> str | None:
@@ -89,8 +84,7 @@ def convert_conformers(
             destination,
             sha256="2c48c6c5dbb900a62e57b30940cb90f5d62926922b4720ec2c6eb0fe2247a33b",
         )
-        with np.load(destination, allow_pickle=False) as arrays:
-            return ConformerStore(**dict(arrays))
+        return ConformerStore.load(destination)
     molecules = read_pickle(source or default_pickle_path())
     parsed = {code: component_arrays(molecules[code]) for code in sorted(molecules)}
     components = {code: arrays for code, arrays in parsed.items() if arrays is not None}

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import importlib
-from contextlib import nullcontext
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -19,10 +20,18 @@ from mufold.design.structure import OutputLoss
 from mufold.job import Assembly, Protein
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
+from mufold_bench._common import resolve_csv, trim_a3m
 from mufold_bench.accuracy.manifest import DEFAULT_MANIFEST_PATH, default_cache_dir, ensure_target_files, load_manifest
 
 ALL_MODELS: tuple[str, ...] = (
-    "boltz2", "esmfold2:fast", "esmfold2", "opendde2", "protenix2", "mol1", "promera", "bioemu2",
+    "boltz2",
+    "esmfold2:fast",
+    "esmfold2",
+    "opendde2",
+    "protenix2",
+    "mol1",
+    "promera",
+    "bioemu2",
 )
 type MatmulPrecision = Literal["default", "high", "highest"] | None
 
@@ -59,10 +68,14 @@ class AdapterConfig:
 
     def evaluation_options(self, *, boltz2_legacy: bool = False) -> EvaluationOptions:
         return EvaluationOptions(
-            recycling_steps=self.recycling_steps, sampling_steps=self.sampling_steps,
-            num_samples=self.num_samples, batch_size=self.batch_size, remat=self.remat,
+            recycling_steps=self.recycling_steps,
+            sampling_steps=self.sampling_steps,
+            num_samples=self.num_samples,
+            batch_size=self.batch_size,
+            remat=self.remat,
             randomness="boltz2_legacy" if boltz2_legacy else "independent",
-            sample_aux="multiple" if boltz2_legacy else "always", matmul_precision=self.matmul_precision,
+            sample_aux="multiple" if boltz2_legacy else "always",
+            matmul_precision=self.matmul_precision,
         )
 
     def gradient_policy(self) -> GradientPolicy:
@@ -114,31 +127,9 @@ class ModelBundle:
         self.close()
 
 
-def resolve_model_names(spec: str) -> tuple[str, ...]:
+def resolve_model_names(spec: str | Sequence[str]) -> tuple[str, ...]:
     """Expand ``all`` or a comma-separated list into canonical model names."""
-    raw = [part.strip().lower() for part in spec.split(",") if part.strip()]
-    if not raw or raw == ["all"]:
-        return ALL_MODELS
-    out: list[str] = []
-    for name in raw:
-        if name == "all":
-            out.extend(ALL_MODELS)
-        elif name in ALL_MODELS:
-            out.append(name)
-        else:
-            raise ValueError(f"unknown model {name!r}; expected 'all' or subset of {', '.join(ALL_MODELS)}")
-    return tuple(dict.fromkeys(out))
-
-
-def _trim_a3m(text: str, max_rows: int) -> str:
-    if max_rows < 1:
-        raise ValueError("max_rows must be >= 1")
-    out, seen = [], 0
-    for line in text.splitlines():
-        if line.startswith(">") and (seen := seen + 1) > max_rows:
-            break
-        out.append(line)
-    return "\n".join(out) + ("\n" if out else "")
+    return resolve_csv(spec, ALL_MODELS, ALL_MODELS, "model")
 
 
 def make_smooth_simplex_sequence(sequence: str, *, seed: int = 42, peak_weight: float = 0.55) -> jax.Array:
@@ -154,8 +145,15 @@ def make_smooth_simplex_sequence(sequence: str, *, seed: int = 42, peak_weight: 
 
 
 def build_design_task(
-    target_id: str = "1brs", *, binder_length: int = 12, use_msa: bool = True, max_msa_rows: int = 64,
-    local_only: bool = False, cache_dir: Path | None = None, manifest_path: Path | None = None, seed: int = 42,
+    target_id: str = "1brs",
+    *,
+    binder_length: int = 12,
+    use_msa: bool = True,
+    max_msa_rows: int = 64,
+    local_only: bool = False,
+    cache_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    seed: int = 42,
 ) -> DesignTask:
     """Build a compact real-sequence design ``Assembly`` from a frozen accuracy manifest target."""
     manifest = load_manifest(DEFAULT_MANIFEST_PATH if manifest_path is None else manifest_path)
@@ -173,14 +171,17 @@ def build_design_task(
             raise ValueError(f"binder_length must be in [4, {len(full_b_seq)}], got {binder_length}")
         b_seq, t_msa = full_b_seq[:binder_length], None
         if use_msa and t_msa_rel is not None:
-            cache = default_cache_dir() if cache_dir is None else cache_dir.expanduser()
-            files = ensure_target_files(manifest, target, cache_dir=cache, include_msa=True, local_only=local_only)
+            files = ensure_target_files(
+                manifest, target, cache_dir=default_cache_dir(cache_dir), include_msa=True, local_only=local_only
+            )
             if t_msa_rel in files:
-                t_msa = _trim_a3m(files[t_msa_rel].read_text(encoding="utf-8"), max_msa_rows)
-        job = Assembly(components=(
-            Protein(t_seq, ids=(t_cid,), unpaired_msa=t_msa, paired_msa=None),
-            Protein(b_seq, ids=(b_cid,), unpaired_msa=None, paired_msa=None),
-        ))
+                t_msa = trim_a3m(files[t_msa_rel].read_text(encoding="utf-8"), max_msa_rows)
+        job = Assembly(
+            components=(
+                Protein(t_seq, ids=(t_cid,), unpaired_msa=t_msa, paired_msa=None),
+                Protein(b_seq, ids=(b_cid,), unpaired_msa=None, paired_msa=None),
+            )
+        )
     else:
         b_cid, b_seq, _ = proteins[0]
         job = Assembly(components=(Protein(b_seq, ids=(b_cid,), unpaired_msa=None),))
@@ -197,43 +198,81 @@ def _binder_rows(job_features: Any, chain_id: str) -> np.ndarray:
     return rows
 
 
-def load_model_bundle(
-    model_name: str, task: DesignTask, *, weights: str | Path | None = None, cache: Any = None, seed: int = 42
-) -> ModelBundle:
-    """Load ``model_name`` once in fp32 and prepare port-native unpadded features + templates."""
+def _validate_model_name(model_name: str) -> str:
     key = model_name.strip().lower()
     if key not in ALL_MODELS:
         raise ValueError(f"unknown model {model_name!r}; expected one of {', '.join(ALL_MODELS)}")
+    return key
 
-    templates: Any = None
-    aux_pendings: tuple[Any, ...] = ()
-    cid, w = task.binder_chain_id, _DEFAULT_WEIGHTS.get(key) if weights is None else weights
 
+def _start_design_model(
+    key: str, *, precision: Precision = "fp32", weights: str | Path | None = None, cache: Any = None
+) -> tuple[Any, Any, tuple[Any, ...]]:
+    w = _DEFAULT_WEIGHTS.get(key) if weights is None else weights
     if key in ("esmfold2", "esmfold2:fast"):
         from mufold.models import esmfold2
         from mufold.models.esmc.loading import load_model as load_esmc
         from mufold.models.esmfold2.catalog import CATALOG, DEFAULT_ESMC
-        from mufold.models.esmfold2.design_features import binder_rows_of_chain, build_atom_templates
         from mufold.weights import path as weights_path
 
         token = "esmfold2_fast" if key == "esmfold2:fast" else "esmfold2"
         esmc_name = CATALOG[token].esmc if token in CATALOG else DEFAULT_ESMC
-        esmc_p = load_esmc(weights_path("esmc", esmc_name), dtype=jnp.float32, stacked=True, cache=cache)
-        pending = esmfold2.load_model(token if w is None else w, esmc=esmc_p, precision="fp32", cache=cache)
+        dt = jnp.float32 if precision == "fp32" else jnp.bfloat16
+        esmc_p = load_esmc(weights_path("esmc", esmc_name), dtype=dt, stacked=True, cache=cache)
+        pending = esmfold2.load_model(token if w is None else w, esmc=esmc_p, precision=precision, cache=cache)
+        return pending.result(), pending, (esmc_p,)
+
+    pkg = "opendde" if key == "opendde2" else key
+    mod = importlib.import_module(f"mufold.models.{pkg}")
+    extra = {"sampler_precision": precision} if key == "bioemu2" else {}
+    pending = mod.load_model(w, precision=precision, cache=cache, **extra)
+    return pending.result(), pending, ()
+
+
+@contextmanager
+def open_design_model(
+    model_name: str, *, precision: Precision = "fp32", weights: str | Path | None = None, cache: Any = None
+) -> Generator[Any]:
+    """Load a folding model for design at ``precision`` and close weight handles on exit."""
+    key = _validate_model_name(model_name)
+    pending: Any = None
+    aux_pendings: tuple[Any, ...] = ()
+    try:
+        model, pending, aux_pendings = _start_design_model(key, precision=precision, weights=weights, cache=cache)
+        yield model
+    finally:
+        for h in (pending, *aux_pendings):
+            if h is not None and hasattr(h, "close"):
+                h.close()
+
+
+def prepare_model_bundle(
+    model_name: str,
+    model: Any,
+    task: DesignTask,
+    *,
+    seed: int = 42,
+    _pending: Any = None,
+    _aux_pendings: tuple[Any, ...] = (),
+) -> ModelBundle:
+    """Prepare port-native unpadded features + atom templates for an already-loaded ``model``."""
+    key = _validate_model_name(model_name)
+    cid = task.binder_chain_id
+    templates: Any = None
+    rows: np.ndarray | None = None
+
+    if key in ("esmfold2", "esmfold2:fast"):
+        from mufold.models import esmfold2
+        from mufold.models.esmfold2.design_features import binder_rows_of_chain, build_atom_templates
+
         comps = tuple(
             replace(e, unpaired_msa=None, paired_msa=None) if isinstance(e, Protein) else e for e in task.job.components
         )
-        jf = esmfold2.features_for_job(Assembly(components=comps, bonds=task.job.bonds))
-        rows, templates, aux_pendings = (
-            binder_rows_of_chain(jf, cid).astype(np.int32), build_atom_templates(), (esmc_p,),
-        )
+        jf: Any = esmfold2.features_for_job(Assembly(components=comps, bonds=task.job.bonds))
+        rows, templates = binder_rows_of_chain(jf, cid).astype(np.int32), build_atom_templates()
     else:
         pkg = "opendde" if key == "opendde2" else key
         mod = importlib.import_module(f"mufold.models.{pkg}")
-        pending = mod.load_model(
-            w, precision="fp32", cache=cache, **({"sampler_precision": "fp32"} if key == "bioemu2" else {})
-        )
-        rows = None
         if key == "boltz2":
             jf = mod.features_for_job(task.job, seed=seed)
         elif key in ("opendde2", "promera"):
@@ -252,8 +291,23 @@ def load_model_bundle(
             rows = _binder_rows(jf, cid)
 
     return ModelBundle(
-        key, task, pending.result(), jf, rows, atom_templates=templates, _pending=pending, _aux_pendings=aux_pendings
+        key, task, model, jf, rows, atom_templates=templates, _pending=_pending, _aux_pendings=_aux_pendings
     )
+
+
+def load_model_bundle(
+    model_name: str,
+    task: DesignTask,
+    *,
+    precision: Precision = "fp32",
+    weights: str | Path | None = None,
+    cache: Any = None,
+    seed: int = 42,
+) -> ModelBundle:
+    """Load ``model_name`` once at ``precision`` and prepare port-native unpadded features + templates."""
+    key = _validate_model_name(model_name)
+    model, pending, aux_pendings = _start_design_model(key, precision=precision, weights=weights, cache=cache)
+    return prepare_model_bundle(key, model, task, seed=seed, _pending=pending, _aux_pendings=aux_pendings)
 
 
 def build_design_loss(bundle: ModelBundle, output_loss: OutputLoss, config: AdapterConfig) -> StructureDesignLoss:
@@ -278,8 +332,11 @@ def build_design_loss(bundle: ModelBundle, output_loss: OutputLoss, config: Adap
     loss_cls = getattr(importlib.import_module(f"mufold.models.{pkg}.design"), loss_name)
     if name == "promera":
         df = df_cls(
-            bundle.job_features.features, bundle.binder_rows,
-            atom_names=bundle.job_features.atom_array.atom_name, templates=bundle.atom_templates, straight_through=st,
+            bundle.job_features.features,
+            bundle.binder_rows,
+            atom_names=bundle.job_features.atom_array.atom_name,
+            templates=bundle.atom_templates,
+            straight_through=st,
         )
     elif name == "bioemu2":
         df = df_cls(bundle.job_features, bundle.binder_rows, straight_through=frozenset(st))
@@ -315,6 +372,33 @@ def confidence_output_loss(task: DesignTask, *, supports_pae: bool = True, suppo
 
 def diffusion_output_loss() -> OutputLoss:
     return st_loss.ActualRadiusOfGyration(target_radius=2.0)
+
+
+def probe_capabilities(bundle: ModelBundle, config: AdapterConfig | None = None) -> Any:
+    t_loss = trunk_output_loss(bundle.task, n_distogram_bins=bundle.distogram_bins)
+    return build_design_loss(bundle, t_loss, AdapterConfig() if config is None else config).capabilities.outputs
+
+
+def resolve_path_loss(
+    bundle: ModelBundle, path: str, *, probe_config: AdapterConfig | None = None, caps: Any = None
+) -> tuple[OutputLoss | None, str | None]:
+    """Map ``trunk`` / ``confidence`` / ``diffusion`` to an ``OutputLoss`` or a skip reason."""
+    out_caps = probe_capabilities(bundle, probe_config) if caps is None else caps
+    if path == "trunk":
+        if out_caps.distogram:
+            return trunk_output_loss(bundle.task, n_distogram_bins=bundle.distogram_bins), None
+        return None, "model does not expose distogram output"
+    if path == "confidence":
+        if out_caps.confidence and out_caps.plddt_token:
+            return confidence_output_loss(
+                bundle.task, supports_pae=bool(out_caps.pae), supports_iptm=bool(out_caps.pae_logits)
+            ), None
+        return None, "model does not expose confidence/pLDDT head"
+    if path == "diffusion":
+        if out_caps.backbone or out_caps.coordinates:
+            return diffusion_output_loss(), None
+        return None, "model does not expose coordinate gradients"
+    raise ValueError(f"unknown gradient path {path!r}")
 
 
 def frozen_coordinates(adapter: StructureDesignLoss, sequence: jax.Array, *, key: jax.Array) -> jax.Array:

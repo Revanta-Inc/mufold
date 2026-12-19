@@ -348,6 +348,10 @@ def _parse_bond(tok: str) -> tuple[str, str, int]:
     return a, b, order
 
 
+STANDARD_AMINO_ACIDS: frozenset[str] = frozenset(
+    code for code, ttag, *_ in _ROWS if ttag in ("LP", "P") and code not in ("SEC", "PYL", "UNK")
+)
+
 STANDARD_CCD: dict[str, dict[str, Any]] = {
     code: {
         "meta": {

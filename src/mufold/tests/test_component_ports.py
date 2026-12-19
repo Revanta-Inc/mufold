@@ -7,10 +7,9 @@ from mufold.models.boltz2.data.features import features_for_job as boltz2_featur
 from mufold.models.boltz2.data.structure import build_target as boltz2_build_target
 from mufold.models.esmfold2.data import chains_for_job as esmfold2_chains
 from mufold.models.esmfold2.data import features_for_job as esmfold2_features
-from mufold.models.mol1.data import features_for_job as mol1_features
-from mufold.models.opendde.data import features_for_job as opendde_features
 from mufold.models.promera.data import features_for_job as promera_features
 from mufold.models.protenix2.data import features_for_job as protenix_features
+from mufold.tests._helpers import ALL_ATOM_FEATURIZERS, CUSTOM_AA_CIF, featurize_all_atom_ports
 
 IBUPROFEN = "CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O"
 
@@ -46,14 +45,7 @@ def test_shared_component_featurizes_consistently_across_all_six_ports():
     assert n_heavy == 15
 
     job = Assembly([Ligand(comp, ids="L")])
-    prepared_by_port = {
-        "boltz2": boltz2_features(job, seed=0, augment=False),
-        "protenix2": protenix_features(job, ref_pos_augment=False),
-        "mol1": mol1_features(job, ref_pos_augment=False),
-        "opendde": opendde_features(job, rng=np.random.default_rng(0)),
-        "promera": promera_features(job, rng=np.random.RandomState(0)),
-        "esmfold2": esmfold2_features(job),
-    }
+    prepared_by_port = featurize_all_atom_ports(job)
     for name, prepared in prepared_by_port.items():
         assert prepared.n_token == n_heavy, name
         assert prepared.n_atom == n_heavy, name
@@ -69,22 +61,8 @@ def test_shared_component_featurizes_consistently_across_all_six_ports():
 
 def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
     job5 = Assembly([Ligand(smiles=IBUPROFEN, ids="L", seed=5)])
-    first = {
-        "boltz2": boltz2_features(job5, augment=False),
-        "protenix2": protenix_features(job5, ref_pos_augment=False),
-        "mol1": mol1_features(job5, ref_pos_augment=False),
-        "opendde": opendde_features(job5, rng=np.random.default_rng(0)),
-        "promera": promera_features(job5, rng=np.random.RandomState(0)),
-        "esmfold2": esmfold2_features(job5),
-    }
-    again = {
-        "boltz2": boltz2_features(job5, augment=False),
-        "protenix2": protenix_features(job5, ref_pos_augment=False),
-        "mol1": mol1_features(job5, ref_pos_augment=False),
-        "opendde": opendde_features(job5, rng=np.random.default_rng(0)),
-        "promera": promera_features(job5, rng=np.random.RandomState(0)),
-        "esmfold2": esmfold2_features(job5),
-    }
+    first = featurize_all_atom_ports(job5)
+    again = featurize_all_atom_ports(job5)
     for name in first:
         assert first[name].n_atom == 15, name
         np.testing.assert_allclose(first[name].features["ref_pos"], again[name].features["ref_pos"], err_msg=name)
@@ -93,13 +71,9 @@ def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
 @pytest.mark.parametrize(
     ("prepare", "name"),
     [
-        (lambda job: boltz2_features(job, seed=0, augment=False), "C12"),
+        (ALL_ATOM_FEATURIZERS["boltz2"], "C12"),
         (lambda job: boltz2_features(job, seed=0, augment=False, affinity="L"), "C12"),
-        (lambda job: protenix_features(job, ref_pos_augment=False), "C9"),
-        (lambda job: mol1_features(job, ref_pos_augment=False), "C9"),
-        (lambda job: opendde_features(job, rng=np.random.default_rng(0)), "C9"),
-        (lambda job: promera_features(job, rng=np.random.RandomState(0)), "C9"),
-        (esmfold2_features, "C9"),
+        *((ALL_ATOM_FEATURIZERS[p], "C9") for p in ("protenix2", "mol1", "opendde", "promera", "esmfold2")),
     ],
     ids=["boltz2", "boltz2-affinity", "protenix2", "mol1", "opendde", "promera", "esmfold2"],
 )
@@ -138,11 +112,7 @@ def test_custom_cif_component_displaces_leaving_atoms_on_covalent_bond():
     b = Component.from_smiles("CC", code="ETH", seed=0)
     job = Assembly([Ligand(a, ids="A"), Ligand(b, ids="B")], bonds=[Bond(("A", 1, "C2"), ("B", 1, "C1"))])
 
-    for name, feats in (
-        ("protenix2", protenix_features(job, ref_pos_augment=False)),
-        ("opendde", opendde_features(job, rng=np.random.default_rng(0))),
-        ("esmfold2", esmfold2_features(job)),
-    ):
+    for name, feats in featurize_all_atom_ports(job, ports=("protenix2", "opendde", "esmfold2")).items():
         assert "O1" not in feats.atom_array.atom_name.tolist(), name
         assert feats.n_atom == 4, name
 
@@ -152,14 +122,7 @@ def test_single_atom_ion_and_multi_component_ligands_work_across_ports():
     eth = Component.from_smiles("CCO", code="XET", seed=0)
     job = Assembly([Ligand((ion, eth), ids="L")])
 
-    for name, prepared in (
-        ("boltz2", boltz2_features(job, seed=0, augment=False)),
-        ("protenix2", protenix_features(job, ref_pos_augment=False)),
-        ("mol1", mol1_features(job, ref_pos_augment=False)),
-        ("opendde", opendde_features(job, rng=np.random.default_rng(0))),
-        ("promera", promera_features(job, rng=np.random.RandomState(0))),
-        ("esmfold2", esmfold2_features(job)),
-    ):
+    for name, prepared in featurize_all_atom_ports(job).items():
         assert prepared.n_atom == 4, name
         assert prepared.atom_array.res_name.tolist() == ["XZN", "XET", "XET", "XET"], name
 
@@ -175,80 +138,28 @@ def test_ports_reject_conflicting_component_codes_and_oversized_boltz_codes():
         boltz2_build_target(Assembly([Ligand(long_code, ids="A")]))
 
 
-CUSTOM_AA_CIF = """data_XAA
-_chem_comp.id XAA
-_chem_comp.type 'L-peptide linking'
-_chem_comp.one_letter_code A
-loop_
-_chem_comp_atom.atom_id
-_chem_comp_atom.type_symbol
-_chem_comp_atom.charge
-_chem_comp_atom.pdbx_leaving_atom_flag
-_chem_comp_atom.pdbx_model_Cartn_x_ideal
-_chem_comp_atom.pdbx_model_Cartn_y_ideal
-_chem_comp_atom.pdbx_model_Cartn_z_ideal
-N N 0 N -1.4 0.0 0.0
-CA C 0 N 0.0 0.0 0.0
-C C 0 N 0.5 1.4 0.0
-O O 0 N 0.0 2.5 0.0
-CB C 0 N 0.5 -0.7 1.2
-OXT O 0 Y 1.8 1.5 0.0
-loop_
-_chem_comp_bond.atom_id_1
-_chem_comp_bond.atom_id_2
-_chem_comp_bond.value_order
-N CA SING
-CA C SING
-CA CB SING
-C O DOUB
-C OXT SING
-"""
-
-
 def test_custom_cif_component_works_as_polymer_modification_across_all_six_ports():
     aa = Component.from_cif(CUSTOM_AA_CIF)
     assert aa.mol_type() == "protein"
     job = Assembly([Protein("X", ids="A", modifications=[Modification(1, aa)])])
 
-    boltz = boltz2_features(job, seed=0, augment=False)
-    protenix = protenix_features(job, ref_pos_augment=False)
-    mol1 = mol1_features(job, ref_pos_augment=False)
-    opendde = opendde_features(job, rng=np.random.default_rng(0))
-    promera = promera_features(job, rng=np.random.RandomState(0))
-    esmfold2 = esmfold2_features(job)
-
-    for name, prepared in (
-        ("boltz2", boltz),
-        ("protenix2", protenix),
-        ("mol1", mol1),
-        ("opendde", opendde),
-        ("promera", promera),
-        ("esmfold2", esmfold2),
-    ):
+    prepared_by_port = featurize_all_atom_ports(job)
+    for name, prepared in prepared_by_port.items():
         assert set(prepared.atom_array.res_name.tolist()) == {"XAA"}, name
         assert {"N", "CA", "C", "O", "CB"} <= set(prepared.atom_array.atom_name.tolist()), name
-    assert "OXT" not in boltz.atom_array.atom_name.tolist()
-    assert "OXT" not in promera.atom_array.atom_name.tolist()
-    assert "OXT" in protenix.atom_array.atom_name.tolist()
-    assert "OXT" in opendde.atom_array.atom_name.tolist()
-    assert "OXT" in esmfold2.atom_array.atom_name.tolist()
+    for name in ("boltz2", "promera"):
+        assert "OXT" not in prepared_by_port[name].atom_array.atom_name.tolist(), name
+    for name in ("protenix2", "opendde", "esmfold2"):
+        assert "OXT" in prepared_by_port[name].atom_array.atom_name.tolist(), name
 
 
-def test_boltz2_affinity_scores_a_salt_as_its_parent():
-    salt = Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)[O-].[Na+]", ids="L")
-    target = boltz2_build_target(Assembly([salt]), affinity=Boltz2Affinity("L"))
-    assert target.affinity is not None
-    assert target.affinity.mw == pytest.approx(206.285, abs=0.05)
-
-
-def test_boltz2_affinity_mw_includes_hydrogens_and_validates_modifications_and_coords():
+def test_boltz2_affinity_mw_includes_hydrogens_salt_parent_and_validation():
     comp = Component.from_smiles(IBUPROFEN, code="IBU", seed=0)
-    t_comp = boltz2_build_target(Assembly([Ligand(comp, ids="L")]), affinity=Boltz2Affinity("L"))
-    t_smi = boltz2_build_target(Assembly([Ligand(smiles=IBUPROFEN, ids="L")]), affinity=Boltz2Affinity("L"))
-    assert t_comp.affinity is not None
-    assert t_smi.affinity is not None
-    assert t_comp.affinity.mw == pytest.approx(206.285, abs=0.05)
-    assert t_smi.affinity.mw == pytest.approx(206.285, abs=0.05)
+    salt = Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)[O-].[Na+]", ids="L")
+    for lig in (Ligand(comp, ids="L"), Ligand(smiles=IBUPROFEN, ids="L"), salt):
+        target = boltz2_build_target(Assembly([lig]), affinity=Boltz2Affinity("L"))
+        assert target.affinity is not None
+        assert target.affinity.mw == pytest.approx(206.285, abs=0.05)
 
     long_mod = Component.from_smiles("CCO", code="TOOLONG", seed=0)
     with pytest.raises(ValueError, match="5-char limit"):
@@ -315,16 +226,9 @@ def test_deuterated_water_and_all_hydrogen_components_behave_consistently():
 
     h2 = Component.from_smiles("[H][H]", code="H2", seed=0)
     job = Assembly([Ligand(h2, ids="L")])
-    for run in (
-        lambda: boltz2_features(job, augment=False),
-        lambda: protenix_features(job, ref_pos_augment=False),
-        lambda: mol1_features(job, ref_pos_augment=False),
-        lambda: opendde_features(job, rng=np.random.default_rng(0)),
-        lambda: promera_features(job, rng=np.random.RandomState(0)),
-        lambda: esmfold2_features(job),
-    ):
+    for run in ALL_ATOM_FEATURIZERS.values():
         with pytest.raises(ValueError, match="no heavy atoms"):
-            run()
+            run(job)
 
 
 def test_entity_grouping_smiles_collision_avoidance_branched_and_chain_breaks():
@@ -361,9 +265,7 @@ def test_entity_grouping_smiles_collision_avoidance_branched_and_chain_breaks():
 def test_non_terminal_custom_polymer_modification_links_backbone_and_drops_internal_oxt():
     aa = Component.from_cif(CUSTOM_AA_CIF)
     job = Assembly([Protein("XX", modifications=[Modification(1, aa), Modification(2, aa)])])
-    p = protenix_features(job, ref_pos_augment=False)
-    o = opendde_features(job, rng=np.random.default_rng(0))
-    for name, prepared in (("protenix2", p), ("opendde", o)):
+    for name, prepared in featurize_all_atom_ports(job, ports=("protenix2", "opendde")).items():
         res1 = prepared.atom_array[prepared.atom_array.res_id == 1]
         res2 = prepared.atom_array[prepared.atom_array.res_id == 2]
         assert "OXT" not in res1.atom_name.tolist(), name

@@ -19,10 +19,8 @@ from upstream._common import (
     PrecisionMode,
     SampleOutput,
     add_common_args,
-    coerce_float,
-    first_float,
+    collect_cif_samples,
     is_seed_complete,
-    load_first_json,
     prepare_run,
     write_seed_outputs,
 )
@@ -33,19 +31,44 @@ _SAMPLE_IDX_RE = re.compile(r"sample_(\d+)$")
 _CLI_BIN: dict[AF3Family, str] = {"protenix2": "protenix", "opendde2": "opendde", "mol1": "mol"}
 _MODEL_NAME: dict[AF3Family, str] = {"protenix2": "protenix-v2", "opendde2": "opendde_v2", "mol1": "mol-1-base"}
 _DATA_ENV: dict[AF3Family, str] = {
-    "opendde2": "OPENDDE_ROOT_DIR", "mol1": "MOL_ROOT_DIR", "protenix2": "PROTENIX_DATA_ROOT_DIR",
+    "opendde2": "OPENDDE_ROOT_DIR",
+    "mol1": "MOL_ROOT_DIR",
+    "protenix2": "PROTENIX_DATA_ROOT_DIR",
 }
 
 
 def build_af3_command(
-    family: AF3Family, job_json: Path, work_dir: Path, *, precision: PrecisionMode, seeds: Sequence[int],
-    num_samples: int, cycles: int, steps: int, model_name: str, cli_bin: str | None = None,
-    checkpoint: Path | None = None, docker_image: str | None = None, data_dir: Path | None = None,
+    family: AF3Family,
+    job_json: Path,
+    work_dir: Path,
+    *,
+    precision: PrecisionMode,
+    seeds: Sequence[int],
+    num_samples: int,
+    cycles: int,
+    steps: int,
+    model_name: str,
+    cli_bin: str | None = None,
+    checkpoint: Path | None = None,
+    docker_image: str | None = None,
+    data_dir: Path | None = None,
     extra_mounts: Sequence[Path] = (),
 ) -> list[str]:
     tail = [
-        "--dtype", precision, "--seeds", ",".join(map(str, seeds)), "--sample", str(num_samples),
-        "--cycle", str(cycles), "--step", str(steps), "--use_msa", "true", "--use_template", "false",
+        "--dtype",
+        precision,
+        "--seeds",
+        ",".join(map(str, seeds)),
+        "--sample",
+        str(num_samples),
+        "--cycle",
+        str(cycles),
+        "--step",
+        str(steps),
+        "--use_msa",
+        "true",
+        "--use_template",
+        "false",
     ]
     if family == "protenix2":
         exe = cli_bin or shutil.which("protenix") or _CLI_BIN[family]
@@ -54,16 +77,27 @@ def build_af3_command(
     if family == "opendde2":
         exe = "opendde" if docker_image else (cli_bin or shutil.which("opendde") or "opendde")
         inner = [
-            exe, "pred", "-i", str(job_json), "-o", str(work_dir),
-            "-n", model_name, *tail, "--use_rna_msa", "false",
+            exe,
+            "pred",
+            "-i",
+            str(job_json),
+            "-o",
+            str(work_dir),
+            "-n",
+            model_name,
+            *tail,
+            "--use_rna_msa",
+            "false",
         ]
         if not docker_image:
             return inner
         seen: set[Path] = set()
         mounts: list[str] = []
         candidates = (
-            (job_json.parent.resolve(), True), (work_dir.resolve(), False),
-            *((p.resolve(), True) for p in extra_mounts if p.is_dir()), (Path.home() / ".cache", True),
+            (job_json.parent.resolve(), True),
+            (work_dir.resolve(), False),
+            *((p.resolve(), True) for p in extra_mounts if p.is_dir()),
+            (Path.home() / ".cache", True),
         )
         for mpath, ro in candidates:
             if mpath.is_dir() and mpath not in seen:
@@ -85,24 +119,18 @@ def collect_af3_samples(work_dir: Path, target_id: str, seed: int) -> list[Sampl
     dirs = (tdir / f"seed_{seed}" / "predictions", tdir / f"seed_{seed}", tdir / "predictions")
     root = next((d for d in dirs if d.is_dir()), None)
     prefix = f"{target_id}_seed_{seed}_"
-    if root:
-        cifs = sorted(root.rglob("*.cif"))
-    else:
-        cifs = sorted(p for p in work_dir.rglob("*.cif") if p.stem.startswith(prefix))
-    samples: list[SampleOutput] = []
-    for i, cif in enumerate(cifs):
-        m = _SAMPLE_IDX_RE.search(cif.stem)
-        idx = int(m.group(1)) if m else i
-        conf = load_first_json((
+    cifs = (
+        sorted(root.rglob("*.cif")) if root else sorted(p for p in work_dir.rglob("*.cif") if p.stem.startswith(prefix))
+    )
+    return collect_cif_samples(
+        cifs,
+        lambda cif, idx: (
             cif.parent / f"{cif.stem.replace('_sample_', '_summary_confidence_sample_')}.json",
             cif.parent / f"summary_confidence_sample_{idx}.json",
             cif.with_suffix(".json"),
-        ))
-        samples.append(SampleOutput(
-            cif, idx, coerce_float(conf.get("ranking_score")), coerce_float(conf.get("ptm")),
-            coerce_float(conf.get("iptm")), first_float(conf, "plddt", "mean_plddt"),
-        ))
-    return samples
+        ),
+        index_re=_SAMPLE_IDX_RE,
+    )
 
 
 def _load_job(family: AF3Family, target: dict[str, Any], all_jobs: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -150,9 +178,19 @@ def run_family(family: AF3Family, args: argparse.Namespace) -> int:
             entries = [{**_load_job(family, t, all_jobs), "modelSeeds": list(bseeds)} for t in btargets]
             batch_json.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
             cmd = build_af3_command(
-                family, batch_json, work_dir, precision=precision, seeds=bseeds, num_samples=args.num_samples,
-                cycles=args.cycles, steps=args.sampling_steps, model_name=args.model_name, cli_bin=args.cli_bin,
-                checkpoint=args.checkpoint, docker_image=args.docker_image, data_dir=args.data_dir,
+                family,
+                batch_json,
+                work_dir,
+                precision=precision,
+                seeds=bseeds,
+                num_samples=args.num_samples,
+                cycles=args.cycles,
+                steps=args.sampling_steps,
+                model_name=args.model_name,
+                cli_bin=args.cli_bin,
+                checkpoint=args.checkpoint,
+                docker_image=args.docker_image,
+                data_dir=args.data_dir,
                 extra_mounts=(args.inputs_dir.expanduser(),),
             )
             if args.dry_run:
@@ -166,8 +204,13 @@ def run_family(family: AF3Family, args: argparse.Namespace) -> int:
             for tid in tids:
                 for seed in bseeds:
                     write_seed_outputs(
-                        out_dir, target_id=tid, model=family, precision=precision, seed=seed,
-                        wall_s=per_run, samples=collect_af3_samples(work_dir, tid, seed),
+                        out_dir,
+                        target_id=tid,
+                        model=family,
+                        precision=precision,
+                        seed=seed,
+                        wall_s=per_run,
+                        samples=collect_af3_samples(work_dir, tid, seed),
                     )
             print(f"    -> batch done in {wall_s:.1f}s ({len(tids) * len(bseeds)} target-seeds)", flush=True)
     return 0

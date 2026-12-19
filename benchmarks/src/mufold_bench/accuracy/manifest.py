@@ -13,14 +13,8 @@ from typing import Any, Literal
 import httpx
 
 from mufold.job import DNA, RNA, Assembly, Entry, Ligand, Protein
-from mufold_bench._r2 import (
-    DEFAULT_BUCKET,
-    DEFAULT_PREFIX,
-    DEFAULT_PUBLIC_URL,
-    R2Config,
-    download_bundle_file,
-    try_load_r2_config,
-)
+from mufold_bench import _r2
+from mufold_bench._r2 import DEFAULT_BUCKET, DEFAULT_PREFIX, DEFAULT_PUBLIC_URL, R2Config, resolve_cache_dir
 
 SCHEMA_VERSION = 1
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
@@ -54,10 +48,15 @@ class EntitySpec:
             kind=raw["kind"],
             chain_ids=tuple(str(c) for c in raw["chain_ids"]),
             source_asym_ids=tuple(str(c) for c in raw["source_asym_ids"]),
-            sequence=raw.get("sequence"), ccd=raw.get("ccd"), smiles=raw.get("smiles"),
-            use_smiles=bool(raw.get("use_smiles", False)), n_heavy_atoms=raw.get("n_heavy_atoms"),
-            msa_unpaired=raw.get("msa_unpaired"), msa_paired=raw.get("msa_paired"),
-            msa_depth_unpaired=raw.get("msa_depth_unpaired"), msa_depth_paired=raw.get("msa_depth_paired"),
+            sequence=raw.get("sequence"),
+            ccd=raw.get("ccd"),
+            smiles=raw.get("smiles"),
+            use_smiles=bool(raw.get("use_smiles", False)),
+            n_heavy_atoms=raw.get("n_heavy_atoms"),
+            msa_unpaired=raw.get("msa_unpaired"),
+            msa_paired=raw.get("msa_paired"),
+            msa_depth_unpaired=raw.get("msa_depth_unpaired"),
+            msa_depth_paired=raw.get("msa_depth_paired"),
         )
 
 
@@ -88,10 +87,19 @@ class TargetSpec:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> TargetSpec:
         return cls(
-            str(raw["target_id"]), str(raw["pdb_id"]), str(raw.get("assembly_id", "1")), str(raw["release_date"]),
-            float(raw["resolution"]), raw["category"], raw["tier"], bool(raw["smoke"]), str(raw.get("description", "")),
-            int(raw["num_tokens"]), tuple(EntitySpec.from_dict(e) for e in raw["entities"]),
-            str(raw["truth_path"]), max(1, int(raw.get("sites", 1))),
+            str(raw["target_id"]),
+            str(raw["pdb_id"]),
+            str(raw.get("assembly_id", "1")),
+            str(raw["release_date"]),
+            float(raw["resolution"]),
+            raw["category"],
+            raw["tier"],
+            bool(raw["smoke"]),
+            str(raw.get("description", "")),
+            int(raw["num_tokens"]),
+            tuple(EntitySpec.from_dict(e) for e in raw["entities"]),
+            str(raw["truth_path"]),
+            max(1, int(raw.get("sites", 1))),
         )
 
 
@@ -134,18 +142,16 @@ class Manifest:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Manifest:
         return cls(
-            int(raw.get("schema_version", SCHEMA_VERSION)), str(raw.get("bundle_url", DEFAULT_PUBLIC_URL)),
-            str(raw.get("r2_bucket", DEFAULT_BUCKET)), str(raw.get("r2_prefix", DEFAULT_PREFIX)),
+            int(raw.get("schema_version", SCHEMA_VERSION)),
+            str(raw.get("bundle_url", DEFAULT_PUBLIC_URL)),
+            str(raw.get("r2_bucket", DEFAULT_BUCKET)),
+            str(raw.get("r2_prefix", DEFAULT_PREFIX)),
             tuple(TargetSpec.from_dict(t) for t in raw["targets"]),
         )
 
 
-def default_cache_dir() -> Path:
-    if override := os.environ.get(CACHE_ENV):
-        return Path(override).expanduser()
-    base = os.environ.get("XDG_CACHE_HOME", "")
-    root = Path(base) if base and Path(base).is_absolute() else Path.home() / ".cache"
-    return root / "mufold" / "accuracy" / "v1"
+def default_cache_dir(cache_dir: Path | str | None = None) -> Path:
+    return resolve_cache_dir(CACHE_ENV, "accuracy", "v1", cache_dir=cache_dir)
 
 
 def load_manifest(path: Path | str | None = None) -> Manifest:
@@ -162,49 +168,80 @@ def manifest_sites(path: Path | None = None) -> dict[str, int]:
 
 
 def ensure_bundle_files(
-    rel_paths: Sequence[str], *, bundle_url: str, r2_bucket: str, r2_prefix: str, cache_dir: Path | None = None,
-    local_only: bool = False, base_url: str | None = None, r2_cfg: R2Config | None = None,
+    rel_paths: Sequence[str],
+    *,
+    bundle_url: str,
+    r2_bucket: str,
+    r2_prefix: str,
+    cache_dir: Path | None = None,
+    local_only: bool = False,
+    base_url: str | None = None,
+    r2_cfg: R2Config | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Path]:
-    root = default_cache_dir() if cache_dir is None else Path(cache_dir).expanduser()
     url = base_url if base_url is not None else os.environ.get(BUNDLE_URL_ENV, bundle_url)
-    r2 = r2_cfg if r2_cfg is not None else try_load_r2_config(bucket=r2_bucket, prefix=r2_prefix)
-    out: dict[str, Path] = {}
-    for rel in dict.fromkeys(rel_paths):
-        local = root / rel
-        if not local.is_file():
-            if local_only:
-                raise FileNotFoundError(f"missing frozen benchmark file {local} (local_only=True)")
-            download_bundle_file(rel, local, base_url=url, r2_cfg=r2, client=client)
-        out[rel] = local
-    return out
+    return _r2.ensure_bundle_files(
+        rel_paths,
+        root=default_cache_dir(cache_dir),
+        base_url=url,
+        r2_bucket=r2_bucket,
+        r2_prefix=r2_prefix,
+        local_only=local_only,
+        r2_cfg=r2_cfg,
+        client=client,
+    )
 
 
 def ensure_target_files(
-    manifest: Manifest, target: TargetSpec, cache_dir: Path | None = None, *, include_msa: bool = True,
-    local_only: bool = False, base_url: str | None = None, r2_cfg: R2Config | None = None,
+    manifest: Manifest,
+    target: TargetSpec,
+    cache_dir: Path | None = None,
+    *,
+    include_msa: bool = True,
+    local_only: bool = False,
+    base_url: str | None = None,
+    r2_cfg: R2Config | None = None,
     client: httpx.Client | None = None,
 ) -> dict[str, Path]:
     rels = [target.truth_path] + (
         [p for e in target.entities for p in (e.msa_unpaired, e.msa_paired) if p] if include_msa else []
     )
     return ensure_bundle_files(
-        rels, bundle_url=manifest.bundle_url, r2_bucket=manifest.r2_bucket, r2_prefix=manifest.r2_prefix,
-        cache_dir=cache_dir, local_only=local_only, base_url=base_url, r2_cfg=r2_cfg, client=client,
+        rels,
+        bundle_url=manifest.bundle_url,
+        r2_bucket=manifest.r2_bucket,
+        r2_prefix=manifest.r2_prefix,
+        cache_dir=cache_dir,
+        local_only=local_only,
+        base_url=base_url,
+        r2_cfg=r2_cfg,
+        client=client,
     )
 
 
 def build_job(
-    manifest: Manifest, target: TargetSpec, cache_dir: Path | None = None, *, use_msa: bool = True,
-    local_only: bool = False, base_url: str | None = None, r2_cfg: R2Config | None = None,
+    manifest: Manifest,
+    target: TargetSpec,
+    cache_dir: Path | None = None,
+    *,
+    use_msa: bool = True,
+    local_only: bool = False,
+    base_url: str | None = None,
+    r2_cfg: R2Config | None = None,
 ) -> Assembly:
     """Build a ``mufold.job.Assembly`` for ``target`` with frozen MSAs attached when ``use_msa`` is True."""
     files = (
         ensure_target_files(
-            manifest, target, cache_dir=cache_dir, include_msa=True,
-            local_only=local_only, base_url=base_url, r2_cfg=r2_cfg,
+            manifest,
+            target,
+            cache_dir=cache_dir,
+            include_msa=True,
+            local_only=local_only,
+            base_url=base_url,
+            r2_cfg=r2_cfg,
         )
-        if use_msa and any(e.msa_unpaired or e.msa_paired for e in target.entities) else {}
+        if use_msa and any(e.msa_unpaired or e.msa_paired for e in target.entities)
+        else {}
     )
     entries: list[Entry] = []
     for e in target.entities:

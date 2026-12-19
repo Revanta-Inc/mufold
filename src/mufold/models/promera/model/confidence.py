@@ -7,10 +7,9 @@ from jaxtyping import Array, PRNGKeyArray
 
 from mufold.models.promera.config import Dims, PairformerConfig
 from mufold.models.promera.model.trunk import PairformerModule
-from mufold.models.promera.nn import linear
 from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
-from mufold.nn.linear import Linear
+from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 
 if TYPE_CHECKING:

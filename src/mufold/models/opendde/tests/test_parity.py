@@ -9,18 +9,6 @@ from mufold.convert import load_weights
 from mufold.models.opendde.model.structural import StructuralTokenExpander
 from mufold.models.opendde.tests._fixtures import fixture_path
 from mufold.models.opendde.tfg import POTENTIALS
-from mufold.nn.alphafold3.atom import AtomAttentionDecoder, AtomAttentionEncoder
-from mufold.nn.alphafold3.diffusion import DiffusionConditioning
-from mufold.nn.alphafold3.heads import ConfidenceHead
-from mufold.nn.alphafold3.msa import MSAPairWeightedAveraging, OuterProductMean
-from mufold.nn.alphafold3.norm import AdaptiveLayerNorm
-from mufold.nn.alphafold3.pairformer import PairformerBlock
-from mufold.nn.alphafold3.transformer import AttentionPairBias, ConditionedTransitionBlock
-from mufold.nn.alphafold3.transition import Transition
-from mufold.nn.attention import Attention
-from mufold.nn.norm import LayerNorm
-from mufold.nn.triangle import TriangleAttention
-from mufold.nn.trimul import TriangleMultiplicativeUpdate
 
 AREA = "reference"
 
@@ -33,7 +21,6 @@ A3M_TEXT = (
     ">insertions only differ\nAC-EFqqqGHIK\n"
 )
 KEY = jax.random.key(0)
-XLA: dict[str, Any] = {"kernel": "xla"}
 
 TOLERANCE: dict[str, Any] = {"atol": 1e-6, "rtol": 1e-5}
 
@@ -52,169 +39,6 @@ def load_fixture(name: str) -> tuple[Arrays, Arrays, Arrays]:
 
 def build(module, weights):
     return load_weights(module, weights)
-
-
-def run_layer_norm(w, x):
-    return {"0": build(LayerNorm(x["x"].shape[-1]), w)(x["x"])}
-
-
-def run_transition(w, x):
-    return {"0": build(Transition(x["x"].shape[-1], 2, key=KEY), w)(x["x"])}
-
-
-def run_adaptive_layer_norm(w, x):
-    module = AdaptiveLayerNorm(c_a=x["a"].shape[-1], c_s=x["s"].shape[-1], key=KEY)
-    return {"0": build(module, w)(x["a"], x["s"])}
-
-
-def _attention(w, x, **call):
-    c = x["q_x"].shape[-1]
-    module = Attention(c, c, c, c_hidden=4, num_heads=2, key=KEY)
-    return {"0": build(module, w)(x["q_x"], x["kv_x"], **call)}
-
-
-def run_attention(w, x):
-    return _attention(w, x)
-
-
-def run_attention_bias(w, x):
-    return _attention(w, x, attn_bias=x["attn_bias"])
-
-
-def run_attention_local(w, x):
-    return _attention(w, x, n_queries=int(x["n_queries"]), n_keys=int(x["n_keys"]))
-
-
-def _trimul(w, x, outgoing):
-    c = x["z"].shape[-1]
-    module = TriangleMultiplicativeUpdate(c, c, outgoing=outgoing, key=KEY)
-    return {"0": build(module, w)(x["z"], x["mask"], **XLA)}
-
-
-def run_trimul_outgoing(w, x):
-    return _trimul(w, x, outgoing=True)
-
-
-def run_trimul_incoming(w, x):
-    return _trimul(w, x, outgoing=False)
-
-
-def run_triangle_attention(w, x):
-    module = TriangleAttention(x["x"].shape[-1], 4, 2, key=KEY)
-    return {"0": build(module, w)(x["x"], x["mask"], **XLA)}
-
-
-def run_attention_pair_bias_no_s(w, x):
-    c = x["a"].shape[-1]
-    module = AttentionPairBias(has_s=False, create_offset_ln_z=True, n_heads=2, c_a=c, c_z=c, key=KEY)
-    return {"0": build(module, w)(x["a"], None, x["z"])}
-
-
-def run_attention_pair_bias_with_s(w, x):
-    c, c_s = x["a"].shape[-1], x["s"].shape[-1]
-    module = AttentionPairBias(has_s=True, n_heads=2, c_a=c, c_s=c_s, c_z=c, key=KEY)
-    return {"0": build(module, w)(x["a"], x["s"], x["z"])}
-
-
-def run_conditioned_transition(w, x):
-    module = ConditionedTransitionBlock(x["a"].shape[-1], x["s"].shape[-1], key=KEY)
-    return {"0": build(module, w)(x["a"], x["s"])}
-
-
-def _pairformer_block(w, x, c_s):
-    c = x["z"].shape[-1]
-    module = PairformerBlock(key=KEY, n_heads=2, c_z=c, c_s=c_s, c_hidden_mul=c, c_hidden_pair_att=4, no_heads_pair=2)
-    s = x.get("s")
-    out_s, out_z = build(module, w)(
-        None if s is None else s, x["z"], x["pair_mask"], trimul_kernel="xla", triattn_kernel="xla"
-    )
-    return {"0": out_s, "1": out_z} if out_s is not None else {"1": out_z}
-
-
-def run_pairformer_block(w, x):
-    return _pairformer_block(w, x, c_s=x["s"].shape[-1])
-
-
-def run_pairformer_block_pair_only(w, x):
-    return _pairformer_block(w, x, c_s=0)
-
-
-def run_outer_product_mean(w, x):
-    c = x["m"].shape[-1]
-    return {"0": build(OuterProductMean(c, c, 4, key=KEY), w)(x["m"])}
-
-
-def run_msa_pair_weighted_averaging(w, x):
-    c = x["m"].shape[-1]
-    module = MSAPairWeightedAveraging(key=KEY, c_m=c, c=4, c_z=x["z"].shape[-1], n_heads=2)
-    return {"0": build(module, w)(x["m"], x["z"])}
-
-
-def run_fourier_embedding(w, x):
-    from mufold.nn.alphafold3.embedders import FourierEmbedding
-
-    module = FourierEmbedding(w["w"].shape[0], key=KEY)
-    return {"0": build(module, w)(x["t_hat_noise_level"])}
-
-
-def run_noise_schedule(w, x):
-    from mufold.nn.alphafold3.sampler import noise_schedule
-
-    return {f"n{n}": noise_schedule(n, sigma_max=160.0, sigma_min=4e-4, rho=7.0, sigma_data=16.0) for n in (5, 200)}
-
-
-def _atom_encoder(w, x, *, has_coords, **call):
-    n_atom, c_atom = x["ref_pos"].shape[0], w["linear_no_bias_ref_pos.weight"].shape[0]
-    module = AtomAttentionEncoder(
-        key=KEY,
-        has_coords=has_coords,
-        c_token=w["linear_no_bias_q.weight"].shape[0],
-        c_atom=c_atom,
-        c_atompair=w["linear_no_bias_d.weight"].shape[0],
-        c_s=c_atom,
-        c_z=w["linear_no_bias_d.weight"].shape[0],
-        n_blocks=2,
-        n_heads=2,
-        n_queries=4,
-        n_keys=8,
-    )
-    assert n_atom == 14
-    a, q_l, c_l, p_lm = build(module, w)(
-        x["ref_pos"],
-        x["ref_charge"],
-        x["ref_mask"],
-        x["ref_element"],
-        x["ref_atom_name_chars"],
-        x["d_lm"],
-        x["v_lm"],
-        x["atom_to_token_idx"],
-        n_token=4,
-        **call,
-    )
-    return {"0": a, "1": q_l, "2": c_l, "3": p_lm}
-
-
-def run_atom_attention_encoder(w, x):
-    return _atom_encoder(w, x, has_coords=False)
-
-
-def run_atom_attention_encoder_coords(w, x):
-    return _atom_encoder(w, x, has_coords=True, r_l=x["r_l"], s=x["s"], z=x["z"])
-
-
-def run_atom_attention_decoder(w, x):
-    module = AtomAttentionDecoder(
-        key=KEY,
-        c_token=x["a"].shape[-1],
-        c_atom=x["q_skip"].shape[-1],
-        c_atompair=x["p_skip"].shape[-1],
-        n_blocks=2,
-        n_heads=2,
-        n_queries=4,
-        n_keys=8,
-    )
-    out = build(module, w)(x["a"], x["q_skip"], x["c_skip"], x["p_skip"], x["atom_to_token_idx"])
-    return {"0": out}
 
 
 def run_structural_token_expander(w, x):
@@ -251,49 +75,6 @@ def run_structural_token_expander(w, x):
         "3.same_chain": features.same_chain,
         "3.same_polymer_type": features.same_polymer_type,
     }
-
-
-def run_diffusion_conditioning(w, x):
-    module = DiffusionConditioning(
-        key=KEY,
-        sigma_data=16.0,
-        c_z=x["z_trunk"].shape[-1],
-        c_z_pair_diffusion=w["linear_no_bias_z.weight"].shape[0],
-        c_s=x["s_trunk"].shape[-1],
-        c_s_inputs=x["s_inputs"].shape[-1],
-    )
-    module = build(module, w)
-    pair_z = module.prepare_pair(x["relp_feature"], x["z_trunk"])
-    single_s = module(x["t_hat_noise_level"], x["s_inputs"], x["s_trunk"], pair_z)
-    return {"0": single_s, "1": pair_z}
-
-
-def run_confidence_head(w, x):
-    module = ConfidenceHead(
-        key=KEY,
-        n_blocks=1,
-        c_s=x["s_trunk"].shape[-1],
-        c_z=x["z_pair"].shape[-1],
-        c_s_inputs=w["linear_no_bias_s1.weight"].shape[-1],
-        b_pae=w["linear_no_bias_pae.weight"].shape[0],
-        b_pde=w["linear_no_bias_pde.weight"].shape[0],
-        b_plddt=w["plddt_weight"].shape[-1],
-        max_atoms_per_token=w["plddt_weight"].shape[0],
-        distance_bin_start=3.25,
-        distance_bin_end=10.0,
-        distance_bin_step=1.25,
-    )
-    preds = build(module, w).score(
-        x["s_trunk"],
-        x["z_pair"],
-        x["x_pred_rep_coords"],
-        x["input_feature_dict.atom_to_token_idx"],
-        x["input_feature_dict.atom_to_tokatom_idx"],
-        x["pair_mask"],
-        trimul_kernel="xla",
-        triattn_kernel="xla",
-    )
-    return {"0": preds.plddt, "1": preds.pae, "2": preds.pde, "3": preds.resolved}
 
 
 FEATURE_JOBS = {

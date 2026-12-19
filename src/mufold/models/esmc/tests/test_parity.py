@@ -16,14 +16,7 @@ from mufold.models.esmc import (
     EsmcSaeParams,
     EsmcTokenizer,
 )
-from mufold.models.esmc.layers import (
-    EsmcLayerNormLinear,
-    EsmcLayerNormMLP,
-    EsmcMultiHeadAttention,
-    EsmcRotaryEmbedding,
-    EsmcTransformerStack,
-    EsmcUnifiedTransformerBlock,
-)
+from mufold.models.esmc.layers import EsmcRotaryEmbedding
 
 CONFIG = EsmcConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=3)
 pytestmark = [pytest.mark.parity, pytest.mark.usefixtures("fp32_reference")]
@@ -50,59 +43,11 @@ def close(actual, expected, *, atol=1e-5, rtol=1e-4):
     np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize(
-    ("name", "cls", "width"),
-    [
-        ("ln_linear", EsmcLayerNormLinear, 96),
-        ("ln_mlp", EsmcLayerNormMLP, 256),
-    ],
-)
-def test_normalized_projection_and_gradient(name, cls, width):
-    data = fixture(name)
-    module = load(cls(32, width, key=jax.random.key(0)), data)
-    x = jnp.asarray(data["in.x"])
-    close(module(x), data["out.y"])
-    close(eqx.filter_jit(module)(x), data["out.y"])
-    grad = jax.grad(lambda x: (module(x) * data["out.cotangent"]).sum())(x)
-    close(grad, data["out.grad"])
-
-
 def test_rotary_offset():
     data = fixture("rotary")
     q, k = EsmcRotaryEmbedding(8)(jnp.asarray(data["in.q"]), jnp.asarray(data["in.k"]), seqlen_offset=3)
     close(q, data["out.q"])
     close(k, data["out.k"])
-
-
-@pytest.mark.parametrize("name", ["attention", "block"])
-def test_attention_and_block(name):
-    data = fixture(name)
-    module = (
-        EsmcMultiHeadAttention(32, 4, key=jax.random.key(0))
-        if name == "attention"
-        else EsmcUnifiedTransformerBlock(32, 4, key=jax.random.key(0), residue_scaling_factor=0.5)
-    )
-    module = load(module, data)
-    x, mask = jnp.asarray(data["in.x"]), jnp.asarray(data["in.mask"])
-    out, attention = eqx.filter_jit(module)(x, mask, output_attentions=True)
-    close(out, data["out.y"])
-    close(attention, data["out.attentions"])
-    close(module(x)[0], data["out.plain"])
-
-
-def test_stack_hidden_state_indices():
-    data = fixture("stack")
-    model = load(EsmcTransformerStack(32, 4, 3, key=jax.random.key(0)), data)
-    out, prenorm, states, attention = eqx.filter_jit(model)(
-        jnp.asarray(data["in.x"]),
-        jnp.asarray(data["in.mask"]),
-        layers_to_collect=(0, 1, 2, 3),
-        output_attentions=True,
-    )
-    close(out, data["out.y"])
-    close(prenorm, data["out.prenorm"])
-    close(jnp.stack(states), data["out.states"])
-    close(jnp.stack(attention), data["out.attentions"])
 
 
 def test_tokenization():

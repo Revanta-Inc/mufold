@@ -49,7 +49,7 @@ def diffusion_transformer(
 def _window_keys(x: Array, n_atoms: int, W: int, H: int) -> Array:
     """``[..., K, W, D]`` query windows -> ``[..., K, H, D]`` key windows."""
     flat = x.reshape(*x.shape[:-3], n_atoms, x.shape[-1])
-    return single_to_keys(flat, None, W, H)
+    return single_to_keys(flat, W, H)
 
 
 class AtomTransformer(eqx.Module):

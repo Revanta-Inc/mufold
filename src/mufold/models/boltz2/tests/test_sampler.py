@@ -5,16 +5,46 @@ import numpy as np
 import pytest
 
 from mufold.geometry import weighted_rigid_align
-from mufold.models.boltz2.config import DiffusionConfig
+from mufold.models.boltz2.config import DiffusionConfig, Dims, ScoreModelConfig
 from mufold.models.boltz2.model.diffusion import AtomDiffusion
+from mufold.models.boltz2.model.diffusion_conditioning import DiffusionConditioningOutput
 from mufold.models.boltz2.sampler import noise_schedule, sample
 from mufold.models.boltz2.tests import _fixtures as fx_
-from mufold.models.boltz2.tests.test_diffusion import score_model_and_context
 from mufold.sampling import SamplerDraws
 from mufold.tests._fixtures import highest_precision as highest_precision
 
 AREA = "diffusion"
 CFG = DiffusionConfig()
+KEY = jax.random.key(0)
+DIMS = Dims(
+    atom_s=16,
+    atom_z=4,
+    token_s=16,
+    token_z=8,
+    atom_feature_dim=388,
+    atoms_per_window_queries=8,
+    atoms_per_window_keys=32,
+)
+SCORE = ScoreModelConfig(
+    dim_fourier=16,
+    atom_encoder_depth=2,
+    atom_encoder_heads=2,
+    token_transformer_depth=2,
+    token_transformer_heads=4,
+    atom_decoder_depth=2,
+    atom_decoder_heads=2,
+)
+
+
+def _score_model_and_context(fx: dict[str, np.ndarray]):
+    model = fx_.load(AtomDiffusion(DIMS, SCORE, key=KEY), fx)
+    inp = fx_.inputs(fx)
+    feats = {k.removeprefix("in.feats."): jnp.asarray(v) for k, v in fx.items() if "feats." in k}
+    cond = DiffusionConditioningOutput(
+        **{f: jnp.asarray(fx[f"in.cond.{f}"]) for f in DiffusionConditioningOutput._fields}
+    )
+    ctx = eqx.filter_jit(model.context)(feats, inp["s_inputs"], inp["s_trunk"], cond)
+    return model, ctx, inp
 
 
 def draws_of(inp: dict[str, jax.Array]) -> SamplerDraws:
@@ -27,7 +57,7 @@ def draws_of(inp: dict[str, jax.Array]) -> SamplerDraws:
 
 
 def run_rollout(fx, inp, steering=None):
-    model, ctx, _ = score_model_and_context(fx)
+    model, ctx, _ = _score_model_and_context(fx)
     steps = int(inp["draws.eps"].shape[0])
     return {
         "coords": eqx.filter_jit(sample)(
@@ -71,7 +101,7 @@ def test_parity(name: str) -> None:
 
 def test_keyed_sampling_is_deterministic_and_finite(on_cpu) -> None:
     fx = fx_.load_fixture(AREA, "sampler_rollout")
-    model, ctx, _ = score_model_and_context(fx)
+    model, ctx, _ = _score_model_and_context(fx)
 
     @eqx.filter_jit
     def run(model: AtomDiffusion, ctx, key):
@@ -90,7 +120,7 @@ def test_keyed_sampling_is_deterministic_and_finite(on_cpu) -> None:
 
 def test_checkpointed_rollout_preserves_value_and_conditioning_gradient(on_cpu) -> None:
     fx = fx_.load_fixture(AREA, "sampler_rollout")
-    model, ctx, _ = score_model_and_context(fx)
+    model, ctx, _ = _score_model_and_context(fx)
 
     @eqx.filter_jit
     def evaluate(model, ctx, remat):

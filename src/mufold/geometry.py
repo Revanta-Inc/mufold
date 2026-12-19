@@ -43,28 +43,31 @@ def augment_coordinates(
     return jnp.matmul(centered, rotation, precision=precision) + translation[..., None, :]
 
 
+def _quat_to_rotation(w: Array, x: Array, y: Array, z: Array, *, two_s: float | Array = 2.0) -> Float[Array, "... 3 3"]:
+    m = jnp.stack(
+        [
+            1.0 - two_s * (y * y + z * z),
+            two_s * (x * y - w * z),
+            two_s * (x * z + w * y),
+            two_s * (x * y + w * z),
+            1.0 - two_s * (x * x + z * z),
+            two_s * (y * z - w * x),
+            two_s * (x * z - w * y),
+            two_s * (y * z + w * x),
+            1.0 - two_s * (x * x + y * y),
+        ],
+        axis=-1,
+    )
+    return m.reshape(*w.shape, 3, 3)
+
+
 def rotations_from_normals(normals: Float[Array, "... 4"]) -> Float[Array, "... 3 3"]:
     """Uses four independent standard-normal draws per quaternion."""
     o = normals
     s = jnp.sum(o * o, axis=-1)
     o = o / jnp.where(o[..., 0] < 0, -1.0, 1.0)[..., None] / jnp.sqrt(s)[..., None]
-    r, i, j, k = o[..., 0], o[..., 1], o[..., 2], o[..., 3]
     two_s = 2.0 / jnp.sum(o * o, axis=-1)
-    m = jnp.stack(
-        [
-            1 - two_s * (j * j + k * k),
-            two_s * (i * j - k * r),
-            two_s * (i * k + j * r),
-            two_s * (i * j + k * r),
-            1 - two_s * (i * i + k * k),
-            two_s * (j * k - i * r),
-            two_s * (i * k - j * r),
-            two_s * (j * k + i * r),
-            1 - two_s * (i * i + j * j),
-        ],
-        axis=-1,
-    )
-    return m.reshape(*o.shape[:-1], 3, 3)
+    return _quat_to_rotation(o[..., 0], o[..., 1], o[..., 2], o[..., 3], two_s=two_s)
 
 
 def random_rotations(key: PRNGKeyArray, n: int) -> Float[Array, "n 3 3"]:
@@ -167,21 +170,7 @@ def _horn_rotation(cov: Float[Array, "... 3 3"]) -> Float[Array, "... 3 3"]:
         q0, q1, q2, q3 = _jacobi_largest_eigvec(rows)
 
     inv_n = jax.lax.rsqrt(jnp.maximum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3, 1e-30))
-    w, x, y, z = q0 * inv_n, q1 * inv_n, q2 * inv_n, q3 * inv_n
-    rot = jnp.stack(
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - w * z),
-            2.0 * (x * z + w * y),
-            2.0 * (x * y + w * z),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - w * x),
-            2.0 * (x * z - w * y),
-            2.0 * (y * z + w * x),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-        axis=-1,
-    ).reshape(*cov.shape[:-2], 3, 3)
+    rot = _quat_to_rotation(q0 * inv_n, q1 * inv_n, q2 * inv_n, q3 * inv_n)
     eye = jnp.broadcast_to(jnp.eye(3, dtype=jnp.float32), rot.shape)
     return jnp.where(degenerate[..., None, None], eye, rot)
 

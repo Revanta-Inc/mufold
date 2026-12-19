@@ -1,21 +1,13 @@
 """Convert a trusted conformer pickle and chemical component records to a NumPy store."""
 
-import argparse
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
-from mufold.ccd import ConformerStore, read_components
+from mufold.ccd import ConformerStore, conformer_cli_main, read_components
+from mufold.ccd import read_conformer_pickle as read_pickle
 
 __all__ = ["convert_conformers", "read_cif_metadata", "read_pickle"]
-
-
-def read_pickle(path: Path) -> dict[str, Any]:
-    import pickle
-
-    with Path(path).open("rb") as handle:
-        return pickle.load(handle)
 
 
 def read_cif_metadata(path: Path) -> dict[str, tuple[dict[str, bool], list[tuple[str, str]]]]:
@@ -61,20 +53,7 @@ def convert_conformers(source: Path, destination: Path, *, components_cif: Path 
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="components.cif.rdkit_mol.pkl")
-    parser.add_argument("destination", type=Path, help="path to write the .npz store")
-    parser.add_argument(
-        "--components-cif",
-        type=Path,
-        default=None,
-        help="components.cif, for leaving-atom flags and bonds",
-    )
-    args = parser.parse_args()
-
-    store = convert_conformers(args.source, args.destination, components_cif=args.components_cif)
-    size_mb = args.destination.stat().st_size / 1e6
-    print(f"wrote {args.destination}: {len(store)} components, {len(store.coords)} atoms, {size_mb:.1f} MB")
+    conformer_cli_main(convert_conformers, __doc__, cif_required=False, atom_label="atoms")
 
 
 if __name__ == "__main__":

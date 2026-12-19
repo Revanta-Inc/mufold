@@ -9,7 +9,7 @@ import platform
 import sys
 from typing import Any, Literal
 
-from mufold_bench._store import git_sha
+from mufold_bench._store import collect_runtime_info
 
 type HardwareProfile = Literal["apple", "gpu"]
 type ProfileOption = Literal["auto", "apple", "gpu"]
@@ -101,31 +101,11 @@ def clear_device_cache() -> None:
 
 
 def runtime_info(*, profile: ProfileOption = "auto") -> dict[str, str]:
-    import jax
-    from highpairformer import jax as hpf_jax
-
-    devs = jax.local_devices()
-    dev, hpf = (devs[0].device_kind if devs else "unknown"), str(hpf_jax.active_backend() or "none")
-    if hpf == "mlx" and (mx := _mod(*_MLX)) is not None:
-        info: dict[str, Any] = {}
-        for owner in (mx, getattr(mx, "metal", None)):
-            if callable(fn := getattr(owner, "device_info", None)):
-                with contextlib.suppress(Exception):
-                    if isinstance(res := fn(), dict) and res:
-                        info = res
-                        break
-        mem = info.get("memory_size")
-        parts = [f"{round(mem / (1024**3))} GiB"] if isinstance(mem, (int, float)) and mem > 0 else []
-        with contextlib.suppress(Exception):
-            if gen := getattr(hpf_jax.gpu_capabilities(), "generation", None):
-                parts.append(f"gen{gen}")
-        name = str(info.get("device_name") or "Apple Silicon")
-        dev = f"{name} ({', '.join(parts)})" if parts else name
-    elif hpf == "cuda_rt" and hasattr(hpf_jax, "gpu_capabilities"):
-        with contextlib.suppress(Exception):
-            if (caps := hpf_jax.gpu_capabilities()) is not None and getattr(caps, "sm_arch", None):
-                dev = f"CUDA sm_{caps.sm_arch} ({caps.sm_count} SMs, {round(caps.vram_bytes / (1024**3))} GiB)"
+    info = collect_runtime_info()
     return {
-        "device": str(dev), "backend": str(jax.default_backend()), "hpf_backend": hpf,
-        "profile": resolve_profile(profile), "git_sha": git_sha(),
+        "device": info["device"],
+        "backend": info["jax_backend"],
+        "hpf_backend": info["hpf_backend"],
+        "profile": resolve_profile(profile),
+        "git_sha": info["git_sha"],
     }

@@ -11,7 +11,7 @@ from .structure import StructureOutput
 __all__ = ["ResidueProximityBias", "SidechainProximityBias"]
 
 
-class ResidueProximityBias(eqx.Module):
+class _ProximityBias(eqx.Module):
     target_row: int = eqx.field(static=True)
     beta: float
     midpoint: float = 8.0
@@ -37,6 +37,13 @@ class ResidueProximityBias(eqx.Module):
         ):
             raise ValueError("amino_acids must be a nonempty string of unique canonical one-letter amino acids")
 
+    def _bias_table(self, distance: jax.Array, mask: jax.Array, dtype: jnp.dtype) -> jax.Array:
+        strength = jnp.where(mask, self.beta * jax.nn.sigmoid((self.midpoint - distance) / self.width), 0.0)
+        columns = jnp.asarray([AMINO_ACIDS.index(a) for a in self.amino_acids])
+        return jnp.zeros((distance.size, 20), dtype).at[:, columns].set(strength[:, None])
+
+
+class ResidueProximityBias(_ProximityBias):
     def __call__(self, output: StructureOutput) -> jax.Array:
         if output.backbone_coordinates is None or output.backbone_mask is None:
             raise ValueError("ResidueProximityBias requires backbone coordinates and masks")
@@ -48,25 +55,17 @@ class ResidueProximityBias(eqx.Module):
         valid = valid & jnp.isfinite(ca).all(-1)
         anchor_valid = valid[self.target_row] & jnp.any(output.target_rows == self.target_row)
         distance = jnp.linalg.norm(ca[rows] - ca[self.target_row], axis=-1)
-        strength = jnp.where(
-            valid[rows] & anchor_valid, self.beta * jax.nn.sigmoid((self.midpoint - distance) / self.width), 0.0
-        )
-        columns = jnp.asarray([AMINO_ACIDS.index(a) for a in self.amino_acids])
-        return jnp.zeros((rows.size, 20), ca.dtype).at[:, columns].set(strength[:, None])
+        return self._bias_table(distance, valid[rows] & anchor_valid, ca.dtype)
 
 
-class SidechainProximityBias(eqx.Module):
-    target_row: int = eqx.field(static=True)
-    beta: float
-    midpoint: float = 8.0
-    width: float = 2.0
-    amino_acids: str = eqx.field(static=True, default="DE")
+class SidechainProximityBias(_ProximityBias):
     atomic_numbers: tuple[int, ...] = eqx.field(static=True, default=(7,))
 
     def __post_init__(self) -> None:
-        # Reuse validation of generic residue proximity parameters/alphabet.
-        ResidueProximityBias(self.target_row, self.beta, self.midpoint, self.width, self.amino_acids)
-        if not self.atomic_numbers or any(not isinstance(a, int) or a < 1 or a > 118 for a in self.atomic_numbers):
+        super().__post_init__()
+        if not self.atomic_numbers or any(
+            not isinstance(a, int) or isinstance(a, bool) or a < 1 or a > 118 for a in self.atomic_numbers
+        ):
             raise ValueError("atomic_numbers must contain valid integer elements")
 
     @property
@@ -92,8 +91,4 @@ class SidechainProximityBias(eqx.Module):
         anchor_xyz = jax.lax.stop_gradient(jnp.where(anchors[:, None], context.coordinates, 0))
         distance = jnp.linalg.norm(cb[output.binder_rows, None] - anchor_xyz[None], axis=-1)
         nearest = jnp.min(jnp.where(anchors[None], distance, jnp.inf), axis=-1, initial=jnp.inf)
-        strength = jnp.where(
-            valid[output.binder_rows], self.beta * jax.nn.sigmoid((self.midpoint - nearest) / self.width), 0
-        )
-        columns = jnp.asarray([AMINO_ACIDS.index(a) for a in self.amino_acids])
-        return jnp.zeros((output.binder_rows.size, 20), xyz.dtype).at[:, columns].set(strength[:, None])
+        return self._bias_table(nearest, valid[output.binder_rows], xyz.dtype)

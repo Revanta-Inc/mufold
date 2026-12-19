@@ -1,14 +1,12 @@
 """Convert an OpenDDE checkpoint to safetensors."""
 
-import argparse
 import json
 from pathlib import Path
 
 from mufold.convert.dump import (
     MAX_SHARD_BYTES,
-    read_torch_checkpoint,
-    sha256,
-    write_safetensors,
+    checkpoint_cli_parser,
+    convert_torch_to_safetensors,
 )
 
 __all__ = ["convert_checkpoint"]
@@ -24,36 +22,28 @@ def convert_checkpoint(
 ) -> dict[str, int]:
     """Write `source` out as safetensors (sharded when > `max_shard_bytes`) and report what was converted."""
     # Released checkpoints wrap the weights alongside optimizer/EMA state.
-    tensors = read_torch_checkpoint(
+    tensors = convert_torch_to_safetensors(
         source,
+        destination,
         lambda ckpt: ckpt.get("model", ckpt),
+        reader="torch",
         expected_sha256=expected_sha256,
         preserve_dtype=preserve_dtype,
+        format_name="opendde-jax/v1",
+        metadata=lambda t, _d: {"dtypes": ",".join(sorted({str(a.dtype) for a in t.values()}))},
+        max_shard_bytes=max_shard_bytes,
     )
-    dtypes = sorted({str(a.dtype) for a in tensors.values()})
-    metadata = {
-        "format": "opendde-jax/v1",
-        "source_name": source.name,
-        "source_sha256": expected_sha256 or sha256(source),
-        "n_parameters": str(sum(a.size for a in tensors.values())),
-        "dtypes": ",".join(dtypes),
-    }
-    write_safetensors(tensors, destination, metadata, max_shard_bytes=max_shard_bytes)
     return {name: array.size for name, array in tensors.items()}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="path to opendde.pt")
-    parser.add_argument("destination", type=Path, help="path to write .safetensors (or .safetensors.index.json)")
-    parser.add_argument("--sha256", default=None, help="expected digest of the source")
-    parser.add_argument("--manifest", type=Path, default=None, help="write a key/shape listing here")
-    parser.add_argument(
-        "--max-shard-bytes",
-        type=int,
-        default=MAX_SHARD_BYTES,
-        help="maximum bytes per shard (default 450 MiB)",
+    parser = checkpoint_cli_parser(
+        __doc__,
+        default_sha256=None,
+        source_help="path to opendde.pt",
+        destination_help="path to write .safetensors (or .safetensors.index.json)",
     )
+    parser.add_argument("--manifest", type=Path, default=None, help="write a key/shape listing here")
     parser.add_argument(
         "--preserve-dtype",
         action="store_true",

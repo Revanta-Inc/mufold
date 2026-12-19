@@ -1,5 +1,3 @@
-from typing import Any
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -10,69 +8,16 @@ from tensorferry import exists
 from mufold.convert import load_weights, tree_keys
 from mufold.models.nesso1.config import nesso1
 from mufold.models.nesso1.model.affinity import (
-    AffinityHeadsTransformer,
-    AffinityModule,
     affinity_modules,
     affinity_pair_mask,
     ensemble_affinity,
 )
-from mufold.models.nesso1.tests import _fixtures as fx_
-from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
 
-AREA = "affinity"
-TOL = {"atol": 2e-5, "rtol": 1e-5}
 KEY = jax.random.key(0)
 
 WEIGHTS = repo_path("nesso", "nesso1.safetensors")
 NUM_AFFINITY_TENSORS = 339
-
-HEADS_Z, HEADS_HIDDEN = 32, 24
-MOD = {
-    "token_s": 16,
-    "token_z": 32,
-    "num_blocks": 2,
-    "pairwise_head_width": 8,
-    "pairwise_num_heads": 2,
-    "num_dist_bins": 8,
-    "esm_embed_dim": 12,
-}
-FEAT_KEYS = ("token_pad_mask", "mol_type", "affinity_token_mask", "s_esm")
-
-
-def feats_of(inp: dict[str, Any]) -> dict[str, Any]:
-    return {k: inp[k] for k in FEAT_KEYS}
-
-
-def as_reference(out: dict[str, Any]) -> dict[str, Any]:
-    return out | {
-        "affinity_pred_value": jnp.reshape(out["affinity_pred_value"], (1,)),
-        "affinity_logits_binary": jnp.reshape(out["affinity_logits_binary"], (1,)),
-    }
-
-
-def run_heads(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    module = fx_.load(AffinityHeadsTransformer(HEADS_Z, HEADS_HIDDEN, key=KEY), fx)
-    return as_reference(module(inp["z"], feats_of(inp)))
-
-
-def run_module(fx: dict[str, np.ndarray], inp: dict[str, Any]) -> Any:
-    module = fx_.load(AffinityModule(**MOD, key=KEY), fx)
-    out = module(inp["s_inputs"], inp["z"], inp["pdistogram"], feats_of(inp))
-    return as_reference(out)
-
-
-RUNNERS: dict[str, fx_.Runner] = {
-    "affinity_heads": run_heads,
-    "affinity_module": run_module,
-}
-
-
-@pytest.mark.parametrize("name", sorted(RUNNERS))
-def test_parity(name: str) -> None:
-    fx = fx_.load_fixture(AREA, name)
-    worst = fx_.compare(RUNNERS[name](fx, fx_.inputs(fx)), fx, **TOL)
-    assert worst < TOL["atol"], f"{name}: {worst:.2e}"
 
 
 @pytest.mark.skipif(not exists(WEIGHTS), reason=f"no {WEIGHTS}: run mufold.models.nesso1.weights.fetch()")

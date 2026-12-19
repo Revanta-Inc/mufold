@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
@@ -101,6 +101,11 @@ class GradientPolicy:
         return coordinates if self.coordinate_gradients else jax.lax.stop_gradient(coordinates)
 
 
+def matmul_precision_scope(evaluation: EvaluationOptions) -> AbstractContextManager[Any]:
+    precision = evaluation.matmul_precision
+    return nullcontext() if precision is None else jax.default_matmul_precision(precision)
+
+
 def evaluation_options(
     options: EvaluationOptions | None, *, defaults: EvaluationOptions, **overrides: Any
 ) -> EvaluationOptions:
@@ -154,8 +159,7 @@ class StructureDesignLoss(BatchLoss):
 
     def evaluate_one(self, sequence: jax.Array, *, key: jax.Array, coordinates: jax.Array | None = None) -> tuple:
         """One design; supplied [S,A,3] coordinates enable frozen-sample checks."""
-        precision = self.evaluation.matmul_precision
-        with nullcontext() if precision is None else jax.default_matmul_precision(precision):
+        with matmul_precision_scope(self.evaluation):
             return self._evaluate_one(sequence, key=key, coordinates=coordinates)
 
     def _evaluate_one(self, sequence: jax.Array, *, key: jax.Array, coordinates: jax.Array | None) -> tuple:

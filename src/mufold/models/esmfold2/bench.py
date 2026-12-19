@@ -12,6 +12,16 @@ from typing import Any
 
 import numpy as np
 
+from mufold.benchmark import (
+    common_sweep_args,
+    design_bench_parser,
+    design_inputs,
+    design_objective,
+    random_model_tree,
+    run_design_bench,
+    synthetic_design_job,
+    synthetic_sequence,
+)
 from mufold.benchmark import sweep as sweep_benchmark
 
 KERNELS = ("xla", "highpairformer")
@@ -21,38 +31,31 @@ VARIANTS = {"base": (False, "fp32"), "scan": (True, "fp32"), "bf16": (False, "bf
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sweep", action="store_true", help="every kernel and objective, cold then warm")
-    parser.add_argument("--kernel", choices=KERNELS, default="xla")
-    parser.add_argument("--kernels", default=",".join(KERNELS), help="--sweep: comma-separated kernels")
-    parser.add_argument("--objective", choices=OBJECTIVES, default="contact")
-    parser.add_argument("--objectives", default=",".join(OBJECTIVES), help="--sweep: comma-separated objectives")
+    parser = design_bench_parser(
+        __doc__,
+        kernels=KERNELS,
+        objectives=OBJECTIVES,
+        precision=True,
+        precision_default=None,
+        precision_help="the pair trunk's precision (default: the model's)",
+        tiny_help="a tiny model and ESM-C (a smoke test of this script)",
+        microbatch=True,
+        microbatch_default=None,
+        microbatch_help="designs differentiated at once (None: all)",
+        recycling_steps=1,
+        sampling_steps=1,
+        sweep_kernels=KERNELS,
+        sweep_variants=tuple(VARIANTS),
+        sweep_default_variants="base",
+        triton_cache_dir=True,
+    )
     parser.add_argument("--model", default="esmfold2_experimental", help="a catalog name; random weights of its shapes")
-    parser.add_argument("--tiny", action="store_true", help="a tiny model and ESM-C (a smoke test of this script)")
-    parser.add_argument("--target-length", type=int, default=150)
-    parser.add_argument("--binder-length", type=int, default=100)
-    parser.add_argument("--designs", type=int, default=1, help="designs per step (the leading axis of [B, L, 20])")
-    parser.add_argument("--microbatch", type=int, default=None, help="designs differentiated at once (None: all)")
-    parser.add_argument("--recycling-steps", type=int, default=1)
-    parser.add_argument("--sampling-steps", type=int, default=1)
     parser.add_argument("--lm-input", choices=("soft", "hard"), default="hard")
     parser.add_argument("--esmc-dtype", choices=("bfloat16", "float32"), default="bfloat16")
-    parser.add_argument("--no-remat", action="store_true")
     parser.add_argument("--esmc-scan", action="store_true", help="ESM-C's blocks stacked and run as a scan")
-    parser.add_argument(
-        "--precision",
-        choices=("fp32", "bf16"),
-        default=None,
-        help="the pair trunk's precision (default: the model's)",
-    )
-    parser.add_argument("--variants", default="base", help="--sweep: comma-separated of " + ",".join(VARIANTS))
-    parser.add_argument("--runs", type=int, default=5, help="steady-state calls to time")
     parser.add_argument(
         "--ccd", default=None, help="the converted CCD store (default: $ESMFOLD2_CCD_STORE, else weights/)"
     )
-    parser.add_argument("--cache-dir", default=None, help="JAX compilation cache directory (this process)")
-    parser.add_argument("--triton-cache-dir", default=None)
-    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--predict", action="store_true", help="time predict's stages instead of the design step")
     parser.add_argument("--length", type=int, default=256, help="--predict: residues of the protein")
     parser.add_argument("--loops", type=int, default=None, help="--predict: recycling steps (default: predict's)")
@@ -63,50 +66,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def random_esmc(dtype: Any, key: Any) -> Any:
-    import equinox as eqx
-    import jax
-    import jax.numpy as jnp
-
     from mufold.models.esmc.config import EsmcConfig
     from mufold.models.esmc.model import EsmcModel
 
-    shape = eqx.filter_eval_shape(EsmcModel, EsmcConfig(), key=key)
-    leaves, structure = jax.tree.flatten(shape)
-    keys = jax.random.split(key, len(leaves))
-    filled = [
-        0.02 * jax.random.normal(k, leaf.shape, jnp.float32).astype(dtype)
-        if isinstance(leaf, jax.ShapeDtypeStruct) and jnp.issubdtype(leaf.dtype, jnp.floating)
-        else leaf
-        for leaf, k in zip(leaves, keys, strict=True)
-    ]
-    return jax.tree.unflatten(structure, filled)
+    return random_model_tree(EsmcModel, EsmcConfig(), key=key, scale=0.02, dtype=dtype)
 
 
-def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
+def _assemble_model(
+    args: argparse.Namespace, k_fold: Any, k_esmc: Any, *, tiny_type: str | None = None, esmc_scan: bool = False
+) -> Any:
     import equinox as eqx
-    import jax
     import jax.numpy as jnp
 
-    from mufold.alphabet import AMINO_ACIDS
-    from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
-    from mufold.job import Assembly, Protein
     from mufold.models.esmfold2.catalog import CATALOG
-    from mufold.models.esmfold2.data import features_for_job
-    from mufold.models.esmfold2.design import ESMFold2DesignLoss
-    from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures, build_atom_templates
     from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
     from mufold.models.esmfold2.model.release import ESMFold2
 
-    ccd = args.ccd
-    key = jax.random.key(args.seed)
-    k_fold, k_esmc, k_x = jax.random.split(key, 3)
     if args.tiny:
         from mufold.models.esmc.config import EsmcConfig
         from mufold.models.esmc.model import EsmcModel
         from mufold.models.esmfold2.config import ModelConfig
         from mufold.models.esmfold2.tests._tiny import LM_LAYERS, LM_WIDTH, tiny_config
 
-        config = ModelConfig.from_json(tiny_config("experimental"))
+        kind = tiny_type or CATALOG[args.model].config().type
+        config = ModelConfig.from_json(tiny_config(kind))
         esmc = EsmcModel(
             EsmcConfig(hidden_size=LM_WIDTH, num_attention_heads=4, num_hidden_layers=LM_LAYERS), key=k_esmc
         )
@@ -114,24 +97,28 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         config = CATALOG[args.model].config()
         esmc = random_esmc(jnp.dtype(args.esmc_dtype), k_esmc)
     cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
-    if args.esmc_scan:
+    if esmc_scan:
         esmc = esmc.prestacked()
-    model = eqx.tree_at(lambda m: m.esmc, cls(config, key=k_fold), esmc, is_leaf=lambda x: x is None)
+    return eqx.tree_at(lambda m: m.esmc, cls(config, key=k_fold), esmc, is_leaf=lambda x: x is None)
 
-    rng = np.random.default_rng(args.seed)
-    target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
-    job = features_for_job(Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]), ccd=ccd)
+
+def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
+    import jax
+
+    from mufold.models.esmfold2.data import features_for_job
+    from mufold.models.esmfold2.design import ESMFold2DesignLoss
+    from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures, build_atom_templates
+
+    ccd = args.ccd
+    k_fold, k_esmc, k_x = jax.random.split(jax.random.key(args.seed), 3)
+    model = _assemble_model(args, k_fold, k_esmc, tiny_type="experimental", esmc_scan=args.esmc_scan)
+    job = features_for_job(synthetic_design_job(args.binder_length, args.target_length, args.seed), ccd=ccd)
     rows = np.flatnonzero(np.asarray(job.features["asym_id"]) == 0)
     features = ESMFold2DesignFeatures(job, rows, templates=build_atom_templates(ccd), ccd=ccd)
-    objective = (
-        BinderTargetContact() + WithinBinderContact()
-        if args.objective == "contact"
-        else PLDDTLoss() + BinderTargetPAE() + IPTMLoss()
-    )
     loss = ESMFold2DesignLoss(
         model,
         features,
-        output_loss=objective,
+        output_loss=design_objective(args.objective),
         kernel=args.kernel,
         trunk_precision=args.precision,
         remat=not args.no_remat,
@@ -141,64 +128,35 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         batch_size=args.microbatch,
         lm_input=args.lm_input,
     )
-    x = jax.nn.softmax(jax.random.normal(k_x, (args.designs, args.binder_length, 20)))
-    return loss, x, jax.random.split(jax.random.key(args.seed + 1), args.designs)
+    x, keys = design_inputs(k_x, args.designs, args.binder_length, args.seed)
+    return loss, x, keys
 
 
 def run_one(args: argparse.Namespace) -> dict[str, Any]:
-    from mufold.benchmark import time_design_step
-
-    loss, report = time_design_step(
-        lambda: build(args), runs=args.runs, cache_dir=args.cache_dir, profile_dir=args.profile
+    report = run_design_bench(
+        build,
+        args,
+        fields=("kernel", "objective", "esmc_scan", "lm_input", "model", "target_length", "binder_length", "designs"),
+        extra=lambda loss: {"precision": loss.trunk_precision},
+        profile_dir=args.profile,
     )
     if args.profile:
         print_trace_summary(Path(args.profile), args.top)
-    return {
-        "kernel": args.kernel,
-        "objective": args.objective,
-        "esmc_scan": args.esmc_scan,
-        "precision": loss.trunk_precision,
-        "lm_input": args.lm_input,
-        "model": args.model,
-        "target_length": args.target_length,
-        "binder_length": args.binder_length,
-        "designs": args.designs,
-    } | report
+    return report
 
 
 def build_model(args: argparse.Namespace) -> Any:
-    import equinox as eqx
     import jax
-    import jax.numpy as jnp
 
-    from mufold.models.esmfold2.catalog import CATALOG
     from mufold.models.esmfold2.inference import prepare
-    from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
-    from mufold.models.esmfold2.model.release import ESMFold2
 
     k_fold, k_esmc = jax.random.split(jax.random.key(args.seed))
-    config = CATALOG[args.model].config()
-    if args.tiny:
-        from mufold.models.esmc.config import EsmcConfig
-        from mufold.models.esmc.model import EsmcModel
-        from mufold.models.esmfold2.config import ModelConfig
-        from mufold.models.esmfold2.tests._tiny import LM_LAYERS, LM_WIDTH, tiny_config
-
-        config = ModelConfig.from_json(tiny_config(config.type))
-        esmc = EsmcModel(
-            EsmcConfig(hidden_size=LM_WIDTH, num_attention_heads=4, num_hidden_layers=LM_LAYERS), key=k_esmc
-        )
-    else:
-        esmc = random_esmc(jnp.dtype(args.esmc_dtype), k_esmc)
-    cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
-    model = eqx.tree_at(lambda m: m.esmc, cls(config, key=k_fold), esmc, is_leaf=lambda x: x is None)
-    return prepare(model)
+    return prepare(_assemble_model(args, k_fold, k_esmc))
 
 
 def run_predict(args: argparse.Namespace) -> dict[str, Any]:
     import jax
 
-    from mufold.alphabet import AMINO_ACIDS
     from mufold.job import Assembly, Protein
     from mufold.models.esmfold2.data import features_for_job
     from mufold.models.esmfold2.inference import (
@@ -213,9 +171,7 @@ def run_predict(args: argparse.Namespace) -> dict[str, Any]:
 
     t0 = time.perf_counter()
     model = build_model(args)
-    rng = np.random.default_rng(args.seed)
-    sequence = "".join(rng.choice(list(AMINO_ACIDS), args.length))
-    job = features_for_job(Assembly([Protein(sequence)]), ccd=args.ccd)
+    job = features_for_job(Assembly([Protein(synthetic_sequence(args.length, args.seed))]), ccd=args.ccd)
     jax.block_until_ready(model)
     build_s = time.perf_counter() - t0
     options: FoldOptions = {"kernel": args.kernel}
@@ -317,25 +273,10 @@ def print_trace_summary(directory: Path, top: int) -> None:
 
 def sweep(args: argparse.Namespace) -> None:
     forwarded = [
-        *("--model", args.model),
-        *("--target-length", str(args.target_length)),
-        *("--binder-length", str(args.binder_length)),
-        *("--designs", str(args.designs)),
-        *("--recycling-steps", str(args.recycling_steps)),
-        *("--sampling-steps", str(args.sampling_steps)),
-        *("--lm-input", args.lm_input),
-        *("--esmc-dtype", args.esmc_dtype),
-        *("--runs", str(args.runs)),
-        *("--seed", str(args.seed)),
+        *common_sweep_args(args),
+        *("--model", args.model, "--lm-input", args.lm_input, "--esmc-dtype", args.esmc_dtype),
+        *(("--ccd", args.ccd) if args.ccd else ()),
     ]
-    if args.microbatch is not None:
-        forwarded += ["--microbatch", str(args.microbatch)]
-    if args.no_remat:
-        forwarded.append("--no-remat")
-    if args.tiny:
-        forwarded.append("--tiny")
-    if args.ccd:
-        forwarded += ["--ccd", args.ccd]
     sweep_benchmark(
         "mufold.models.esmfold2.bench",
         args,
