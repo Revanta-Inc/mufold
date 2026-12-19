@@ -60,6 +60,7 @@ def test_jax_version_guard_and_compiler_options(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     assert ir_decode.ir_compiler_options() == {
         "xla_gpu_enable_triton_gemm": False,
+        "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
         "xla_gpu_autotune_level": 0,
     }
 
@@ -312,7 +313,9 @@ def test_structured_control_flow_and_prng() -> None:
     kin0 = jax.random.key(77)
     clog0 = jnp.array([-0.5, 1.2, 0.3, 2.1], dtype=jnp.float32)
     rng_ir = _roundtrip_ir(ir.trace(rng_fn)(seed0, kin0, clog0))
-    _assert_allclose(ir.evaluate(rng_ir, seed0, kin0, clog0), rng_fn(seed0, kin0, clog0), atol=0.0, rtol=0.0)
+    got_rng = ir.evaluate(rng_ir, seed0, kin0, clog0)
+    # Integer PRNG bits & categorical draws are bit-exact; float normal uses backend erfinv (1-ULP tolerance on Metal).
+    _assert_allclose(got_rng, rng_fn(seed0, kin0, clog0), atol=1e-6, rtol=1e-6)
 
 
 def test_fill_or_drop_segment_sum_bincount_and_gather_fill() -> None:

@@ -9,6 +9,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.convert import check_weight_precision
 from mufold.dag import Handle, OpaqueToken
@@ -103,6 +104,12 @@ class Boltz2AffinityOut[T](TypedDict):
 class Boltz2StagesProxy(Protocol):
     """Typed stage proxy protocol for ``session.binding(..., as_type=Boltz2StagesProxy)``."""
 
+    @property
+    def name(self) -> str: ...
+    @property
+    def specs(self) -> dict[str, StageSpec]: ...
+    @property
+    def metadata(self) -> dict[str, Any]: ...
     def with_options(self, **defaults: Any) -> Self: ...
     def options(self, **defaults: Any) -> AbstractContextManager[None]: ...
     def embed(self) -> Boltz2EmbedOut[Handle, Handle]: ...
@@ -137,7 +144,6 @@ class Boltz2StagesProxy(Protocol):
         z: jax.Array,
         embedded: OpaqueToken | Handle | None = None,
         key: jax.Array | None = None,
-        fast_inference: bool = ...,
         recycles: int = ...,
         remat: bool = ...,
         stop_recycling_gradient: bool = ...,
@@ -149,7 +155,6 @@ class Boltz2StagesProxy(Protocol):
         *,
         embedded: OpaqueToken,
         key: jax.Array | None = None,
-        fast_inference: bool = ...,
         recycles: int = ...,
         remat: bool = ...,
         stop_recycling_gradient: bool = ...,
@@ -163,7 +168,6 @@ class Boltz2StagesProxy(Protocol):
         z: Handle | None = None,
         embedded: Handle | None = None,
         key: Handle | jax.Array | None = None,
-        fast_inference: bool = ...,
         recycles: int = ...,
         remat: bool = ...,
         stop_recycling_gradient: bool = ...,
@@ -178,7 +182,6 @@ class Boltz2StagesProxy(Protocol):
         s: jax.Array,
         z: jax.Array,
         embedded: OpaqueToken | Handle | None = None,
-        ad_compatible: bool = ...,
     ) -> Boltz2DiffCtxOut[OpaqueToken]: ...
 
     @overload
@@ -188,7 +191,6 @@ class Boltz2StagesProxy(Protocol):
         s: Handle,
         z: Handle,
         embedded: Handle | None = None,
-        ad_compatible: bool = ...,
     ) -> Boltz2DiffCtxOut[Handle]: ...
 
     @overload
@@ -246,7 +248,6 @@ class Boltz2StagesProxy(Protocol):
         distogram_logits: jax.Array | None = None,
         key: jax.Array | None = None,
         keep_logits: bool = ...,
-        fast_inference: bool = ...,
         remat: bool = ...,
     ) -> Boltz2ConfidenceOut[jax.Array]: ...
 
@@ -261,7 +262,6 @@ class Boltz2StagesProxy(Protocol):
         distogram_logits: Handle | None = None,
         key: Handle | jax.Array | None = None,
         keep_logits: bool = ...,
-        fast_inference: bool = ...,
         remat: bool = ...,
     ) -> Boltz2ConfidenceOut[Handle]: ...
 
@@ -289,7 +289,7 @@ class Boltz2StagesProxy(Protocol):
 
 
 _LOGIT_PORTS = ("plddt_logits", "pae_logits", "pde_logits", "resolved_logits")
-_CARRY_DTYPES: dict[Precision, tuple[jnp.dtype, str]] = {
+_CARRY_DTYPES: dict[str, tuple[jnp.dtype, str]] = {
     "bf16": (jnp.dtype(jnp.bfloat16), "bf16"),
     "fp16": (jnp.dtype(jnp.float16), "f16"),
 }
@@ -426,7 +426,7 @@ class _StaticCtx:
             case "prepare_diffusion":
                 step_feats, trunk = _trunk_state(feats, args)
                 with autocast(self.compute_dt):
-                    ctx = model.score_context(step_feats, trunk, ad_compatible=bool(cfg.get("ad_compatible", True)))
+                    ctx = model.score_context(step_feats, trunk)
                 return {"diff_ctx": OpaqueHandle("diff_ctx", "", ctx)}
             case "denoise":
                 ctx = unwrap_opaque(args["diff_ctx"], kind="diff_ctx", binding="")
@@ -439,7 +439,7 @@ class _StaticCtx:
             case "sample":
                 step_feats, trunk = _trunk_state(feats, args)
                 with autocast(self.compute_dt):
-                    ctx = model.score_context(step_feats, trunk, ad_compatible=False)
+                    ctx = model.score_context(step_feats, trunk)
                     coords = boltz_sample(
                         model.structure_module,
                         ctx,
@@ -562,12 +562,10 @@ def _build_specs(
             "trunk_step",
             args=(f32("s", s_sh, diff=True, opt=True), carry("z", z_sh, diff=True, opt=True), emb_in, key_opt),
             out=(s_p, z_p, disto),
-            default_params={"fast_inference": True, "recycles": 1, "remat": True, "stop_recycling_gradient": False},
+            default_params={"recycles": 1, "remat": True, "stop_recycling_gradient": False},
         ),
         "distogram": StageSpec("distogram", args=(z_p,), out=(disto,)),
-        "prepare_diffusion": StageSpec(
-            "prepare_diffusion", args=(s_p, z_p, emb_in), out=(diff_ctx,), default_params={"ad_compatible": True}
-        ),
+        "prepare_diffusion": StageSpec("prepare_diffusion", args=(s_p, z_p, emb_in), out=(diff_ctx,)),
         "denoise": StageSpec(
             "denoise",
             args=(diff_ctx, f32("x_noisy", diff=True), f32("sigma", diff=True)),
@@ -588,7 +586,7 @@ def _build_specs(
                 *(f32(p, (s_dim, *sh), diff=True) for p, sh in conf_base),
                 *(f32(p, (s_dim, *sh), diff=True, opt=True, enabled_if="keep_logits") for p, sh in conf_logits),
             ),
-            default_params={"keep_logits": False, "fast_inference": True, "remat": True},
+            default_params={"keep_logits": False, "remat": True},
         ),
     }
     if has_affinity:
@@ -693,7 +691,7 @@ class Boltz2Stages:
             cache.run_fwd_fast(self, name, {**args, "coords": coords[i : i + 1]}, params=params, out_ports=out_ports)
             for i in range(int(coords.shape[0]))
         ]
-        return {k: jnp.concatenate([p[k] for p in parts], axis=0) for k in parts[0]}
+        return {k: hpf_jax.concat_arrays([p[k] for p in parts], axis=0) for k in parts[0]}
 
     def stage_callable(self, name: str, *, params: Params = None) -> Callable[[dict[str, Any]], dict[str, Any]]:
         fn, state, binding = self.stage_callable_with_state(name, params=params), self.dynamic_state(), self.binding
@@ -726,7 +724,10 @@ class Boltz2Stages:
 
     def initial_handles(self, *, cache: StageExecutorCache | None = None) -> dict[str, Any]:
         if self._initial_cache is None:
-            emb_out = cache.run_fwd_fast(self, "embed", {}) if cache is not None else self.stage_callable("embed")({})
+            with hpf_jax.allow_fp8(False):
+                emb_out = (
+                    cache.run_fwd_fast(self, "embed", {}) if cache is not None else self.stage_callable("embed")({})
+                )
             self._initial_cache = {k: emb_out[k] for k in ("s_init", "z_init", "embedded")}
         return dict(self._initial_cache)
 

@@ -1,17 +1,16 @@
-"""XLA compilation, bounded LRU ``FunctionCache``, and PyTree evaluation for ``FunctionIR``."""
+"""Stage-backend JIT compilation, bounded LRU ``FunctionCache``, and PyTree evaluation for ``FunctionIR``."""
 
-import contextlib
-import ctypes
-import gc
-import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
+
+from mufold.nn.stages import stage_compiler_options, trim_host_memory
 
 from ._eval import (
     _IR_TO_JNP_DTYPE,
@@ -37,38 +36,25 @@ from .encode import _is_tensor_leaf, _require_supported_jax
 from .schema import FunctionIR, FunctionSkeleton
 
 
-def _load_malloc_trim() -> Callable[[int], int] | None:
-    if sys.platform != "linux":
-        return None
-    with contextlib.suppress(OSError, AttributeError):
-        fn = ctypes.CDLL("libc.so.6").malloc_trim
-        fn.argtypes = (ctypes.c_size_t,)
-        fn.restype = ctypes.c_int
-        return fn
-    return None
+def _aval(arr: Any) -> Any:
+    return hpf_jax.to_abstract(arr) if hpf_jax.is_stage_array(arr) else arr
 
 
-_MALLOC_TRIM = _load_malloc_trim()
+def _is_device_array(obj: Any) -> bool:
+    return isinstance(obj, jax.Array) or hpf_jax.is_stage_array(obj)
 
 
-def _trim_host_memory() -> None:
-    gc.collect()
-    if _MALLOC_TRIM is not None:
-        _MALLOC_TRIM(0)
+def _is_eval_leaf(obj: Any) -> bool:
+    return _is_tensor_leaf(obj) or hpf_jax.is_stage_array(obj)
 
 
 def ir_compiler_options() -> dict[str, Any] | None:
     """Fast-compile XLA GPU flags; ``None`` on CPU/MLX backends where GPU XLA flags are invalid."""
-    if jax.default_backend() == "gpu":
-        return {
-            "xla_gpu_enable_triton_gemm": False,
-            "xla_gpu_autotune_level": 0,
-        }
-    return None
+    return stage_compiler_options(1)[0]
 
 
 class CompiledFunction:
-    """XLA-compiled ``FunctionSkeleton`` taking dynamic ``const_values`` so constant updates never recompile."""
+    """Compiled ``FunctionSkeleton`` taking dynamic ``const_values`` so constant updates never recompile."""
 
     def __init__(self, skeleton: FunctionSkeleton) -> None:
         _require_supported_jax()
@@ -86,7 +72,7 @@ class CompiledFunction:
         def raw_fwd(c_dict: dict[str, jax.Array], flat_ins: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
             return _eval_skeleton(skeleton, c_dict, *flat_ins)
 
-        self._jit_fwd = jax.jit(raw_fwd, compiler_options=opts)
+        self._jit_fwd = hpf_jax.jit(raw_fwd, compiler_options=opts)
 
         in_is_fl = self.in_is_float
         out_is_fl = self.out_is_float
@@ -110,26 +96,27 @@ class CompiledFunction:
             fo_it, nfo_it = iter(f_outs), iter(nf_outs)
             return tuple(next(fo_it) if fl else next(nfo_it) for fl in out_is_fl), vjp_fn
 
-        self._jit_fwd_with_vjp = jax.jit(raw_fwd_with_vjp, compiler_options=opts)
-        self._jit_bwd = jax.jit(lambda vjp_fn, float_cts: vjp_fn(float_cts), compiler_options=opts)
+        self._jit_fwd_with_vjp = hpf_jax.jit(raw_fwd_with_vjp, compiler_options=opts)
+        self._jit_bwd = hpf_jax.jit(lambda vjp_fn, float_cts: vjp_fn(float_cts), compiler_options=opts)
 
     def materialize_consts(
         self,
         const_values: Mapping[str, ConstValue | jax.Array],
-    ) -> dict[str, jax.Array]:
+    ) -> dict[str, Any]:
         missing = set(self._const_specs) - set(const_values)
         extra = set(const_values) - set(self._const_specs)
         if missing:
             raise ValueError(f"missing const_values for {sorted(missing)}")
         if extra:
             raise ValueError(f"unexpected const_values keys {sorted(extra)}")
-        out: dict[str, jax.Array] = {}
+        out: dict[str, Any] = {}
         for cname, cspec in self._const_specs.items():
             raw = const_values[cname]
-            if isinstance(raw, jax.Array):
-                if not _array_matches_spec(raw, cspec):
+            if isinstance(raw, jax.Array) or hpf_jax.is_stage_array(raw):
+                av = _aval(raw)
+                if not _array_matches_spec(av, cspec):
                     raise ValueError(
-                        f"constant {cname!r} array shape/dtype {raw.shape}/{raw.dtype} "
+                        f"constant {cname!r} array shape/dtype {av.shape}/{av.dtype} "
                         f"does not match spec {cspec.dtype}{list(cspec.shape)}"
                     )
                 out[cname] = raw
@@ -137,23 +124,24 @@ class CompiledFunction:
                 out[cname] = decode_const_value(cspec, raw)
         return out
 
-    def _prepare_inputs(self, flat_inputs: Sequence[Any]) -> tuple[jax.Array, ...]:
+    def _prepare_inputs(self, flat_inputs: Sequence[Any]) -> tuple[Any, ...]:
         if len(flat_inputs) != len(self.skeleton.inputs):
             raise ValueError(f"expected {len(self.skeleton.inputs)} inputs, got {len(flat_inputs)}")
-        prepared: list[jax.Array] = []
+        prepared: list[Any] = []
         for idx, (spec, val) in enumerate(zip(self.skeleton.inputs, flat_inputs, strict=True)):
             if spec.dtype == "prng_key":
                 if not (isinstance(val, jax.Array) and jax.dtypes.issubdtype(val.dtype, jax.dtypes.prng_key)):
                     raise ValueError(f"input {idx} ({spec.name}) expected typed PRNG key, got {type(val).__name__}")
                 arr = val
-            elif isinstance(val, jax.Array):
+            elif _is_device_array(val):
                 arr = val
             else:
                 arr = jnp.asarray(val)
-            if not _array_matches_spec(arr, spec):
+            av = _aval(arr)
+            if not _array_matches_spec(av, spec):
                 raise ValueError(
                     f"input {idx} ({spec.name}) expected {spec.dtype}{list(spec.shape)}, "
-                    f"got {arr.dtype}{list(arr.shape)}"
+                    f"got {av.dtype}{list(av.shape)}"
                 )
             prepared.append(arr)
         return tuple(prepared)
@@ -162,8 +150,8 @@ class CompiledFunction:
         self,
         const_values: Mapping[str, ConstValue | jax.Array],
         *flat_inputs: Any,
-    ) -> tuple[jax.Array, ...]:
-        """Run the XLA-compiled forward pass."""
+    ) -> tuple[Any, ...]:
+        """Run the compiled forward pass."""
         c_dict = self.materialize_consts(const_values)
         ins = self._prepare_inputs(flat_inputs)
         return self._jit_fwd(c_dict, ins)
@@ -172,8 +160,8 @@ class CompiledFunction:
         self,
         const_values: Mapping[str, ConstValue | jax.Array],
         *flat_inputs: Any,
-    ) -> tuple[tuple[jax.Array, ...], Any]:
-        """Run the XLA-compiled forward pass and return ``(flat_outputs, vjp_pytree)``."""
+    ) -> tuple[tuple[Any, ...], Any]:
+        """Run the compiled forward pass and return ``(flat_outputs, vjp_pytree)``."""
         c_dict = self.materialize_consts(const_values)
         ins = self._prepare_inputs(flat_inputs)
         return self._jit_fwd_with_vjp(c_dict, ins)
@@ -182,8 +170,8 @@ class CompiledFunction:
         self,
         vjp_pytree: Any,
         *flat_cotangents: Any,
-    ) -> tuple[jax.Array | None, ...]:
-        """Evaluate the XLA-compiled VJP pullback returning one cotangent (or ``None`` for non-float) per input."""
+    ) -> tuple[Any | None, ...]:
+        """Evaluate the compiled VJP pullback returning one cotangent (or ``None`` for non-float) per input."""
         if len(flat_cotangents) == len(self._out_avals):
             raw_float_cts = [ct for ct, is_fl in zip(flat_cotangents, self.out_is_float, strict=True) if is_fl]
         elif len(flat_cotangents) == self._num_float_outs:
@@ -195,15 +183,16 @@ class CompiledFunction:
             )
 
         float_avals = [(s, dt) for (s, dt), fl in zip(self._out_avals, self.out_is_float, strict=True) if fl]
-        checked_cts: list[jax.Array] = []
+        checked_cts: list[Any] = []
         for ct, (oshape, odt) in zip(raw_float_cts, float_avals, strict=True):
             target_dt = _IR_TO_JNP_DTYPE[odt]
             if ct is None:
                 checked_cts.append(jnp.zeros(oshape, dtype=target_dt))
             else:
-                arr = ct if isinstance(ct, jax.Array) else jnp.asarray(ct, dtype=target_dt)
-                if tuple(arr.shape) != oshape or np.dtype(arr.dtype) != np.dtype(_IR_TO_NP_DTYPE[odt]):
-                    raise ValueError(f"cotangent expected {odt}{list(oshape)}, got {arr.dtype}{list(arr.shape)}")
+                arr = ct if _is_device_array(ct) else jnp.asarray(ct, dtype=target_dt)
+                av = _aval(arr)
+                if tuple(av.shape) != oshape or np.dtype(av.dtype) != np.dtype(_IR_TO_NP_DTYPE[odt]):
+                    raise ValueError(f"cotangent expected {odt}{list(oshape)}, got {av.dtype}{list(av.shape)}")
                 checked_cts.append(arr)
 
         float_in_cts = self._jit_bwd(vjp_pytree, tuple(checked_cts))
@@ -266,7 +255,7 @@ class FunctionCache:
             self.compile_count += 1
             evicted = self._evict_if_needed_locked()
         if evicted:
-            _trim_host_memory()
+            trim_host_memory()
         return compiled
 
     def register(self, fn_ir: FunctionIR, *, token: str | None = None) -> tuple[str, CompiledFunction]:
@@ -307,7 +296,7 @@ class FunctionCache:
                 for nd in stale_nd:
                     del self._name_digest_to_fn_id[nd]
         if evicted:
-            _trim_host_memory()
+            trim_host_memory()
         return result_id, compiled
 
     def get(self, fn_id: str) -> CompiledFunction | None:
@@ -329,7 +318,7 @@ class FunctionCache:
             self._entries.clear()
             self._fn_ids.clear()
             self._name_digest_to_fn_id.clear()
-        _trim_host_memory()
+        trim_host_memory()
 
 
 _DEFAULT_CACHE = FunctionCache(maxsize=256)
@@ -360,11 +349,17 @@ def _unflatten_tree_node(node: TreeNode, flat_outputs: Sequence[jax.Array]) -> A
     raise TypeError(f"unsupported TreeNode {type(node).__name__}")
 
 
-def _normalize_eval_leaf(leaf: Any, spec: TensorSpec) -> jax.Array:
+def _normalize_eval_leaf(leaf: Any, spec: TensorSpec) -> Any:
     if spec.dtype == "prng_key":
         if isinstance(leaf, jax.Array) and jax.dtypes.issubdtype(leaf.dtype, jax.dtypes.prng_key):
             return leaf
         raise ValueError(f"expected typed PRNG key for {spec.name!r}, got {type(leaf).__name__}")
+    if hpf_jax.is_stage_array(leaf):
+        av = hpf_jax.to_abstract(leaf)
+        target_np = np.dtype(_IR_TO_NP_DTYPE[spec.dtype])
+        if np.dtype(av.dtype) != target_np and np.dtype(av.dtype) in (np.dtype("int64"), np.dtype("uint64")):
+            return hpf_jax.cast_array(leaf, _IR_TO_JNP_DTYPE[spec.dtype])
+        return leaf
     if isinstance(leaf, jax.Array):
         target_np = np.dtype(_IR_TO_NP_DTYPE[spec.dtype])
         if np.dtype(leaf.dtype) != target_np and np.dtype(leaf.dtype) in (np.dtype("int64"), np.dtype("uint64")):
@@ -386,7 +381,7 @@ def _extract_leaves_with_in_tree(in_tree: TreeNode, root_obj: Any, num_inputs: i
                 raise ValueError(f"input PyTree mismatch: expected None, got {type(cur).__name__}")
             return
         if isinstance(node, TreeLeaf):
-            if not _is_tensor_leaf(cur):
+            if not _is_eval_leaf(cur):
                 raise ValueError(
                     f"input PyTree mismatch at leaf {node.index}: expected tensor/scalar leaf, got {type(cur).__name__}"
                 )
@@ -432,7 +427,7 @@ def evaluate(
     if fn_ir.in_tree is not None:
         raw_leaves = _extract_leaves_with_in_tree(fn_ir.in_tree, (args, kwargs), len(fn_ir.skeleton.inputs))
     else:
-        raw_leaves = jax.tree.leaves((args, kwargs), is_leaf=_is_tensor_leaf)
+        raw_leaves = jax.tree.leaves((args, kwargs), is_leaf=_is_eval_leaf)
         if len(raw_leaves) != len(fn_ir.skeleton.inputs):
             raise ValueError(f"expected {len(fn_ir.skeleton.inputs)} input leaves, got {len(raw_leaves)}")
     norm_leaves = [

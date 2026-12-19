@@ -8,9 +8,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from biotite.structure import Atom
-from biotite.structure import array as atom_array
 
+from mufold.atom_array import Atom
+from mufold.atom_array import array as atom_array
 from mufold.design import BinderTargetContact
 from mufold.models.boltz2.config import (
     AffinityConfig,
@@ -148,7 +148,7 @@ def _synthetic_job() -> JobFeatures:
         "deletion_mean_affinity": zf(n_tok),
         "affinity_mw": np.array([250.0], dtype=np.float32),
     }
-    return JobFeatures("synth", feats, arr, cast(Any, None))
+    return JobFeatures(feats, arr, cast(Any, None))
 
 
 @pytest.fixture(scope="module")

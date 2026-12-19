@@ -7,6 +7,7 @@ from itertools import count
 from typing import Any, Literal, NamedTuple
 
 import jax
+from highpairformer import jax as hpf_jax
 from jax._src import core as jax_core
 
 from mufold._dag_prims import (
@@ -586,6 +587,17 @@ def trace_dag(
                 (leaf.binding, leaf.opaque_kind) if leaf.binding is not None and leaf.opaque_kind is not None else None
             )
             return _handle_to_spec(leaf)
+        if hpf_jax.is_stage_array(leaf):
+            raw_dt = str(getattr(leaf, "dtype", ""))
+            checked = (
+                _check_and_normalize_input_leaf(hpf_jax.to_numpy(leaf))
+                if any(b in raw_dt for b in ("float64", "complex", "int64", "uint64"))
+                else _check_and_normalize_input_leaf(hpf_jax.to_abstract(leaf))
+            )
+            av = _leaf_to_aval(checked)
+            in_handle_ids.append(f"arg_{len(in_handle_ids)}")
+            in_opaque.append(None)
+            return jax.ShapeDtypeStruct(av.shape, av.dtype)
         if _is_tensor_leaf(leaf):
             av = _leaf_to_aval(_check_and_normalize_input_leaf(leaf))
             in_handle_ids.append(f"arg_{len(in_handle_ids)}")
@@ -594,7 +606,10 @@ def trace_dag(
         return leaf
 
     abstract_args = tuple(
-        jax.tree.map(prep_input, a, is_leaf=lambda x: isinstance(x, Handle) or _is_tensor_leaf(x)) for a in args
+        jax.tree.map(
+            prep_input, a, is_leaf=lambda x: isinstance(x, Handle) or _is_tensor_leaf(x) or hpf_jax.is_stage_array(x)
+        )
+        for a in args
     )
 
     def _traced_entry(*traced_args: Any) -> Any:

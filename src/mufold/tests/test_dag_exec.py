@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 import mufold.ir as ir
 from mufold.dag_exec import DagResult, LoopEvent, MissingFunctionsError, execute_dag
@@ -810,3 +811,155 @@ def test_ad_guards_unused_wrt_identity_multi_out_and_vjp_budget() -> None:
         assert spy.calls.count(("bwd_from_res", "step")) == exp_res
         assert spy.calls.count(("remat_vjp", "step")) == exp_remat
         np.testing.assert_allclose(res_b.grads["x"], ref_g4, atol=1e-5)
+
+
+def test_grad_op_allow_fp8_and_stage_array_residency(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``allow_fp8(False)`` gating and stage-array residency across DAG, Loop, Map, fan-in AD, and Session."""
+    from mufold.dag import Session
+
+    seen_fp8: list[bool] = []
+
+    class _Fp8SpyStages(_ToyStages):
+        def stage_callable(self, name: str, *, params: Mapping[str, Any] | None = None) -> Callable[..., Any]:
+            base = super().stage_callable(name, params=params)
+            return lambda args: (seen_fp8.append(hpf_jax.fp8_allowed()), base(args))[1]
+
+    run, _, _ = _make_runner({"toy": _Fp8SpyStages(binding="toy", seed=80)})
+    x = jax.random.normal(jax.random.key(81), (4,))
+    xs_batch = jax.random.normal(jax.random.key(82), (2, 4))
+    loss_fn = ir.trace(lambda a, b: jnp.sum(a * a + b * b), name="fanin_sq")(x, x)
+    loop_step_fn = ir.trace(lambda v: (v * 0.9, jnp.sum(v * v)), name="lstep")(x)
+
+    run(_dag({"x": "hx"}, [_st("step", {"h": "x"}, {"h": "y"})], outputs=["y"]), {"hx": x})
+    assert seen_fp8 == [True]
+
+    seen_fp8.clear()
+    grad_dag = _dag(
+        {"x": "hx", "xs": "hxs"},
+        [
+            _st("step", {"h": "x"}, {"h": "probe"}),
+            {
+                "op": "grad",
+                "body": {
+                    "ops": [
+                        _st("step", {"h": "probe"}, {"h": "h1"}),
+                        _st("step", {"h": "probe"}, {"h": "h2"}),
+                        _fn(loss_fn, ["h1", "h2"], ["loss"]),
+                    ],
+                    "outputs": ["loss"],
+                },
+                "grad_of": "loss",
+                "grad_out": {"probe": "g_probe"},
+                "out": ["loss_out"],
+            },
+            _loop(
+                2,
+                {"c": "probe"},
+                {"c": "c_next"},
+                [_st("step", {"h": "c"}, {"h": "cs"}), _fn(loop_step_fn, ["cs"], ["c_next", "sc"])],
+                {"c": "l_best", "c_next": "l_hist"},
+                track_best={"var": "sc", "mode": "min"},
+                history=["c_next"],
+            ),
+            _map({"el": "xs"}, [_st("step", {"h": "el"}, {"h": "me"})], ["me"], ["m_out"]),
+        ],
+        outputs=["loss_out", "g_probe", "l_hist", "m_out"],
+        fetch=["loss_out"],
+    )
+    res = run(grad_dag, {"hx": x, "hxs": xs_batch})
+    assert seen_fp8
+    assert all(flag is False for flag in seen_fp8)
+
+    class _StageBuf:
+        def __init__(self, arr: jax.Array) -> None:
+            self._arr, self.shape, self.ndim, self.dtype = arr, arr.shape, arr.ndim, arr.dtype
+
+        def __getitem__(self, idx: Any) -> "_StageBuf":
+            return _StageBuf(self._arr[idx])
+
+    host_copies: list[tuple[int, ...]] = []
+    o_is, o_abs, o_np, o_cat = (
+        hpf_jax.is_stage_array,
+        hpf_jax.to_abstract,
+        hpf_jax.to_numpy,
+        hpf_jax.concat_arrays,
+    )
+    monkeypatch.setattr(hpf_jax, "is_stage_array", lambda v: isinstance(v, _StageBuf) or o_is(v))
+    monkeypatch.setattr(
+        hpf_jax,
+        "to_abstract",
+        lambda t: jax.tree.map(
+            lambda v: jax.ShapeDtypeStruct(v.shape, v.dtype) if isinstance(v, _StageBuf) else o_abs(v), t
+        ),
+    )
+    monkeypatch.setattr(
+        hpf_jax,
+        "to_numpy",
+        lambda t: jax.tree.map(
+            lambda v: (host_copies.append(v.shape), np.asarray(v._arr))[1] if isinstance(v, _StageBuf) else o_np(v), t
+        ),
+    )
+    monkeypatch.setattr(
+        hpf_jax,
+        "concat_arrays",
+        lambda xs, axis=0: _StageBuf(jnp.concatenate([v._arr for v in xs], axis=axis))
+        if any(isinstance(v, _StageBuf) for v in xs)
+        else o_cat(xs, axis=axis),
+    )
+
+    def _wrap_jit(base: Any) -> Any:
+        def dec(fn: Any = None, *, compiler_options: Any = None) -> Any:
+            def mk(t: Any) -> Any:
+                c = base(t, compiler_options=compiler_options)
+                return lambda *a, **kw: jax.tree.map(
+                    lambda v: _StageBuf(v) if isinstance(v, jax.Array) else v,
+                    c(
+                        *jax.tree.map(lambda v: v._arr if isinstance(v, _StageBuf) else v, a),
+                        **jax.tree.map(lambda v: v._arr if isinstance(v, _StageBuf) else v, kw),
+                    ),
+                )
+
+            return mk if fn is None else mk(fn)
+
+        return dec
+
+    monkeypatch.setattr(hpf_jax, "jit", _wrap_jit(hpf_jax.jit))
+    monkeypatch.setattr(hpf_jax, "filter_jit", _wrap_jit(hpf_jax.filter_jit))
+
+    res_stage = execute_dag(
+        grad_dag,
+        inputs={"hx": _StageBuf(x), "hxs": _StageBuf(xs_batch)},
+        bindings={"toy": _ToyStages(binding="toy", seed=80)},
+        fn_cache=ir.FunctionCache(),
+        stage_cache=StageExecutorCache(),
+    )
+    for k in ("loss_out", "g_probe", "l_hist", "m_out"):
+        assert isinstance(res_stage.outputs[k], _StageBuf)
+    # to_numpy called ONLY for 2 scalar track_best scores + 1 scalar parsed.fetch['loss_out'].
+    assert host_copies == [(), (), ()]
+    np.testing.assert_allclose(res_stage.fetched["loss_out"], res.fetched["loss_out"], atol=1e-5, rtol=1e-5)
+    for k in ("g_probe", "l_hist", "m_out"):
+        np.testing.assert_allclose(res_stage.outputs[k]._arr, res.outputs[k], atol=1e-5, rtol=1e-5)
+
+    # Verify Session.trace(stage_array) works with zero host copy, and 64-bit stage arrays are validated.
+    host_copies.clear()
+    with Session.local(_ToyStages(binding="toy", seed=80)) as sess:
+        traced = sess.trace(lambda v: v + 1.0)(_StageBuf(x))
+        assert len(traced.dag_ir.ops) == 1
+        assert host_copies == []
+
+        class _Bad64StageBuf(_StageBuf):
+            def __init__(self, np_arr: np.ndarray) -> None:
+                self._np = np_arr
+                self.shape, self.ndim, self.dtype = np_arr.shape, np_arr.ndim, np_arr.dtype
+
+        monkeypatch.setattr(hpf_jax, "is_stage_array", lambda v: isinstance(v, (_StageBuf, _Bad64StageBuf)) or o_is(v))
+        monkeypatch.setattr(
+            hpf_jax,
+            "to_numpy",
+            lambda t: jax.tree.map(lambda v: v._np if isinstance(v, _Bad64StageBuf) else o_np(v), t),
+        )
+        with pytest.raises(ValueError, match="overflows int32"):
+            sess.put(_Bad64StageBuf(np.array([2**40], dtype=np.int64)))
+        with pytest.raises(ValueError, match="float64"):
+            sess.put(_Bad64StageBuf(np.array([1.0], dtype=np.float64)))

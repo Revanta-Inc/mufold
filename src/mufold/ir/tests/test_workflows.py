@@ -66,7 +66,7 @@ def test_custom_ad_straight_through_rigid_align_and_simplex() -> None:
     _assert_allclose(got_st_v, ref_st_v)
     _assert_allclose(got_st_g, ref_st_g)
 
-    # 2. weighted_rigid_align (@jax.custom_vjp) across both proper rotation (det=+1) and reflection (det=-1)
+    # 2. weighted_rigid_align (@jax.custom_jvp via highpairformer.jax) across proper rotation and reflection
     t_coords = jnp.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 2.0, 0.0], [0.2, 0.3, 1.8], [1.1, 1.2, -0.7]])
     rot_mat = jnp.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     refl_mat = jnp.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
@@ -82,7 +82,7 @@ def test_custom_ad_straight_through_rigid_align_and_simplex() -> None:
                 return weighted_rigid_align(tc, pc, weights, mask, stop_alignment_gradient=sg)
 
             wra_ir = _roundtrip_ir(ir.trace(wra_fn)(t_coords, p_coords))
-            assert any(e.op == "custom_vjp" for e in wra_ir.skeleton.ops)
+            assert any(e.op == "custom_jvp" for e in wra_ir.skeleton.ops)
             rv, rg = jax.value_and_grad(lambda tc, pc, fn=wra_fn: jnp.sum(fn(tc, pc) ** 2), argnums=(0, 1))(
                 t_coords, p_coords
             )

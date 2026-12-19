@@ -183,14 +183,20 @@ def test_grad_op_nesting_limit_and_dag_body_purity() -> None:
 
 def test_stage_call_params_strict_validation_and_immutability() -> None:
     ok = ir.StageCallParams.model_validate(
-        {"fast_inference": False, "num_samples": 2, "lr": 0.1, "rows": [0, 1, 2], "straight_through": ("residues",)}
+        {"remat": False, "num_samples": 2, "lr": 0.1, "rows": [0, 1, 2], "straight_through": ("residues",)}
     )
-    assert ok.model_extra == {"num_samples": 2, "lr": 0.1, "rows": (0, 1, 2), "straight_through": ("residues",)}
+    assert ok.model_extra == {
+        "remat": False,
+        "num_samples": 2,
+        "lr": 0.1,
+        "rows": (0, 1, 2),
+        "straight_through": ("residues",),
+    }
     assert hash(ok) is not None
     assert ir.StageCallParams.model_validate_json(ok.model_dump_json(exclude_none=True)) == ok
 
     for bad_payload in (
-        {"fast_inference": None},
+        {"remat": None},
         {"rows": None},
         {"nested_dict": {"a": 1}},
         {"nested_list": [[1, 2]]},

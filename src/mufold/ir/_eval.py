@@ -156,10 +156,10 @@ _BINARY_OPS: dict[str, Callable[[jax.Array, jax.Array], jax.Array]] = {
 }
 
 
-_BITWISE_REDUCE: dict[str, tuple[bool, Callable[[jax.Array, jax.Array], jax.Array]]] = {
-    "reduce_and": (True, lax.bitwise_and),
-    "reduce_or": (False, lax.bitwise_or),
-    "reduce_xor": (False, lax.bitwise_xor),
+_BITWISE_REDUCE: dict[str, Callable[[jax.Array, tuple[int, ...]], jax.Array]] = {
+    "reduce_and": lax.reduce_and,
+    "reduce_or": lax.reduce_or,
+    "reduce_xor": lax.reduce_xor,
 }
 
 _SCATTER_FNS: dict[str, Callable[..., jax.Array]] = {
@@ -362,12 +362,7 @@ def _eval_skeleton(
             elif op.op == "reduce_min":
                 env[op.out[0]] = jnp.min(x, axis=axes)
             elif op.op in _BITWISE_REDUCE:
-                init_ones, reduce_fn = _BITWISE_REDUCE[op.op]
-                if x.dtype == jnp.bool_:
-                    init_val = jnp.bool_(init_ones)
-                else:
-                    init_val = ~jnp.zeros((), dtype=x.dtype) if init_ones else jnp.zeros((), dtype=x.dtype)
-                env[op.out[0]] = lax.reduce(x, init_val, reduce_fn, axes)
+                env[op.out[0]] = _BITWISE_REDUCE[op.op](x, axes)
             else:
                 raise ValueError(f"unhandled reduce op {op.op!r}")
 
