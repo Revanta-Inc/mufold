@@ -17,7 +17,7 @@ from mufold.models.boltz2.model.pairformer import (
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.conditioning import FourierEmbedding
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernelSpec, cuda_infer, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
@@ -327,9 +327,7 @@ class MSAModule(eqx.Module):
         plan = _plan_pair_layer(sample, z, kernel)
         prepared = None
         if plan is not None:
-            infer = cuda_infer(split_triangle_kernels(kernel)[0])
-            assert infer is not None
-            prepared = _prepare_pair_layer(stacked.pairformer_layer, plan, infer)
+            prepared = _prepare_pair_layer(stacked.pairformer_layer, plan)
         else:
             stacked = cast_stacked_bf16(stacked, "pairformer_layer")
         return stacked, static, plan, prepared

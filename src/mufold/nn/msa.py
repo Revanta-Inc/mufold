@@ -8,7 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.kernels import TriangleKernel, cuda_dt_op, cuda_rt_available
+from mufold.nn.kernels import TriangleKernel, cuda_dt_op
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype, dropout_residual
@@ -396,7 +396,7 @@ def msa_row_update(
     """Fused sequence-chunked `m + dropout_residual(pwa(m, z))` followed by `m + transition(m)`."""
     w = pwa.pair_weights(z, token_mask, m_dtype=m.dtype)
     w_mg = pwa._packed_mg_weight(w)
-    keep_bf16_u = kernel != "xla" and cuda_rt_available() and m.dtype == jnp.float32
+    keep_bf16_u = kernel != "xla" and m.dtype == jnp.float32
 
     def update_chunk(m_c: Array) -> Array:
         raw_upd = pwa.apply_with_weights(m_c, w, w_mg=w_mg)

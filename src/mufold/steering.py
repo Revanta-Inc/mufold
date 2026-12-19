@@ -8,7 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
@@ -322,7 +322,7 @@ def _evaluate(objective: OutputLoss, state: TrunkState, rows: jax.Array, key: ja
     return objective(jnp.zeros((rows.size, 20)), _output(state.distribution, rows), key=key)
 
 
-@_mlx.filter_jit
+@hpf_jax.filter_jit
 def _jsd_weights(distribution: DistanceDistribution, entropy_weighting: bool, interchain_weight: float) -> jax.Array:
     """Normalized preservation weights from the unsteered anchor."""
     weights = jnp.asarray(distribution.pair_mask, jnp.float32)
@@ -339,7 +339,7 @@ def _jsd_weights(distribution: DistanceDistribution, entropy_weighting: bool, in
     return weights / jnp.where(total > 0, total, 1.0)
 
 
-@_mlx.filter_jit
+@hpf_jax.filter_jit
 def _jsd_distogram(ref_probs: jax.Array, logits: jax.Array | np.ndarray, weights: jax.Array) -> jax.Array:
     """Weighted mean Jensen-Shannon divergence for normalized pair weights."""
     valid = weights[..., None] > 0
@@ -359,7 +359,7 @@ def _advance_body(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Arra
         return adapter.advance(carry, key=key)
 
 
-@_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def _advance(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) -> TrunkState:
     return _advance_body(adapter, carry, key)
 
@@ -436,7 +436,7 @@ def _step_leaf(
     return jnp.where(mask, param - step_vec, 0.0), m_new, v_new
 
 
-@_mlx.filter_jit
+@hpf_jax.filter_jit
 def _opt_step(
     params: OffsetParams,
     grad: OffsetParams,
@@ -525,7 +525,7 @@ class _RoundLoss(eqx.Module):
         return _RoundEvaluation(first, last, total, task_loss, satisfied)
 
 
-@_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def _gradient(
     loss: _RoundLoss,
     adapter: SteeringAdapter,

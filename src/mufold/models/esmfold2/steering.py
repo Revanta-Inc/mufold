@@ -1,7 +1,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.esmfold2.model.common import ESMFold2Common
@@ -59,12 +59,12 @@ class SteeringAdapter(eqx.Module):
         return self.run(carry, key, 1)
 
 
-@_mlx.filter_jit
+@hpf_jax.filter_jit
 def initial_state(adapter: SteeringAdapter, key: jax.Array, passes: int) -> TrunkState:
     return adapter.run(None, key, passes)
 
 
-@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed(model: ESMFold2Common, features: dict, *, precision: Precision = "fp32") -> EmbeddedInputs:
     n = int(features["token_attention_mask"].shape[0])
     return model.embed_inputs(

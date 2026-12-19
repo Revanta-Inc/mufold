@@ -7,9 +7,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.alphabet import AMINO_ACIDS as AMINO_ACIDS
+from mufold.nn.stages import XLA_CUDA_COMPILER_OPTIONS
 
 from .losses import BatchLoss, summed_value_and_grad
 
@@ -66,13 +67,10 @@ def _bounded(grad: jax.Array, norms: jax.Array, limit: float | jax.Array, normal
 #
 # The rest of XLA's autotuning stays on: off, a new length compiled 2.5 s faster
 # (5.6 s on 4 CPUs) but every step ran 1.4-3.7% slower.
-COMPILER_OPTIONS = {
-    "xla_gpu_enable_triton_gemm": False,
-    "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
-}
+COMPILER_OPTIONS = XLA_CUDA_COMPILER_OPTIONS
 
 
-@_mlx.filter_jit(compiler_options=COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def batch_value_and_grad(loss: Any, x: jax.Array, keys: jax.Array) -> tuple:
     if isinstance(loss, BatchLoss):
         return loss.value_and_grad(x, key=keys)

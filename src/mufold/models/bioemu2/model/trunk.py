@@ -11,7 +11,7 @@ from mufold.models.bioemu2.model.layers import FourierEmbedding, FusedRelativePo
 from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.msa import prepare_pwa_cuda, resolve_opm_kernel
 from mufold.nn.norm import LayerNorm
@@ -28,8 +28,8 @@ def _plan_mixer(sample: "PairMixerLayer | PairMixerMSALayer", z: Array, kernel: 
     return plan_pair_block(z, tri_mul_out=sample.tri_mul_out, tri_mul_in=sample.tri_mul_in, kernel=kernel)
 
 
-def _prepare_mixer(layer: "PairMixerLayer | PairMixerMSALayer", plan: Any, infer: Any) -> Any:
-    return prepare_pair_block(plan, infer, tri_mul_out=layer.tri_mul_out, tri_mul_in=layer.tri_mul_in)
+def _prepare_mixer(layer: "PairMixerLayer | PairMixerMSALayer", plan: Any) -> Any:
+    return prepare_pair_block(plan, tri_mul_out=layer.tri_mul_out, tri_mul_in=layer.tri_mul_in)
 
 
 class ContactConditioning(eqx.Module):
@@ -221,12 +221,10 @@ class PairMixerLayer(eqx.Module):
                 z, mask, prepared_pair, fallback_swiglu=lambda x: self.transition_z(x, kernel=kernel, residual=True)
             )
         if (plan := _plan_mixer(self, z, kernel)) is not None:
-            infer = cuda_infer(kernel)
-            assert infer is not None
             return plan.apply(
                 z,
                 mask,
-                _prepare_mixer(self, plan, infer),
+                _prepare_mixer(self, plan),
                 fallback_swiglu=lambda x: self.transition_z(x, kernel=kernel, residual=True),
             )
         z = z + self.tri_mul_out(z, mask, kernel=kernel)
@@ -248,9 +246,7 @@ class PairMixerModule(eqx.Module):
         plan = _plan_mixer(sample, z, kernel)
         if plan is None:
             return None
-        infer = cuda_infer(kernel)
-        assert infer is not None
-        return stacked, static, plan, _prepare_mixer(stacked, plan, infer)
+        return stacked, static, plan, _prepare_mixer(stacked, plan)
 
     def __call__(
         self,
@@ -319,13 +315,11 @@ class PairMixerMSALayer(eqx.Module):
                 z, mask, prepared_pair, fallback_swiglu=lambda x: self.z_transition(x, kernel=kernel, residual=True)
             ), m
         if (plan := _plan_mixer(self, z, kernel)) is not None:
-            infer = cuda_infer(kernel)
-            assert infer is not None
             return (
                 plan.apply(
                     z,
                     mask,
-                    _prepare_mixer(self, plan, infer),
+                    _prepare_mixer(self, plan),
                     fallback_swiglu=lambda x: self.z_transition(x, kernel=kernel, residual=True),
                 ),
                 m,
@@ -356,9 +350,7 @@ class PairMixerMSAModule(eqx.Module):
         plan = _plan_mixer(sample, z, kernel)
         if plan is None:
             return None
-        infer = cuda_infer(kernel)
-        assert infer is not None
-        return stacked, static, plan, _prepare_mixer(stacked, plan, infer)
+        return stacked, static, plan, _prepare_mixer(stacked, plan)
 
     def embed(self, emb: Array, feats: dict[str, Array], *, bf16: bool = False) -> Array:
         parts = [feats["msa"], feats["has_deletion"][..., None], feats["deletion_value"][..., None]]

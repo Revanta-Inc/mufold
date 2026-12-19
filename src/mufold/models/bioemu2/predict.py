@@ -22,8 +22,16 @@ from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_center
 from mufold.models.bioemu2.model import BioEmu2, TrunkEmbeddings
 from mufold.models.bioemu2.potentials import Potential, get_default_potentials
 from mufold.models.bioemu2.sampler import SamplerConfig, sample_structures, sampler_from_preset
-from mufold.nn.kernels import TriangleKernel, stage_backend_available
-from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision, stream_above
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.precision import (
+    Precision,
+    autocast,
+    bf16_pair_carry,
+    default_precision,
+    precision_dtype,
+    resolve_precision,
+    stream_above,
+)
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
     StageCache,
@@ -248,7 +256,7 @@ def load_model(
 ) -> Pending[BioEmu2]:
     """Return TensorFerry Pending[BioEmu2], as the other folding ports do."""
     shape = eqx.filter_eval_shape(BioEmu2, config, key=jax.random.key(0))
-    default_prec: Precision | None = None if stage_backend_available() else "fp32"
+    default_prec = default_precision(non_mlx="fp32")
     sampler_prec = resolve_precision(sampler_precision, default=default_prec)
     skip = (lambda node: isinstance(node, type(shape.structure_module))) if sampler_prec != "bf16" else None
     prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec, skip=skip)
@@ -368,8 +376,9 @@ def _inputs(
     resolved_trimul, _ = resolve_triangle_kernels(
         {"kernel": kernel, "trimul_kernel": trimul_kernel, "triattn_kernel": triattn_kernel}
     )
-    precision = resolve_precision(precision, default=None if stage_backend_available() else "fp32")
-    sampler_precision = resolve_precision(sampler_precision, default=precision if stage_backend_available() else "fp32")
+    default_prec = default_precision(non_mlx="fp32")
+    precision = resolve_precision(precision, default=default_prec)
+    sampler_precision = resolve_precision(sampler_precision, default=precision if default_prec == "bf16" else "fp32")
     steps_val = 200 if sampling_steps is None else sampling_steps
     samples_val = 1 if num_samples is None else num_samples
     if not isinstance(steps_val, int) or isinstance(steps_val, bool) or steps_val < 2:

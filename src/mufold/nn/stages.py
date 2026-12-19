@@ -21,12 +21,15 @@ from mufold.nn.precision import compute_dtype, large_n_above, stream_above, stre
 from mufold.progress import check_aborted, progress_observer, run_stage, stage_scope, step_callbacks_enabled
 
 __all__ = [
+    "NO_TRITON_GEMM_OPTIONS",
+    "XLA_CUDA_COMPILER_OPTIONS",
     "CompilationRecord",
     "StageArgs",
     "StageCache",
     "call_consuming",
     "compile_stages",
     "concat_host_tree",
+    "leaf_to_host_numpy",
     "map_samples",
     "offload_distogram",
     "offload_to_cpu",
@@ -76,7 +79,8 @@ def map_samples[T](fn: Callable[[jax.Array], T], xs: jax.Array) -> T:
     return jax.lax.map(fn, xs)
 
 
-def _leaf_to_host_numpy(leaf: Any) -> Any:
+def leaf_to_host_numpy(leaf: Any) -> Any:
+    """Convert a single JAX, MLX (including bfloat16), or CUDA-runtime stage array leaf onto host NumPy."""
     if leaf is None or isinstance(leaf, (bool, int, float, str, bytes, np.ndarray, np.generic)):
         return leaf
     if hpf_jax.is_mlx_array(leaf):
@@ -96,7 +100,7 @@ def _leaf_to_host_numpy(leaf: Any) -> Any:
 
 def to_host_numpy[T](tree: T) -> T:
     """Copy a pytree of JAX, MLX, or CUDA-runtime stage arrays onto host NumPy arrays."""
-    return jax.tree.map(_leaf_to_host_numpy, tree)
+    return jax.tree.map(leaf_to_host_numpy, tree)
 
 
 def _is_foreign_stage_array(leaf: Any) -> bool:
@@ -106,7 +110,7 @@ def _is_foreign_stage_array(leaf: Any) -> bool:
 
 
 def _leaf_to_jax_array(leaf: Any) -> Any:
-    return jnp.asarray(_leaf_to_host_numpy(leaf)) if _is_foreign_stage_array(leaf) else leaf
+    return jnp.asarray(leaf_to_host_numpy(leaf)) if _is_foreign_stage_array(leaf) else leaf
 
 
 def to_jax_arrays[T](tree: T) -> T:
@@ -128,12 +132,12 @@ def slice_stage_array(value: Any, *slices: slice) -> Any:
             raise IndexError(f"too many indices for {len(shape)}-dimensional array (got {len(slices)})")
         resolved = [s.indices(d) for s, d in zip(slices, shape, strict=False)]
         if any(step != 1 for _, _, step in resolved):
-            return _leaf_to_host_numpy(value)[idx]
+            return leaf_to_host_numpy(value)[idx]
         starts = tuple(a for a, _, _ in resolved) + (0,) * (len(shape) - len(resolved))
         limits = tuple(b for _, b, _ in resolved) + shape[len(resolved) :]
         return value if (starts == (0,) * len(shape) and limits == shape) else slice_view(starts, limits)
     if _is_foreign_stage_array(value) and not hasattr(value, "__getitem__"):
-        value = _leaf_to_host_numpy(value)
+        value = leaf_to_host_numpy(value)
     return value[idx]
 
 
@@ -219,16 +223,9 @@ def release_device_weights(tree: Any, *, n_tokens: int) -> bool:
     """Evict cached CUDA stage-runtime buffers and graphs above ``large_n_above()`` (no-op off cuda_rt)."""
     if n_tokens <= large_n_above():
         return False
-    evict = getattr(hpf_jax, "evict_cached_arrays", None)
-    evict_graphs = getattr(hpf_jax, "evict_stage_graphs", None)
-    released = False
-    if callable(evict):
-        evict(tree)
-        released = True
-    if callable(evict_graphs):
-        evict_graphs()
-        released = True
-    return released
+    hpf_jax.evict_cached_arrays(tree)
+    hpf_jax.evict_stage_graphs()
+    return True
 
 
 type Options = dict[str, Any] | None
@@ -308,6 +305,13 @@ def partition_params(model: Any) -> tuple[Any, Any]:
     return p[0], p[1]
 
 
+NO_TRITON_GEMM_OPTIONS: dict[str, Any] = {"xla_gpu_enable_triton_gemm": False}
+XLA_CUDA_COMPILER_OPTIONS: dict[str, Any] = {
+    **NO_TRITON_GEMM_OPTIONS,
+    "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
+}
+
+
 def stage_compiler_options(
     n_stages: int, *, tuned: int | None = None, autotune_all: bool = False
 ) -> tuple[dict[str, Any] | None, ...]:
@@ -316,10 +320,7 @@ def stage_compiler_options(
         return (None,) * n_stages
     if autotune_all:
         return ({},) * n_stages
-    keep = {
-        "xla_gpu_enable_triton_gemm": False,
-        "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
-    }
+    keep = dict(XLA_CUDA_COMPILER_OPTIONS)
     off = {**keep, "xla_gpu_autotune_level": 0}
     return tuple(keep if i == tuned else off for i in range(n_stages))
 

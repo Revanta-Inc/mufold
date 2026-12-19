@@ -212,7 +212,6 @@ class DualStreamCoupling(eqx.Module):
             and q.ndim == 2
             and s.ndim == 2
             and jax.config.jax_default_matmul_precision is None
-            and (fsg_fn := getattr(hpf_jax, "factored_swiglu_gather", None)) is not None
         ):
             aq_s = q_mod_tok[:, :a_s]
             aq_q = q_mod_tok[:, a_s : a_s + atom_s]
@@ -252,7 +251,9 @@ class DualStreamCoupling(eqx.Module):
             hq = xq.astype(dt) @ w_q.T
             ca_v = lns_f32 * inv_std
             cb_v = -ca_v * mu
-            hidden = fsg_fn(a_tok, b_tok, c_tok, hq, ca_v, cb_v, ids, inv_scale=1.0, out_dtype=dt)
+            hidden = hpf_jax.factored_swiglu_gather(
+                a_tok, b_tok, c_tok, hq, ca_v, cb_v, ids, inv_scale=1.0, out_dtype=dt
+            )
             q_update = gq_tok[ids] * mixer.fc3(hidden)
         else:
             q_modulation = q_mod_tok[ids]

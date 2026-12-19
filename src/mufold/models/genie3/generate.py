@@ -19,6 +19,7 @@ from mufold.models.genie3.features import features_from_length, pad_features
 from mufold.models.genie3.model.denoiser import V1Denoiser
 from mufold.models.genie3.output import ca_atom_array
 from mufold.nn.precision import Precision, with_precision
+from mufold.nn.stages import XLA_CUDA_COMPILER_OPTIONS
 from mufold.weights import checkpoint_path, resolve_model
 
 __all__ = ["generate", "load_denoiser", "load_denoiser_async", "load_model", "rollout_features", "to_cif"]
@@ -42,14 +43,7 @@ def load_denoiser_async(
 load_model = load_denoiser_async
 
 
-@partial(
-    with_precision,
-    jit=True,
-    compiler_options={
-        "xla_gpu_enable_triton_gemm": False,
-        "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
-    },
-)
+@partial(with_precision, jit=True, compiler_options=XLA_CUDA_COMPILER_OPTIONS)
 def _rollout(model: V1Denoiser, feats: dict, cfg: SamplerConfig, key: PRNGKeyArray) -> Float[Array, "n 3"]:
     return sample(lambda xl, t: model(feats, xl, t), feats["gt_atom_mask"], cfg, key=key)
 

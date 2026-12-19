@@ -7,7 +7,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.alphafold3.transformer import AttentionPairBias
 from mufold.nn.alphafold3.transition import Transition
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast
@@ -38,10 +38,9 @@ def _plan_pair_block(
     )
 
 
-def _prepare_pair_block(block: "PairformerBlock", plan: Any, infer: Any) -> Any:
+def _prepare_pair_block(block: "PairformerBlock", plan: Any) -> Any:
     return prepare_pair_block(
         plan,
-        infer,
         tri_mul_out=block.tri_mul_out,
         tri_mul_in=block.tri_mul_in,
         tri_att_start=block.tri_att_start,
@@ -153,12 +152,10 @@ class PairformerBlock(eqx.Module):
                 self, pair_plan, prepared_pair, z, pair_mask, trimul_kernel=trimul_kernel, triattn_kernel=triattn_kernel
             )
         elif (plan := _plan_pair_block(self, z, trimul_kernel, triattn_kernel)) is not None:
-            infer = cuda_infer(trimul_kernel)
-            assert infer is not None
             z = _apply_pair_block(
                 self,
                 plan,
-                _prepare_pair_block(self, plan, infer),
+                _prepare_pair_block(self, plan),
                 z,
                 pair_mask,
                 trimul_kernel=trimul_kernel,
@@ -376,9 +373,7 @@ class PairformerStack(eqx.Module):
         plan = _plan_pair_block(sample, z, trimul_kernel, triattn_kernel)
         prepared = None
         if plan is not None:
-            infer = cuda_infer(trimul_kernel)
-            assert infer is not None
-            prepared = _prepare_pair_block(stacked, plan, infer)
+            prepared = _prepare_pair_block(stacked, plan)
         else:
             targets = ("tri_mul_out", "tri_mul_in", "pair_transition") + (
                 ("tri_att_start", "tri_att_end") if sample.tri_att_start is not None else ()

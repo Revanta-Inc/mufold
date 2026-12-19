@@ -6,6 +6,8 @@ import jax.numpy as jnp
 import numpy as np
 from highpairformer import jax as hpf_jax
 
+from mufold.nn.stages import NO_TRITON_GEMM_OPTIONS
+
 from .losses import BatchLoss
 from .optimizers import batch_value_and_grad
 
@@ -112,7 +114,7 @@ def check_directional_derivatives(
     return checks
 
 
-@hpf_jax.filter_jit(compiler_options={"xla_gpu_enable_triton_gemm": False})
+@hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
 def _value_and_grad(forward: Callable, x: jax.Array) -> tuple:
     return jax.value_and_grad(forward)(x)
 

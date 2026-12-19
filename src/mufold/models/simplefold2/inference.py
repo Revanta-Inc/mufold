@@ -35,8 +35,8 @@ from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTran
 from mufold.models.simplefold2.model.plm import e1_hidden_states, esmc_hidden_states
 from mufold.models.simplefold2.model.sampler import sample_structure
 from mufold.nn.atoms import token_atom_table
-from mufold.nn.kernels import TriangleKernel, stage_backend_available
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.kernels import TriangleKernel
+from mufold.nn.precision import Precision, autocast, default_precision, precision_dtype, resolve_precision
 from mufold.nn.scan import Stacked
 from mufold.nn.stages import (
     StageCache,
@@ -95,16 +95,6 @@ _MODEL_FEATURE_KEYS = (
     "residue_index", "resolved_atom_mask", "restype", "sym_id", "token_bonds_laplacian",
     "token_chiral_feats", "token_rep_atom_idxs", "token_pad_mask", "atom_pad_mask",
 )  # fmt: skip
-
-
-def _default_precision() -> Precision:
-    return "bf16" if stage_backend_available() else "fp32"
-
-
-def _plm_precision(precision: Precision | None) -> Precision:
-    return resolve_precision(
-        precision, default="bf16" if jax.default_backend() != "cpu" or stage_backend_available() else "fp32"
-    )
 
 
 def _host_f32(x: Array) -> np.ndarray:
@@ -199,7 +189,9 @@ def load_model(
     e1_shape = _validate_plm(e1, E1Model, "e1", "E1", (config.resolved_plm_dims[0], config.resolved_plm_num_layers[0]))
 
     shape = eqx.filter_eval_shape(BioMoleculeFlowTransformer, config, key=jax.random.key(0))
-    prep = load_prepare(_prepare_trunks, stacked=stacked, precision=precision, default=_default_precision())
+    prep = load_prepare(
+        _prepare_trunks, stacked=stacked, precision=precision, default=default_precision(non_mlx="fp32")
+    )
     pending = load_weights_async(shape, source, prepare=prep, cache=cache)
     fold = pending.then(_pack_swiglu, shape=eqx.filter_eval_shape(_pack_swiglu, pending.shape))
     if esmc is None and e1 is None:
@@ -227,7 +219,7 @@ def load_confidence_model(
 ) -> Pending[SimpleFold2Confidence]:
     """Stream SimpleFold2-Confidence (live 3B trunk + 4-block confidence head)."""
     default_trunk, default_head = simplefold2_confidence()
-    default_prec = _default_precision()
+    default_prec = default_precision(non_mlx="fp32")
     pending_trunk = load_weights_async(
         eqx.filter_eval_shape(BioMoleculeFlowTransformer, trunk_config or default_trunk, key=jax.random.key(0)),
         checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, "model.safetensors.index.json"),
@@ -445,7 +437,7 @@ def embed(
         cfg,
         n_samples=1 if num_samples is None else num_samples,
         base_seed=random_seed(key),
-        precision=_plm_precision(precision),
+        precision=resolve_precision(precision),
         soft_probs_by_pos=probs_by_pos,
         lm_input="soft" if soft_inputs is None else soft_inputs.lm_input,
     )
@@ -569,7 +561,7 @@ def _prepare_job(shape: BioMoleculeFlowTransformer, job: Assembly | JobFeatures,
         sampling_steps=options.get("sampling_steps"),
         num_samples=options.get("num_samples"),
     )
-    precision = resolve_precision(options.get("precision"), default=_default_precision())
+    precision = resolve_precision(options.get("precision"), default=default_precision(non_mlx="fp32"))
     check_weight_precision(shape, precision)
     trimul_kernel, _ = resolve_triangle_kernels(options)
     prepared, rounded, probs_by_pos = _resolve_job(
@@ -696,7 +688,7 @@ def predict(
             shape.config,
             n_samples=n_samples,
             base_seed=random_seed(base_key),
-            precision=_plm_precision(options.get("precision")),
+            precision=resolve_precision(options.get("precision")),
             soft_probs_by_pos=run.probs_by_pos,
             lm_input="soft" if soft_inputs is None else soft_inputs.lm_input,
         )

@@ -3,8 +3,7 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, Int
 
 from mufold.models.esmc.model import EsmcModel, EsmcOutput
-from mufold.nn.kernels import stage_backend_available
-from mufold.nn.precision import Precision
+from mufold.nn.precision import Precision, default_precision
 
 __all__ = ["lm_hidden_states"]
 
@@ -34,7 +33,7 @@ def lm_hidden_states(
         sequence_id=lm_sequence_id[None],
         output_hidden_states=True,
         remat=remat,
-        precision=precision if stage_backend_available() else None,
+        precision=precision if default_precision(non_mlx="fp32") == "bf16" else None,
     )
     assert isinstance(out, EsmcOutput)
     assert out.hidden_states is not None

@@ -86,7 +86,9 @@ def _af2_triattn_weights(ta: TriangleAttention, infer: Any) -> Any:
     )
 
 
-def _prepare_af2_pair(stack: "EvoformerIteration", plan: Any, infer: Any) -> Any:
+def _prepare_af2_pair(stack: "EvoformerIteration", plan: Any) -> Any:
+    infer = cuda_infer()
+    assert infer is not None
     return plan.prepare(
         tri_mul_out=_af2_trimul_weights(stack.triangle_multiplication_outgoing, infer),
         tri_mul_in=_af2_trimul_weights(stack.triangle_multiplication_incoming, infer),
@@ -405,9 +407,7 @@ class EvoformerIteration(eqx.Module):
         if pair_plan is not None and prepared_pair is not None:
             pair_act = pair_plan.apply(pair_act, pair_mask, prepared_pair)
         elif (plan := _plan_af2_pair(self, pair_act, kernel)) is not None:
-            infer = cuda_infer(kernel)
-            assert infer is not None
-            pair_act = plan.apply(pair_act, pair_mask, _prepare_af2_pair(self, plan, infer))
+            pair_act = plan.apply(pair_act, pair_mask, _prepare_af2_pair(self, plan))
         else:
             pair_act = pair_act + self.triangle_multiplication_outgoing(pair_act, pair_mask, kernel=kernel)
             pair_act = pair_act + self.triangle_multiplication_incoming(pair_act, pair_mask, kernel=kernel)
@@ -455,9 +455,7 @@ def run_evoformer_stack(
 
         return scan_stacked(stack, (msa_act, pair_act), apply, unroll=unroll)
 
-    infer = cuda_infer(kernel)
-    assert infer is not None
-    prepared = _prepare_af2_pair(stack, plan, infer)
+    prepared = _prepare_af2_pair(stack, plan)
 
     def step(carry: tuple[Array, Array], xs: tuple[EvoformerIteration, Any]) -> tuple[tuple[Array, Array], None]:
         block_params, q_params = xs

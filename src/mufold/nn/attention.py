@@ -15,7 +15,6 @@ from mufold.nn.kernels import (
     resolve_kernel,
     stage_backend_available,
     supports_biased_attention,
-    windowed_biased_attention_op,
 )
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
@@ -48,8 +47,6 @@ def windowed_biased_attention(
     pad_to_window: bool = False,
 ) -> Array:
     """Run ``hpf_jax.windowed_biased_attention``, optionally padding axis -3 to a multiple of ``window_queries``."""
-    wba_fn = windowed_biased_attention_op()
-    assert wba_fn is not None
     n = int(q.shape[-3])
     q_pad = (-n) % window_queries if pad_to_window else 0
     if q_pad:
@@ -63,7 +60,9 @@ def windowed_biased_attention(
         kwargs["q_bias"] = q_bias
     if gate is not None:
         kwargs["gate"] = gate
-    out = wba_fn(q, k, v, bias, mask, window_queries=window_queries, window_keys=window_keys, scale=scale, **kwargs)
+    out = hpf_jax.windowed_biased_attention(
+        q, k, v, bias, mask, window_queries=window_queries, window_keys=window_keys, scale=scale, **kwargs
+    )
     return out[..., :n, :, :] if q_pad else out
 
 
@@ -292,7 +291,6 @@ class Attention(eqx.Module):
             and n_queries % 2 == 0
             and n_keys % 2 == 0
             and n_keys >= n_queries
-            and windowed_biased_attention_op() is not None
         ):
             target = work or q.dtype
             n = q_x.shape[-2]

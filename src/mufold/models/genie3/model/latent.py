@@ -11,7 +11,6 @@ from mufold.models.genie3.nn import (
     StructureTransition,
     linear,
 )
-from mufold.nn.kernels import cuda_infer
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
@@ -84,9 +83,7 @@ class LatentTransformerBlock(eqx.Module):
             allow_trimul_bias=True,
         )
         if plan is not None:
-            infer = cuda_infer(kernel)
-            assert infer is not None
-            prepared = prepare_pair_block(plan, infer, tri_mul_out=self.tri_mul_out, tri_mul_in=self.tri_mul_in)
+            prepared = prepare_pair_block(plan, tri_mul_out=self.tri_mul_out, tri_mul_in=self.tri_mul_in)
             p = plan.apply(p, pair_mask, prepared)
         else:
             p = p + self.tri_mul_out(p, pair_mask, kernel=kernel)

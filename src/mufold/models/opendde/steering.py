@@ -3,7 +3,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from highpairformer import jax as _mlx
+from highpairformer import jax as hpf_jax
 
 from mufold.distributions import DistanceDistribution
 from mufold.models.opendde.model.opendde import OpenDDE, TrunkOutputs
@@ -13,7 +13,7 @@ from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import EMBED_COMPILER_OPTIONS, TrunkState
 
 
-@_mlx.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
+@hpf_jax.filter_jit(compiler_options=EMBED_COMPILER_OPTIONS)
 def embed_inputs(model: OpenDDE, batch: dict, n_token: int) -> EmbeddedInputs:
     """Precompute constant input-embedder and initial-pair tensors once before steering."""
     with autocast(None):

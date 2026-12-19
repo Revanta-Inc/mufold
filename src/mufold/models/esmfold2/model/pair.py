@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.nn.kernels import TriangleKernel, cuda_infer
+from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block as _plan_pair_block
@@ -31,10 +31,9 @@ def plan_pair_block(block: Any, pair: Array, kernel: TriangleKernel) -> Any:
     )
 
 
-def prepare_pair_block(block: Any, plan: Any, infer: Any) -> Any:
+def prepare_pair_block(block: Any, plan: Any) -> Any:
     return _prepare_pair_block(
         plan,
-        infer,
         tri_mul_out=block.tri_mul_out,
         tri_mul_in=block.tri_mul_in,
         transition=block.pair_transition,
@@ -205,9 +204,7 @@ class PairUpdateBlock(eqx.Module):
         if pair_plan is not None and prepared_pair is not None:
             return pair_plan.apply(pair, pair_mask, prepared_pair)
         if (plan := plan_pair_block(self, pair, kernel)) is not None:
-            infer = cuda_infer(kernel)
-            assert infer is not None
-            return plan.apply(pair, pair_mask, prepare_pair_block(self, plan, infer))
+            return plan.apply(pair, pair_mask, prepare_pair_block(self, plan))
         # Zero-rate residual dropout is a plain addition.
         pair = pair + self.tri_mul_out(pair, pair_mask, kernel=kernel)
         return self.pair_transition(pair, kernel=kernel, added=self.tri_mul_in(pair, pair_mask, kernel=kernel))
@@ -232,9 +229,7 @@ class FoldingTrunk(eqx.Module):
         plan = plan_pair_block(sample, pair, kernel)
         if plan is None:
             return None
-        infer = cuda_infer(kernel)
-        assert infer is not None
-        return plan, prepare_pair_block(stacked, plan, infer)
+        return plan, prepare_pair_block(stacked, plan)
 
     def __call__(
         self,
@@ -291,9 +286,7 @@ class FoldingTrunk(eqx.Module):
                         else None
                     ),
                 )
-            infer = cuda_infer(kernel)
-            assert infer is not None
-            q_stacked = prepare_pair_block(stacked, plan, infer)
+            q_stacked = prepare_pair_block(stacked, plan)
 
         return scan_steps(
             lambda carry, xs: eqx.combine(xs[0], static)(

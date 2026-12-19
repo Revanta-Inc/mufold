@@ -209,7 +209,7 @@ def _cuda_attn_inputs(
     if output_attentions or not _cuda_attn_supported(dtype, head_dim):
         return None, None
     b_sz, seq_len = x.shape[:2]
-    unbiased_ok = bool(getattr(hpf_jax, "supports_unbiased_attention", lambda: False)())
+    unbiased_ok = hpf_jax.supports_unbiased_attention()
     if sequence_id is not None:
         any_valid = jnp.any(sequence_id, axis=-1)[:, 0, :, None, None]
         if unbiased_ok and sequence_id.shape[-2] == 1:

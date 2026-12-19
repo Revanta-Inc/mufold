@@ -10,7 +10,7 @@ from mufold.models.alphafold2.confidence import get_confidence_metrics
 from mufold.models.alphafold2.model.alphafold import AlphaFold, AlphaFoldMultimer
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import with_precision
-from mufold.nn.stages import partition_params
+from mufold.nn.stages import partition_params, stage_compiler_options
 from mufold.padding import PadTo
 from mufold.progress import step_callbacks_enabled
 from mufold.soft import SoftInputs, encode_soft_channels
@@ -22,13 +22,7 @@ type FeatureDict = dict[str, np.ndarray]
 
 def compiler_options() -> dict[str, Any] | None:
     """XLA options for the network's executable on CUDA (None elsewhere)."""
-    if jax.default_backend() != "gpu":
-        return None
-    return {
-        "xla_gpu_enable_triton_gemm": False,
-        "xla_gpu_autotune_level": 0,
-        "xla_disable_hlo_passes": "cublas-pad-for-gemms,dot-merger",
-    }
+    return stage_compiler_options(1)[0]
 
 
 def _pad_monomer_batch(batch: FeatureDict, pad_to: PadTo) -> FeatureDict:
