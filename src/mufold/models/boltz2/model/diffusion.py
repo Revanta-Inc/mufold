@@ -3,6 +3,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.config import Dims, ScoreModelConfig
@@ -22,8 +23,6 @@ from mufold.models.boltz2.model.transformers import (
     diffusion_transformer,
 )
 from mufold.nn.conditioning import SingleConditioning
-from mufold.nn.diffusion_transformer import DtWeights, TokenProjections, prepare_atom_transformers
-from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available, stage_backend_available
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
@@ -52,19 +51,11 @@ def single_conditioning_step(
     sc: SingleConditioning,
     times: Float[Array, " S"],
     s_static: Float[Array, "M c"],
-    *,
-    transition_dtype: Any = None,
 ) -> Float[Array, "S M c"]:
     normed_fourier = sc.norm_fourier(sc.fourier_embed(times))
     s = sc.fourier_to_single(normed_fourier)[:, None, :] + s_static[None]
-    use_bf16 = cuda_rt_available() and transition_dtype == jnp.bfloat16
-    if use_bf16:
-        with autocast(jnp.bfloat16):
-            for transition in sc.transitions:
-                s = s + transition(s, kernel="xla").astype(s.dtype)
-    else:
-        for transition in sc.transitions:
-            s = transition(s) + s
+    for transition in sc.transitions:
+        s = transition(s) + s
     return s
 
 
@@ -79,12 +70,6 @@ class ScoreContext(eqx.Module):
     encoder_conditions: LayerCondition | None
     decoder_conditions: LayerCondition | None
     index: AtomIndex
-    token_dt: DtWeights | None = None
-    encoder_dt: DtWeights | None = None
-    decoder_dt: DtWeights | None = None
-    token_biases_masked: bool = eqx.field(static=True, default=False)
-    atom_biases_masked: bool = eqx.field(static=True, default=False)
-    token_projections: TokenProjections | None = None
     token_pair_z: Array | None = None
     token_trans_proj_z: Any = None
 
@@ -177,30 +162,10 @@ class DiffusionModule(eqx.Module):
             decoder_biases = decoder.pair_biases(conditioning.atom_dec_bias.astype(_f32))
             encoder_conditions = encoder.conditions(c) if hoist_conditions else None
             decoder_conditions = decoder.conditions(c) if hoist_conditions else None
-        dt = cuda_dt_for_attention(48)
-        token_dt = (
-            self.token_transformer.prepare_dt_weights()
-            if token_biases is not None and use_bf16 and dt is not None and n_tok <= min(4096, dt.MAX_DT_TOKENS)
-            else None
-        )
-        # Stage-backend attention kernels reuse the same per-layer bias for every denoising step.
-        stage_gpu = stage_backend_available() and jax.config.jax_default_matmul_precision is None
-        token_biases_masked = token_biases is not None and (token_dt is not None or stage_gpu)
-        if token_biases_masked and token_biases is not None:
-            pad = (1.0 - idx.token_pad_mask[None, None, None, :].astype(_f32)) * -1e6
-            dtype = _f32 if cuda_rt_available() else (jnp.bfloat16 if token_dt is not None else token_biases.dtype)
-            token_biases = (token_biases.astype(_f32) + pad).astype(dtype)
-        (
-            encoder_biases,
-            decoder_biases,
-            encoder_conditions,
-            decoder_conditions,
-            encoder_dt,
-            decoder_dt,
-            atom_biases_masked,
-        ) = prepare_atom_transformers(
-            encoder, decoder, idx.atom_pad_mask, encoder_biases, decoder_biases, encoder_conditions, decoder_conditions
-        )
+        if token_biases is not None:
+            token_biases = hpf_jax.prepare_attention_bias(
+                token_biases, idx.token_pad_mask[None, None, None, :], neg_inf=-1e6
+            )
         return ScoreContext(
             s_static=s_static,
             q=q,
@@ -211,14 +176,6 @@ class DiffusionModule(eqx.Module):
             encoder_conditions=encoder_conditions,
             decoder_conditions=decoder_conditions,
             index=idx,
-            token_dt=token_dt,
-            encoder_dt=encoder_dt,
-            decoder_dt=decoder_dt,
-            token_projections=(
-                self.token_transformer.pack_token_projections() if (stage_gpu and token_dt is None) else None
-            ),
-            token_biases_masked=token_biases_masked,
-            atom_biases_masked=atom_biases_masked,
             token_pair_z=token_pair_z,
             token_trans_proj_z=token_trans_proj_z,
         )
@@ -227,9 +184,8 @@ class DiffusionModule(eqx.Module):
         self, ctx: ScoreContext, r_noisy: Float[Array, "S N 3"], times: Float[Array, " S"]
     ) -> Float[Array, "S N 3"]:
         """`times` may be ``[1]``: one noise level shared by every sample, computed once."""
-        outer_dt = compute_dtype()
         with autocast(None):
-            s = single_conditioning_step(self.single_conditioner, times, ctx.s_static, transition_dtype=outer_dt)
+            s = single_conditioning_step(self.single_conditioner, times, ctx.s_static)
         a, q_skip = self.atom_attention_encoder(
             ctx.index,
             ctx.q,
@@ -237,8 +193,6 @@ class DiffusionModule(eqx.Module):
             ctx.encoder_biases,
             r_noisy.astype(_f32),
             ctx.encoder_conditions,
-            bias_includes_mask=ctx.atom_biases_masked,
-            atom_dt_bundle=ctx.encoder_dt,
         )
         a = a + self.s_to_a_linear[1](self.s_to_a_linear[0](s))
         a = self.token_transformer(
@@ -246,9 +200,7 @@ class DiffusionModule(eqx.Module):
             s,
             ctx.token_biases,
             ctx.index.token_pad_mask,
-            dt_bundle=ctx.token_dt,
-            projections=ctx.token_projections,
-            bias_includes_mask=ctx.token_biases_masked,
+            bias_includes_mask=ctx.token_biases is not None,
             pair_z=ctx.token_pair_z,
             pair_bias_proj=ctx.token_trans_proj_z,
         )
@@ -260,8 +212,6 @@ class DiffusionModule(eqx.Module):
             ctx.c,
             ctx.decoder_biases,
             ctx.decoder_conditions,
-            bias_includes_mask=ctx.atom_biases_masked,
-            atom_dt_bundle=ctx.decoder_dt,
         )
 
 

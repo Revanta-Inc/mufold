@@ -8,7 +8,6 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array, PRNGKeyArray
 
-from mufold.nn.kernels import cuda_rt_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -83,6 +82,10 @@ class EsmcRotaryEmbedding(eqx.Module):
         return rotate(q), rotate(k)
 
 
+def _any_valid(seq_id: Array) -> Array:
+    return jnp.swapaxes(jnp.any(seq_id, axis=-1), -1, -2)[..., None]
+
+
 class EsmcMultiHeadAttention(eqx.Module):
     layernorm_qkv: EsmcLayerNormLinear
     out_proj: Linear
@@ -107,44 +110,31 @@ class EsmcMultiHeadAttention(eqx.Module):
         seq_id: Array | None = None,
         *,
         output_attentions: bool = False,
-        attn_bias: Array | None = None,
         any_valid: Array | None = None,
+        attn_bias: Array | None = None,
         rotary_cos_sin: tuple[Array, Array] | None = None,
     ) -> tuple[Array, Array | None]:
         q, k, v = jnp.split(self.layernorm_qkv(x), 3, axis=-1)
         shape = (*x.shape[:2], self.n_heads, x.shape[-1] // self.n_heads)
         q, k = self.rotary(self.q_ln(q).reshape(shape), self.k_ln(k).reshape(shape), cos_sin=rotary_cos_sin)
         v = v.reshape(shape)
-        if not output_attentions and _cuda_attn_supported(q.dtype, shape[-1]):
-            if attn_bias is None and any_valid is None:
-                attn_bias, any_valid = _cuda_attn_inputs(
-                    x, seq_id, output_attentions=False, attn_dtype=q.dtype, head_dim=shape[-1]
-                )
-            head_d = shape[-1]
-            if attn_bias is None:
-                no_bias: Any = None
-                context = hpf_jax.biased_attention(q, k, v, no_bias, seq_id, scale=head_d**-0.5).astype(v.dtype)
-            else:
-                context = hpf_jax.biased_attention(q, k, v, attn_bias, None, scale=head_d**-0.5).astype(v.dtype)
-            if any_valid is not None:
-                context = jnp.where(any_valid, context, jnp.zeros((), context.dtype))
+        if not output_attentions:
+            bias = attn_bias
+            mask = None if bias is not None else seq_id
+            if bias is None and seq_id is not None and seq_id.ndim == 4 and seq_id.shape[-2] > 1:
+                bias = hpf_jax.prepare_attention_bias(jnp.zeros(seq_id.shape, dtype=q.dtype), seq_id, neg_inf=-1e9)
+                mask = None
+            context = hpf_jax.biased_attention(q, k, v, bias, mask, scale=shape[-1] ** -0.5).astype(v.dtype)
+            if seq_id is not None:
+                valid = _any_valid(seq_id) if any_valid is None else any_valid
+                context = jnp.where(valid, context, jnp.zeros((), context.dtype))
             return self.out_proj(context.reshape(x.shape)), None
         scores = jnp.einsum("blhd,bshd->bhls", q, k) * shape[-1] ** -0.5
         if seq_id is not None:
             scores = jnp.where(seq_id, scores, -jnp.inf)
-            if not output_attentions:
-                # Avoid NaNs in the backward pass as well as the forward pass.
-                scores = jnp.where(jnp.any(seq_id, axis=-1, keepdims=True), scores, 0)
-        elif attn_bias is not None:
-            scores = scores + attn_bias.astype(scores.dtype)
         probabilities = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(v.dtype)
-        if seq_id is not None and not output_attentions:
-            # PyTorch SDPA defines an entirely masked query's context as zero.
-            probabilities = jnp.where(jnp.any(seq_id, axis=-1, keepdims=True), probabilities, 0)
         context_heads = jnp.einsum("bhls,bshd->blhd", probabilities, v)
-        if seq_id is None and any_valid is not None and not output_attentions:
-            context_heads = jnp.where(any_valid, context_heads, jnp.zeros((), context_heads.dtype))
-        return self.out_proj(context_heads.reshape(x.shape)), probabilities if output_attentions else None
+        return self.out_proj(context_heads.reshape(x.shape)), probabilities
 
 
 class EsmcUnifiedTransformerBlock(eqx.Module):
@@ -171,56 +161,21 @@ class EsmcUnifiedTransformerBlock(eqx.Module):
         seq_id: Array | None = None,
         *,
         output_attentions: bool = False,
-        attn_bias: Array | None = None,
         any_valid: Array | None = None,
+        attn_bias: Array | None = None,
         rotary_cos_sin: tuple[Array, Array] | None = None,
     ) -> tuple[Array, Array | None]:
         update, attention = self.attn(
             x,
             seq_id,
             output_attentions=output_attentions,
-            attn_bias=attn_bias,
             any_valid=any_valid,
+            attn_bias=attn_bias,
             rotary_cos_sin=rotary_cos_sin,
         )
         x = x + update / self.residue_scaling_factor
         x = x + self.ffn(x) / self.residue_scaling_factor
         return x, attention
-
-
-def _cuda_attn_supported(dtype: Any, head_dim: int | None) -> bool:
-    return (
-        cuda_rt_available()
-        and dtype == jnp.bfloat16
-        and jax.config.jax_default_matmul_precision is None
-        and (head_dim is None or hpf_jax.supports_triangle_attention(dtype, head_dim))
-    )
-
-
-def _cuda_attn_inputs(
-    x: Array,
-    sequence_id: Array | None,
-    *,
-    output_attentions: bool,
-    attn_dtype: Any = None,
-    head_dim: int | None = None,
-) -> tuple[Array | None, Array | None]:
-    dtype = x.dtype if attn_dtype is None else attn_dtype
-    if output_attentions or not _cuda_attn_supported(dtype, head_dim):
-        return None, None
-    b_sz, seq_len = x.shape[:2]
-    unbiased_ok = hpf_jax.supports_unbiased_attention()
-    if sequence_id is not None:
-        any_valid = jnp.any(sequence_id, axis=-1)[:, 0, :, None, None]
-        if unbiased_ok and sequence_id.shape[-2] == 1:
-            return None, any_valid
-        attn_bias = jnp.broadcast_to(
-            jnp.where(sequence_id, jnp.float32(0.0), jnp.float32(-1e9)), (b_sz, 1, seq_len, seq_len)
-        )
-        return attn_bias, any_valid
-    if unbiased_ok:
-        return None, None
-    return jnp.zeros((b_sz, 1, seq_len, seq_len), jnp.float32), None
 
 
 class EsmcTransformerStack(eqx.Module):
@@ -258,11 +213,13 @@ class EsmcTransformerStack(eqx.Module):
         if self.blocks:
             first_attn = self.blocks.static.attn if isinstance(self.blocks, Stacked) else self.blocks[0].attn
             attn_dtype = compute_dtype() or x.dtype
-            head_dim = x.shape[-1] // first_attn.n_heads
             rotary_cos_sin = first_attn.rotary.cos_sin(x.shape[1], attn_dtype)
-            attn_bias, any_valid = _cuda_attn_inputs(
-                x, sequence_id, output_attentions=output_attentions, attn_dtype=attn_dtype, head_dim=head_dim
-            )
+            if sequence_id is not None and not output_attentions:
+                any_valid = _any_valid(sequence_id)
+                if sequence_id.ndim == 4 and sequence_id.shape[-2] > 1:
+                    attn_bias = hpf_jax.prepare_attention_bias(
+                        jnp.zeros(sequence_id.shape, dtype=attn_dtype), sequence_id, neg_inf=-1e9
+                    )
         if isinstance(self.blocks, Stacked):
             return self._scanned(
                 self.blocks,
@@ -271,8 +228,8 @@ class EsmcTransformerStack(eqx.Module):
                 layers_to_collect,
                 output_attentions,
                 remat,
-                attn_bias=attn_bias,
                 any_valid=any_valid,
+                attn_bias=attn_bias,
                 rotary_cos_sin=rotary_cos_sin,
             )
         states, attentions = [], []
@@ -284,8 +241,8 @@ class EsmcTransformerStack(eqx.Module):
                 x,
                 sequence_id,
                 output_attentions=output_attentions,
-                attn_bias=attn_bias,
                 any_valid=any_valid,
+                attn_bias=attn_bias,
                 rotary_cos_sin=rotary_cos_sin,
             )
             if attn is not None:
@@ -305,8 +262,8 @@ class EsmcTransformerStack(eqx.Module):
         output_attentions: bool,
         remat: bool,
         *,
-        attn_bias: Array | None,
         any_valid: Array | None,
+        attn_bias: Array | None,
         rotary_cos_sin: tuple[Array, Array] | None,
     ) -> tuple[Array, Array, tuple[Array, ...], tuple[Array, ...]]:
         n_layers = len(blocks)
@@ -317,8 +274,8 @@ class EsmcTransformerStack(eqx.Module):
                 carry,
                 sequence_id,
                 output_attentions=output_attentions,
-                attn_bias=attn_bias,
                 any_valid=any_valid,
+                attn_bias=attn_bias,
                 rotary_cos_sin=rotary_cos_sin,
             )
             return out, (carry if collect else None, attn)

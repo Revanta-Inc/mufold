@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.convert import load_weights_async, tree_keys
 from mufold.nn.scan import Stacked, prestack, scan_blocks
@@ -42,7 +43,7 @@ def test_packed_transition_loads_native_keys_and_preserves_gradients(normalized,
 
     pending = load_weights_async(eqx.filter_eval_shape(Network, normalized), weights, prepare=prepare)
     expected_shape = jax.tree.structure(pending.shape)
-    actual = pending.result()
+    actual = hpf_jax.to_jax(pending.result())
     assert jax.tree.structure(actual) == expected_shape
     assert eqx.tree_equal(actual, pack_transitions(actual))
     x = jax.random.normal(jax.random.key(100), (5, 8))

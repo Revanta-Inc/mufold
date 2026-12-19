@@ -4,9 +4,10 @@ from typing import Any, TypedDict, cast
 
 import jax
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import PRNGKeyArray
 
-from mufold.nn.kernels import TriangleKernel, TriangleKernelSpec, check_kernel, is_differentiating
+from mufold.nn.kernels import TriangleKernel, TriangleKernelSpec, check_kernel
 from mufold.nn.precision import Precision
 from mufold.padding import PadTo
 from mufold.soft import SoftInputs
@@ -71,7 +72,7 @@ def should_keep_confidence_logits(options: Mapping[str, Any]) -> bool:
     explicit = options.get("keep_confidence_logits")
     if explicit is not None:
         return bool(explicit)
-    return is_differentiating()
+    return hpf_jax.is_differentiating()
 
 
 def random_key(value: RandomKey) -> PRNGKeyArray:

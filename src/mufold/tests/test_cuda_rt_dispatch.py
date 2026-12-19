@@ -6,15 +6,13 @@ import jax.numpy as jnp
 import numpy as np
 from highpairformer import jax as hpf_jax
 
-from mufold.nn import attention, kernels, precision, stages
+from mufold.nn import attention, precision, stages
 
 
 def test_cuda_rt_dispatch_and_partition_cache_gc(monkeypatch):
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
     monkeypatch.setattr(hpf_jax, "active_backend", lambda: "cuda_rt")
-    assert kernels.cuda_rt_available()
-    assert kernels.stage_backend_available()
-    assert not kernels.mlx_available()
+    monkeypatch.setattr(hpf_jax, "is_stage_backend", lambda: True)
     assert precision.default_precision() == "bf16"
     precision.check_precision("bf16")
 
@@ -25,8 +23,7 @@ def test_cuda_rt_dispatch_and_partition_cache_gc(monkeypatch):
     assert len(jitted) == 1
     np.testing.assert_allclose(np.asarray(exe(jnp.ones((2,), jnp.float32))), [2.0, 2.0])
 
-    # dot_product_attention dispatches to biased_attention only for supported head dims.
-    monkeypatch.setattr(hpf_jax, "supports_triangle_attention", lambda _dt, d: d == 32)
+    # dot_product_attention delegates directly to hpf_jax.biased_attention.
     called: list[int] = []
     monkeypatch.setattr(
         hpf_jax,
@@ -39,12 +36,6 @@ def test_cuda_rt_dispatch_and_partition_cache_gc(monkeypatch):
             jnp.ones((1, 4, 2, 32), jnp.bfloat16),
             jnp.ones((1, 4, 2, 32), jnp.bfloat16),
             jnp.ones((1, 4, 2, 32), jnp.bfloat16),
-            b,
-        )
-        attention.dot_product_attention(
-            jnp.ones((1, 4, 2, 48), jnp.bfloat16),
-            jnp.ones((1, 4, 2, 48), jnp.bfloat16),
-            jnp.ones((1, 4, 2, 48), jnp.bfloat16),
             b,
         )
     assert called == [32]

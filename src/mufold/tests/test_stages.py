@@ -1,21 +1,17 @@
 import sys
 from collections.abc import Callable, Mapping
-from types import SimpleNamespace
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from highpairformer import jax as hpf_jax
 
 from mufold import AtomArray
 from mufold.design import PairContacts
 from mufold.distributions import DistanceDistribution
-from mufold.nn import attention, precision
 from mufold.nn.alphafold3 import confidence, heads
-from mufold.nn.kernels import cuda_rt_available, fast_inference, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.precision import autocast
 from mufold.nn.stages import (
@@ -24,10 +20,7 @@ from mufold.nn.stages import (
     compile_stages,
     concat_host_tree,
     partition_params,
-    slice_stage_array,
     staged_executables,
-    to_host_numpy,
-    to_jax_arrays,
 )
 from mufold.prepared import PreparedJob, compact_token_pair, is_prefix_mask
 from mufold.steering import bypass_report
@@ -52,6 +45,18 @@ class FakeCudaArray:
         slices = tuple(slice(s, e) for s, e in zip(starts, limits, strict=True))
         return FakeCudaArray(self._data[slices], on_slice=self._on_slice)
 
+    def __getitem__(self, idx: Any) -> Any:
+        slices = idx if isinstance(idx, tuple) else (idx,)
+        if len(slices) <= self.ndim and all(isinstance(s, slice) for s in slices):
+            resolved = [s.indices(d) for s, d in zip(slices, self.shape, strict=False)]
+            if all(step == 1 for _, _, step in resolved):
+                starts = tuple(a for a, _, _ in resolved) + (0,) * (self.ndim - len(resolved))
+                limits = tuple(b for _, b, _ in resolved) + self.shape[len(resolved) :]
+                return (
+                    self if (starts == (0,) * self.ndim and limits == self.shape) else self.slice_view(starts, limits)
+                )
+        return self._data[idx]
+
 
 def patch_fake_stages(monkeypatch: Any, target: Any, *attrs: str, pos: int | None = None) -> dict[str, Any]:
     module = sys.modules[target.__module__] if callable(target) else target
@@ -71,7 +76,7 @@ def patch_fake_stages(monkeypatch: Any, target: Any, *attrs: str, pos: int | Non
             while len(stats["calls"]) <= idx:
                 stats["calls"].append(0)
             stats["calls"][idx] += 1
-            return jax.tree.map(wrap_out, fn(*to_jax_arrays(xs)))
+            return jax.tree.map(wrap_out, fn(*hpf_jax.to_jax(xs)))
 
         return wrapped
 
@@ -176,34 +181,21 @@ def test_a_stage_may_be_skipped_and_a_trace_composes_the_bound_bodies_instead_of
     assert not cache
 
 
-def test_stage_cache_keys_effective_fast_inference_and_matmul_precision(monkeypatch):
-    import mufold.nn.kernels as kernels
-
+def test_stage_cache_keys_hpf_cache_key_and_thresholds(monkeypatch):
     model, x, cache = net(), jax.random.normal(KEY, (5, 4)), StageCache()
     base = executables(model, x, cache)
-    with fast_inference(False):
-        assert executables(model, x, cache) is base  # off CUDA, all fast_inference settings share one entry
-    with fast_inference(True):
+    with hpf_jax.allow_fp8(True):
         assert executables(model, x, cache) is base
+    with hpf_jax.allow_fp8(False):
+        assert executables(model, x, cache) is not base
     with jax.default_matmul_precision("highest"):
         assert executables(model, x, cache) is not base
-    assert len(cache) == 2
-
-    cache.clear()
-    monkeypatch.setattr(kernels, "_has_fast_inference_backend", lambda: True)
-    cuda_default = executables(model, x, cache)
-    with fast_inference(True):
-        assert executables(model, x, cache) is cuda_default
-    with fast_inference(False):
-        assert executables(model, x, cache) is not cuda_default
-    assert len(cache) == 2
-
     monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "512")
-    assert executables(model, x, cache) is not cuda_default
+    assert executables(model, x, cache) is not base
     for dt in (jnp.bfloat16, jnp.float32):
         with autocast(dt):
             assert executables(model, x, cache) is executables(model, x, cache)
-    assert len(cache) == 5
+    assert len(cache) == 6
 
 
 def test_stage_host_conversion_and_consuming():
@@ -211,22 +203,15 @@ def test_stage_host_conversion_and_consuming():
     jax_arr = jnp.asarray(raw)
     tree = {"cuda": FakeCudaArray(raw), "jax": jax_arr, "none": None}
 
-    host = to_host_numpy(tree)
+    host = hpf_jax.to_numpy(tree)
     assert isinstance(host["cuda"], np.ndarray)
     assert host["none"] is None
     np.testing.assert_array_equal(host["cuda"], raw)
 
-    as_jax = to_jax_arrays(tree)
+    as_jax = hpf_jax.to_jax(tree)
     assert isinstance(as_jax["cuda"], jax.Array)
     assert as_jax["jax"] is jax_arr
     np.testing.assert_array_equal(np.asarray(as_jax["cuda"]), raw)
-
-    no_view = SimpleNamespace(shape=raw.shape, dtype=raw.dtype, to_numpy=lambda: raw)
-    assert slice_stage_array(tree["cuda"], slice(None)) is tree["cuda"]
-    np.testing.assert_array_equal(slice_stage_array(tree["cuda"], slice(None, None, 2)), raw[::2])
-    np.testing.assert_array_equal(slice_stage_array(no_view, slice(1, 3)), raw[1:3])
-    with pytest.raises(IndexError):
-        slice_stage_array(tree["cuda"], slice(None), slice(None), slice(None))
 
     single = np.ones((1, 3), dtype=np.float32)
     assert concat_host_tree([single], to_cpu=False) is single
@@ -250,46 +235,6 @@ def test_stage_host_conversion_and_consuming():
     assert seen == ["consuming"]
 
 
-def test_cuda_rt_gating_respects_ad_and_fast_inference(monkeypatch):
-    called: list[str] = []
-    seen: list[tuple[bool, bool]] = []
-    q = jnp.ones((1, 4, 2, 32))
-    b = jnp.zeros((1, 2, 4, 4))
-
-    def fake_biased_attention(x: jax.Array, *_args: Any, **_kwargs: Any) -> jax.Array:
-        called.append("biased_attention")
-        return jnp.zeros_like(x)
-
-    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
-    monkeypatch.setattr(hpf_jax, "active_backend", lambda: "cuda_rt")
-    monkeypatch.setattr(hpf_jax, "supports_triangle_attention", lambda _dt, d: d == 32)
-    monkeypatch.setattr(hpf_jax, "biased_attention", fake_biased_attention)
-
-    def probe(qi: jax.Array) -> jax.Array:
-        default_avail = cuda_rt_available()
-        with fast_inference(True), autocast(jnp.bfloat16):
-            seen.append((default_avail, cuda_rt_available()))
-            precision.check_precision("bf16")
-            return jnp.sum(attention.dot_product_attention(qi, qi, qi, b).astype(jnp.float32))
-
-    probe(q)
-    assert seen == [(True, True)]
-    assert stage_backend_available()
-    assert called == ["biased_attention"]
-
-    called.clear()
-    seen.clear()
-    with fast_inference(False), autocast(jnp.bfloat16):
-        assert not cuda_rt_available()
-        assert stage_backend_available()
-        attention.dot_product_attention(q, q, q, b)
-    jax.grad(probe)(q)
-    jax.vjp(probe, q)[1](jnp.float32(1.0))
-    jax.jvp(probe, (q,), (q,))
-    assert seen == [(False, False)] * 3
-    assert called == []
-
-
 def test_af3_confidence_compaction_and_prepared_helpers():
     raw_pair = np.arange(64, dtype=np.float32).reshape(2, 4, 4, 2)
     raw_atom = np.arange(30, dtype=np.float32).reshape(2, 5, 3)
@@ -301,7 +246,7 @@ def test_af3_confidence_compaction_and_prepared_helpers():
 
     cut = confidence.cut_af3_confidence(preds, 2, 3)
     assert isinstance(cut.pae, FakeCudaArray)
-    np.testing.assert_array_equal(to_host_numpy(cut.pae), raw_pair[:, :2, :2])
+    np.testing.assert_array_equal(hpf_jax.to_numpy(cut.pae), raw_pair[:, :2, :2])
 
     coords_out, conf_out, disto_out = confidence.compact_af3_outputs(
         FakeCudaArray(raw_atom), preds, FakeCudaArray(raw_pair[0]), t_nonprefix, a_nonprefix

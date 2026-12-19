@@ -2,11 +2,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.models.esmc import EsmcConfig, EsmcModel, load_model
 from mufold.models.esmc import layers as esmc_layers
-from mufold.models.esmc.layers import EsmcMultiHeadAttention, _cuda_attn_inputs
-from mufold.nn.kernels import mlx_available
 from mufold.nn.precision import autocast
 
 CONFIG = EsmcConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=5)
@@ -30,7 +29,7 @@ def test_hidden_states_and_the_final_state_agree(models):
     np.testing.assert_allclose(b.last_hidden_state_prenorm, a.last_hidden_state_prenorm, atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.skipif(not mlx_available(), reason="requires MLX")
+@pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX")
 @pytest.mark.parametrize("precision", [None, "bf16", "fp32"])
 def test_scanned_bfloat16_checkpoint_accepts_each_compute_precision(models, precision):
     plain = jax.tree.map(lambda w: w.astype(jnp.bfloat16), models[0])
@@ -89,28 +88,7 @@ def test_a_stacked_checkpoint_loads_and_runs_like_the_plain_one(models, tmp_path
     np.testing.assert_allclose(hidden(loaded), hidden(plain), atol=1e-5, rtol=1e-5)
 
 
-def test_head_broadcast_attn_bias_matches_per_head_and_cuda_bias_keeps_h_one(monkeypatch):
-    attn = EsmcMultiHeadAttention(32, 4, key=jax.random.key(0))
-    x = jax.random.normal(jax.random.key(2), (2, 7, 32))
-    seq_mask = SEQUENCE_ID[:, :7][:, None, :, None] == SEQUENCE_ID[:, :7][:, None, None, :]
-    seq_mask = jnp.broadcast_to(seq_mask, (2, 1, 7, 7))
-    bias_1h = jnp.where(seq_mask, jnp.float32(0.0), jnp.float32(-1e9))
-    bias_nh = jnp.broadcast_to(bias_1h, (2, 4, 7, 7))
-    any_valid = jnp.any(seq_mask, axis=-1)[:, 0, :, None, None]
-    out_1h, _ = attn(x, None, attn_bias=bias_1h, any_valid=any_valid)
-    out_nh, _ = attn(x, None, attn_bias=bias_nh, any_valid=any_valid)
-    np.testing.assert_allclose(np.asarray(out_1h), np.asarray(out_nh), atol=1e-6, rtol=1e-6)
-
-    monkeypatch.setattr(esmc_layers, "cuda_rt_available", lambda: True)
-    monkeypatch.setattr(esmc_layers.hpf_jax, "supports_unbiased_attention", lambda: False, raising=False)
-    cuda_bias, cuda_valid = _cuda_attn_inputs(x.astype(jnp.bfloat16), seq_mask, output_attentions=False)
-    assert cuda_bias is not None
-    assert cuda_bias.shape == (2, 1, 7, 7)
-    assert cuda_valid is not None
-    assert cuda_valid.shape == (2, 7, 1, 1)
-
-
-def test_hoisted_rotary_and_cuda_attn_stay_bf16_under_autocast_with_fp32_x(models, monkeypatch):
+def test_hoisted_rotary_stays_bf16_under_autocast_with_fp32_x(models, monkeypatch):
     plain, scanned = models
     x_fp32 = plain.embed(IDS).astype(jnp.float32)
     seen_rotary_dtypes: list[jnp.dtype] = []
@@ -135,13 +113,25 @@ def test_hoisted_rotary_and_cuda_attn_stay_bf16_under_autocast_with_fp32_x(model
         assert seen_q_dtypes
         assert all(d == jnp.bfloat16 for d in seen_q_dtypes)
 
-    # _cuda_attn_inputs respects attn_dtype and supports_triangle_attention before allocating bias.
-    monkeypatch.setattr(esmc_layers, "cuda_rt_available", lambda: True)
-    monkeypatch.setattr(esmc_layers.hpf_jax, "supports_unbiased_attention", lambda: False, raising=False)
-    monkeypatch.setattr(
-        esmc_layers.hpf_jax, "supports_triangle_attention", lambda dt, hd: dt == jnp.bfloat16 and hd == 64
-    )
-    bias_ok, _ = _cuda_attn_inputs(x_fp32, None, output_attentions=False, attn_dtype=jnp.bfloat16, head_dim=64)
-    assert bias_ok is not None
-    bias_unsupported, _ = _cuda_attn_inputs(x_fp32, None, output_attentions=False, attn_dtype=jnp.bfloat16, head_dim=8)
-    assert bias_unsupported is None
+
+def test_4d_sequence_mask_hoists_bias_once_and_handles_multi_head(models, monkeypatch):
+    plain, scanned = models
+    x = plain.embed(IDS).astype(jnp.float32)
+    mask_1h = (SEQUENCE_ID[:, None, :, None] == SEQUENCE_ID[:, None, None, :]) & (SEQUENCE_ID[:, None, :, None] >= 0)
+    mask_mh = jnp.broadcast_to(mask_1h, (1, CONFIG.num_attention_heads, IDS.shape[1], IDS.shape[1]))
+    orig_prep = hpf_jax.prepare_attention_bias
+    calls = 0
+
+    def spy_prep(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_prep(*args, **kwargs)
+
+    monkeypatch.setattr(hpf_jax, "prepare_attention_bias", spy_prep)
+    for model in (plain, scanned):
+        calls = 0
+        out_1h = model.transformer(x, mask_1h)[0]
+        assert calls == 1
+        out_mh = model.transformer(x, mask_mh)[0]
+        assert calls == 2
+        np.testing.assert_allclose(np.asarray(out_mh), np.asarray(out_1h), atol=1e-5, rtol=1e-5)

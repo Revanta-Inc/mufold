@@ -6,6 +6,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending
 
 from mufold.convert import check_weight_precision
@@ -24,7 +25,7 @@ from mufold.design.structure import LigandContext, OutputLoss, SidechainContext,
 from mufold.models.simplefold2.confidence.head import SimpleFold2Confidence, expected_value
 from mufold.models.simplefold2.config import SamplerConfig
 from mufold.models.simplefold2.design_features import E1_VOCAB_SIZE, ESMC_VOCAB, SimpleFold2DesignFeatures
-from mufold.models.simplefold2.inference import _pure_bf16_linear, _without_plms
+from mufold.models.simplefold2.inference import _without_plms
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
 from mufold.models.simplefold2.model.plm import e1_layers_from_plan, esmc_layers_from_plan
 from mufold.models.simplefold2.model.sampler import sample_structure
@@ -226,7 +227,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
     ) -> tuple[dict[str, jax.Array], tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
         del key
         f, esm_layers = self.features(sequence), self.language_model_states(sequence)
-        with _pure_bf16_linear(), autocast(precision_dtype(self.trunk_precision)):
+        with hpf_jax.allow_fp8(False), autocast(precision_dtype(self.trunk_precision)):
             enc_latent, res_feat = self.model.encode(f, esm_layers=esm_layers, remat=self.remat)
         return f, esm_layers, enc_latent, res_feat
 
@@ -242,7 +243,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         remat = self.remat and self.gradients.coordinate_gradients
 
         def one(k: jax.Array) -> jax.Array:
-            with _pure_bf16_linear(), autocast(precision_dtype(self.trunk_precision)):
+            with hpf_jax.allow_fp8(False), autocast(precision_dtype(self.trunk_precision)):
                 return sample_structure(
                     self.model,
                     enc_latent,
@@ -314,7 +315,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         requirements: OutputRequirements,
     ) -> dict[str, Any]:
         assert self.confidence_model is not None
-        with _pure_bf16_linear(), autocast(precision_dtype(self.trunk_precision)):
+        with hpf_jax.allow_fp8(False), autocast(precision_dtype(self.trunk_precision)):
             conf = self.confidence_model(
                 coords[None],
                 f,

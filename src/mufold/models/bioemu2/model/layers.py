@@ -1,3 +1,4 @@
+import functools
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
@@ -7,10 +8,9 @@ import jax.numpy as jnp
 from highpairformer import jax as hpf_jax
 from jaxtyping import Array
 
-from mufold.nn.attention import dot_product_attention, project_pair_bias, windowed_biased_attention
+from mufold.nn.attention import project_pair_bias
 from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.embedding import Embedding
-from mufold.nn.kernels import cuda_dt_op, cuda_rt_available, stage_backend_available
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import cast, compute_dtype
@@ -246,8 +246,8 @@ class AttentionPairBias(eqx.Module):
             ).reshape(n, c)
             return self.proj_o(jax.nn.sigmoid(gate_lin) * out)
         w, h = self.window
-        if use_fused and stage_backend_available() and d == 32 and n % w == 0:
-            out = windowed_biased_attention(
+        if use_fused and hpf_jax.supports_windowed_biased_attention(compute_dtype(), d) and n % w == 0:
+            out = hpf_jax.windowed_biased_attention(
                 q.reshape(n, heads, d),
                 k.reshape(n, heads, d),
                 v.reshape(n, heads, d),
@@ -281,15 +281,81 @@ def _masked_pair_attention(
     if use_fused:
         k = jnp.where(mask[..., None, None], k, 0.0)
         v = jnp.where(mask[..., None, None], v, 0.0)
-        attn_bias = bias.astype(jnp.float32) if cuda_rt_available() else bias
-        masked_bias = attn_bias if bias_includes_mask else jnp.where(mask[..., None, None, :], attn_bias, -1e6)
-        return dot_product_attention(q * d**-0.5, k, v, bias=masked_bias)
+        masked_bias = (
+            bias if bias_includes_mask else hpf_jax.prepare_attention_bias(bias, mask[..., None, None, :], neg_inf=-1e6)
+        )
+        if q.ndim == 3:
+            return hpf_jax.biased_attention(q[None], k[None], v[None], masked_bias[None], None, scale=d**-0.5)[
+                0
+            ].astype(q.dtype)
+        return hpf_jax.biased_attention(q, k, v, masked_bias, None, scale=d**-0.5).astype(q.dtype)
     attn = jnp.einsum("...ihd,...jhd->...hij", q, k) / d**0.5
     logits = (attn + bias).astype(jnp.float32)
     if not bias_includes_mask:
         logits = jnp.where(mask[..., None, None, :], logits, -1e6)
     weights = jax.nn.softmax(logits, axis=-1).astype(v.dtype)
     return jnp.einsum("...hij,...jhd->...ihd", weights, v)
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_indexed_atom_pre(
+    a: Array, mod_tok: Array, ids: Array, wqkvg: Array, lns_scale: Array
+) -> tuple[Array, Array, Array, Array]:
+    mod = mod_tok[ids]
+    aa, ab = mod[..., :128], mod[..., 128:256]
+    x = lns_scale * ada_ln(a, aa, ab)
+    qkvg = (x.astype(wqkvg.dtype) @ wqkvg.T).reshape(*a.shape[:-1], 4, 4, 32)
+    return qkvg[..., 0, :, :], qkvg[..., 1, :, :], qkvg[..., 2, :, :], qkvg[..., 3, :, :]
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_indexed_atom_post(
+    attn_out: Array,
+    a: Array,
+    mod_tok: Array,
+    ids: Array,
+    wo: Array,
+    wup: Array,
+    wdn: Array,
+    lns_scale: Array,
+) -> Array:
+    mod = mod_tok[ids]
+    ag, ma, mb, mg = mod[..., 256:384], mod[..., 384:512], mod[..., 512:640], mod[..., 640:768]
+    x = a + ag * (attn_out.reshape(*a.shape[:-1], 128).astype(wo.dtype) @ wo.T)
+    y = lns_scale * ada_ln(x, ma, mb)
+    h1, h2 = jnp.split(y.astype(wup.dtype) @ wup.T, 2, axis=-1)
+    return x + mg * ((jax.nn.silu(h1) * h2).astype(wdn.dtype) @ wdn.T)
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_indexed_token_pre(
+    a: Array, mod: Array, mask: Array, wqkvg: Array, q_bias: Array, lns_scale: Array
+) -> tuple[Array, Array, Array, Array]:
+    aa, ab = mod[..., :768], mod[..., 768:1536]
+    x = lns_scale * ada_ln(a, aa, ab)
+    q, k, v, g = jnp.split(x.astype(wqkvg.dtype) @ wqkvg.T, 4, axis=-1)
+    q = (q + q_bias.astype(q.dtype)).reshape(*a.shape[:-1], 16, 48)
+    k = jnp.where(mask[..., None], k, 0.0).reshape(*a.shape[:-1], 16, 48)
+    v = jnp.where(mask[..., None], v, 0.0).reshape(*a.shape[:-1], 16, 48)
+    return q, k, v, jax.nn.sigmoid(g)
+
+
+@functools.partial(jax.jit, inline=False)
+def hpf_indexed_token_post(
+    attn_out: Array,
+    g_sig: Array,
+    a: Array,
+    mod: Array,
+    wo: Array,
+    wup: Array,
+    wdn: Array,
+    lns_scale: Array,
+) -> Array:
+    ag, ma, mb, mg = mod[..., 1536:2304], mod[..., 2304:3072], mod[..., 3072:3840], mod[..., 3840:4608]
+    x = a + ag * ((g_sig * attn_out).astype(wo.dtype) @ wo.T)
+    y = lns_scale * ada_ln(x, ma, mb)
+    h1, h2 = jnp.split(y.astype(wup.dtype) @ wup.T, 2, axis=-1)
+    return x + mg * ((jax.nn.silu(h1) * h2).astype(wdn.dtype) @ wdn.T)
 
 
 def _attn_is_fusable(attn: AttentionPairBias) -> bool:
@@ -301,14 +367,6 @@ def _attn_is_fusable(attn: AttentionPairBias) -> bool:
         and attn.proj_qkv.bias is None
         and attn.proj_g.bias is None
         and attn.proj_o.bias is None
-    )
-
-
-def _pack_qkvg(attn: AttentionPairBias, packed_w_qkvg: Array | None) -> Array:
-    return (
-        packed_w_qkvg
-        if packed_w_qkvg is not None
-        else jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0)
     )
 
 
@@ -418,31 +476,30 @@ class ConditionedTransformerLayer(eqx.Module):
         pair_bias: Array | None = None,
         modulation: Array | None = None,
         atom_ids: Array | None = None,
-        packed_w_qkvg: Array | None = None,
         bias_includes_mask: bool = False,
     ) -> Array:
-        if compute_dtype() == jnp.bfloat16 and x.ndim == 2:
+        if x.ndim == 2 and jax.config.jax_default_matmul_precision is None:
+            lns = jnp.asarray(lns_scale, jnp.float32)
             if isinstance(self.attention, SlidingWindowAttentionLayer) and x.shape[-1] == 128 and atom_ids is not None:
-                be2_pre = cuda_dt_op("supports_indexed_adaln", "indexed_adaln_atom_pre")
-                be2_post = cuda_dt_op("supports_indexed_adaln", "indexed_adaln_atom_post")
                 attn = self.attention.attention_layer.pair_bias_attn
                 tr_w = _transition_weights_if_bf16_fusable(self.transition, 128, 512)
+                comp = compute_dtype() or jnp.result_type(x.dtype, attn.proj_qkv.weight.dtype)
                 if (
-                    be2_pre is not None
-                    and be2_post is not None
-                    and modulation is not None
+                    modulation is not None
                     and tr_w is not None
                     and _attn_is_fusable(attn)
                     and attn.num_heads == 4
                     and attn.window is not None
                     and x.shape[0] % attn.window[0] == 0
+                    and hpf_jax.supports_windowed_biased_attention(comp, 32)
                 ):
-                    w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
-                    w_up, w_dn = tr_w
-                    q, k, v, g = be2_pre(x, modulation, atom_ids, w_qkvg, lns_scale)
+                    w_qkvg = jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0).astype(comp)
+                    w_up, w_dn = tr_w[0].astype(comp), tr_w[1].astype(comp)
+                    wo = attn.proj_o.weight.astype(comp)
+                    q, k, v, g = hpf_indexed_atom_pre(x, modulation, atom_ids, w_qkvg, lns)
                     bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
                     w_q, w_k = attn.window
-                    attn_out = windowed_biased_attention(
+                    attn_out = hpf_jax.windowed_biased_attention(
                         q,
                         k,
                         v,
@@ -454,30 +511,27 @@ class ConditionedTransformerLayer(eqx.Module):
                         q_bias=attn.proj_q_bias,
                         gate=g,
                     ).reshape(x.shape[0], 128)
-                    return be2_post(attn_out, x, modulation, atom_ids, attn.proj_o.weight, w_up, w_dn, lns_scale)
+                    return hpf_indexed_atom_post(attn_out, x, modulation, atom_ids, wo, w_up, w_dn, lns)
             elif isinstance(self.attention, AttentionLayer) and x.shape[-1] == 768:
-                be2_pre = cuda_dt_op("supports_indexed_adaln", "indexed_adaln_token_pre")
-                be2_post = cuda_dt_op("supports_indexed_adaln", "indexed_adaln_token_post")
                 attn = self.attention.pair_bias_attn
                 tr_w = _transition_weights_if_bf16_fusable(self.transition, 768, 3072)
-                if (
-                    be2_pre is not None
-                    and be2_post is not None
-                    and tr_w is not None
-                    and _attn_is_fusable(attn)
-                    and attn.num_heads == 16
-                    and attn.window is None
-                ):
+                if tr_w is not None and _attn_is_fusable(attn) and attn.num_heads == 16 and attn.window is None:
+                    comp = compute_dtype() or jnp.result_type(x.dtype, attn.proj_qkv.weight.dtype)
                     mod = self.compute_modulation(c) if modulation is None else modulation
-                    w_qkvg = _pack_qkvg(attn, packed_w_qkvg)
-                    w_up, w_dn = tr_w
-                    q, k, v, g_sig = be2_pre(x, mod, mask, w_qkvg, attn.proj_q_bias, lns_scale)
-                    bias = attn.compute_pair_bias(pairs, out_dtype=jnp.float32) if pair_bias is None else pair_bias
-                    attn_mask = None if bias_includes_mask else mask[None, None, :]
-                    attn_out = hpf_jax.biased_attention(q, k, v, bias, attn_mask, scale=48**-0.5).reshape(
-                        x.shape[0], 768
+                    w_qkvg = jnp.concatenate([attn.proj_qkv.weight, attn.proj_g.weight], axis=0).astype(comp)
+                    w_up, w_dn = tr_w[0].astype(comp), tr_w[1].astype(comp)
+                    wo = attn.proj_o.weight.astype(comp)
+                    q, k, v, g_sig = hpf_indexed_token_pre(x, mod, mask, w_qkvg, attn.proj_q_bias.astype(comp), lns)
+                    bias = attn.compute_pair_bias(pairs) if pair_bias is None else pair_bias
+                    attn_bias = (
+                        bias
+                        if bias_includes_mask
+                        else hpf_jax.prepare_attention_bias(bias, mask[None, None, :], neg_inf=-1e6)
                     )
-                    return be2_post(attn_out, g_sig, x, mod, attn.proj_o.weight, w_up, w_dn, lns_scale)
+                    attn_out = hpf_jax.biased_attention(
+                        q[None], k[None], v[None], attn_bias[None], None, scale=48**-0.5
+                    ).reshape(x.shape[0], 768)
+                    return hpf_indexed_token_post(attn_out, g_sig, x, mod, wo, w_up, w_dn, lns)
         mod = self.compute_modulation(c) if modulation is None else modulation
         if atom_ids is not None:
             mod = mod[atom_ids]
@@ -529,7 +583,6 @@ class ConditionedSlidingWindowTransformerLayer(eqx.Module):
         pair_bias: Array | None = None,
         modulation: Array | None = None,
         atom_ids: Array | None = None,
-        packed_w_qkvg: Array | None = None,
     ) -> Array:
         return self.transformer_layer(
             x,
@@ -540,5 +593,4 @@ class ConditionedSlidingWindowTransformerLayer(eqx.Module):
             pair_bias=pair_bias,
             modulation=modulation,
             atom_ids=atom_ids,
-            packed_w_qkvg=packed_w_qkvg,
         )

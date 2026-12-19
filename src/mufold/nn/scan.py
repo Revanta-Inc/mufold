@@ -5,8 +5,8 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
-from mufold.nn.kernels import is_stage_array
 from mufold.nn.precision import compute_dtype
 
 __all__ = [
@@ -58,7 +58,7 @@ class Stacked(eqx.Module):
         combined = fn(eqx.combine(self.params, self.static))
         params, static = eqx.partition(
             combined,
-            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
+            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_stage_array(leaf),
         )
         return Stacked(params, static, self.checkpoint_indices)
 

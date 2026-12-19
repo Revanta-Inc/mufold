@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.convert import load_weights, tree_keys
 from mufold.nn.attention import AttentionPairBias
@@ -158,8 +159,6 @@ def test_transformer_without_proj_z_is_the_layer_loop_on_those_biases():
     np.testing.assert_allclose(got, want, atol=1e-4, rtol=2e-4)
     stacked = prestack(t, lambda t: t.layers)
     np.testing.assert_allclose(stacked(a, s_cond, stacked.pair_biases(b), mask), got, atol=1e-4, rtol=2e-4)
-    packed = stacked(a, s_cond, stacked.pair_biases(b), mask, projections=stacked.pack_token_projections())
-    np.testing.assert_allclose(packed, want, atol=1e-4, rtol=2e-4)
 
 
 def test_layer_without_proj_z_is_the_promera_layer_minus_its_projection():
@@ -168,7 +167,7 @@ def test_layer_without_proj_z_is_the_promera_layer_minus_its_projection():
     keys = {k for k, _ in tree_keys(bare)}
     assert {"output_projection_linear.weight", "output_projection.0.weight"} <= keys
     assert keys == {k for k, _ in tree_keys(with_z) if "proj_z" not in k}
-    without = load_weights(bare, {k: np.asarray(v) for k, v in tree_keys(with_z) if "proj_z" not in k})
+    without = hpf_jax.to_jax(load_weights(bare, {k: np.asarray(v) for k, v in tree_keys(with_z) if "proj_z" not in k}))
     s_cond = jax.random.normal(jax.random.key(5), (N, 12))
     a = jax.random.normal(jax.random.key(6), (N, C))
     z = jax.random.normal(jax.random.key(8), (N, N, 8))
@@ -202,8 +201,6 @@ def test_fourier_phase_precision_is_a_static_option(fp32_phase):
 
 
 def test_diffusion_transformer_vmap_over_scan_with_multi_sample_bias():
-    from mufold.nn.kernels import cuda_dt
-
     t = _randomize(
         DiffusionTransformer(1, 16, 768, 384, None, compute_pair_bias=False, key=jax.random.key(0)),
         scale=0.05,
@@ -216,18 +213,8 @@ def test_diffusion_transformer_vmap_over_scan_with_multi_sample_bias():
     mask = jnp.ones((b_outer, n_tok), jnp.float32)
 
     with jax.default_matmul_precision(None), autocast(jnp.bfloat16):
-        bundle = t.prepare_dt_weights()
-        if cuda_dt() is not None:
-            assert bundle is not None
 
         def run_one(a_i, s_i, b_i, m_i):
-            def step(carry, _):
-                return t(carry, s_i, b_i, m_i, dt_bundle=bundle), None
-
-            out, _ = jax.lax.scan(step, a_i, None, length=2)
-            return out
-
-        def run_ref(a_i, s_i, b_i, m_i):
             def step(carry, _):
                 return t(carry, s_i, b_i, m_i), None
 
@@ -235,27 +222,8 @@ def test_diffusion_transformer_vmap_over_scan_with_multi_sample_bias():
             return out
 
         got = jax.jit(jax.vmap(run_one))(a, s_cond, biases, mask)
-        ref = jnp.stack([jax.jit(run_ref)(a[i], s_cond[i], biases[i], mask[i]) for i in range(b_outer)])
+        ref = jnp.stack([jax.jit(run_one)(a[i], s_cond[i], biases[i], mask[i]) for i in range(b_outer)])
     assert got.shape == (b_outer, s_samples, n_tok, 768)
     assert jnp.isfinite(got).all()
     rel = float(jnp.linalg.norm(got - ref)) / max(float(jnp.linalg.norm(ref)), 1e-8)
-    assert rel < 0.05
-
-
-def test_prepare_dt_weights_requests_bf16_and_skips_legacy_fp8_only_backend(monkeypatch):
-    from types import SimpleNamespace
-
-    from mufold.nn import diffusion_transformer as dt_mod
-
-    t = DiffusionTransformer(1, 16, 768, 384, None, compute_pair_bias=False, key=jax.random.key(0))
-    seen: list[bool | None] = []
-    modern = SimpleNamespace(
-        prepare_diffusion_transformer=lambda *, allow_fp8=None, **_kw: seen.append(allow_fp8) or "ok"
-    )
-    legacy = SimpleNamespace(prepare_diffusion_transformer=lambda *, w_sn1, **_kw: "bad")
-    with autocast(jnp.bfloat16):
-        monkeypatch.setattr(dt_mod, "cuda_dt", lambda: modern)
-        assert t.prepare_dt_weights() == "ok"
-        assert seen == [False]
-        monkeypatch.setattr(dt_mod, "cuda_dt", lambda: legacy)
-        assert t.prepare_dt_weights() is None
+    assert rel < 1e-4

@@ -8,20 +8,14 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array
 
-from mufold.nn.kernels import cuda_rt_available, is_differentiating
-
 __all__ = ["host_stash_needed"]
 
 
 def _device_capacity() -> int | None:
-    if is_differentiating():
+    if hpf_jax.is_differentiating():
         return None
-    if cuda_rt_available():
-        info = hpf_jax.device_mem_info()
-        return None if info is None else info[1]
-    if jax.default_backend() == "gpu":
-        return (jax.local_devices()[0].memory_stats() or {}).get("bytes_limit")
-    return None
+    info = hpf_jax.device_mem_info()
+    return None if info is None else info[1]
 
 
 def _nbytes(x: Any) -> int:

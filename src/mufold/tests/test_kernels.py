@@ -1,59 +1,49 @@
-from types import SimpleNamespace
-
 import jax
 import jax.numpy as jnp
+import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.nn import kernels
 
 
-def test_cuda_infer_disabled_during_differentiation_and_overridable(monkeypatch):
-    fake_infer = SimpleNamespace(infer_available=lambda: True, dt_available=lambda: True)
-    monkeypatch.setattr(kernels, "load_highpairformer", lambda: SimpleNamespace(infer=fake_infer))
-    seen: dict[str, tuple[bool, bool]] = {}
+def test_kernel_validation_and_resolution(monkeypatch):
+    assert kernels.split_triangle_kernels("auto") == ("auto", "auto")
+    assert kernels.split_triangle_kernels(("xla", "highpairformer")) == ("xla", "highpairformer")
+    with pytest.raises(ValueError, match="unknown triangle kernel"):
+        kernels.check_kernel("bogus")  # ty: ignore[invalid-argument-type]
 
-    def record(tag: str) -> None:
-        seen[tag] = (kernels.cuda_infer("auto") is fake_infer, kernels.cuda_dt() is fake_infer)
+    monkeypatch.setattr(hpf_jax, "available", lambda: True)
+    assert kernels.resolve_kernel("xla") == "xla"
+    assert kernels.resolve_kernel("auto") == "highpairformer"
+    assert kernels.resolve_kernel("auto", supported=False) == "xla"
+    with jax.default_matmul_precision("highest"):
+        assert kernels.resolve_kernel("auto") == "xla"
+    with pytest.raises(RuntimeError, match="outside"):
+        kernels.resolve_kernel("highpairformer", supported=False)
+
+    monkeypatch.setattr(hpf_jax, "available", lambda: False)
+    assert kernels.resolve_kernel("auto") == "xla"
+    with pytest.raises(RuntimeError, match="no highpairformer backend"):
+        kernels.resolve_kernel("highpairformer")
+
+
+def test_allow_fp8_tracks_differentiation_and_override():
+    seen: dict[str, bool] = {}
 
     def body(x: jax.Array) -> jax.Array:
-        record("top")
+        seen["top"] = hpf_jax.fp8_allowed()
+        with hpf_jax.allow_fp8(True):
+            seen["on"] = hpf_jax.fp8_allowed()
+        with hpf_jax.allow_fp8(False):
+            seen["off"] = hpf_jax.fp8_allowed()
+        return jnp.sum(x * 2.0)
 
-        def scan_step(c: jax.Array, _: None) -> tuple[jax.Array, None]:
-            record("scan")
-            with kernels.fast_inference(True):
-                record("on")
-            return c + x, None
-
-        c, _ = jax.lax.scan(scan_step, jnp.zeros_like(x), None, length=1)
-        out = jax.checkpoint(lambda a: (record("ckpt"), a * 2.0)[1])(c)
-        with kernels.fast_inference(False):
-            record("off")
-        return jnp.sum(out)
-
-    x1, x2 = jnp.ones((4,)), jnp.ones((2, 4))
-    cases = [
-        (jax.jit(body), x1, True),
-        (jax.jit(jax.value_and_grad(body)), x1, False),
-        (jax.jit(jax.vmap(jax.value_and_grad(body))), x2, False),
-        (jax.jit(jax.value_and_grad(lambda x: jax.vmap(body)(x).sum())), x2, False),
-        (jax.jit(lambda x: jax.jvp(body, (x,), (jnp.ones_like(x),))), x1, False),
-    ]
-    for fn, arg, default in cases:
+    x = jnp.ones((4,))
+    for fn, default in (
+        (jax.jit(body), True),
+        (jax.jit(jax.value_and_grad(body)), False),
+        (jax.jit(lambda a: jax.jvp(body, (a,), (jnp.ones_like(a),))), False),
+    ):
         seen.clear()
-        fn(arg)
-        assert seen == {
-            "top": (default, default),
-            "scan": (default, default),
-            "ckpt": (default, default),
-            "on": (True, True),
-            "off": (False, False),
-        }
-
-    with kernels.fast_inference(False):
-        try:
-            with kernels.fast_inference(True):
-                assert kernels.cuda_infer("auto") is fake_infer
-                raise RuntimeError("boom")
-        except RuntimeError:
-            pass
-        assert kernels.cuda_infer("auto") is None
-    assert kernels.cuda_infer("auto") is fake_infer
+        fn(x)
+        assert seen == {"top": default, "on": True, "off": False}

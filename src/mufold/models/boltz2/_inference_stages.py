@@ -25,7 +25,6 @@ from mufold.nn.stages import (
     StageArgs,
     StageCache,
     partition_params,
-    slice_stage_array,
     stage_compiler_options,
     staged_executables,
     streamed_coords_spec,
@@ -331,5 +330,5 @@ def _trim(conf: dict[str, Any], n_tokens: int) -> dict[str, Any]:
         value = out.get(name)
         if value is None or all(value.shape[a + 1] == n_tokens for a in range(axes)):
             continue
-        out[name] = slice_stage_array(value, slice(None), *(slice(0, n_tokens),) * axes)
+        out[name] = value[(slice(None),) + (slice(0, n_tokens),) * axes]
     return out

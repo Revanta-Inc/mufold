@@ -24,7 +24,6 @@ from mufold.nn.stages import (
     StageArgs,
     StageCache,
     map_samples,
-    slice_stage_array,
     stage_compiler_options,
     staged_executables,
     streamed_coords_spec,
@@ -56,9 +55,9 @@ def _cut_confidence(confidence: Mapping[str, Any], n_token: int, n_atom: int) ->
 
     def one(name: str, value: Any) -> Any:
         if name in _ATOM_OUTPUTS and value.shape[1] != n_atom:
-            return slice_stage_array(value, slice(None), slice(0, n_atom))
+            return value[:, :n_atom]
         if name in _PAIR_OUTPUTS and value.shape[1:3] != (n_token, n_token):
-            return slice_stage_array(value, slice(None), slice(0, n_token), slice(0, n_token))
+            return value[:, :n_token, :n_token]
         return value
 
     return {name: one(name, value) for name, value in confidence.items()}
@@ -69,11 +68,9 @@ def _cut(
 ) -> tuple[Any, dict[str, Any], Any]:
     """The outputs of a padded run at the job's own sizes (a no-op when already trimmed)."""
     return (
-        coords if coords.shape[1] == n_atom else slice_stage_array(coords, slice(None), slice(0, n_atom)),
+        coords if coords.shape[1] == n_atom else coords[:, :n_atom],
         _cut_confidence(confidence, n_token, n_atom),
-        distogram
-        if distogram.shape[:2] == (n_token, n_token)
-        else slice_stage_array(distogram, slice(0, n_token), slice(0, n_token)),
+        distogram if distogram.shape[:2] == (n_token, n_token) else distogram[:n_token, :n_token],
     )
 
 

@@ -1,4 +1,3 @@
-import math
 from collections.abc import Callable
 from typing import Any
 
@@ -9,8 +8,13 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import dot_product_attention, project_pair_bias
 from mufold.nn.chunk import map_flat_rows, map_rows, row_chunk_size, update_rows_inplace
-from mufold.nn.diffusion_transformer import prepare_dt_bundle
-from mufold.nn.kernels import cuda_dt, cuda_dt_for_attention
+from mufold.nn.diffusion_transformer import (
+    FOLDED_CONDITION_BYTES,
+    FoldedConditioning,
+    hpf_dt_post_attn_ffn_0,
+    hpf_dt_pre_attn,
+    run_dt_attention,
+)
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import compute_dtype
@@ -25,15 +29,11 @@ __all__ = [
     "ConditionedTransitionBlock",
     "DiffusionConditioning",
     "DiffusionTransformer",
-    "DtWeights",
     "FourierEmbedding",
     "TransitionLayer",
     "edm_denoised",
     "edm_input",
 ]
-
-
-type DtWeights = Any
 
 
 class FourierEmbedding(eqx.Module):
@@ -308,80 +308,6 @@ class DiffusionTransformer(eqx.Module):
             blocks = Stacked(*stack_blocks(blocks, "DiffusionTransformer.attn_blocks"))
         return blocks.map(lambda block: block.pair_bias(z))
 
-    def prepare_dt_weights(self) -> DtWeights | None:
-        if not self.attn_blocks or cuda_dt() is None or compute_dtype() != jnp.bfloat16:
-            return None
-        attn_st, attn_static = stack_blocks(self.attn_blocks, "DiffusionTransformer.attn_blocks")
-        tr_st, tr_static = stack_blocks(self.transition_blocks, "DiffusionTransformer.transition_blocks")
-        a0 = eqx.combine(jax.tree.map(lambda x: x[0], attn_st), attn_static)
-        t0 = eqx.combine(jax.tree.map(lambda x: x[0], tr_st), tr_static)
-        ast: Any = attn_st
-        tst: Any = tr_st
-        return prepare_dt_bundle(
-            num_heads=a0.num_heads,
-            d_in=a0.q_proj.in_features,
-            d_out=a0.q_proj.out_features,
-            d_ffn=t0.lin_out.in_features,
-            w_sn1=ast.adaln.s_scale,
-            w_sc1=ast.adaln.s_gate.weight,
-            b_sc1=ast.adaln.s_gate.bias,
-            w_sh1=ast.adaln.s_shift.weight,
-            w_sn2=tst.adaln.s_scale,
-            w_sc2=tst.adaln.s_gate.weight,
-            b_sc2=tst.adaln.s_gate.bias,
-            w_sh2=tst.adaln.s_shift.weight,
-            w_g1=ast.out_gate.weight,
-            b_g1=ast.out_gate.bias,
-            w_g2=tst.output_gate.weight,
-            b_g2=tst.output_gate.bias,
-            wqkvg=jnp.concatenate([ast.q_proj.weight, ast.kv_proj.weight, ast.g_proj.weight], axis=1),
-            q_bias=ast.q_proj.bias,
-            wo=ast.out_proj.weight,
-            wup=tst.lin_swish.weight,
-            wdn=tst.lin_out.weight,
-            allowed=(a0.adaln.s_shift.bias is None and t0.adaln.s_shift.bias is None),
-        )
-
-    @staticmethod
-    def prepare_biases_bf16(biases: Array, attention_mask: Array | None) -> Array:
-        """Mask and odd-pad ``pair_biases`` once outside the denoising loop for cuDNN attention."""
-        dt = cuda_dt()
-        if dt is not None:
-            return dt.prepare_dt_biases(biases, attention_mask)
-        if attention_mask is not None:
-            biases_bf16 = jnp.where(
-                attention_mask.astype(bool)[None, None, None, :], biases.astype(jnp.float32), -1e9
-            ).astype(jnp.bfloat16)
-        else:
-            biases_bf16 = biases.astype(jnp.bfloat16)
-        if int(biases_bf16.shape[-1]) % 2:
-            biases_bf16 = jnp.pad(biases_bf16, ((0, 0), (0, 0), (0, 1), (0, 0)))
-            biases_bf16 = jnp.pad(biases_bf16, ((0, 0), (0, 0), (0, 0), (0, 1)), constant_values=-jnp.inf)
-        return biases_bf16
-
-    def _call_dt_cuda(
-        self,
-        a: Array,
-        s: Array,
-        biases: Array,
-        attention_mask: Array | None,
-        bundle: DtWeights,
-        dt: Any,
-        *,
-        biases_padded: bool = False,
-    ) -> Array:
-        return dt.run_diffusion_transformer(
-            a,
-            s,
-            biases,
-            bundle,
-            ffn_mode=0,
-            fp32_residual=True,
-            preserve_input_dtype=True,
-            mask=attention_mask,
-            biases_padded=biases_padded,
-        )
-
     def __call__(
         self,
         a: Float[Array, "n c"],
@@ -390,36 +316,85 @@ class DiffusionTransformer(eqx.Module):
         attention_mask: Float[Array, " n"] | None = None,
         *,
         pair_biases: Float[Array, "blocks h n n"] | None = None,
-        pair_biases_bf16: Float[Array, "blocks h n_pad n_pad"] | None = None,
-        dt_bundle: DtWeights | None = None,
         remat: bool = False,
     ) -> Float[Array, "n c"]:
         """Run the stack. Pass ``z`` (bias computed in the scan) or the hoisted ``pair_biases`` (``z`` may be None)."""
         if not self.attn_blocks:
             return a
-        dt_bias = pair_biases_bf16 if pair_biases_bf16 is not None else pair_biases
-        if (
-            dt_bundle is not None
-            and dt_bias is not None
-            and not remat
-            and a.ndim == 2
-            and s.ndim == 2
-            and dt_bias.ndim == 4
-            and (attention_mask is None or attention_mask.ndim == 1)
-            and (dt := cuda_dt_for_attention(48)) is not None
-            and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
-        ):
-            return self._call_dt_cuda(
-                a,
-                s,
-                dt_bias,
-                attention_mask,
-                dt_bundle,
-                dt,
-                biases_padded=pair_biases_bf16 is not None,
-            )
         attn, attn_static = stack_blocks(self.attn_blocks, "DiffusionTransformer.attn_blocks")
         transition, transition_static = stack_blocks(self.transition_blocks, "DiffusionTransformer.transition_blocks")
+        a_sample = eqx.combine(jax.tree.map(lambda x: x[0], attn), attn_static)
+        t_sample = eqx.combine(jax.tree.map(lambda x: x[0], transition), transition_static)
+        standard = (
+            a_sample.q_proj.bias is not None
+            and a_sample.kv_proj.bias is None
+            and a_sample.g_proj.bias is None
+            and a_sample.out_proj.bias is None
+            and t_sample.lin_swish.bias is None
+            and t_sample.lin_out.bias is None
+            and all(
+                p.precision is None
+                for p in (
+                    a_sample.q_proj,
+                    a_sample.kv_proj,
+                    a_sample.g_proj,
+                    a_sample.out_proj,
+                    a_sample.adaln.s_gate,
+                    a_sample.adaln.s_shift,
+                    a_sample.out_gate,
+                    t_sample.lin_swish,
+                    t_sample.lin_out,
+                    t_sample.adaln.s_gate,
+                    t_sample.adaln.s_shift,
+                    t_sample.output_gate,
+                )
+            )
+        )
+        folded = (
+            FoldedConditioning.pack_weights(
+                (attn.adaln.s_scale, transition.adaln.s_scale),
+                (attn.adaln.s_gate, transition.adaln.s_gate),
+                (attn.adaln.s_shift, transition.adaln.s_shift),
+                (attn.out_gate, transition.output_gate),
+            )
+            if standard
+            else None
+        )
+        if standard and folded is not None:
+            comp = compute_dtype() or jnp.result_type(a.dtype, attn.q_proj.weight.dtype)
+            wqkvgs = jnp.concatenate([attn.q_proj.weight, attn.kv_proj.weight, attn.g_proj.weight], axis=1).astype(comp)
+            assert attn.q_proj.bias is not None
+            q_biases = attn.q_proj.bias.astype(comp)
+            wos = attn.out_proj.weight.astype(comp)
+            wups = transition.lin_swish.weight.astype(comp)
+            wdns = transition.lin_out.weight.astype(comp)
+            num_heads = attn_static.num_heads
+            normed_s = layer_norm(s, None, None)
+            if folded.nbytes(s) <= FOLDED_CONDITION_BYTES:
+                raw_conds: Any = folded.project_stacked(s, normed_s, apply_sigmoid=False)
+                step_folded: FoldedConditioning | None = None
+            else:
+                raw_conds = None
+                step_folded = folded
+            attn_scan = attn if pair_biases is None else None
+
+            def fused_step(x: Array, xs: tuple[Any, ...]) -> tuple[Array, None]:
+                attn_p, bias, wqkvg, qb, wo, wup, wdn, rc, sf = xs
+                sc1, sh1, g1, sc2, sh2, g2 = sf.project_one(s, normed_s, apply_sigmoid=False) if rc is None else rc
+                q, k, v, g_sig = hpf_dt_pre_attn(x, sc1, sh1, wqkvg, qb)
+                if bias is None:
+                    assert z is not None
+                    assert attn_p is not None
+                    bias = eqx.combine(attn_p, attn_static).pair_bias(z)
+                attn_out = run_dt_attention(q, k, v, bias, attention_mask, num_heads=num_heads)
+                return hpf_dt_post_attn_ffn_0(attn_out, g_sig, x, g1, sc2, sh2, g2, wo, wup, wdn), None
+
+            x_out, _ = jax.lax.scan(
+                jax.checkpoint(fused_step) if remat else fused_step,
+                a.astype(jnp.float32),
+                (attn_scan, pair_biases, wqkvgs, q_biases, wos, wups, wdns, raw_conds, step_folded),
+            )
+            return x_out.astype(a.dtype)
 
         def step(
             x: Array, params: tuple[AttentionPairBias, ConditionedTransitionBlock, Array | None]

@@ -6,10 +6,10 @@ import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.nn.attention import AttentionPairBias
-from mufold.nn.kernels import TriangleKernelSpec, cuda_rt_available, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
-from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
+from mufold.nn.precision import autocast, bf16_pair_carry, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
@@ -132,7 +132,6 @@ class PairformerLayer(eqx.Module):
     ) -> tuple[Float[Array, "n c_s"], Float[Array, "n n c_z"]]:
         z = _pair_stack(self, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         f32 = jnp.float32
-        outer_dt = compute_dtype()
         with autocast(None):
             s = s.astype(f32)
             s_normed = self.pre_norm_s(s)
@@ -140,11 +139,7 @@ class PairformerLayer(eqx.Module):
             s = s + self.attention(
                 s_normed, bias, None if pair_mask is None else mask.astype(f32), qkvg_weight=qkvg_weight
             )
-            if outer_dt == jnp.bfloat16 and cuda_rt_available():
-                with autocast(outer_dt):
-                    s = s + self.transition_s(s, kernel="xla").astype(f32)
-            else:
-                s = s + self.transition_s(s)
+            s = s + self.transition_s(s)
         return s, z
 
     def _fp32_subtrees(self) -> tuple[Any, ...]:

@@ -4,6 +4,7 @@ from typing import NamedTuple
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from mufold.models.esmfold2.config import ModelConfig, StructureHeadConfig
@@ -11,12 +12,10 @@ from mufold.models.esmfold2.model.atom import AtomBase, EsmFold2AtomDecoder, Esm
 from mufold.models.esmfold2.model.diffusion import (
     DiffusionConditioning,
     DiffusionTransformer,
-    DtWeights,
     edm_denoised,
     edm_input,
 )
 from mufold.models.esmfold2.model.sampler import sample, sampler_schedule
-from mufold.nn.kernels import cuda_dt_for_attention
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import large_n_above
@@ -40,13 +39,9 @@ class AtomFeatures(NamedTuple):
 class Prepared(NamedTuple):
     pair_biases: Float[Array, "blocks heads n n"] | None
     atom_base: AtomBase
-    dt_bundle: DtWeights | None = None
-    pair_biases_bf16: Float[Array, "blocks heads n_pad n_pad"] | None = None
     enc_modulations: Float[Array, "blocks atoms m"] | None = None
     dec_modulations: Float[Array, "blocks atoms m"] | None = None
     s_base: Float[Array, "n c_s"] | None = None
-    enc_w_qkvg: Float[Array, "blocks 4c c"] | None = None
-    dec_w_qkvg: Float[Array, "blocks 4c c"] | None = None
     pair_z: Float[Array, "n n c_z"] | None = None
 
 
@@ -112,47 +107,23 @@ class DiffusionModule(eqx.Module):
             windowed=windowed,
         )
         n_tokens = int(z.shape[0])
-        hoist = n_tokens <= large_n_above(1.5)
-        if hoist:
+        if n_tokens <= large_n_above(1.5):
             pair_biases: Array | None = self.token_transformer.pair_biases(z)
-            dt = cuda_dt_for_attention(48)
-            dt_bundle = (
-                self.token_transformer.prepare_dt_weights() if dt is not None and n_tokens <= dt.MAX_DT_TOKENS else None
+            pair_biases = hpf_jax.prepare_attention_bias(
+                pair_biases, None if token_mask is None else token_mask[None, None, None, :], neg_inf=-1e9
             )
-            pair_biases_bf16 = (
-                self.token_transformer.prepare_biases_bf16(pair_biases, token_mask)
-                if (dt_bundle is not None and token_mask is not None)
-                else None
-            )
-            if pair_biases_bf16 is not None:
-                pair_biases = None
             pair_z: Array | None = None
         else:
             pair_biases = None
-            dt_bundle = None
-            pair_biases_bf16 = None
             pair_z = z
         enc_mods = self.atom_encoder.atom_transformer.precompute_modulations(
-            base.c, window_index=base.params.window_index
+            base.c, window_index=base.params.window_index, windowed=windowed
         )
         dec_mods = self.atom_decoder.atom_transformer.precompute_modulations(
-            base.c, window_index=base.params.window_index
+            base.c, window_index=base.params.window_index, windowed=windowed
         )
         s_base = None if s_inputs is None else self.conditioning.single_base(s_inputs)
-        enc_w_qkvg = self.atom_encoder.atom_transformer.precompute_w_qkvg()
-        dec_w_qkvg = self.atom_decoder.atom_transformer.precompute_w_qkvg()
-        return Prepared(
-            pair_biases,
-            base,
-            dt_bundle,
-            pair_biases_bf16,
-            enc_mods,
-            dec_mods,
-            s_base,
-            enc_w_qkvg,
-            dec_w_qkvg,
-            pair_z,
-        )
+        return Prepared(pair_biases, base, enc_mods, dec_mods, s_base, pair_z)
 
     def denoise(
         self,
@@ -167,14 +138,18 @@ class DiffusionModule(eqx.Module):
     ) -> Float[Array, "atoms 3"]:
         n_tokens = s_inputs.shape[0]
         s = self.conditioning.single(s_inputs, t_hat, s_base=prepared.s_base)
+        wi = prepared.atom_base.params.window_index
+        compacted_mods = wi is not None and wi.allowed_bias is not None
+        enc_mods = None if (compacted_mods and not windowed) else prepared.enc_modulations
+        dec_mods = None if (compacted_mods and not windowed) else prepared.dec_modulations
         enc = self.atom_encoder.encode(
             prepared.atom_base,
             atoms.atom_to_token,
             edm_input(x_noisy, t_hat, self.sigma_data),
             n_tokens=n_tokens,
             windowed=windowed,
-            modulations=prepared.enc_modulations,
-            w_qkvgs=prepared.enc_w_qkvg,
+            modulations=enc_mods,
+            modulations_compacted=compacted_mods and windowed,
             token_atom_index=atoms.token_atom_index,
             token_atom_mask=atoms.token_atom_mask,
         )
@@ -183,10 +158,8 @@ class DiffusionModule(eqx.Module):
             a,
             s,
             prepared.pair_z,
-            token_mask,
+            None if prepared.pair_biases is not None else token_mask,
             pair_biases=prepared.pair_biases,
-            pair_biases_bf16=prepared.pair_biases_bf16,
-            dt_bundle=prepared.dt_bundle,
         )
         a = self.token_norm(a)
         r_update, _ = self.atom_decoder(
@@ -196,8 +169,8 @@ class DiffusionModule(eqx.Module):
             enc.params,
             atoms.atom_to_token,
             windowed=windowed,
-            modulations=prepared.dec_modulations,
-            w_qkvgs=prepared.dec_w_qkvg,
+            modulations=dec_mods,
+            modulations_compacted=compacted_mods and windowed,
         )
         return edm_denoised(x_noisy, r_update, t_hat, self.sigma_data)
 

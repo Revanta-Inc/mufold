@@ -13,88 +13,36 @@ from mufold.models.alphafold2.model.attention import (
     TriangleAttention,
 )
 from mufold.models.alphafold2.nn import LayerNorm, Linear, chunk_size, chunked, stacked
-from mufold.nn.kernels import TriangleKernel, cuda_infer, resolve_trimul_kernel
+from mufold.nn.kernels import TriangleKernel, resolve_trimul_kernel
+from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import cast as cast_projection
 from mufold.nn.scan import scan_stacked
 from mufold.nn.triangle import triangle_multiplicative_update
 
 
+def _af2_pair_modules(block: "EvoformerIteration") -> dict[str, Any]:
+    return {
+        "tri_mul_out": block.triangle_multiplication_outgoing,
+        "tri_mul_in": block.triangle_multiplication_incoming,
+        "tri_att_start": block.triangle_attention_starting_node,
+        "tri_att_end": block.triangle_attention_ending_node,
+    }
+
+
 def _plan_af2_pair(sample: "EvoformerIteration", pair_act: Array, kernel: TriangleKernel) -> Any:
-    infer = cuda_infer(kernel)
-    if infer is None or pair_act.dtype != jnp.bfloat16:
-        return None
-    c_h_out = int(sample.triangle_multiplication_outgoing.output_projection.weights.shape[-2])
-    c_h_in = int(sample.triangle_multiplication_incoming.output_projection.weights.shape[-2])
-    if c_h_out != c_h_in:
-        return None
-    for ta in (sample.triangle_attention_starting_node, sample.triangle_attention_ending_node):
-        attn = ta.attention
-        if (
-            attn.softmax != "deepmind"
-            or attn.gating_w is None
-            or attn.gating_b is None
-            or attn.query_w.shape[-1] != 32
-            or attn.value_w.shape[-1] != 32
-        ):
-            return None
-    return infer.plan_pair_block(
+    return plan_pair_block(
         pair_act,
-        c_hidden=c_h_out,
-        trimul_bias=True,
-        n_heads=int(sample.triangle_attention_starting_node.attention.query_w.shape[-2]),
-        triattn_bias=True,
+        **_af2_pair_modules(sample),
+        kernel=kernel,
         require_all=True,
-    )
-
-
-def _af2_trimul_weights(tm: "TriangleMultiplication", infer: Any) -> Any:
-    w = tm.shared_weights()
-    return infer.TriMulWeights(
-        wg_in=w["g_in_weight"],
-        wp_in=w["p_in_weight"],
-        wo=w["p_out_weight"],
-        wg_out=w["g_out_weight"],
-        nw_in=w["norm_in_weight"],
-        nb_in=w["norm_in_bias"],
-        nw_out=w["norm_out_weight"],
-        nb_out=w["norm_out_bias"],
-        bg_in=w["g_in_bias"],
-        bp_in=w["p_in_bias"],
-        bo=w["p_out_bias"],
-        bg_out=w["g_out_bias"],
-    )
-
-
-def _af2_triattn_weights(ta: TriangleAttention, infer: Any) -> Any:
-    attn = ta.attention
-    assert attn.gating_w is not None
-    assert attn.gating_b is not None
-    lead = attn.query_w.shape[:-3]
-    c, h, d = attn.query_w.shape[-3:]
-    hd = h * d
-    return infer.TriAttnWeights(
-        wq=jnp.swapaxes(attn.query_w.reshape(*lead, c, hd), -1, -2),
-        wk=jnp.swapaxes(attn.key_w.reshape(*lead, c, hd), -1, -2),
-        wv=jnp.swapaxes(attn.value_w.reshape(*lead, c, hd), -1, -2),
-        wb=jnp.swapaxes(ta.feat_2d_weights, -1, -2),
-        wg=jnp.swapaxes(attn.gating_w.reshape(*lead, c, hd), -1, -2),
-        wo=jnp.swapaxes(attn.output_w.reshape(*lead, hd, c), -1, -2),
-        nw=ta.query_norm.scale,
-        nb=ta.query_norm.offset,
-        bg=attn.gating_b.reshape(*lead, hd),
-        bo=attn.output_b,
+        allow_bf16_z=True,
+        allow_trimul_bias=True,
+        allow_triattn_bias=True,
     )
 
 
 def _prepare_af2_pair(stack: "EvoformerIteration", plan: Any) -> Any:
-    infer = cuda_infer()
-    assert infer is not None
-    return plan.prepare(
-        tri_mul_out=_af2_trimul_weights(stack.triangle_multiplication_outgoing, infer),
-        tri_mul_in=_af2_trimul_weights(stack.triangle_multiplication_incoming, infer),
-        tri_att_start=_af2_triattn_weights(stack.triangle_attention_starting_node, infer),
-        tri_att_end=_af2_triattn_weights(stack.triangle_attention_ending_node, infer),
-    )
+    return prepare_pair_block(plan, **_af2_pair_modules(stack))
 
 
 __all__ = [

@@ -16,7 +16,6 @@ import numpy as np
 from highpairformer import jax as hpf_jax
 from jax.core import Tracer
 
-from mufold.nn.kernels import fast_inference_state, is_stage_array, stage_backend_available
 from mufold.nn.precision import compute_dtype, large_n_above, stream_above, stream_confidence, threshold_cache_key
 from mufold.progress import check_aborted, progress_observer, run_stage, stage_scope, step_callbacks_enabled
 
@@ -29,19 +28,15 @@ __all__ = [
     "call_consuming",
     "compile_stages",
     "concat_host_tree",
-    "leaf_to_host_numpy",
     "map_samples",
     "offload_distogram",
     "offload_to_cpu",
     "partition_params",
     "release_device_weights",
     "run_confidence_samples",
-    "slice_stage_array",
     "stage_compiler_options",
     "staged_executables",
     "streamed_coords_spec",
-    "to_host_numpy",
-    "to_jax_arrays",
     "trim_host_memory",
     "widen_float32",
 ]
@@ -79,68 +74,6 @@ def map_samples[T](fn: Callable[[jax.Array], T], xs: jax.Array) -> T:
     return jax.lax.map(fn, xs)
 
 
-def leaf_to_host_numpy(leaf: Any) -> Any:
-    """Convert a single JAX, MLX (including bfloat16), or CUDA-runtime stage array leaf onto host NumPy."""
-    if leaf is None or isinstance(leaf, (bool, int, float, str, bytes, np.ndarray, np.generic)):
-        return leaf
-    if hpf_jax.is_mlx_array(leaf):
-        import ml_dtypes
-        import mlx.core as mx
-
-        if leaf.dtype == mx.bfloat16:
-            return np.asarray(leaf.view(mx.uint16)).view(ml_dtypes.bfloat16)
-        return np.asarray(leaf)
-    to_numpy = getattr(leaf, "to_numpy", None)
-    if callable(to_numpy):
-        return np.asarray(to_numpy())
-    if isinstance(leaf, jax.Array) or eqx.is_array(leaf) or is_stage_array(leaf):
-        return np.asarray(jax.device_get(leaf))
-    return leaf
-
-
-def to_host_numpy[T](tree: T) -> T:
-    """Copy a pytree of JAX, MLX, or CUDA-runtime stage arrays onto host NumPy arrays."""
-    return jax.tree.map(leaf_to_host_numpy, tree)
-
-
-def _is_foreign_stage_array(leaf: Any) -> bool:
-    if leaf is None or isinstance(leaf, (jax.Array, bool, int, float, str, bytes, np.ndarray, np.generic)):
-        return False
-    return callable(getattr(leaf, "to_numpy", None)) or is_stage_array(leaf)
-
-
-def _leaf_to_jax_array(leaf: Any) -> Any:
-    return jnp.asarray(leaf_to_host_numpy(leaf)) if _is_foreign_stage_array(leaf) else leaf
-
-
-def to_jax_arrays[T](tree: T) -> T:
-    """Convert foreign stage-runtime arrays (e.g. ``CudaArray``) into JAX arrays, leaving JAX trees untouched."""
-    if not any(_is_foreign_stage_array(leaf) for leaf in jax.tree.leaves(tree)):
-        return tree
-    return jax.tree.map(_leaf_to_jax_array, tree)
-
-
-def slice_stage_array(value: Any, *slices: slice) -> Any:
-    """Slice leading axes of a JAX/NumPy array or a ``slice_view``-backed stage array."""
-    if not slices:
-        return value
-    idx = slices[0] if len(slices) == 1 else slices
-    slice_view = getattr(value, "slice_view", None)
-    if callable(slice_view):
-        shape = tuple(int(d) for d in value.shape)
-        if len(slices) > len(shape):
-            raise IndexError(f"too many indices for {len(shape)}-dimensional array (got {len(slices)})")
-        resolved = [s.indices(d) for s, d in zip(slices, shape, strict=False)]
-        if any(step != 1 for _, _, step in resolved):
-            return leaf_to_host_numpy(value)[idx]
-        starts = tuple(a for a, _, _ in resolved) + (0,) * (len(shape) - len(resolved))
-        limits = tuple(b for _, b, _ in resolved) + shape[len(resolved) :]
-        return value if (starts == (0,) * len(shape) and limits == shape) else slice_view(starts, limits)
-    if _is_foreign_stage_array(value) and not hasattr(value, "__getitem__"):
-        value = leaf_to_host_numpy(value)
-    return value[idx]
-
-
 def call_consuming(stage_fn: Any, args: list[Any]) -> Any:
     """Invoke ``stage_fn`` via ``call_consuming(args)`` when supported, else ``stage_fn(*args)``."""
     consume = getattr(stage_fn, "call_consuming", None)
@@ -153,7 +86,7 @@ def call_consuming(stage_fn: Any, args: list[Any]) -> Any:
 
 def offload_to_cpu(arr: Any) -> Any:
     """Copy a device array to host NumPy and wrap on CPU JAX when a CPU device is available."""
-    host = np.asarray(to_host_numpy(arr))
+    host = np.asarray(hpf_jax.to_numpy(arr))
     cpus = jax.devices("cpu")
     return jax.device_put(host, cpus[0]) if cpus else jnp.asarray(host)
 
@@ -162,9 +95,7 @@ def offload_distogram(distogram: Any, n_tokens: int, n_real: int | None = None) 
     """Offload a trunk distogram to CPU when ``n_tokens > stream_above()``, trimming first if ``n_real`` is set."""
     if n_tokens <= stream_above():
         return distogram
-    return offload_to_cpu(
-        slice_stage_array(distogram, slice(None, n_real), slice(None, n_real)) if n_real is not None else distogram
-    )
+    return offload_to_cpu(distogram[:n_real, :n_real] if n_real is not None else distogram)
 
 
 def concat_host_tree[T](parts: Sequence[T], *, to_cpu: bool = True) -> T:
@@ -173,9 +104,9 @@ def concat_host_tree[T](parts: Sequence[T], *, to_cpu: bool = True) -> T:
 
     def cat(*xs: Any) -> Any:
         arr = (
-            np.asarray(to_host_numpy(xs[0]))
+            hpf_jax.to_numpy(xs[0])
             if len(xs) == 1
-            else np.concatenate([np.asarray(to_host_numpy(x)) for x in xs], axis=0)
+            else np.concatenate([np.asarray(hpf_jax.to_numpy(x)) for x in xs], axis=0)
         )
         if not to_cpu:
             return arr
@@ -210,10 +141,10 @@ def run_confidence_samples[T](
         parts: list[T] = []
         with stage_scope("confidence", total=n_out, unit="samples") as step:
             for i in range(n_out):
-                part = run_chunk(slice_stage_array(coords, slice(i, i + 1)), i == n_out - 1)
+                part = run_chunk(coords[i : i + 1], i == n_out - 1)
                 if trim is not None:
                     part = trim(part)
-                parts.append(to_host_numpy(part))
+                parts.append(hpf_jax.to_numpy(part))
                 step(i + 1)
         return concat_host_tree(parts, to_cpu=to_cpu), True
     return run_stage("confidence", lambda: run_chunk(coords, True), total=n_out, unit="samples"), False
@@ -234,7 +165,7 @@ type StageArgs = Callable[[Sequence[Any]], tuple[Any, ...] | None]
 
 @dataclass(frozen=True)
 class CompilationRecord:
-    """Stage preparation times; the public HighPairformer JIT compiles lazily on MLX."""
+    """Stage preparation times; the public HighPairformer JIT compiles lazily on stage runtimes."""
 
     stage_seconds: tuple[float | None, ...]
     wall_seconds: float  # lowering plus concurrent compilation
@@ -281,7 +212,7 @@ def _partition_cached_elem(obj: Any) -> tuple[Any, Any, tuple[Any, ...], Any, An
             return hit[1], hit[2], hit[3], hit[4], hit[5], hit[6]
     params, static = eqx.partition(
         obj,
-        lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or is_stage_array(leaf),
+        lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_stage_array(leaf),
     )
     p_leaves, p_def = jax.tree.flatten(params)
     s_leaves, s_def = jax.tree.flatten(static)
@@ -336,21 +267,21 @@ def compile_stages(
     obs = progress_observer()
     check_aborted()
     stage_names = tuple(getattr(stage, "__name__", f"stage_{i}") for i, stage in enumerate(stages))
-    if stage_backend_available():
+    if hpf_jax.is_stage_backend():
         results: list[tuple[Any, float | None]] = []
-        outs_mlx: list[Any] = []
+        outs_staged: list[Any] = []
         obs.on_compile_start(stage_names, cached=False, lazy=True)
         for index, (stage, make_args) in enumerate(zip(stages, args, strict=True)):
             check_aborted()
-            stage_args = make_args(outs_mlx)
+            stage_args = make_args(outs_staged)
             if stage_args is None:
                 results.append((None, None))
-                outs_mlx.append(None)
+                outs_staged.append(None)
                 continue
             obs.on_compile_stage_start(index, stage_names[index])
             started = perf_counter()
             executable = hpf_jax.jit(stage)
-            outs_mlx.append(jax.eval_shape(stage, *hpf_jax.to_abstract(stage_args)))
+            outs_staged.append(jax.eval_shape(stage, *hpf_jax.to_abstract(stage_args)))
             elapsed = perf_counter() - started
             results.append((executable, elapsed))
             obs.on_compile_stage_done(index, stage_names[index], elapsed)
@@ -434,12 +365,9 @@ def staged_executables(
         arr_abs,
         tuple(statics.items()),
         tuple(None if o is None else tuple(sorted(o.items())) for o in options),
-        stage_backend_available(),
-        hpf_jax.active_backend(),
-        jax.config.jax_default_matmul_precision,
+        hpf_jax.cache_key(),
         None if active_dtype is None else str(jnp.dtype(active_dtype)),
         step_callbacks_enabled(),
-        fast_inference_state(),
         threshold_cache_key(),
     )
     if signature not in cache._executables:
@@ -450,6 +378,6 @@ def staged_executables(
         cache._records[executables] = CompilationRecord(tuple(timings), perf_counter() - started, token_count)
     else:
         obs = progress_observer()
-        obs.on_compile_start((), cached=True, lazy=stage_backend_available())
+        obs.on_compile_start((), cached=True, lazy=hpf_jax.is_stage_backend())
         obs.on_compile_done(cached=True)
     return cache._executables[signature]

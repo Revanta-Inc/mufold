@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from tensorferry import Pending, join
 from tensorferry.cache import CacheLike
 
@@ -52,9 +53,6 @@ from mufold.nn.stages import (
     call_consuming,
     partition_params,
     run_confidence_samples,
-    slice_stage_array,
-    to_host_numpy,
-    to_jax_arrays,
 )
 from mufold.options import (
     PredictionOptions,
@@ -438,7 +436,7 @@ def _run_pass(
     if objective is not None:
         from mufold.models.boltz2.steering import SteeringAdapter, embed_inputs
 
-        trunk = to_jax_arrays(trunk)
+        trunk = hpf_jax.to_jax(trunk)
         distribution = _distogram_distribution(
             trunk.pdistogram, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
         )
@@ -460,8 +458,8 @@ def _run_pass(
     if offload_disto:
         disto = trunk.pdistogram
         if n_token is not None:
-            disto = slice_stage_array(disto, slice(0, n_token), slice(0, n_token))
-        distogram_host = np.asarray(to_host_numpy(disto), dtype=np.float32)
+            disto = disto[:n_token, :n_token]
+        distogram_host = np.asarray(hpf_jax.to_numpy(disto), dtype=np.float32)
         del disto
         empty_disto = jnp.empty((0,), trunk.pdistogram.dtype)
         if conf_trunk is trunk:
@@ -475,7 +473,7 @@ def _run_pass(
     conf_z_host: np.ndarray | None = None
     conf_shell: Any = None
     if offload_z:
-        conf_z_host = np.asarray(to_host_numpy(conf_trunk.z))
+        conf_z_host = np.asarray(hpf_jax.to_numpy(conf_trunk.z))
         conf_shell = conf_trunk._replace(z=jnp.empty((0,), conf_trunk.z.dtype))
         conf_trunk = None
 
@@ -523,24 +521,24 @@ def _run_pass(
         conf_iptm = conf["iptm"]
         if n_token is not None:
             conf = _trim(conf, n_token)
-        conf_np = {k: np.asarray(v) for k, v in to_host_numpy(conf).items()}
+        conf_np = {k: np.asarray(v) for k, v in hpf_jax.to_numpy(conf).items()}
     aff = None
     if with_affinity:
         aff = run_stage("affinity", stages[3], params, feats, trunk, coords, conf_iptm)
-        aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in to_host_numpy(aff).items()}
-    coords_out = coords if n_atom is None else slice_stage_array(coords, slice(None), slice(0, n_atom))
-    pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else slice_stage_array(pbfactor, slice(0, n_token))
+        aff = {k: float(np.asarray(v).reshape(-1)[0]) for k, v in hpf_jax.to_numpy(aff).items()}
+    coords_out = coords if n_atom is None else coords[:, :n_atom]
+    pbfactor_out = pbfactor if (pbfactor is None or n_token is None) else pbfactor[:n_token]
     if distogram_host is None:
         assert pdistogram_ref is not None
         distogram = pdistogram_ref
         if n_token is not None:
-            distogram = slice_stage_array(distogram, slice(0, n_token), slice(0, n_token))
-        distogram_host = np.asarray(to_host_numpy(distogram), dtype=np.float32)
+            distogram = distogram[:n_token, :n_token]
+        distogram_host = np.asarray(hpf_jax.to_numpy(distogram), dtype=np.float32)
     pdistogram_ref = None
     return (
         conf_np,
-        np.asarray(to_host_numpy(coords_out)),
-        None if pbfactor_out is None else np.asarray(to_host_numpy(pbfactor_out)),
+        np.asarray(hpf_jax.to_numpy(coords_out)),
+        None if pbfactor_out is None else np.asarray(hpf_jax.to_numpy(pbfactor_out)),
         aff,
         distogram_host,
         report,

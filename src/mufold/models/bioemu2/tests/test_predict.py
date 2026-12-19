@@ -94,3 +94,21 @@ def test_fixed_sequence_propagation_and_input_validation(model, monkeypatch):
     assert dist.token_mask.tolist() == [True, True]
     assert int(dist.atom_token.max()) == 1
     assert gapped.samples()[0].n_atom == job.n_atom
+
+
+def test_readout_superposition_returns_fp32_under_bf16_autocast():
+    import jax
+    import jax.numpy as jnp
+
+    from mufold.models.bioemu2.model.diffusion import ReadoutSuperposition
+    from mufold.nn.precision import autocast
+
+    readout = ReadoutSuperposition(atom_s=16, token_s=32, key=jax.random.key(0))
+    a = jax.random.normal(jax.random.key(1), (4, 32), jnp.float32)
+    q = jax.random.normal(jax.random.key(2), (12, 16), jnp.float32)
+    ids = jnp.repeat(jnp.arange(4, dtype=jnp.int32), 3)
+    mask = jnp.ones((12,), dtype=bool)
+    with autocast(jnp.bfloat16):
+        out = readout(a, q, ids, mask)
+    assert out.shape == (12, 3)
+    assert out.dtype == jnp.float32

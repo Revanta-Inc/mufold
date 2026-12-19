@@ -7,6 +7,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, Int, PRNGKeyArray
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
@@ -74,8 +75,6 @@ from mufold.nn.stages import (
     offload_distogram,
     partition_params,
     run_confidence_samples,
-    to_host_numpy,
-    to_jax_arrays,
 )
 from mufold.options import RandomKey
 from mufold.padding import PadTo
@@ -303,7 +302,7 @@ def _predict(
         objective=objective,
         config=config,
     )
-    coords, confidence, distogram_logits = to_host_numpy(
+    coords, confidence, distogram_logits = hpf_jax.to_numpy(
         compact_af3_outputs(coords, confidence, distogram_logits, token_mask, atom_mask)
     )
     summaries = _summarize(job, coords, confidence, distogram_logits, statics["n_cycle"])
@@ -445,7 +444,7 @@ def _forward(
     if objective is not None:
         from mufold.models.opendde.steering import SteeringAdapter, embed_inputs
 
-        trunk, distogram = to_jax_arrays((trunk, distogram))
+        trunk, distogram = hpf_jax.to_jax((trunk, distogram))
         embedded = embed_inputs(model, residue_batch, n_token)
         adapter = SteeringAdapter(
             model,
@@ -482,7 +481,7 @@ def _forward(
     if split_expand:
         expand_init_stage, refine_cond_stage, sample_stage = stages[1], stages[2], stages[3]
         # Host-offload conf_trunk.z and drop GPU trunk before structural expansion allocates [2N, 2N, C] pairs.
-        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(to_host_numpy(conf_trunk.z)))
+        conf_offloaded = (conf_trunk.s_inputs, conf_trunk.s, np.asarray(hpf_jax.to_numpy(conf_trunk.z)))
         conf_trunk = None
         expand_args = [params, trunk, struct_ref]
         trunk = None

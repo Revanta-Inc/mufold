@@ -18,10 +18,9 @@ import pytest
 from highpairformer import jax as hpf_jax
 from highpairformer.jax import _mlx as hpf_mlx
 
-from mufold.nn.kernels import mlx_available
 from mufold.nn.precision import autocast
 
-requires_mlx = pytest.mark.skipif(not mlx_available(), reason="requires MLX on Apple Silicon GPU")
+requires_mlx = pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX on Apple Silicon GPU")
 
 
 def _collect_scans(jaxpr: Any, cache: Any) -> list[tuple[int, Any, list[str], Any]]:
@@ -73,14 +72,15 @@ def _assert_trunk_scan(
     *,
     exact: dict[str, int],
     at_least: dict[str, int] | None = None,
-    require_cost: bool = True,
     predicate=None,
 ) -> None:
     matched = [e for e in scans if e[0] == 2 and (predicate is None or predicate(e[2]))]
     assert len(matched) == 1
     _, cost, handlers, plan = matched[0]
-    if require_cost:
-        assert cost is not None
+    # Heavy pair-trunk scans (containing trimul / 3D swiglu) intentionally stay uncompiled so
+    # dead-variable liveness freeing flushes O(N^2) intermediates mid-scan without mx.compile bloat.
+    if any(h.startswith("hpf_mlx_trimul_") for h in handlers):
+        assert cost is None
     for prefix, count in exact.items():
         if prefix.endswith("*_res"):
             stem = prefix[:-5]
@@ -116,10 +116,10 @@ def test_boltz2_pairformer_mlx_jaxpr_audit():
         ),
         lambda mod, s, z, m, pm: mod(s, z, m, pm, kernel="auto"),
     )
-    # 2x TriangleAttention + 1x fp32_core AttentionPairBias (routed via unified _fused_core).
+    # 2x TriangleAttention + 1x fp32_core AttentionPairBias (routed via unified hpf_jax.biased_attention).
     _assert_trunk_scan(
         scans,
-        exact={"hpf_mlx_trimul_": 2, "hpf_mlx_triattn_": 3, "hpf_mlx_swiglu_": 1},
+        exact={"hpf_mlx_trimul_": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
         at_least={"hpf_mlx_ln_": 4},
     )
 
@@ -215,7 +215,6 @@ def test_alphafold2_evoformer_mlx_jaxpr_audit():
     _assert_trunk_scan(
         scans,
         exact={"hpf_mlx_triattn_": 2, "hpf_mlx_biased_attn_": 1},
-        require_cost=False,
         predicate=lambda hs: any(h.startswith("hpf_mlx_triattn_") for h in hs),
     )
 
@@ -257,7 +256,7 @@ def test_alphafold2_triangle_attention_mlx_matches_xla(orientation: str, dtype: 
 
 @requires_mlx
 @pytest.mark.parametrize("variant", ["v1", "v2"])
-def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str) -> None:
+def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Shape-only trace audit: verify OpenDDE v1/v2 MLX fused kernels, scan compilability, and OPM chunk scan."""
     from mufold.models.opendde.config import opendde_v1, opendde_v2
     from mufold.models.opendde.inference import _bind_stages, prepare
@@ -323,10 +322,84 @@ def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str) -> Non
     scans = _collect_scans(exe._closed.jaxpr, exe._cache)
     _assert_trunk_scan(
         scans,
-        exact={"hpf_mlx_trimul_*_res": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
+        exact={"hpf_mlx_trimul_": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
         at_least={"hpf_mlx_ln_": 3},
         predicate=lambda hs: any(h.startswith("hpf_mlx_biased_attn_") for h in hs),
     )
     opm_scans = [(length, cost) for length, cost, _, _ in scans if length == 7]
-    assert opm_scans
-    assert all(cost is not None for _, cost in opm_scans)
+    assert len(opm_scans) >= 2
+    # In-place dynamic_update_slice into `add_to` intentionally stays uncompiled so MLX never doubles pair memory.
+    assert any(cost is None for _, cost in opm_scans)
+
+    # Large-N bf16 pair carry fuses residual additions directly into trimul (*_res).
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "256")
+    exe_bf16 = hpf_mlx.compile_stage(trunk_fn, (params, residue_batch, msa, templates, key))
+    scans_bf16 = _collect_scans(exe_bf16._closed.jaxpr, exe_bf16._cache)
+    _assert_trunk_scan(
+        scans_bf16,
+        exact={"hpf_mlx_trimul_*_res": 2, "hpf_mlx_triattn_": 2, "hpf_mlx_swiglu_": 1, "hpf_mlx_biased_attn_": 1},
+        at_least={"hpf_mlx_ln_": 3},
+        predicate=lambda hs: any(h.startswith("hpf_mlx_biased_attn_") for h in hs),
+    )
+
+
+@requires_mlx
+def test_esmfold2_diffusion_transformer_mlx_jaxpr_audit() -> None:
+    from mufold.models.esmfold2.model.diffusion import DiffusionTransformer
+
+    n = 64
+    scans = _audit_bf16_scans(
+        eqx.filter_eval_shape(
+            DiffusionTransformer, d_model=768, d_pair=128, num_heads=16, num_blocks=2, d_cond=384, key=jax.random.key(0)
+        ),
+        (
+            jax.ShapeDtypeStruct((n, 768), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n, 384), jnp.float32),
+            jax.ShapeDtypeStruct((2, 16, n, n), jnp.bfloat16),
+        ),
+        lambda mod, a, s, biases: mod(a, s, None, pair_biases=biases),
+    )
+    matched = [e for e in scans if e[0] == 2]
+    assert len(matched) == 1
+    _, cost, handlers, plan = matched[0]
+    assert cost is not None
+    assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
+    assert plan.release_after
+
+
+@requires_mlx
+def test_bioemu2_diffusion_token_transformer_mlx_jaxpr_audit() -> None:
+    from mufold.models.bioemu2.model.layers import ConditionedTransformerLayer
+    from mufold.nn.scan import scan_blocks
+
+    n = 64
+    layers = [
+        eqx.filter_eval_shape(
+            ConditionedTransformerLayer,
+            dim=768,
+            dim_pairwise=128,
+            dim_cond=384,
+            heads=16,
+            transition_hidden=3072,
+            key=jax.random.key(i),
+        )
+        for i in range(2)
+    ]
+    scans = _audit_bf16_scans(
+        layers,
+        (
+            jax.ShapeDtypeStruct((n, 768), jnp.float32),
+            jax.ShapeDtypeStruct((n, 384), jnp.float32),
+            jax.ShapeDtypeStruct((16, n, n), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n,), jnp.float32),
+        ),
+        lambda blocks, x, c, bias, mask: scan_blocks(
+            blocks, x, lambda blk, h: blk(h, None, c, mask, pair_bias=bias, bias_includes_mask=True)
+        ),
+    )
+    matched = [e for e in scans if e[0] == 2]
+    assert len(matched) == 1
+    _, cost, handlers, plan = matched[0]
+    assert cost is not None
+    assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
+    assert plan.release_after

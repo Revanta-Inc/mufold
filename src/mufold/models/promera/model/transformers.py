@@ -80,7 +80,6 @@ class AtomTransformer(eqx.Module):
         conditions: LayerCondition | None = None,
         *,
         bias_includes_mask: bool = False,
-        atom_dt_bundle: object | None = None,
     ) -> Float[Array, "S N D"]:
         """`conditions` (:meth:`conditions`) replaces `c`, which is then unused."""
         W, H = self.attn_window_queries, self.attn_window_keys
@@ -102,7 +101,6 @@ class AtomTransformer(eqx.Module):
             mask_w,
             to_keys,
             conditions,
-            atom_dt_bundle=atom_dt_bundle,
             atom_window=(W, H),
             bias_includes_mask=bias_includes_mask,
         )

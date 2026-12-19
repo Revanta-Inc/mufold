@@ -4,6 +4,7 @@ import equinox as eqx
 import jax
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold import DNA, RNA, Assembly, Component, Ligand, PadTo, Protein, SoftInputs, SoftSequence
 from mufold.design import PairContacts
@@ -14,7 +15,6 @@ from mufold.models.boltz2.data.features import pad_features
 from mufold.models.boltz2.inference import Prediction, _pass_inputs, precompile, predict, steered_predict
 from mufold.models.boltz2.steering import embed_inputs
 from mufold.models.boltz2.tests._tiny import needs_store, tiny_model
-from mufold.nn.kernels import mlx_available
 from mufold.steering import SteeringConfig
 from mufold.tests.test_predict_ports import _assert_written_chem_comp
 from mufold.tests.test_stages import patch_fake_stages
@@ -37,7 +37,7 @@ def result(padding) -> Prediction:
     return predict(tiny_model(), JOB, key=jax.random.key(2), cfg=cfg, precision="fp32", pad_to=padding)
 
 
-@pytest.mark.skipif(not mlx_available(), reason="requires MLX on Apple Silicon GPU")
+@pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX on Apple Silicon GPU")
 def test_mlx_bf16_padded_samples_match_fp32(result, padding):
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=3)
     got = predict(tiny_model(), JOB, key=2, cfg=cfg, precision="bf16", pad_to=padding)

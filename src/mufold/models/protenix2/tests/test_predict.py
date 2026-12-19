@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 from tensorferry import exists
 
 from mufold import Assembly, Ligand, Protein
@@ -13,7 +14,6 @@ from mufold.models.protenix2.inputs import model_inputs
 from mufold.models.protenix2.model.protenix import TrunkOutputs, draw_trunk
 from mufold.nn.alphafold3.confidence import ReducedAf3Confidence
 from mufold.nn.alphafold3.sampler import SamplerConfig
-from mufold.nn.kernels import mlx_available
 from mufold.nn.precision import autocast
 from mufold.weights import path as weights_path
 
@@ -85,7 +85,7 @@ def test_released_model_folds_a_peptide_confidently() -> None:
     assert 0.4 < float(out.confidence.plddt_atom.mean()) <= 1.0
 
 
-@pytest.mark.skipif(jax.default_backend() == "cpu" and not mlx_available(), reason="requires GPU inference")
+@pytest.mark.skipif(jax.default_backend() == "cpu" and not hpf_jax.is_stage_backend(), reason="requires GPU inference")
 def test_bf16_prediction_is_finite(job) -> None:
     out = predict(_model(), job, key=jax.random.key(0), **{**FAST, "precision": "bf16"})
     assert out.coords.dtype == out.distogram_logits.dtype == np.float32

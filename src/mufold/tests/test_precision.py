@@ -71,11 +71,12 @@ def test_triangle_update_under_autocast():
 
 
 def test_bf16_is_refused_on_the_cpu_backend_and_the_default_on_a_gpu(monkeypatch):
+    from highpairformer import jax as hpf_jax
+
     from mufold.models.promera.inference import predict
-    from mufold.nn import precision
 
     monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
-    monkeypatch.setattr(precision, "stage_backend_available", lambda: False)
+    monkeypatch.setattr(hpf_jax, "is_stage_backend", lambda: False)
     assert default_precision() == "fp32"
     with pytest.raises(ValueError, match="CPU backend"):
         predict(
@@ -85,22 +86,23 @@ def test_bf16_is_refused_on_the_cpu_backend_and_the_default_on_a_gpu(monkeypatch
             precision="bf16",
         )
     check_precision("fp32")
-    monkeypatch.setattr(precision, "stage_backend_available", lambda: True)
+    monkeypatch.setattr(hpf_jax, "is_stage_backend", lambda: True)
     assert default_precision() == "bf16"
     check_precision("bf16")
-    monkeypatch.setattr(precision, "stage_backend_available", lambda: False)
+    monkeypatch.setattr(hpf_jax, "is_stage_backend", lambda: False)
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     assert default_precision() == "bf16"
     check_precision("bf16")
 
 
 def test_with_precision_honors_autocast_none_and_explicit_fp32(monkeypatch):
-    from mufold.nn import precision
+    from highpairformer import jax as hpf_jax
+
     from mufold.nn.precision import with_precision
 
     fn = with_precision(lambda: compute_dtype())
     for staged in (False, True):
-        monkeypatch.setattr(precision, "stage_backend_available", lambda s=staged: s)
+        monkeypatch.setattr(hpf_jax, "is_stage_backend", lambda s=staged: s)
         assert fn(precision="fp32") == jnp.float32
         with autocast(None):
             assert fn() is None

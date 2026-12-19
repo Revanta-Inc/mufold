@@ -10,7 +10,6 @@ from mufold.nn.attention import Attention
 from mufold.nn.chunk import map_rows, update_rows_inplace
 from mufold.nn.kernels import (
     TriangleKernel,
-    mlx_available,
     resolve_triattn_kernel,
     resolve_trimul_kernel,
 )
@@ -107,23 +106,18 @@ def triangle_multiplicative_update(
 
 
 def _fused_update(z: Array, mask: Array | None, w: TriangleWeights, *, outgoing: bool, eps: float) -> Array:
-    norm_in_weight, norm_in_bias, norm_out_weight, norm_out_bias = (
-        (w.norm_in_weight, w.norm_in_bias, w.norm_out_weight, w.norm_out_bias)
-        if mlx_available()
-        else cast(w.norm_in_weight, w.norm_in_bias, w.norm_out_weight, w.norm_out_bias)
-    )
     return hpf_jax.triangle_multiplicative_update(
         z,
         direction="outgoing" if outgoing else "incoming",
         mask=None if mask is None else mask.astype(z.dtype),
-        norm_in_weight=norm_in_weight,
-        norm_in_bias=norm_in_bias,
+        norm_in_weight=w.norm_in_weight,
+        norm_in_bias=w.norm_in_bias,
         p_in_weight=w.p_in_weight,
         p_in_bias=w.p_in_bias,
         g_in_weight=w.g_in_weight,
         g_in_bias=w.g_in_bias,
-        norm_out_weight=norm_out_weight,
-        norm_out_bias=norm_out_bias,
+        norm_out_weight=w.norm_out_weight,
+        norm_out_bias=w.norm_out_bias,
         p_out_weight=w.p_out_weight,
         p_out_bias=w.p_out_bias,
         g_out_weight=w.g_out_weight,

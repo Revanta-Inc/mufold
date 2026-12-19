@@ -1,9 +1,9 @@
-import math
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.promera.config import Dims, ScoreModelConfig
@@ -18,11 +18,9 @@ from mufold.models.promera.model.transformers import (
     DiffusionTransformer,
     LayerCondition,
 )
-from mufold.nn.diffusion_transformer import DtWeights, prepare_atom_transformers
-from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available
 from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import autocast, compute_dtype
+from mufold.nn.precision import autocast
 from mufold.sampling import edm_c_noise, edm_denoised, edm_input
 
 __all__ = ["AtomDiffusion", "DiffusionModule", "ScoreContext"]
@@ -43,11 +41,6 @@ class ScoreContext(eqx.Module):
     encoder_conditions: LayerCondition | None
     decoder_conditions: LayerCondition | None
     s_static: Array | None = None
-    token_dt: DtWeights | None = None
-    encoder_dt: DtWeights | None = None
-    decoder_dt: DtWeights | None = None
-    token_biases_masked: Array | None = None
-    atom_biases_masked: bool = eqx.field(static=True, default=False)
 
 
 class DiffusionModule(eqx.Module):
@@ -124,23 +117,15 @@ class DiffusionModule(eqx.Module):
         relpos: Array,
         n_samples: int = 1,
     ) -> ScoreContext:
+        del n_samples
         z = self.pairwise_conditioner(z_trunk, relpos)
         atom = self.atom_attention_encoder.context(feats, s_trunk, z)
         assert atom.p is not None
-        token_biases = self.token_transformer.pair_biases(z)
-        n_tok = int(z.shape[-2])
-        use_bf16 = compute_dtype() == jnp.bfloat16
-        dt = cuda_dt_for_attention(48)
-        token_dt = (
-            self.token_transformer.prepare_dt_weights()
-            if use_bf16 and dt is not None and n_samples * n_tok <= dt.MAX_DT_TOKENS
-            else None
+        token_biases = hpf_jax.prepare_attention_bias(
+            self.token_transformer.pair_biases(z),
+            feats["token_pad_mask"][None, None, None, :],
+            neg_inf=-1e6,
         )
-        token_biases_masked = None
-        if token_dt is not None:
-            pad = (1.0 - feats["token_pad_mask"][None, None, None, :].astype(jnp.float32)) * -1e6
-            bias_dt = jnp.float32 if cuda_rt_available() else jnp.bfloat16
-            token_biases_masked = (token_biases.astype(jnp.float32) + pad).astype(bias_dt)
         encoder = self.atom_attention_encoder.atom_encoder
         decoder = self.atom_attention_decoder.atom_decoder
         with autocast(None):
@@ -149,23 +134,6 @@ class DiffusionModule(eqx.Module):
             decoder_biases = decoder.pair_biases(atom.p)
             encoder_conditions = encoder.conditions(atom.c)
             decoder_conditions = decoder.conditions(atom.c)
-        (
-            encoder_biases,
-            decoder_biases,
-            encoder_conditions,
-            decoder_conditions,
-            encoder_dt,
-            decoder_dt,
-            atom_biases_masked,
-        ) = prepare_atom_transformers(
-            encoder,
-            decoder,
-            feats["atom_pad_mask"],
-            encoder_biases,
-            decoder_biases,
-            encoder_conditions,
-            decoder_conditions,
-        )
         return ScoreContext(
             s_trunk=s_trunk,
             s_inputs=s_inputs,
@@ -177,11 +145,6 @@ class DiffusionModule(eqx.Module):
             encoder_conditions=encoder_conditions,
             decoder_conditions=decoder_conditions,
             s_static=s_static,
-            token_dt=token_dt,
-            encoder_dt=encoder_dt,
-            decoder_dt=decoder_dt,
-            token_biases_masked=token_biases_masked,
-            atom_biases_masked=atom_biases_masked,
         )
 
     def __call__(
@@ -201,24 +164,14 @@ class DiffusionModule(eqx.Module):
             ctx.encoder_biases,
             r_noisy,
             ctx.encoder_conditions,
-            bias_includes_mask=ctx.atom_biases_masked,
-            atom_dt_bundle=ctx.encoder_dt,
         )
         a = a.astype(jnp.float32) + self.s_to_a_linear[1](self.s_to_a_linear[0](s))
-        use_dt = (
-            ctx.token_dt is not None
-            and ctx.token_biases_masked is not None
-            and compute_dtype() == jnp.bfloat16
-            and (dt := cuda_dt_for_attention(48)) is not None
-            and math.prod(a.shape[:-1]) <= dt.MAX_DT_TOKENS
-        )
         a = self.token_transformer(
             a,
             s,
-            ctx.token_biases_masked if use_dt else ctx.token_biases,
+            ctx.token_biases,
             feats["token_pad_mask"],
-            dt_bundle=ctx.token_dt if use_dt else None,
-            bias_includes_mask=use_dt,
+            bias_includes_mask=True,
         )
         a = self.a_norm(a)
         return self.atom_attention_decoder(
@@ -228,8 +181,6 @@ class DiffusionModule(eqx.Module):
             ctx.decoder_biases,
             feats,
             ctx.decoder_conditions,
-            bias_includes_mask=ctx.atom_biases_masked,
-            atom_dt_bundle=ctx.decoder_dt,
         )
 
 

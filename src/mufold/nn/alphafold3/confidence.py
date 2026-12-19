@@ -6,10 +6,11 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.nn.alphafold3.heads import ConfidencePredictions
 from mufold.nn.chunk import map_rows
-from mufold.nn.stages import concat_host_tree, slice_stage_array, to_host_numpy
+from mufold.nn.stages import concat_host_tree
 from mufold.prediction import ConfidenceOutputs
 from mufold.prepared import is_prefix_mask
 
@@ -363,7 +364,7 @@ def _map_pae_summary(logits: jax.Array, asym_id: jax.Array) -> tuple[jax.Array, 
 
 def _host_distogram_contact(distogram: Any, mask_f32: np.ndarray, *, row_chunk: int = 256) -> np.ndarray:
     """Compute ``softmax(distogram) @ mask_f32`` on host, row-chunking large N to avoid 65 GiB FP32 spikes."""
-    arr = np.asarray(to_host_numpy(distogram))
+    arr = np.asarray(hpf_jax.to_numpy(distogram))
     if arr.ndim == 3 and arr.shape[0] > row_chunk:
         n = arr.shape[0]
         out = np.empty((n, arr.shape[1]), dtype=np.float32)
@@ -387,7 +388,7 @@ def prepare_summary_inputs(
     mask_f32 = np.asarray(contact_mask, np.float32)
     if _on_gpu(pae):
         aid = jnp.asarray(contiguous_chain_ids(np.asarray(asym_id)), jnp.int32)
-        contact, atom_plddts, pdes, (pae_mats, ptm_arrs, pair_ptm_arrs), coords_host = to_host_numpy(
+        contact, atom_plddts, pdes, (pae_mats, ptm_arrs, pair_ptm_arrs), coords_host = hpf_jax.to_numpy(
             (
                 _softmax_proj(distogram, jnp.asarray(mask_f32))
                 if _on_gpu(distogram)
@@ -407,7 +408,7 @@ def prepare_summary_inputs(
             ],
         )
     contact = _host_distogram_contact(distogram, mask_f32)
-    coords_host, plddt_np, pae_np, pde_np = (np.asarray(x) for x in to_host_numpy((coords, plddt, pae, pde)))
+    coords_host, plddt_np, pae_np, pde_np = (np.asarray(x) for x in hpf_jax.to_numpy((coords, plddt, pae, pde)))
     return (
         contact,
         coords_host,
@@ -466,16 +467,16 @@ def _trim_atom(x: Any, n_atom: int, idx: np.ndarray | None = None) -> Any:
     if x is None or x.shape[1] == n_atom:
         return x
     if idx is None:
-        return slice_stage_array(x, slice(None), slice(None, n_atom))
-    return np.asarray(to_host_numpy(x))[:, idx]
+        return x[:, :n_atom]
+    return np.asarray(hpf_jax.to_numpy(x))[:, idx]
 
 
 def _trim_pair(x: Any, n_token: int, idx: np.ndarray | None = None) -> Any:
     if x is None or x.shape[1:3] == (n_token, n_token):
         return x
     if idx is None:
-        return slice_stage_array(x, slice(None), slice(None, n_token), slice(None, n_token))
-    return np.asarray(to_host_numpy(x))[:, idx[:, None], idx[None, :]]
+        return x[:, :n_token, :n_token]
+    return np.asarray(hpf_jax.to_numpy(x))[:, idx[:, None], idx[None, :]]
 
 
 def cut_af3_confidence(
@@ -517,9 +518,9 @@ def compact_af3_outputs(
     a_idx = None if is_prefix_mask(amask) else np.flatnonzero(amask)
     if distogram.shape[:2] != (n_tok, n_tok):
         distogram = (
-            slice_stage_array(distogram, slice(None, n_tok), slice(None, n_tok))
+            distogram[:n_tok, :n_tok]
             if t_idx is None
-            else np.asarray(to_host_numpy(distogram))[np.ix_(t_idx, t_idx)]
+            else np.asarray(hpf_jax.to_numpy(distogram))[np.ix_(t_idx, t_idx)]
         )
     return (
         _trim_atom(coords, n_atom, a_idx),
@@ -560,7 +561,7 @@ def prepare_af3_summary_inputs(
         if _on_gpu(distogram)
         else _host_distogram_contact(distogram, mask_f32)
     )
-    contact, coords_host, atom_plddts, pae_mats, pdes, ptm_arrs, pair_ptm_arrs = to_host_numpy(
+    contact, coords_host, atom_plddts, pae_mats, pdes, ptm_arrs, pair_ptm_arrs = hpf_jax.to_numpy(
         (
             contact_in,
             coords,

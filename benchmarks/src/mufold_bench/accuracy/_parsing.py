@@ -6,7 +6,7 @@ import itertools
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import biotite.sequence as seq
 import biotite.sequence.align as align
@@ -120,12 +120,13 @@ def _res_letter(kind: PolyKind, rname: str) -> str:
 
 
 def parse_structure(
-    path: Path | struc.AtomArray, entity_poly_kind: dict[str, PolyKind] | None = None
+    path: Path | Any, entity_poly_kind: dict[str, PolyKind] | None = None
 ) -> ParsedStructure:
-    if isinstance(path, struc.AtomArray):
-        atoms, ep_kind = path.copy(), entity_poly_kind or {}
+    if not isinstance(path, (str, Path)):
+        atoms = path.to_biotite() if hasattr(path, "to_biotite") else path.copy()
+        ep_kind = entity_poly_kind or {}
     else:
-        atoms, ep_kind = _read_atom_array(path)
+        atoms, ep_kind = _read_atom_array(Path(path))
     atoms = _heavy_atoms(atoms)
     finite = bool(len(atoms) == 0 or np.isfinite(atoms.coord).all())
     chain_labels = _chain_labels(atoms)

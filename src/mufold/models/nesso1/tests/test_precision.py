@@ -5,13 +5,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.models.nesso1.config import nesso1
 from mufold.models.nesso1.model.nesso1 import Nesso1
 from mufold.models.nesso1.predict import Model, predict
 from mufold.models.nesso1.tests._fixtures import fixture_path, needs
 from mufold.models.nesso1.tests.test_end_to_end import _load, _model
-from mufold.nn.kernels import mlx_available
 from mufold.nn.precision import autocast
 
 # Allow twice the largest observed bfloat16 deviation.
@@ -44,7 +44,7 @@ def test_bf16_keeps_the_references_float32_regions():
 
 
 @pytest.mark.slow
-@pytest.mark.skipif(jax.default_backend() == "cpu" and not mlx_available(), reason="requires GPU inference")
+@pytest.mark.skipif(jax.default_backend() == "cpu" and not hpf_jax.is_stage_backend(), reason="requires GPU inference")
 def test_bf16_stays_within_the_references_own_bf16_loss():
     meta, feats, reference, _ = _load("small")
     network = _model(meta)
