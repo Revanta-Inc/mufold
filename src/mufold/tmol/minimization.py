@@ -156,38 +156,11 @@ def _compact_direction(
     return (q + s.T @ p[inverse]).astype(gradient.dtype)
 
 
-def lbfgs_two_loop(gradient: Array, directions: Array, steps: Array, history_start: int = 0) -> Array:
-    with jax.enable_x64():
-        arguments = jax.device_put((gradient, directions, steps, np.int32(history_start)), jax.devices("cpu")[0])
-        direction = _compact_direction(*arguments)
-    return jax.device_put(direction, gradient.device)
-
-
 def _dot(a: Array, b: Array) -> Array:
     return jnp.sum(a * b)
 
 
 _block_values = jax.jit(lambda blocks, xyz: blocks.values(xyz))
-
-
-@partial(jax.jit, donate_argnums=(4, 5, 11))
-def _history_direction(
-    gradient: Array,
-    previous_gradient: Array,
-    x: Array,
-    reference: Array,
-    directions: Array,
-    steps: Array,
-    count: Array,
-    start: Array,
-    update: Array,
-    reset: Array,
-    stalled: Array,
-    gram: Array,
-) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
-    return _history_direction_impl(
-        gradient, previous_gradient, x, reference, directions, steps, count, start, update, reset, stalled, gram
-    )
 
 
 def _history_direction_impl(
@@ -236,51 +209,6 @@ def _history_direction_impl(
     direction = jnp.where(~stalled & (slope > -1e-5), -gradient, direction)
     slope = _dot(gradient, direction)
     return direction, slope, directions, steps, count, start, reference, jnp.isfinite(slope), gram
-
-
-def _armijo_linesearch(
-    function: Callable[[float], float],
-    phi0: float,
-    slope: float,
-    alpha0: float,
-    *,
-    minstep: float,
-    dtype: np.dtype,
-    searching: bool = True,
-) -> tuple[float, float, bool]:
-    """Reference host Armijo line search (used by unit tests)."""
-    scalar = dtype.type
-    alpha = scalar(alpha0 if searching else 0)
-    phi = function(float(alpha))
-
-    def bound(step: np.floating, sigma: float) -> np.floating:
-        return scalar(phi0) + step * scalar(sigma) * scalar(slope)
-
-    linear, sufficient = phi <= bound(alpha, 0.8), phi <= bound(alpha, 0.1)
-    accepted = alpha if searching and (linear or sufficient) else scalar(0)
-    failed = False
-    if searching and linear:
-        trial = scalar(alpha / scalar(0.5))
-        if function(float(trial)) < phi:
-            accepted = trial
-        alpha = trial
-    elif searching and not sufficient:
-        while True:
-            alpha = scalar(alpha * scalar(0.5) * scalar(0.5))
-            phi = function(float(alpha))
-            if phi <= bound(alpha, 0.1):
-                accepted = alpha
-                break
-            if alpha < minstep:
-                accepted, failed = (alpha, False) if phi < phi0 else (scalar(0), True)
-                break
-    if float(alpha) != float(accepted):
-        function(float(accepted))
-    if failed:
-        next_step = float(min(scalar(1), scalar(1) / np.sqrt(scalar(max(-slope, minstep)))))
-    else:
-        next_step = float(accepted) if searching else alpha0
-    return float(accepted), next_step, failed
 
 
 def _run_lbfgs_armijo(

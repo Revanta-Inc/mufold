@@ -9,8 +9,7 @@ import mimetypes
 import os
 import tempfile
 import urllib.parse
-import xml.etree.ElementTree as ET
-from collections.abc import Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,8 +21,10 @@ DEFAULT_PUBLIC_URL = "https://mufold.revanta.bio/v1/accuracy"
 DEFAULT_BENCHMARKS_PREFIX, DEFAULT_BENCHMARKS_URL = "v1/benchmarks", "https://mufold.revanta.bio/v1/benchmarks"
 _REGION, _SERVICE, _EMPTY_SHA256 = "auto", "s3", hashlib.sha256(b"").hexdigest()
 _CTYPES = {
-    ".parquet": "application/vnd.apache.parquet", ".bcif": "application/octet-stream",
-    ".a3m": "text/plain; charset=utf-8", ".json": "application/json",
+    ".parquet": "application/vnd.apache.parquet",
+    ".bcif": "application/octet-stream",
+    ".a3m": "text/plain; charset=utf-8",
+    ".json": "application/json",
 }
 
 
@@ -76,8 +77,11 @@ def load_r2_config(
         raise RuntimeError(f"missing required R2 credential {name!r}; set it in the environment or pass --env-file")
 
     return R2Config(
-        endpoint=get("AWS_ENDPOINT_URL_S3").rstrip("/"), access_key_id=get("AWS_ACCESS_KEY_ID"),
-        secret_access_key=get("AWS_SECRET_ACCESS_KEY"), bucket=bucket, prefix=prefix.strip("/"),
+        endpoint=get("AWS_ENDPOINT_URL_S3").rstrip("/"),
+        access_key_id=get("AWS_ACCESS_KEY_ID"),
+        secret_access_key=get("AWS_SECRET_ACCESS_KEY"),
+        bucket=bucket,
+        prefix=prefix.strip("/"),
     )
 
 
@@ -91,8 +95,13 @@ def try_load_r2_config(
 
 
 def _sigv4_headers(
-    cfg: R2Config, method: str, uri: str, *, query: dict[str, str] | None = None,
-    payload_sha256: str = _EMPTY_SHA256, extra_headers: dict[str, str] | None = None,
+    cfg: R2Config,
+    method: str,
+    uri: str,
+    *,
+    query: dict[str, str] | None = None,
+    payload_sha256: str = _EMPTY_SHA256,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, str]]:
     now = datetime.datetime.now(datetime.UTC)
     amz_date, stamp = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
@@ -100,7 +109,8 @@ def _sigv4_headers(
     qs = "&".join(f"{q(k, safe='-_.~')}={q(v, safe='-_.~')}" for k, v in sorted((query or {}).items()))
     hdrs = {
         "host": urllib.parse.urlparse(cfg.endpoint).netloc,
-        "x-amz-content-sha256": payload_sha256, "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_sha256,
+        "x-amz-date": amz_date,
         **{k.lower(): v.strip() for k, v in (extra_headers or {}).items()},
     }
     keys = sorted(hdrs)
@@ -136,20 +146,14 @@ def r2_put_bytes(
     cfg: R2Config, rel_key: str, data: bytes, *, content_type: str | None = None, client: httpx.Client | None = None
 ) -> None:
     url, headers = _sigv4_headers(
-        cfg, "PUT", _object_uri(cfg, rel_key),
+        cfg,
+        "PUT",
+        _object_uri(cfg, rel_key),
         payload_sha256=hashlib.sha256(data).hexdigest(),
         extra_headers={"content-type": _guess_content_type(rel_key, content_type)},
     )
     with _http_client(client) as http:
         http.put(url, content=data, headers=headers).raise_for_status()
-
-
-def r2_put_file(
-    cfg: R2Config, rel_key: str, local_path: Path, *,
-    content_type: str | None = None, client: httpx.Client | None = None,
-) -> None:
-    ctype = _guess_content_type(local_path.name, content_type)
-    r2_put_bytes(cfg, rel_key, local_path.read_bytes(), content_type=ctype, client=client)
 
 
 def _r2_get(cfg: R2Config, rel_key: str, *, allow_404: bool, client: httpx.Client | None) -> bytes | None:
@@ -172,30 +176,23 @@ def r2_get_bytes_optional(cfg: R2Config, rel_key: str, *, client: httpx.Client |
     return _r2_get(cfg, rel_key, allow_404=True, client=client)
 
 
-def r2_list_keys(cfg: R2Config, subprefix: str = "", *, client: httpx.Client | None = None) -> list[str]:
-    prefix = _full_key(cfg, subprefix)
-    if (subprefix.endswith("/") and not prefix.endswith("/")) or (not subprefix and cfg.prefix):
-        prefix = f"{prefix.rstrip('/')}/"
-    strip, keys, token = (f"{cfg.prefix}/" if cfg.prefix else ""), [], None
-    with _http_client(client, timeout=60.0) as http:
-        while True:
-            params = {"list-type": "2", "prefix": prefix} | ({"continuation-token": token} if token else {})
-            url, headers = _sigv4_headers(cfg, "GET", f"/{cfg.bucket}", query=params)
-            resp = http.get(url, headers=headers)
-            resp.raise_for_status()
-            root = ET.fromstring(resp.text)
-            ns = f"{{{root.tag.split('}')[0].strip('{')}}}" if "}" in root.tag else ""
-            keys.extend(el.text.removeprefix(strip) for el in root.findall(f"{ns}Contents/{ns}Key") if el.text)
-            trunc, nxt = root.find(f"{ns}IsTruncated"), root.find(f"{ns}NextContinuationToken")
-            token = nxt.text if nxt is not None else None
-            if trunc is None or (trunc.text or "").lower() != "true" or not token:
-                break
-    return keys
+def resolve_cache_dir(env_var: str, *parts: str, cache_dir: Path | str | None = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    if override := os.environ.get(env_var):
+        return Path(override).expanduser()
+    base = os.environ.get("XDG_CACHE_HOME", "")
+    root = Path(base) if base and Path(base).is_absolute() else Path.home() / ".cache"
+    return root.joinpath("mufold", *parts)
 
 
 def download_bundle_file(
-    rel_key: str, dest: Path, *, base_url: str = DEFAULT_PUBLIC_URL,
-    r2_cfg: R2Config | None = None, client: httpx.Client | None = None,
+    rel_key: str,
+    dest: Path,
+    *,
+    base_url: str = DEFAULT_PUBLIC_URL,
+    r2_cfg: R2Config | None = None,
+    client: httpx.Client | None = None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     with _http_client(client, follow_redirects=True) as http:
@@ -217,3 +214,28 @@ def download_bundle_file(
         tmp.write_bytes(data)
         tmp.replace(dest)
     return dest
+
+
+def ensure_bundle_files(
+    rel_paths: Sequence[str],
+    *,
+    root: Path,
+    base_url: str,
+    r2_bucket: str = DEFAULT_BUCKET,
+    r2_prefix: str = DEFAULT_PREFIX,
+    local_only: bool = False,
+    r2_cfg: R2Config | None = None,
+    client: httpx.Client | None = None,
+    missing_label: str = "frozen benchmark file",
+    downloader: Callable[..., Path] = download_bundle_file,
+) -> dict[str, Path]:
+    r2 = r2_cfg if r2_cfg is not None else try_load_r2_config(bucket=r2_bucket, prefix=r2_prefix)
+    out: dict[str, Path] = {}
+    for rel in dict.fromkeys(rel_paths):
+        local = root / rel
+        if not local.is_file():
+            if local_only:
+                raise FileNotFoundError(f"missing {missing_label} {local} (local_only=True)")
+            downloader(rel, local, base_url=base_url, r2_cfg=r2, client=client)
+        out[rel] = local
+    return out

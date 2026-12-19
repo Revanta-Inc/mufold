@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mufold_bench._report import emit_markdown, filter_df, fmt_float, fmt_sci, md_table, source_label
+
 _GROUP_KEYS = ["model", "target_id", "binder_length", "seed"]
 _BADGES = {"pass": "PASS", "skipped": "SKIP", "skip": "SKIP", "error": "**ERROR**"}
 _TABLES = {
@@ -69,8 +71,6 @@ def _reconstruct_table(df: Any | None, tier: int, name: str, col: str, container
 
 def load_records(source: str | Path, *, device: str | None = None) -> list[dict[str, Any]]:
     """Load gradient records from a Parquet directory or an ``r2:releases/<ver>`` prefix."""
-    import polars as pl
-
     from mufold_bench._store import GRADIENTS_DESCENT_TABLE, GRADIENTS_FD_TABLE, GRADIENTS_PARITY_TABLE, read_table
 
     raw, out = str(source), []
@@ -91,19 +91,8 @@ def load_records(source: str | Path, *, device: str | None = None) -> list[dict[
             if not fpath.is_file():
                 continue
             df = read_table(fpath, table=table)
-        df = df.filter(pl.col("device") == device) if device else df
-        out.extend(_reconstruct_table(df, tier, name, col, container))
+        out.extend(_reconstruct_table(filter_df(df, {"device": device}), tier, name, col, container))
     return out
-
-
-def _fmt(val: float | None, digits: int = 4) -> str:
-    return "-" if val is None else f"{val:.{digits}f}"
-
-
-def _sci(val: float | None) -> str:
-    if val is None:
-        return "-"
-    return "0" if val == 0.0 else (f"{val:.2e}" if (abs(val) < 1e-3 or abs(val) >= 1e4) else f"{val:.4f}")
 
 
 def _badge(status: str | None) -> str:
@@ -138,13 +127,23 @@ def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = N
             for path, p in (r1.get("paths") or {}).items():
                 if p.get("status") == "fail":
                     failures.append(
-                        f"`{m}` Tier 1 `fd/{path}`: max_rel_err={_sci(p.get('max_dir_rel_err'))}, "
-                        f"dir_cos={_fmt(p.get('dir_cosine'), 5)}"
+                        f"`{m}` Tier 1 `fd/{path}`: max_rel_err={fmt_sci(p.get('max_dir_rel_err'))}, "
+                        f"dir_cos={fmt_float(p.get('dir_cosine'), 5)}"
                     )
-                t1.append(_row([f"`{m}`", path], p, 4, [
-                    _sci(p.get("max_dir_rel_err")), _fmt(p.get("dir_cosine"), 5), _fmt(p.get("grad_jit_cosine"), 5),
-                    _fmt(p.get("wall_s"), 1), _badge(p.get("status")),
-                ]))
+                t1.append(
+                    _row(
+                        [f"`{m}`", path],
+                        p,
+                        4,
+                        [
+                            fmt_sci(p.get("max_dir_rel_err")),
+                            fmt_float(p.get("dir_cosine"), 5),
+                            fmt_float(p.get("grad_jit_cosine"), 5),
+                            fmt_float(p.get("wall_s"), 1),
+                            _badge(p.get("status")),
+                        ],
+                    )
+                )
         if (r2 := recs[1]) is not None:
             if r2.get("status") == "error":
                 t2.append([f"`{m}`", *["-"] * 8, "**ERROR**"])
@@ -155,28 +154,54 @@ def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = N
                 for cname, c in (p.get("comparisons") or {}).items():
                     if c.get("status") == "fail":
                         failures.append(
-                            f"`{m}` Tier 2 `parity/{path}/{cname}`: cos={_fmt(c.get('cosine'), 5)}, "
-                            f"norm_ratio={_fmt(c.get('norm_ratio'))}, rel_l2={_sci(c.get('rel_l2'))}"
+                            f"`{m}` Tier 2 `parity/{path}/{cname}`: cos={fmt_float(c.get('cosine'), 5)}, "
+                            f"norm_ratio={fmt_float(c.get('norm_ratio'), 4)}, rel_l2={fmt_sci(c.get('rel_l2'))}"
                         )
-                    t2.append(_row([f"`{m}`", path, f"`{cname}`"], c, 6, [
-                        _fmt(c.get("cosine"), 5), _fmt(c.get("norm_ratio")), _sci(c.get("rel_l2")),
-                        _sci(c.get("max_abs")), str(c.get("finite")), _fmt(c.get("wall_s"), 1), _badge(c.get("status")),
-                    ]))
+                    t2.append(
+                        _row(
+                            [f"`{m}`", path, f"`{cname}`"],
+                            c,
+                            6,
+                            [
+                                fmt_float(c.get("cosine"), 5),
+                                fmt_float(c.get("norm_ratio"), 4),
+                                fmt_sci(c.get("rel_l2")),
+                                fmt_sci(c.get("max_abs")),
+                                str(c.get("finite")),
+                                fmt_float(c.get("wall_s"), 1),
+                                _badge(c.get("status")),
+                            ],
+                        )
+                    )
         if (r3 := recs[2]) is not None:
             if r3.get("status") == "error":
                 t3.append([f"`{m}`", *["-"] * 5, "**ERROR**"])
             for mname, d in (r3.get("modes") or {}).items():
-                loss_s = f"{_fmt(d.get('loss_init'))} -> {_fmt(d.get('loss_final'))} ({_fmt(d.get('loss_delta'))})"
+                loss_s = (
+                    f"{fmt_float(d.get('loss_init'), 4)} -> {fmt_float(d.get('loss_final'), 4)} "
+                    f"({fmt_float(d.get('loss_delta'), 4)})"
+                )
                 if d.get("status") == "fail":
                     failures.append(f"`{m}` Tier 3 `descent/{mname}`: {d.get('error') or loss_s}")
-                t3.append(_row([f"`{m}`", f"`{mname}`"], d, 4, [
-                    str(d.get("n_steps", "-")), loss_s, str(d.get("simplex_valid")),
-                    _fmt(d.get("wall_s"), 1), _badge(d.get("status")),
-                ]))
+                t3.append(
+                    _row(
+                        [f"`{m}`", f"`{mname}`"],
+                        d,
+                        4,
+                        [
+                            str(d.get("n_steps", "-")),
+                            loss_s,
+                            str(d.get("simplex_valid")),
+                            fmt_float(d.get("wall_s"), 1),
+                            _badge(d.get("status")),
+                        ],
+                    )
+                )
 
     passed = bool(by_key) and not failures
     lines = [
-        f"# Gradient Verification Report (`{label}`)" if label else "# Gradient Verification Report", "",
+        f"# Gradient Verification Report (`{label}`)" if label else "# Gradient Verification Report",
+        "",
         f"- **Overall gate status**: **{'PASS' if passed else 'FAIL'}**",
         f"- **Records**: {len(by_key)} `(model, tier)` results across {len(models)} model(s)",
         f"- **Target**: `{meta.get('target_id', '-')}` "
@@ -187,10 +212,7 @@ def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = N
     for key, rows in (("summary", summary), ("t1", t1), ("t2", t2), ("t3", t3)):
         if rows:
             heading, cols_spec = _TABLES[key]
-            cols = cols_spec.split("|")
-            hdr = "| " + " | ".join(c.rstrip(":") for c in cols) + " |"
-            sep = "|" + "|".join("---:" if c.endswith(":") else "---" for c in cols) + "|"
-            lines.extend(["", heading, "", hdr, sep, *("| " + " | ".join(r) + " |" for r in rows)])
+            lines.extend(["", heading, "", *md_table(cols_spec.split("|"), rows)])
     if failures:
         lines.extend(["", "## Gate Failures", *(f"- {f}" for f in failures)])
     return GradientReport(markdown="\n".join(lines) + "\n", failures=tuple(failures), n_records=len(by_key))
@@ -206,12 +228,9 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    label = Path(args.source.rstrip("/")).name or "gradients"
+    label = source_label(args.source, use_name=True, default="gradients")
     report = render_report(load_records(args.source, device=args.device), label=label)
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(report.markdown, encoding="utf-8")
-    print(report.markdown, end="")
+    emit_markdown(report.markdown, args.out)
     return 0 if report.passed else 1
 
 

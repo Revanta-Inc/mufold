@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
 from mufold.job import Assembly, Entry, Ligand, Protein
-from mufold_bench._r2 import DEFAULT_BUCKET, download_bundle_file, try_load_r2_config
+from mufold_bench._common import resolve_csv, trim_a3m
+from mufold_bench._r2 import DEFAULT_BUCKET, download_bundle_file, ensure_bundle_files, resolve_cache_dir
 from mufold_bench.perf._accel import HardwareProfile
 
 CACHE_ENV, BUNDLE_URL_ENV = "MUFOLD_PERF_CACHE", "MUFOLD_PERF_URL"
@@ -94,29 +95,16 @@ MODEL_SPECS: dict[str, ModelBenchSpec] = {
 ALL_MODELS: tuple[str, ...] = tuple(MODEL_SPECS)
 
 
-def resolve_csv(
-    spec: str | Sequence[str], allowed: Sequence[str], default: tuple[str, ...], label: str
-) -> tuple[str, ...]:
-    items = [spec] if isinstance(spec, str) else list(spec)
-    tokens = [part.strip().lower() for item in items for part in item.split(",") if part.strip()]
-    if not tokens or "all" in tokens:
-        return default
-    out: list[str] = []
-    for tok in tokens:
-        if tok not in allowed:
-            raise ValueError(f"unknown {label} {tok!r}; expected one of: {', '.join(allowed)}")
-        if tok not in out:
-            out.append(tok)
-    return tuple(out)
-
-
 def resolve_model_names(spec: str | Sequence[str]) -> tuple[str, ...]:
     return resolve_csv(spec, ALL_MODELS, ALL_MODELS, "perf benchmark model")
 
 
 def resolve_msa_modes(spec: ModelBenchSpec, option: MsaModeOption) -> tuple[MsaMode, ...]:
     modes: dict[str, tuple[MsaMode, ...]] = {
-        "default": (spec.default_msa_mode,), "msa": ("msa",), "seq": ("seq",), "both": ("msa", "seq"),
+        "default": (spec.default_msa_mode,),
+        "msa": ("msa",),
+        "seq": ("seq",),
+        "both": ("msa", "seq"),
     }
     if option not in modes:
         raise ValueError(f"unknown msa_mode {option!r}; expected default, msa, seq, or both")
@@ -124,29 +112,30 @@ def resolve_msa_modes(spec: ModelBenchSpec, option: MsaModeOption) -> tuple[MsaM
 
 
 def _cache_dir(cache_dir: Path | str | None = None) -> Path:
-    if cache_dir is not None:
-        return Path(cache_dir).expanduser()
-    if override := os.environ.get(CACHE_ENV):
-        return Path(override).expanduser()
-    base = os.environ.get("XDG_CACHE_HOME", "")
-    root = Path(base) if base and Path(base).is_absolute() else Path.home() / ".cache"
-    return root / "mufold" / "perf" / "v1"
+    return resolve_cache_dir(CACHE_ENV, "perf", "v1", cache_dir=cache_dir)
 
 
 def _load_msa(rel: str, root: Path, *, local_only: bool) -> str:
-    local = root / rel
-    if not local.is_file():
-        if local_only:
-            raise FileNotFoundError(f"missing frozen perf MSA {local} (local_only=True)")
-        url = os.environ.get(BUNDLE_URL_ENV, DEFAULT_PUBLIC_URL)
-        r2_cfg = try_load_r2_config(bucket=DEFAULT_BUCKET, prefix=DEFAULT_PREFIX)
-        download_bundle_file(rel, local, base_url=url, r2_cfg=r2_cfg)
-    return local.read_text(encoding="utf-8")
+    url = os.environ.get(BUNDLE_URL_ENV, DEFAULT_PUBLIC_URL)
+    return ensure_bundle_files(
+        (rel,),
+        root=root,
+        base_url=url,
+        r2_bucket=DEFAULT_BUCKET,
+        r2_prefix=DEFAULT_PREFIX,
+        local_only=local_only,
+        missing_label="frozen perf MSA",
+        downloader=download_bundle_file,
+    )[rel].read_text(encoding="utf-8")
 
 
 def build_job(
-    target_name: str, *, msa_mode: MsaMode = "msa", include_paired: bool = True,
-    cache_dir: Path | str | None = None, local_only: bool = False,
+    target_name: str,
+    *,
+    msa_mode: MsaMode = "msa",
+    include_paired: bool = True,
+    cache_dir: Path | str | None = None,
+    local_only: bool = False,
 ) -> Assembly:
     """Build an ``Assembly`` for a pinned target, loading frozen ``.a3m`` MSAs in ``msa`` mode."""
     key = target_name.strip().lower()
@@ -165,26 +154,23 @@ def build_job(
 
 
 def build_design_job(
-    target_name: str, *, msa_mode: MsaMode = "msa", max_msa_rows: int = 64,
-    cache_dir: Path | str | None = None, local_only: bool = False,
+    target_name: str,
+    *,
+    msa_mode: MsaMode = "msa",
+    max_msa_rows: int = 64,
+    cache_dir: Path | str | None = None,
+    local_only: bool = False,
 ) -> Assembly:
     """Build a compact target + 12-aa binder ``Assembly`` derived from ``TARGETS``."""
     key = target_name.strip().lower()
     if key not in DESIGN_TARGETS:
         raise KeyError(f"unknown design perf target {target_name!r}")
     target_seq, _, unp_rel, _ = TARGETS[DESIGN_TARGETS[key]][0][0]
-    target_msa: str | None = None
-    if msa_mode == "msa":
-        if max_msa_rows < 1:
-            raise ValueError("max_msa_rows must be >= 1")
-        lines, seen = [], 0
-        for line in _load_msa(unp_rel, _cache_dir(cache_dir), local_only=local_only).splitlines():
-            if line.startswith(">"):
-                if seen >= max_msa_rows:
-                    break
-                seen += 1
-            lines.append(line)
-        target_msa = "\n".join(lines) + ("\n" if lines else "")
+    target_msa = (
+        trim_a3m(_load_msa(unp_rel, _cache_dir(cache_dir), local_only=local_only), max_msa_rows)
+        if msa_mode == "msa"
+        else None
+    )
     return Assembly(
         components=(
             Protein(target_seq, ids=("A",), unpaired_msa=target_msa, paired_msa=None),
@@ -204,7 +190,9 @@ def perf_record_to_row(
     table = {"large_n": PERF_LARGE_N_TABLE, "design": PERF_GRADIENTS_TABLE}.get(kind, PERF_INFERENCE_TABLE)
     seed = rec.get("seed") if rec.get("seed") is not None else env.get("seed")
     row: dict[str, Any] = {
-        **env, **rec, **meta_defaults(rec, env=env),
+        **env,
+        **rec,
+        **meta_defaults(rec, env=env),
         "runner": rec.get("runner") or env.get("runner") or "mufold",
         "model": str(rec["model"]).strip().lower(),
         "precision": rec.get("precision") or env.get("precision") or "bf16",

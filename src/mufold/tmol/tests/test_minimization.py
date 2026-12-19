@@ -6,11 +6,10 @@ import numpy as np
 import pytest
 
 from mufold.tmol import MinimizationOptions, minimize, prepare, relax
-from mufold.tmol.minimization import _armijo_linesearch, _history_direction, lbfgs_two_loop
 from mufold.tmol.nonbonded import REFERENCE_REVISION
 from mufold.tmol.tests.test_nonbonded import structure
 
-from ._fixtures import fixture_path, load_fixture
+from ._fixtures import load_fixture
 
 pytestmark = pytest.mark.usefixtures("on_cpu")
 
@@ -21,116 +20,6 @@ def fixture(name):
 
 def options(data, **overrides):
     return MinimizationOptions(**(json.loads(str(data["options"])) | overrides))
-
-
-@pytest.mark.parametrize("capacity", [1, 4, 7])
-def test_history_products_follow_insertions_wraps_rejected_curvature_and_resets(capacity):
-    n = 19
-    base = jnp.linspace(0.2, 1.3, n)
-    axis = jnp.linspace(-0.8, 0.9, n)
-    diagonal = jnp.linspace(0.7, 2.1, n)
-    previous_gradient, reference = base * diagonal, base
-    directions = jnp.zeros((capacity, n))
-    steps = jnp.zeros_like(directions)
-    count = start = jnp.int32(0)
-    before = jax.config.x64_enabled
-    with jax.enable_x64():
-        gram = jnp.zeros((capacity, capacity), jnp.float64)
-    for iteration in range(40):
-        t = iteration - 1 if iteration and iteration % 5 == 0 else iteration
-        point = base + 0.025 * t * axis
-        gradient = diagonal * point
-        with jax.enable_x64():
-            direction, _, directions, steps, count, start, reference, finite, gram = _history_direction(
-                gradient,
-                previous_gradient,
-                point,
-                reference,
-                directions,
-                steps,
-                count,
-                start,
-                np.bool_(iteration > 0),
-                np.bool_(iteration in (13, 31)),
-                np.bool_(False),
-                gram,
-            )
-        assert bool(finite)
-        assert np.asarray(gram).dtype == np.float64
-        expected = np.asarray(steps, np.float64) @ np.asarray(directions, np.float64).T
-        np.testing.assert_allclose(gram, expected, atol=1e-11, rtol=2e-12)
-        np.testing.assert_allclose(
-            direction, lbfgs_two_loop(gradient, directions, steps, int(start)), atol=2e-6, rtol=2e-6
-        )
-        previous_gradient = gradient
-    assert jax.config.x64_enabled == before
-
-
-def test_nonfinite_slope_clears_cached_history_products_before_recovery():
-    steps = jnp.eye(4, 19)
-    directions = 2 * steps
-    gradient = jnp.full(19, 1e30)
-    point = jnp.zeros(19)
-    with jax.enable_x64():
-        gram = steps.astype(jnp.float64) @ directions.astype(jnp.float64).T
-        result = _history_direction(
-            gradient,
-            gradient,
-            point,
-            point,
-            directions,
-            steps,
-            jnp.int32(4),
-            jnp.int32(2),
-            np.bool_(False),
-            np.bool_(False),
-            np.bool_(False),
-            gram,
-        )
-    assert not bool(result[7])
-    assert int(result[4]) == int(result[5]) == 0
-    for value in (result[2], result[3], result[8]):
-        np.testing.assert_array_equal(value, 0)
-
-
-@pytest.mark.parity
-def test_compact_direction_matches_native_circular_and_absent_history():
-    data = fixture("history")
-    assert str(data["revision"]) == REFERENCE_REVISION
-    before = jax.config.x64_enabled
-    for start in range(len(data["steps"])):
-        direction = lbfgs_two_loop(
-            jnp.asarray(data["gradient"]), jnp.asarray(data["directions"]), jnp.asarray(data["steps"]), start
-        )
-        np.testing.assert_allclose(direction, data["expected"][start], atol=2e-6, rtol=1e-6)
-    assert jax.config.x64_enabled == before
-    zero = jnp.zeros_like(jnp.asarray(data["steps"]))
-    np.testing.assert_array_equal(lbfgs_two_loop(jnp.asarray(data["gradient"]), zero, zero), -data["gradient"])
-
-
-@pytest.mark.parity
-def test_armijo_states_match_native_including_nonfinite_trials_and_failure():
-    data = json.loads(fixture_path("minimization", "linesearch.json").read_text())
-    assert data["revision"] == REFERENCE_REVISION
-    for case in data["cases"]:
-        trials = []
-
-        def phi(alpha, case=case, trials=trials):
-            trials.append(alpha)
-            a = np.float32(alpha)
-            if case["tag"] == "failed":
-                return 2.0 if a > 0 else 1.0
-            if case["nonfinite"] and a > 0.1:
-                return float("inf")
-            return float(1 + case["derivative"] * a + 0.5 * case["curvature"] * a**2)
-
-        accepted, _, failed = _armijo_linesearch(
-            phi, 1.0, case["derivative"], case["start"], minstep=1e-8, dtype=np.dtype("float32")
-        )
-        assert accepted == case["accepted"]
-        assert failed == (case["status"] == 3)
-        expected_trials = case["trials"] + ([] if case["trial_is_accepted"] else [case["accepted"]])
-        np.testing.assert_array_equal(trials, expected_trials)
 
 
 @pytest.mark.parity

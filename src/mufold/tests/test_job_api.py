@@ -17,7 +17,6 @@ from mufold import (
     fetch_msas,
 )
 from mufold import cif as pdbx
-from mufold.atom_array import Atom, AtomArray
 from mufold.job import has_chain_break, resolved_chain_ids
 from mufold.models.alphafold2.data.multimer import build_features as af2_build_features
 from mufold.models.alphafold2.data.multimer import chains_from_job as af2_chains_from_job
@@ -30,49 +29,16 @@ from mufold.models.protenix2.data import features_for_job as protenix_features
 from mufold.msa import has_pairing_keys, pairing_key
 from mufold.msa_server import ChainAlignments
 from mufold.pdb import write_pdb
+from mufold.tests._helpers import (
+    ALL_ATOM_FEATURIZERS,
+    CUSTOM_AA_CIF,
+    featurize_all_atom_ports,
+    synthetic_backbone_atoms,
+    synthetic_backbone_template,
+)
 
 _PROT_A = "ACDEFGH"
 _PROT_B = "IKLMNPQ"
-_AA_THREE = {
-    "A": "ALA",
-    "C": "CYS",
-    "D": "ASP",
-    "E": "GLU",
-    "F": "PHE",
-    "G": "GLY",
-    "H": "HIS",
-    "I": "ILE",
-    "K": "LYS",
-    "L": "LEU",
-    "M": "MET",
-    "N": "ASN",
-    "P": "PRO",
-    "Q": "GLN",
-}
-
-
-def _backbone_template_atoms(sequence: str, chain_id: str = "T") -> AtomArray:
-    atoms: list[Atom] = []
-    for idx, letter in enumerate(sequence, start=1):
-        res_name = _AA_THREE[letter]
-        x = float(idx) * 3.8
-        for aname, el, dx, dy in (
-            ("N", "N", -1.2, 0.4),
-            ("CA", "C", 0.0, 0.0),
-            ("C", "C", 1.3, 0.5),
-            ("O", "O", 1.8, 1.6),
-        ):
-            atoms.append(
-                Atom([x + dx, dy, 0.0], chain_id=chain_id, res_id=idx, res_name=res_name, atom_name=aname, element=el)
-            )
-        if letter != "G":
-            atoms.append(
-                Atom([x, -1.2, 0.8], chain_id=chain_id, res_id=idx, res_name=res_name, atom_name="CB", element="C")
-            )
-    arr = AtomArray(len(atoms))
-    for i, atom in enumerate(atoms):
-        arr[i] = atom
-    return arr
 
 
 def test_job_chain_ids_normalization_and_validation():
@@ -128,7 +94,7 @@ def test_job_chain_ids_normalization_and_validation():
 
 
 def test_template_from_file_supports_pdb_cif_bcif_and_gzip(tmp_path: Path):
-    atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
+    atoms = synthetic_backbone_atoms(_PROT_A, chain_id="T")
 
     pdb_path = tmp_path / "tmpl.pdb"
     write_pdb(atoms, pdb_path)
@@ -254,36 +220,7 @@ def test_pairing_key_recognizes_all_standard_header_formats():
 
 
 _CUSTOM_LIG = Component.from_smiles("CCO", code="XET", seed=0)
-_CUSTOM_AA = Component.from_cif(
-    """data_XAA
-_chem_comp.id XAA
-_chem_comp.type 'L-peptide linking'
-_chem_comp.one_letter_code A
-loop_
-_chem_comp_atom.atom_id
-_chem_comp_atom.type_symbol
-_chem_comp_atom.charge
-_chem_comp_atom.pdbx_leaving_atom_flag
-_chem_comp_atom.pdbx_model_Cartn_x_ideal
-_chem_comp_atom.pdbx_model_Cartn_y_ideal
-_chem_comp_atom.pdbx_model_Cartn_z_ideal
-N N 0 N -1.4 0.0 0.0
-CA C 0 N 0.0 0.0 0.0
-C C 0 N 0.5 1.4 0.0
-O O 0 N 0.0 2.5 0.0
-CB C 0 N 0.5 -0.7 1.2
-OXT O 0 Y 1.8 1.5 0.0
-loop_
-_chem_comp_bond.atom_id_1
-_chem_comp_bond.atom_id_2
-_chem_comp_bond.value_order
-N CA SING
-CA C SING
-CA CB SING
-C O DOUB
-C OXT SING
-"""
-)
+_CUSTOM_AA = Component.from_cif(CUSTOM_AA_CIF)
 
 
 def test_single_mixed_job_featurizes_across_all_six_all_atom_ports():
@@ -310,21 +247,7 @@ def test_single_mixed_job_featurizes_across_all_six_all_atom_ports():
         bonds=[Bond(("A", 2, "SG"), ("F", 1, "C1"))],
     )
 
-    boltz = boltz2_features(job, seed=0, augment=False)
-    protenix = protenix_features(job, ref_pos_augment=False)
-    mol1 = mol1_features(job, ref_pos_augment=False)
-    opendde = opendde_features(job, rng=np.random.default_rng(0))
-    promera = promera_features(job, rng=np.random.RandomState(0))
-    esmfold2 = esmfold2_features(job)
-
-    for name, prepared in (
-        ("boltz2", boltz),
-        ("protenix2", protenix),
-        ("mol1", mol1),
-        ("opendde", opendde),
-        ("promera", promera),
-        ("esmfold2", esmfold2),
-    ):
+    for name, prepared in featurize_all_atom_ports(job).items():
         assert prepared.n_atom > 0, name
         assert prepared.n_token > 0, name
         assert set(prepared.atom_array.chain_id.tolist()) == {"A", "B", "C", "D", "E", "F", "G"}, name
@@ -456,7 +379,7 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
     from mufold.models.boltz2.data.msa import chain_msa_from_a3m
     from mufold.models.boltz2.data.structure import build_target
 
-    atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
+    atoms = synthetic_backbone_atoms(_PROT_A, chain_id="T")
     job_t = Assembly([Protein(_PROT_A, ids="A", templates=[Template(atoms, "T", name="template_1")])])
     target_t = build_target(job_t, templates=[BoltzTemplate(atoms, chain_id="A", template_id="T")])
     assert len(target_t.templates) == 2
@@ -490,24 +413,15 @@ def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitope
 
 
 def test_single_template_job_featurizes_across_all_five_template_ports():
-    atoms = _backbone_template_atoms(_PROT_A, chain_id="T")
-    tmpl = Template(atoms, "T", name="synth")
-    job = Assembly([Protein(_PROT_A, ids="A", templates=[tmpl])])
+    job = Assembly([Protein(_PROT_A, ids="A", templates=[synthetic_backbone_template(_PROT_A, name="synth")])])
 
-    boltz = boltz2_features(job, seed=0, augment=False)
-    assert bool(boltz.features["template_mask"].any())
-    assert bool(boltz.features["template_mask_frame"].any())
-
-    protenix = protenix_features(job, ref_pos_augment=False)
-    assert bool(protenix.features["template_pseudo_beta_mask"].any())
-    assert bool(protenix.features["template_backbone_frame_mask"].any())
-
-    mol1 = mol1_features(job, ref_pos_augment=False)
-    assert bool(mol1.features["template_pseudo_beta_mask"].any())
-
-    opendde = opendde_features(job, rng=np.random.default_rng(0))
-    assert bool(opendde.features["template_pseudo_beta_mask"].any())
-    assert bool(opendde.features["template_backbone_frame_mask"].any())
+    prepared = featurize_all_atom_ports(job, ports=("boltz2", "protenix2", "mol1", "opendde"))
+    assert bool(prepared["boltz2"].features["template_mask"].any())
+    assert bool(prepared["boltz2"].features["template_mask_frame"].any())
+    for name in ("protenix2", "opendde"):
+        assert bool(prepared[name].features["template_pseudo_beta_mask"].any()), name
+        assert bool(prepared[name].features["template_backbone_frame_mask"].any()), name
+    assert bool(prepared["mol1"].features["template_pseudo_beta_mask"].any())
 
     af2_chains, af2_pairing = af2_chains_from_job(job)
     af2_feats = af2_build_features(af2_chains, pairing=af2_pairing)
@@ -515,34 +429,24 @@ def test_single_template_job_featurizes_across_all_five_template_ports():
 
 
 def test_capability_rejections_across_ports():
-    tmpl_job = Assembly([Protein(_PROT_A, ids="A", templates=[Template(_backbone_template_atoms(_PROT_A), "T")])])
-    for fn in (
-        lambda: promera_features(tmpl_job, rng=np.random.RandomState(0)),
-        lambda: esmfold2_features(tmpl_job),
-    ):
+    tmpl_job = Assembly([Protein(_PROT_A, ids="A", templates=[synthetic_backbone_template(_PROT_A)])])
+    for port in ("promera", "esmfold2"):
         with pytest.raises(ValueError, match="template"):
-            fn()
+            ALL_ATOM_FEATURIZERS[port](tmpl_job)
 
     rna_msa_job = Assembly([RNA("ACGU", ids="R", unpaired_msa=">q\nACGU\n>h1\nACGA\n")])
-    for fn in (
-        lambda: boltz2_features(rna_msa_job, seed=0, augment=False),
-        lambda: esmfold2_features(rna_msa_job),
-    ):
+    for port in ("boltz2", "esmfold2"):
         with pytest.raises(ValueError, match="RNA MSA"):
-            fn()
+            ALL_ATOM_FEATURIZERS[port](rna_msa_job)
 
     cb_job = Assembly([Protein("ACDE:FGHI", ids="A")])
-    assert esmfold2_features(cb_job).n_token == 8
+    assert ALL_ATOM_FEATURIZERS["esmfold2"](cb_job).n_token == 8
     for fn in (
-        lambda: boltz2_features(cb_job, seed=0, augment=False),
-        lambda: protenix_features(cb_job, ref_pos_augment=False),
-        lambda: mol1_features(cb_job, ref_pos_augment=False),
-        lambda: opendde_features(cb_job, rng=np.random.default_rng(0)),
-        lambda: promera_features(cb_job, rng=np.random.RandomState(0)),
-        lambda: af2_chains_from_job(cb_job),
+        *(ALL_ATOM_FEATURIZERS[p] for p in ("boltz2", "protenix2", "mol1", "opendde", "promera")),
+        af2_chains_from_job,
     ):
         with pytest.raises(ValueError, match="chain breaks"):
-            fn()
+            fn(cb_job)
 
     with pytest.raises(ValueError, match="ligand"):
         af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A"), Ligand("ATP", ids="B")]))
@@ -587,41 +491,33 @@ def test_cyclic_polymers_across_all_ports():
     single_cyc = Assembly([Protein(seq, ids="A", cyclic=True)])
     single_lin = Assembly([Protein(seq, ids="A", cyclic=False)])
 
-    # Boltz-2 (native reference)
-    boltz = boltz2_features(mixed, seed=0, augment=False)
-    assert np.all(boltz.features["cyclic_period"][:n] == n)
-    assert np.all(boltz.features["cyclic_period"][n:] == 0)
+    all_atom = featurize_all_atom_ports(mixed)
 
-    # Protenix-2 & Mol-1 (bond + relpos)
-    for featurize_fn in (protenix_features, mol1_features):
-        built = featurize_fn(mixed, ref_pos_augment=False)
-        f = built.features
-        assert f["token_bonds"][0, n - 1] == 1.0
-        assert f["token_bonds"][n - 1, 0] == 1.0
-        assert f["token_bonds"][n, 2 * n - 1] == 0.0
-        assert np.all(f["cyclic_period"][:n] == n)
-        assert np.all(f["cyclic_period"][n:] == 0)
-        assert f["entity_id"][0] != f["entity_id"][n]
-        chain_a = built.atom_array[built.atom_array.chain_id == "A"]
-        chain_b = built.atom_array[built.atom_array.chain_id == "B"]
-        assert "OXT" not in chain_a.atom_name
-        assert "OXT" in chain_b.atom_name
-        padded = protenix_pad(f, tokens=2 * n + 2, atoms=built.n_atom + 4)
+    # All-atom ports with cyclic_period (Boltz-2, Protenix-2, Mol-1, OpenDDE, Promera)
+    for name in ("boltz2", "protenix2", "mol1", "opendde", "promera"):
+        f = all_atom[name].features
+        assert np.all(f["cyclic_period"][:n] == n), name
+        assert np.all(f["cyclic_period"][n:] == 0), name
+    for name in ("protenix2", "mol1", "opendde", "promera"):
+        f = all_atom[name].features
+        assert f["token_bonds"][0, n - 1] == 1, name
+        assert f["token_bonds"][n - 1, 0] == 1, name
+        assert f["token_bonds"][n, 2 * n - 1] == 0, name
+    for name in ("protenix2", "mol1", "opendde"):
+        built = all_atom[name]
+        assert "OXT" not in built.atom_array[built.atom_array.chain_id == "A"].atom_name, name
+        assert "OXT" in built.atom_array[built.atom_array.chain_id == "B"].atom_name, name
+    for name in ("protenix2", "mol1"):
+        built = all_atom[name]
+        assert built.features["entity_id"][0] != built.features["entity_id"][n]
+        padded = protenix_pad(built.features, tokens=2 * n + 2, atoms=built.n_atom + 4)
         assert np.all(padded["cyclic_period"][2 * n :] == 0)
 
-    # OpenDDE (bond + relpos)
-    odd = opendde_features(mixed, rng=np.random.default_rng(0))
+    # OpenDDE padding + cyclic backbone neighbors wrapping across the head-to-tail junction
+    odd = all_atom["opendde"]
     f = odd.features
-    assert f["token_bonds"][0, n - 1] == 1.0
-    assert f["token_bonds"][n - 1, 0] == 1.0
-    assert f["token_bonds"][n, 2 * n - 1] == 0.0
-    assert np.all(f["cyclic_period"][:n] == n)
-    assert np.all(f["cyclic_period"][n:] == 0)
-    assert "OXT" not in odd.atom_array[odd.atom_array.chain_id == "A"].atom_name
-    assert "OXT" in odd.atom_array[odd.atom_array.chain_id == "B"].atom_name
     odd_pad = opendde_pad(f, tokens=2 * n + 2, atoms=odd.n_atom + 4, structural_tokens=odd.n_structural_token + 2)
     assert np.all(odd_pad["cyclic_period"][2 * n :] == 0)
-    # Cyclic backbone neighbors wrap across the head-to-tail junction (residue 1 <-> residue n).
     a_res1 = np.flatnonzero(f["parent_residue_idx"] == 0)
     a_resn = np.flatnonzero(f["parent_residue_idx"] == n - 1)
     assert np.all(f["prev_parent_residue_idx"][a_res1] == n - 1)
@@ -629,25 +525,18 @@ def test_cyclic_polymers_across_all_ports():
     b_res1 = np.flatnonzero(f["parent_residue_idx"] == n)
     assert np.all(f["prev_parent_residue_idx"][b_res1] == -1)
 
-    # Promera (bond + relpos)
-    pm = promera_features(mixed, rng=np.random.RandomState(0))
-    f = pm.features
-    assert f["token_bonds"][0, n - 1] == 1
-    assert f["token_bonds"][n - 1, 0] == 1
-    assert f["token_bonds"][n, 2 * n - 1] == 0
-    assert np.all(f["cyclic_period"][:n] == n)
-    assert np.all(f["cyclic_period"][n:] == 0)
-    pm_pad = promera_pad(f, tokens=2 * n + 2, atoms=((len(f["ref_pos"]) + 31) // 32) * 32)
+    # Promera padding
+    pm_f = all_atom["promera"].features
+    pm_pad = promera_pad(pm_f, tokens=2 * n + 2, atoms=((len(pm_f["ref_pos"]) + 31) // 32) * 32)
     assert np.all(pm_pad["cyclic_period"][2 * n :] == 0)
 
     # ESMFold2 (bond-only, distinct entities for cyclic vs linear)
-    esm = esmfold2_features(mixed)
-    f = esm.features
-    assert f["token_bonds"][0, n - 1, 0] == 1.0
-    assert f["token_bonds"][n - 1, 0, 0] == 1.0
-    assert f["token_bonds"][n, 2 * n - 1, 0] == 0.0
-    assert f["entity_id"][0] != f["entity_id"][n]
-    assert "cyclic_period" not in f
+    esm_f = all_atom["esmfold2"].features
+    assert esm_f["token_bonds"][0, n - 1, 0] == 1.0
+    assert esm_f["token_bonds"][n - 1, 0, 0] == 1.0
+    assert esm_f["token_bonds"][n, 2 * n - 1, 0] == 0.0
+    assert esm_f["entity_id"][0] != esm_f["entity_id"][n]
+    assert "cyclic_period" not in esm_f
 
     # AlphaFold2 (relpos-only, DeepMind + ColabFold, monomer + multimer)
     af2_chains, af2_pairing = af2_chains_from_job(mixed)
@@ -692,15 +581,12 @@ def test_cyclic_polymers_across_all_ports():
 
     # Cyclic DNA/RNA + explicit redundant head-to-tail bond idempotence.
     cyc_dna = Assembly([DNA("ACGT", ids="A", cyclic=True)], bonds=[Bond(("A", 4, "O3'"), ("A", 1, "P"))])
-    for featurize_fn in (protenix_features, mol1_features):
-        dna_f = featurize_fn(cyc_dna, ref_pos_augment=False)
-        assert dna_f.features["token_bonds"][0, 3] == 1.0
-        assert "OP3" not in dna_f.atom_array.atom_name
-    dna_odd = opendde_features(cyc_dna, rng=np.random.default_rng(0))
-    assert dna_odd.features["token_bonds"][0, 3] == 1.0
-    assert "OP3" not in dna_odd.atom_array.atom_name
-    assert promera_features(cyc_dna, rng=np.random.RandomState(0)).features["token_bonds"][0, 3] == 1
-    assert esmfold2_features(cyc_dna).features["token_bonds"][0, 3, 0] == 1.0
+    dna_by_port = featurize_all_atom_ports(cyc_dna, ports=("protenix2", "mol1", "opendde", "promera", "esmfold2"))
+    for name in ("protenix2", "mol1", "opendde"):
+        assert dna_by_port[name].features["token_bonds"][0, 3] == 1.0, name
+        assert "OP3" not in dna_by_port[name].atom_array.atom_name, name
+    assert dna_by_port["promera"].features["token_bonds"][0, 3] == 1
+    assert dna_by_port["esmfold2"].features["token_bonds"][0, 3, 0] == 1.0
 
     # Model-level circular rel_pos wrapping: chain A (cyclic) wraps (1, n) -> +1, chain B (linear) stays unwrapped.
     key = jax.random.key(0)

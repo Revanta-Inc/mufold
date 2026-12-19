@@ -1,5 +1,4 @@
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Literal, Self
 
 import equinox as eqx
@@ -7,7 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .evaluation import EvaluationOptions, StructureDesignLoss
+from .evaluation import StructureDesignLoss, matmul_precision_scope
 from .losses import loss_weight
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
 from .structure import (
@@ -20,6 +19,8 @@ from .structure import (
     OutputLoss,
     StructureOutput,
     WithinBinderContact,
+    _CompositeOutputLoss,
+    check_distogram_cutoffs,
     with_loss,
 )
 
@@ -165,38 +166,14 @@ def _leaves(
         yield path, loss, weight
 
 
-class _RoutedLoss(OutputLoss):
+class _RoutedLoss(_CompositeOutputLoss):
     terms: tuple[OutputLoss, ...]
     weights: tuple[jax.Array, ...]
     paths: tuple[tuple[int, ...], ...] = eqx.field(static=True)
 
     @property
-    def requires_structure(self) -> bool:
-        required = self.requirements
-        return required.backbone or required.coordinates or required.ligand_context or required.sidechain_context
-
-    @property
-    def requires_confidence(self) -> bool:
-        return self.requirements.confidence
-
-    @property
-    def requires_sequence(self) -> bool:
-        return any(term.requires_sequence for term in self.terms)
-
-    @property
-    def backbone_atoms(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(atom for term in self.terms for atom in term.backbone_atoms))
-
-    @property
-    def requirements(self) -> OutputRequirements:
-        required = OutputRequirements()
-        for term in self.terms:
-            required |= term.requirements
-        return required
-
-    @property
-    def distogram_cutoffs(self) -> tuple[float, ...]:
-        return tuple(cutoff for term in self.terms for cutoff in term.distogram_cutoffs)
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        return self.terms
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         total, aux = 0.0, {}
@@ -215,34 +192,13 @@ class _RoutedLoss(OutputLoss):
         return total, aux
 
 
-class _MemberLoss(OutputLoss):
+class _MemberLoss(_CompositeOutputLoss):
     routed: OutputLoss
     explicit: OutputLoss
 
     @property
-    def requires_structure(self) -> bool:
-        required = self.requirements
-        return required.backbone or required.coordinates or required.ligand_context or required.sidechain_context
-
-    @property
-    def requires_confidence(self) -> bool:
-        return self.requirements.confidence
-
-    @property
-    def requires_sequence(self) -> bool:
-        return self.routed.requires_sequence or self.explicit.requires_sequence
-
-    @property
-    def backbone_atoms(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys((*self.routed.backbone_atoms, *self.explicit.backbone_atoms)))
-
-    @property
-    def requirements(self) -> OutputRequirements:
-        return self.routed.requirements | self.explicit.requirements
-
-    @property
-    def distogram_cutoffs(self) -> tuple[float, ...]:
-        return (*self.routed.distogram_cutoffs, *self.explicit.distogram_cutoffs)
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        return (self.routed, self.explicit)
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         total, aux = 0.0, {}
@@ -257,13 +213,13 @@ class _MemberLoss(OutputLoss):
                 parts = list(metrics.values())
             else:
                 # Grouped terms already record each leaf's loss; a single leaf term records its own here.
-                parts = [metrics if isinstance(terms, (_RoutedLoss, _MemberLoss)) else with_loss(metrics, value)]
+                parts = [metrics if isinstance(terms, _CompositeOutputLoss) else with_loss(metrics, value)]
             aux.update((str(index), metric) for index, metric in enumerate(parts, start=len(aux)))
         return total, aux
 
 
 def _is_grouped(loss: OutputLoss) -> bool:
-    return isinstance(loss, (OutputCombination, _RoutedLoss, _MemberLoss))
+    return isinstance(loss, _CompositeOutputLoss)
 
 
 def _selected(loss: OutputLoss, paths: tuple[tuple[int, ...], ...]) -> OutputLoss | None:
@@ -354,14 +310,8 @@ def _check_member_boundaries(member: StructureDesignLoss, edges: jax.Array, memb
     if boundaries is None:
         return
     _check_boundaries(boundaries, edges)
-    bounds = _concrete(boundaries)
-    if bounds is None or member_terms is None:
-        return
-    last = float(bounds[-1])
-    for cutoff in member_terms.distogram_cutoffs:
-        value = _check_cutoff(cutoff, "distogram cutoff")
-        if value is not None and value > last:
-            raise ValueError(f"distogram cutoff {value:g} A exceeds the member's last finite boundary, {last:g} A")
+    if member_terms is not None:
+        check_distogram_cutoffs(member_terms.distogram_cutoffs, boundaries, label="member's last finite boundary")
 
 
 def _check_weights(weights: Sequence[float], members: int) -> tuple[float, ...]:
@@ -473,11 +423,6 @@ def _per_design(aux: Any, *, sampled: bool) -> Any:
     if sampled:
         return jax.tree.map(lambda leaf: leaf.mean(0), aux["samples"])
     return aux
-
-
-def _precision(evaluation: EvaluationOptions) -> AbstractContextManager:
-    precision = evaluation.matmul_precision
-    return nullcontext() if precision is None else jax.default_matmul_precision(precision)
 
 
 class PooledDistogramLoss(StructureDesignLoss):
@@ -621,7 +566,7 @@ class PooledDistogramLoss(StructureDesignLoss):
         if sequence.shape != (self.design_length, 20):
             raise ValueError("expected [L_design,20]")
         self.validate_requirements()
-        with _precision(self.evaluation):
+        with matmul_precision_scope(self.evaluation):
             return self._evaluate_pool(sequence, key)
 
     def _member_distogram(self, member: StructureDesignLoss, state: object) -> StructureOutput:
@@ -634,7 +579,7 @@ class PooledDistogramLoss(StructureDesignLoss):
         states, outputs, logs, keys = [], [], [], []
         for index, member in enumerate(self.members):
             feature_key, sample_key, loss_key = member.evaluation.keys(jax.random.fold_in(key, index))
-            with _precision(member.evaluation):
+            with matmul_precision_scope(member.evaluation):
                 with jax.named_scope("design_trunk"):
                     states.append(member.trunk(sequence, key=feature_key))
                 outputs.append(self._member_distogram(member, states[-1]))
@@ -677,7 +622,7 @@ class PooledDistogramLoss(StructureDesignLoss):
             required = member_terms.requirements
             structure = []
             for member, state, (sample_key, loss_key) in zip(self.members, states, keys, strict=True):
-                with _precision(member.evaluation):
+                with matmul_precision_scope(member.evaluation):
                     structure.append(member._score(sequence, state, required, sample_key, loss_key, None, member_terms))
             value = value + sum(w * v for w, (v, _) in zip(self.weights, structure, strict=True))
             grouped = _is_grouped(member_terms)

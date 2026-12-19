@@ -9,6 +9,7 @@ import numpy as np
 
 from mufold.atom_array import AtomArray, AtomArrayStack
 from mufold.ccd import ATOMIC_NUMBERS
+from mufold.cif import _resolve_model_index, _select_altloc_mask
 
 __all__ = ["read_pdb", "write_pdb"]
 
@@ -97,14 +98,13 @@ def _build_pdb_model(
     extra_fields: Sequence[str],
 ) -> AtomArray:
     if altloc != "all" and rows and any(r[3] for r in rows):
-        chosen: dict[tuple[Any, ...], tuple[int, float]] = {}
-        for i, r in enumerate(rows):
-            key = (r[0], r[5], r[6], r[7], r[4], r[2])
-            prev = chosen.get(key)
-            if prev is None or (altloc == "occupancy" and r[11] > prev[1]):
-                chosen[key] = (i, r[11])
-        keep = {idx for idx, _ in chosen.values()}
-        rows = [r for i, r in enumerate(rows) if i in keep]
+        keep = _select_altloc_mask(
+            [r[3] for r in rows],
+            [(r[0], r[5], r[6], r[7], r[4], r[2]) for r in rows],
+            [r[11] for r in rows],
+            altloc,
+        )
+        rows = [r for r, flag in zip(rows, keep, strict=True) if flag]
 
     atoms = AtomArray(len(rows))
     if not rows:
@@ -144,11 +144,7 @@ def read_pdb(
     else:
         models = _parse_pdb_models(source)
     if model is not None:
-        if model == 0:
-            raise ValueError("PDB model index is 1-based; model=0 is invalid")
-        idx = model - 1 if model > 0 else len(models) + model
-        if not (0 <= idx < len(models)):
-            raise ValueError(f"PDB model {model} out of range (1..{len(models)})")
+        idx = _resolve_model_index(model, len(models))
         return _build_pdb_model(models[idx], altloc=altloc, extra_fields=extra_fields)
     return AtomArrayStack.from_arrays([_build_pdb_model(m, altloc=altloc, extra_fields=extra_fields) for m in models])
 

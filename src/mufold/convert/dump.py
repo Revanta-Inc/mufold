@@ -1,19 +1,24 @@
+import argparse
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
 __all__ = [
     "DDP_PREFIX",
     "MAX_SHARD_BYTES",
+    "checkpoint_cli_parser",
+    "convert_torch_to_safetensors",
     "plan_shards",
     "read_torch_checkpoint",
     "repack_safetensors",
+    "run_checkpoint_cli",
     "sha256",
     "to_numpy_state_dict",
+    "verify_sha256",
     "write_safetensors",
 ]
 
@@ -30,6 +35,15 @@ def sha256(path: Path, *, chunk_size: int = 1 << 20) -> str:
         while chunk := handle.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def verify_sha256(path: Path | str, expected: str | None = None) -> str:
+    """Compute SHA-256 of `path`, raising `ValueError` if `expected` is given and mismatches."""
+    path = Path(path)
+    digest = sha256(path)
+    if expected is not None and digest != expected:
+        raise ValueError(f"{path} sha256 is {digest}, expected {expected}")
+    return digest
 
 
 def to_numpy_state_dict(
@@ -70,9 +84,7 @@ def read_torch_checkpoint(
     import torch  # ty: ignore[import-not-found]  (the optional 'convert' extra)
 
     if expected_sha256 is not None:
-        actual = sha256(source)
-        if actual != expected_sha256:
-            raise ValueError(f"{source} sha256 is {actual}, expected {expected_sha256}")
+        verify_sha256(source, expected_sha256)
     checkpoint = torch.load(source, map_location="cpu", weights_only=False)
     return to_numpy_state_dict(select(checkpoint), strip_prefix=strip_prefix, preserve_dtype=preserve_dtype)
 
@@ -156,47 +168,6 @@ def _contiguous(array: np.ndarray) -> np.ndarray:
     return array if array.ndim == 0 or array.flags.c_contiguous else np.ascontiguousarray(array)
 
 
-def write_safetensors(
-    tensors: Mapping[str, np.ndarray],
-    destination: Path,
-    metadata: Mapping[str, str] | None = None,
-    *,
-    max_shard_bytes: int = MAX_SHARD_BYTES,
-) -> Path:
-    from safetensors.numpy import save_file
-
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    stem, force_index = _safetensors_stem(destination)
-    meta = {str(k): str(v) for k, v in (metadata or {}).items()}
-    arrays = {k: _contiguous(v) for k, v in tensors.items()}
-
-    specs = [(k, v.shape, v.nbytes) for k, v in arrays.items()]
-    shards = plan_shards(specs, max_shard_bytes, meta)
-
-    if len(shards) == 1 and not force_index:
-        out = destination.with_name(f"{stem}{_SINGLE_SUFFIX}")
-        save_file(arrays, str(out), metadata=meta or None)
-        if out.stat().st_size > max_shard_bytes:
-            raise ValueError(f"{out.name} is {out.stat().st_size} bytes, exceeding max_shard_bytes={max_shard_bytes}")
-        return out
-
-    shard_names = [f"{stem}-{i + 1:05d}-of-{len(shards):05d}{_SINGLE_SUFFIX}" for i in range(len(shards))]
-    weight_map: dict[str, str] = {}
-    for shard_name, keys in zip(shard_names, shards, strict=True):
-        shard_path = destination.parent / shard_name
-        save_file({k: arrays[k] for k in keys}, str(shard_path), metadata=meta or None)
-        if shard_path.stat().st_size > max_shard_bytes:
-            raise ValueError(
-                f"{shard_path.name} is {shard_path.stat().st_size} bytes, exceeding max_shard_bytes={max_shard_bytes}"
-            )
-        for k in keys:
-            weight_map[k] = shard_name
-    _clean_stale_shards(destination.parent, stem, set(shard_names))
-    total_size = sum(v.nbytes for v in arrays.values())
-    return _write_index(destination.parent, stem, weight_map, total_size, meta)
-
-
 def _verify_shard_file(shard_path: Path, expected: Mapping[str, np.ndarray]) -> None:
     from safetensors import safe_open
 
@@ -215,6 +186,70 @@ def _verify_shard_file(shard_path: Path, expected: Mapping[str, np.ndarray]) -> 
                 raise ValueError(f"{shard_path.name}:{key}: tensor bytes differ after write")
 
 
+def _write_sharded(
+    destination: Path,
+    specs: Sequence[tuple[str, Sequence[int], int]],
+    load_shard: Callable[[Sequence[str]], dict[str, np.ndarray]],
+    total_size: int,
+    metadata: Mapping[str, str],
+    *,
+    max_shard_bytes: int = MAX_SHARD_BYTES,
+    verify: bool = False,
+    on_shard: Callable[[Path], None] | None = None,
+) -> Path:
+    from safetensors.numpy import save_file
+
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stem, force_index = _safetensors_stem(destination)
+    meta = {str(k): str(v) for k, v in metadata.items()}
+    shards = plan_shards(specs, max_shard_bytes, meta)
+
+    def write_one(path: Path, keys: Sequence[str]) -> None:
+        arrays = load_shard(keys)
+        save_file(arrays, str(path), metadata=meta or None)
+        if path.stat().st_size > max_shard_bytes:
+            raise ValueError(f"{path.name} is {path.stat().st_size} bytes, exceeding max_shard_bytes={max_shard_bytes}")
+        if verify:
+            _verify_shard_file(path, arrays)
+        del arrays
+        if on_shard is not None:
+            on_shard(path)
+
+    if len(shards) == 1 and not force_index:
+        out = destination.with_name(f"{stem}{_SINGLE_SUFFIX}")
+        write_one(out, shards[0])
+        return out
+
+    shard_names = [f"{stem}-{i + 1:05d}-of-{len(shards):05d}{_SINGLE_SUFFIX}" for i in range(len(shards))]
+    weight_map: dict[str, str] = {}
+    for shard_name, keys in zip(shard_names, shards, strict=True):
+        write_one(destination.parent / shard_name, keys)
+        for k in keys:
+            weight_map[k] = shard_name
+    _clean_stale_shards(destination.parent, stem, set(shard_names))
+    return _write_index(destination.parent, stem, weight_map, total_size, meta)
+
+
+def write_safetensors(
+    tensors: Mapping[str, np.ndarray],
+    destination: Path,
+    metadata: Mapping[str, str] | None = None,
+    *,
+    max_shard_bytes: int = MAX_SHARD_BYTES,
+) -> Path:
+    arrays = {k: _contiguous(v) for k, v in tensors.items()}
+    specs = [(k, v.shape, v.nbytes) for k, v in arrays.items()]
+    return _write_sharded(
+        destination,
+        specs,
+        lambda keys: {k: arrays[k] for k in keys},
+        sum(v.nbytes for v in arrays.values()),
+        metadata or {},
+        max_shard_bytes=max_shard_bytes,
+    )
+
+
 def repack_safetensors(
     source: str | Path,
     destination: Path,
@@ -225,50 +260,102 @@ def repack_safetensors(
 ) -> Path:
     """Losslessly repack any local or remote safetensors checkpoint into shards <= `max_shard_bytes`."""
     import tensorferry as tf
-    from safetensors.numpy import save_file
-
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    stem, force_index = _safetensors_stem(destination)
 
     idx = tf.index(source)
     meta: dict[str, str] = {}
     for file_meta in idx.metadata.values():
         for k, v in file_meta.items():
             meta.setdefault(str(k), str(v))
-
     specs = [(k, t.shape, t.nbytes) for k, t in idx.items()]
-    shards = plan_shards(specs, max_shard_bytes, meta)
+    return _write_sharded(
+        destination,
+        specs,
+        lambda keys: {k: _contiguous(v) for k, v in tf.load_arrays(source, names=keys, cache=False).result().items()},
+        idx.nbytes,
+        meta,
+        max_shard_bytes=max_shard_bytes,
+        verify=verify,
+        on_shard=on_shard,
+    )
 
-    if len(shards) == 1 and not force_index:
-        arrays = {k: _contiguous(v) for k, v in tf.load_arrays(source, names=shards[0], cache=False).result().items()}
-        out = destination.with_name(f"{stem}{_SINGLE_SUFFIX}")
-        save_file(arrays, str(out), metadata=meta or None)
-        if out.stat().st_size > max_shard_bytes:
-            raise ValueError(f"{out.name} is {out.stat().st_size} bytes, exceeding max_shard_bytes={max_shard_bytes}")
-        if verify:
-            _verify_shard_file(out, arrays)
-        if on_shard is not None:
-            on_shard(out)
-        return out
 
-    shard_names = [f"{stem}-{i + 1:05d}-of-{len(shards):05d}{_SINGLE_SUFFIX}" for i in range(len(shards))]
-    weight_map: dict[str, str] = {}
-    for shard_name, keys in zip(shard_names, shards, strict=True):
-        arrays = {k: _contiguous(v) for k, v in tf.load_arrays(source, names=keys, cache=False).result().items()}
-        shard_path = destination.parent / shard_name
-        save_file(arrays, str(shard_path), metadata=meta or None)
-        if shard_path.stat().st_size > max_shard_bytes:
-            raise ValueError(
-                f"{shard_path.name} is {shard_path.stat().st_size} bytes, exceeding max_shard_bytes={max_shard_bytes}"
-            )
-        if verify:
-            _verify_shard_file(shard_path, arrays)
-        for k in keys:
-            weight_map[k] = shard_name
-        del arrays
-        if on_shard is not None:
-            on_shard(shard_path)
+def convert_torch_to_safetensors(
+    source: str | Path,
+    destination: str | Path,
+    select: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    *,
+    reader: Literal["torchzip", "torch"] = "torchzip",
+    expected_sha256: str | None = None,
+    strip_prefix: str = DDP_PREFIX,
+    preserve_dtype: bool = False,
+    format_name: str | None = None,
+    metadata: Mapping[str, str] | Callable[[dict[str, np.ndarray], str], Mapping[str, str]] | None = None,
+    transform: Callable[[dict[str, np.ndarray]], dict[str, np.ndarray]] | None = None,
+    max_shard_bytes: int = MAX_SHARD_BYTES,
+) -> dict[str, np.ndarray]:
+    """Verify `source`, read a Torch checkpoint, optionally transform tensors, and write safetensors."""
+    source, destination = Path(source), Path(destination)
+    digest = verify_sha256(source, expected_sha256)
+    if reader == "torchzip":
+        from mufold.convert.torchzip import read_torch_zip
 
-    _clean_stale_shards(destination.parent, stem, set(shard_names))
-    return _write_index(destination.parent, stem, weight_map, idx.nbytes, meta)
+        raw = read_torch_zip(source, select)
+        tensors = {k.removeprefix(strip_prefix): v for k, v in raw.items()} if strip_prefix else raw
+    elif reader == "torch":
+        tensors = read_torch_checkpoint(source, select, strip_prefix=strip_prefix, preserve_dtype=preserve_dtype)
+    else:
+        raise ValueError(f"unsupported checkpoint reader: {reader!r}")
+    if transform is not None:
+        tensors = transform(tensors)
+    meta: dict[str, str] = {}
+    if format_name is not None:
+        meta = {
+            "format": format_name,
+            "source_name": source.name,
+            "source_sha256": digest,
+            "n_parameters": str(sum(a.size for a in tensors.values())),
+        }
+    if metadata is not None:
+        extra = metadata if isinstance(metadata, Mapping) else metadata(tensors, digest)
+        meta = {**meta, **extra}
+    write_safetensors(tensors, destination, meta, max_shard_bytes=max_shard_bytes)
+    return tensors
+
+
+def checkpoint_cli_parser(
+    description: str | None,
+    *,
+    default_sha256: str | None = None,
+    include_sha256: bool = True,
+    source_help: str | None = None,
+    destination_help: str | None = None,
+) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("source", type=Path, help=source_help)
+    parser.add_argument("destination", type=Path, help=destination_help)
+    if include_sha256:
+        sha_help = "expected digest of the source ('' to skip)" if default_sha256 else "expected digest of the source"
+        parser.add_argument("--sha256", default=default_sha256, help=sha_help)
+    parser.add_argument(
+        "--max-shard-bytes",
+        type=int,
+        default=MAX_SHARD_BYTES,
+        help="maximum bytes per shard (default 450 MiB)",
+    )
+    return parser
+
+
+def run_checkpoint_cli(
+    convert: Callable[..., dict[str, int]],
+    description: str | None,
+    *,
+    default_sha256: str | None = None,
+) -> None:
+    args = checkpoint_cli_parser(description, default_sha256=default_sha256).parse_args()
+    sizes = convert(
+        args.source,
+        args.destination,
+        expected_sha256=args.sha256 or None,
+        max_shard_bytes=args.max_shard_bytes,
+    )
+    print(f"wrote {args.destination} ({len(sizes)} tensors, {sum(sizes.values()):,} parameters)")

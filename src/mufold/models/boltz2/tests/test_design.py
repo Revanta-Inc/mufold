@@ -1,39 +1,78 @@
 from types import SimpleNamespace
+from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from tensorferry import exists
 
-from mufold import Assembly, Protein
-from mufold.atom_array import Atom, array
-from mufold.design import BinderTargetContact
-from mufold.models.boltz2.config import (
-    Boltz2Config,
-    ConfidenceConfig,
-    Dims,
-    EmbedderConfig,
-    MSAConfig,
-    PairformerConfig,
-    ScoreModelConfig,
-    TemplateConfig,
+import mufold.models.boltz2.design as design
+from mufold.design import (
+    BinderTargetContact,
+    GradientPolicy,
+    OutputLoss,
+    OutputRequirements,
+    PooledDistogramLoss,
+    batch_value_and_grad,
+    validate_output,
 )
-from mufold.models.boltz2.data import const
-from mufold.models.boltz2.data.features import features_for_job
-from mufold.models.boltz2.data.mols import default_store_path
-from mufold.models.boltz2.data.templates import Template
-from mufold.models.boltz2.design import BoltzDesignLoss, sequence_features
-from mufold.models.boltz2.model.boltz2 import Boltz2
-from mufold.models.boltz2.model.encoders import token_atom_features
+from mufold.models.boltz2.design import sequence_features
+from mufold.models.boltz2.model.boltz2 import TrunkOutput
 from mufold.models.boltz2.model.pairformer import PairformerModule
-from mufold.models.boltz2.model.trunk import MSAModule
+from mufold.models.boltz2.model.trunk import MSAModule, trunk_forward
+from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
+from mufold.models.mpnn.model import MPNN
+from mufold.nn.precision import cast, compute_dtype
 
 
-def features():
+class TinyModel(eqx.Module):
+    weights: jax.Array
+    structure_module: None = None
+
+    def trunk(self, feats, **kw):
+        s = feats["res_type"] @ self.weights
+        z = s[:, None, :] + s[None, :, :]
+        return TrunkOutput(s, s, z, z, z)
+
+    def distogram_module(self, z):
+        return z[:, :, None, :]
+
+    def score_context(self, feats, trunk):
+        return trunk.s.mean()
+
+    def confidence(self, feats, trunk, coords, **kw):
+        n = trunk.s.shape[0]
+        assert "conf_chain_ids" in feats
+        return {
+            "plddt": jax.nn.sigmoid(trunk.s.mean(-1))[None],
+            "pae": jnp.ones((1, n, n)),
+            "pae_logits": jnp.zeros((1, n, n, 64)),
+        }
+
+
+def prepared_synthetic():
+    n, ids = 6, jnp.array([[2, 3, 4, 5, 6, 0]])
+    perm = np.random.default_rng(3).permutation(n * 4)
+    feats = {
+        "res_type": jax.nn.one_hot(ids[0], 33),
+        "msa": ids,
+        "profile": jax.nn.one_hot(ids[0], 33),
+        "token_pad_mask": np.array([1, 1, 1, 1, 1, 0]),
+        "template_mask": np.zeros((1, n)),
+        "residue_index": np.arange(n),
+        "asym_id": np.array([0, 1, 0, 1, 1, 0]),
+        "mol_type": np.zeros(n, np.int32),
+        "atom_to_token": np.eye(n)[np.repeat(np.arange(n), 4)[perm]],
+        "atom_backbone_feat": np.eye(5)[np.tile(np.arange(1, 5), n)[perm]],
+        "atom_pad_mask": (np.repeat(np.arange(n), 4)[perm] < 5).astype(int),
+    }
+    return TinyModel(jax.random.normal(jax.random.key(8), (33, 64))), feats
+
+
+def test_sequence_features_soft_msa_and_pairformer_remat():
     ids = jnp.array([[2, 3, 4, 5, 6, 7], [1, 1, 1, 8, 9, 10]])
-    return {
+    f = {
         "msa": ids,
         "res_type": jax.nn.one_hot(ids[0], 33),
         "profile": jax.nn.one_hot(ids, 33).mean(0),
@@ -41,181 +80,211 @@ def features():
         "deletion_value": jnp.zeros_like(ids),
         "msa_paired": jnp.ones_like(ids),
     }
-
-
-def test_features_replace_query_and_profile_without_changing_target():
-    f = features()
     p = jnp.full((3, 20), 0.05)
     out = sequence_features(f, p, jnp.arange(3))
     np.testing.assert_allclose(out["profile"], out["msa_probabilities"].mean(0), atol=1e-7)
     np.testing.assert_array_equal(out["res_type"][3:], f["res_type"][3:])
     np.testing.assert_array_equal(out["msa_probabilities"][1], jax.nn.one_hot(f["msa"][1], 33))
     np.testing.assert_allclose(out["res_type"].sum(-1), 1, atol=2e-7)
-    np.testing.assert_array_equal(f["res_type"], jax.nn.one_hot(f["msa"][0], 33))
 
-
-def test_straight_through_inputs_read_the_rounded_sequence_with_the_soft_gradient():
-    from mufold.soft import rounded
-
-    f = features()
-    rows = jnp.arange(3)
-    p = jax.nn.softmax(jax.random.normal(jax.random.key(0), (3, 20)), -1)
-    soft, hard = sequence_features(f, p, rows), sequence_features(f, rounded(p), rows)
-    keys = {"residues": "res_type", "alignment": "msa_probabilities", "profile": "profile"}
-    for names in (("profile",), ("residues", "alignment"), ("residues", "alignment", "profile")):
-        found = sequence_features(f, p, rows, names)
-        for name, key in keys.items():
-            np.testing.assert_allclose(found[key], (hard if name in names else soft)[key], atol=1e-6)
-            weights = jax.random.normal(jax.random.key(1), soft[key].shape)
-
-            def linear(q, names=names, key=key, weights=weights):
-                return (sequence_features(f, q, rows, names)[key] * weights).sum()
-
-            def reference(q, key=key, weights=weights):
-                return (sequence_features(f, q, rows)[key] * weights).sum()
-
-            np.testing.assert_allclose(jax.grad(linear)(p), jax.grad(reference)(p), atol=1e-5)
-    with pytest.raises(ValueError, match="unknown sequence inputs"):
-        sequence_features(f, p, rows, ("atoms",))
-
-
-def test_soft_msa_parity_and_directional_gradient():
-    model = MSAModule(8, 8, 8, 1, 4, 2, key=jax.random.key(1))
-    f = features()
-    emb = jnp.zeros((6, 8))
-    hard = model.embed(emb, f)
-    soft = model.embed(emb, f | {"msa_probabilities": jax.nn.one_hot(f["msa"], 33)})
-    np.testing.assert_allclose(hard, soft, atol=1e-6)
+    msa_mod, emb = MSAModule(8, 8, 8, 1, 4, 2, key=jax.random.key(1)), jnp.zeros((6, 8))
+    hard = msa_mod.embed(emb, f)
+    np.testing.assert_allclose(hard, msa_mod.embed(emb, f | {"msa_probabilities": jax.nn.one_hot(ids, 33)}), atol=1e-6)
     probe = jax.random.normal(jax.random.key(2), hard.shape)
-    p = jnp.full((3, 20), 0.05)
-
-    def scalar(p):
-        return (model.embed(emb, sequence_features(f, p, jnp.arange(3))) * probe).sum()
-
+    scalar = lambda q: (msa_mod.embed(emb, sequence_features(f, q, jnp.arange(3))) * probe).sum()  # noqa: E731
     grad = jax.grad(scalar)(p)
-    direction = jax.random.normal(jax.random.key(3), p.shape)
-    direction -= direction.mean(-1, keepdims=True)
-    eps = 1e-3
-    fd = (scalar(p + eps * direction) - scalar(p - eps * direction)) / (2 * eps)
-    np.testing.assert_allclose((grad * direction).sum(), fd, rtol=2e-3, atol=2e-4)
+    d = jax.random.normal(jax.random.key(3), p.shape)
+    d -= d.mean(-1, keepdims=True)
+    np.testing.assert_allclose(
+        (grad * d).sum(), (scalar(p + 1e-3 * d) - scalar(p - 1e-3 * d)) / 2e-3, rtol=2e-3, atol=2e-4
+    )
     assert float(jnp.linalg.norm(grad)) > 1e-3
 
+    pf = PairformerModule(8, 8, 2, 2, 4, 2, key=jax.random.key(4))
+    s, z = jax.random.normal(jax.random.key(5), (5, 8)), jax.random.normal(jax.random.key(6), (5, 5, 8))
 
-def test_pairformer_remat_preserves_forward_and_backward():
-    model = PairformerModule(8, 8, 2, 2, 4, 2, key=jax.random.key(4))
-    s = jax.random.normal(jax.random.key(5), (5, 8))
-    z = jax.random.normal(jax.random.key(6), (5, 5, 8))
-
-    def scalar(s, z, remat):
-        a, b = model(s, z, jnp.ones(5), jnp.ones((5, 5)), kernel="xla", remat=remat)
+    def pf_fn(s_, z_, remat):
+        a, b = pf(s_, z_, jnp.ones(5), jnp.ones((5, 5)), kernel="xla", remat=remat)
         return (a * a).sum() + (b * b).sum()
 
-    run = eqx.filter_jit(jax.value_and_grad(scalar, argnums=(0, 1)))
-    plain, remat = run(s, z, False), run(s, z, True)
-    for a, b in zip(jax.tree.leaves(plain), jax.tree.leaves(remat), strict=True):
+    run = eqx.filter_jit(jax.value_and_grad(pf_fn, argnums=(0, 1)))
+    for a, b in zip(jax.tree.leaves(run(s, z, False)), jax.tree.leaves(run(s, z, True)), strict=True):
         np.testing.assert_allclose(a, b, atol=1e-4, rtol=1e-4)
 
 
-needs_store = pytest.mark.skipif(
-    not exists(default_store_path()),
-    reason="no converted molecule store (python -m mufold.models.boltz2.data.mols ~/.boltz/mols ...)",
-)
-BINDER, TARGET = "XXXX", "MKTAYIAKQRQ"
+def test_trunk_precision_scoping_and_stopped_recycling(monkeypatch):
+    class PrecModel(TinyModel):
+        def trunk(self, feats, **kw):
+            x, w = cast(feats["res_type"], self.weights)
+            s = x @ w
+            z = s[:, None, :] + s[None, :, :]
+            return TrunkOutput(s, s, z, z, z)
 
+        def distogram_module(self, z):
+            assert compute_dtype() is None
+            assert z.dtype == jnp.float32
+            return z[:, :, None, :] * 1.001
 
-def _template_atoms(sequence: str):
-    rng = np.random.default_rng(0)
-    atoms = []
-    for i, letter in enumerate(sequence):
-        base = np.array([3.8 * i, rng.normal(), rng.normal()])
-        for name, element, offset in (
-            ("N", "N", (-1.2, 0.5, 0.0)),
-            ("CA", "C", (0.0, 0.0, 0.0)),
-            ("C", "C", (1.2, 0.5, 0.0)),
-            ("O", "O", (1.5, 1.6, 0.0)),
-            ("CB", "C", (-0.3, -0.8, 1.2)),
-        ):
-            atoms.append(
-                Atom(
-                    base + offset,
-                    chain_id="T",
-                    res_id=i + 1,
-                    res_name=const.prot_letter_to_token[letter],
-                    atom_name=name,
-                    element=element,
-                    hetero=False,
-                )
-            )
-    return array(atoms)
-
-
-def _features(*proteins: Protein, templates=()) -> dict:
-    feats = features_for_job(Assembly(tuple(proteins)), templates=templates).features
-    return feats | token_atom_features(feats)
-
-
-def _setup() -> SimpleNamespace:
-    template = (Template(_template_atoms(TARGET), chain_id="T", template_id="T"),)
-    feats = _features(Protein(BINDER, ids="B"), Protein(TARGET, ids="T"), templates=template)
-    binder = np.flatnonzero(feats["asym_id"] == 0)
-    return SimpleNamespace(features=feats, binder_rows=binder)
-
-
-@pytest.fixture(scope="module")
-def model():
-    config = Boltz2Config(
-        dims=Dims(atom_s=16, atom_z=4, token_s=16, token_z=8),
-        embedder=EmbedderConfig(atom_encoder_depth=1, atom_encoder_heads=2),
-        msa=MSAConfig(msa_s=8, msa_blocks=1, pairwise_head_width=4, pairwise_num_heads=2),
-        pairformer=PairformerConfig(num_blocks=2, num_heads=2, pairwise_head_width=4, pairwise_num_heads=2),
-        template=TemplateConfig(template_dim=8, template_blocks=1),
-        score_model=ScoreModelConfig(
-            dim_fourier=16,
-            atom_encoder_depth=1,
-            atom_encoder_heads=2,
-            token_transformer_depth=1,
-            token_transformer_heads=2,
-            atom_decoder_depth=1,
-            atom_decoder_heads=2,
-            conditioning_transition_layers=1,
-        ),
-        confidence=ConfidenceConfig(
-            pairformer=PairformerConfig(num_blocks=1, num_heads=2, pairwise_head_width=4, pairwise_num_heads=2)
-        ),
+    model, feats = prepared_synthetic()
+    args: tuple[Any, ...] = (PrecModel(model.weights), feats, np.array([2, 0]))
+    l_fp, l_bf = (
+        design.BoltzDesignLoss(*args, output_loss=BinderTargetContact(), trunk_precision=p) for p in ("fp32", "bf16")
     )
-    shape = eqx.filter_eval_shape(Boltz2, config, key=jax.random.key(0))
-    rng = np.random.default_rng(10)
-    return jax.tree.map(
-        lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x, shape
+    seq = jax.nn.softmax(jax.random.normal(jax.random.key(4), (2, 20)), axis=-1)
+
+    @eqx.filter_jit
+    def ev(loss, p):
+        def sc(q):
+            f, t = loss.trunk(q, key=jax.random.key(0))
+            assert f["res_type"].dtype == jnp.float32
+            assert all(a.dtype == jnp.float32 for a in t)
+            assert compute_dtype() is None
+            return jnp.square(t.pdistogram).mean(), t.z
+
+        return jax.value_and_grad(sc, has_aux=True)(p)
+
+    fp, bf, rep = ev(l_fp, seq), ev(l_bf, seq), ev(l_fp, seq)
+    for a, b in zip(jax.tree.leaves(fp), jax.tree.leaves(rep), strict=True):
+        np.testing.assert_array_equal(a, b)
+    assert not np.array_equal(fp[0][1], bf[0][1])
+    assert jnp.isfinite(bf[1]).all()
+    assert jnp.linalg.norm(bf[1]) > 0
+    assert all(a.dtype == jnp.float32 for a in jax.tree.leaves(l_bf.model))
+    with pytest.raises(ValueError, match="unknown precision"):
+        design.BoltzDesignLoss(*args, output_loss=BinderTargetContact(), trunk_precision="invalid")  # ty: ignore[invalid-argument-type]
+    monkeypatch.setenv("HIGHPAIRFORMER_MLX", "0")
+    for backend, expected in (("gpu", "bf16"), ("mps", "bf16"), ("cpu", "fp32")):
+        monkeypatch.setattr(jax, "default_backend", lambda b=backend: b)
+        assert design.BoltzDesignLoss(*args, output_loss=BinderTargetContact()).trunk_precision == expected
+
+    rec_m = SimpleNamespace(
+        template_module=None,
+        s_norm=lambda x: x,
+        z_norm=lambda x: x,
+        s_recycle=lambda x: 2 * x,
+        z_recycle=lambda x: x,
+        msa_module=lambda z, *a, **kw: jnp.zeros_like(z),
+        pairformer_module=lambda s, z, *a, **kw: (s, z),
     )
+    rf = {"token_pad_mask": jnp.ones(2), "msa_mask": jnp.ones((1, 2))}
+
+    def rec(x, stop):
+        return trunk_forward(
+            rec_m, x, x, jnp.zeros((2, 2, 1)), rf, recycling_steps=2, templates=False, stop_recycling_gradient=stop
+        )[0].sum()
+
+    (v_f, g_f), (v_s, g_s) = (
+        jax.value_and_grad(rec)(jnp.ones((2, 1)), False),
+        jax.value_and_grad(rec)(jnp.ones((2, 1)), True),
+    )
+    np.testing.assert_allclose(v_f, v_s)
+    np.testing.assert_array_equal(g_f, 7)
+    np.testing.assert_array_equal(g_s, 1)
 
 
-@pytest.fixture(scope="module")
-def recycling() -> SimpleNamespace:
-    return _setup()
+def test_pool_uses_prepared_contact_members_for_backbone_and_confidence(monkeypatch):
+    class BBMetric(OutputLoss):
+        @property
+        def requirements(self):
+            return OutputRequirements(backbone=True)
+
+        def __call__(self, seq, out, *, key):
+            v = out.backbone_coordinates.mean()
+            return v, {"backbone_mean": v}
+
+    class ConfProbe(OutputLoss):
+        @property
+        def requires_confidence(self):
+            return True
+
+        def __call__(self, seq, out, *, key):
+            return -out.plddt_token[out.binder_rows].mean(), {"pae_bins": out.pae_bins}
+
+    model, feats = prepared_synthetic()
+    calls = []
+    monkeypatch.setattr(design, "sample", lambda m, ctx, cfg, **kw: (calls.append(1), jnp.zeros((1, 24, 3)) + ctx)[1])
+    policies = (GradientPolicy(), GradientPolicy(stop_recycling_gradient=False))
+    members = [
+        design.BoltzDesignLoss(model, feats, np.array([2, 0]), output_loss=BinderTargetContact(), gradients=p)
+        for p in policies
+    ]
+    loss = PooledDistogramLoss(members, names=("a", "b"), output_loss=BinderTargetContact() + BBMetric() + ConfProbe())
+    for orig, ready, pol in zip(members, loss.members, policies, strict=True):
+        assert ready is orig
+        assert ready.gradients == pol
+        assert {"conf_chain_ids", "conf_frame_key", "conf_frame_atom", "conf_frame_index"} <= ready.features.keys()
+    assert "conf_chain_ids" not in feats
+    (val, aux), grad = jax.value_and_grad(lambda p: loss.evaluate_one(p, key=jax.random.key(4)), has_aux=True)(
+        jnp.full((2, 20), 0.05)
+    )
+    assert calls == [1, 1]
+    assert np.isfinite(val)
+    assert np.isfinite(grad).all()
+    assert float(jnp.linalg.norm(grad)) > 0
+    assert set(aux["structure"]) == {"1", "2"}
 
 
-def _loss(model, setup, **kwargs):
-    kwargs.setdefault("output_loss", BinderTargetContact())
-    return BoltzDesignLoss(model, setup.features, setup.binder_rows, **kwargs)
+def test_ligand_recovery_and_sidechain_context_with_shuffled_owners(monkeypatch):
+    import mufold.models.mpnn.design as mpnn_design
 
+    class SugarProbe(OutputLoss):
+        @property
+        def requirements(self):
+            return OutputRequirements(ligand_context=True, sidechain_context=True)
 
-@needs_store
-def test_an_unpadded_job_skips_the_pair_masks_exactly(model, recycling):
-    loss = _loss(model, recycling)
-    assert not loss.padded
-    feats = loss.features
-    coords = 4.0 * jax.random.normal(jax.random.key(1), (1, feats["atom_pad_mask"].shape[0], 3))
+        def __call__(self, seq, out, *, key):
+            return jnp.array(0.0), {
+                "sugar_coordinates": out.ligand_context.coordinates,
+                "elements": out.ligand_context.atomic_numbers,
+            }
 
-    def run(padded: bool) -> tuple:
-        def fold(m, f):
-            trunk = m.trunk(f, recycling_steps=1, templates=True, kernel="xla", padded=padded)
-            return trunk, m.confidence(f, trunk, coords, kernel="xla", padded=padded)
+    model, feats = prepared_synthetic()
+    owner = feats["atom_to_token"].argmax(-1)
+    names = np.asarray([("N", "CA", "C", "O")[int(k) - 1] for k in feats["atom_backbone_feat"].argmax(-1)], dtype="U4")
+    anchor = np.flatnonzero(owner == 1)[0]
+    feats["mol_type"] = np.array([0, 0, 0, 3, 3, 0])
+    sugars = np.array([np.flatnonzero(owner == t)[0] for t in (3, 4)])
+    names[[anchor, sugars[0]]] = "ND1"
+    lig_rows = np.isin(owner, (3, 4))
+    feats["atom_pad_mask"][lig_rows] = 0
+    feats["atom_pad_mask"][sugars] = 1
+    feats["atom_backbone_feat"][lig_rows] = np.eye(5)[0]
+    nums = np.full(24, 7)
+    nums[sugars] = (6, 8)
+    feats["ref_element"] = np.eye(119)[nums]
+    feats["ref_atom_name_chars"] = np.eye(64)[np.asarray([[ord(c) - 32 for c in nm.ljust(4)] for nm in names], int)]
+    lidx = np.sort(sugars)
+    coords = jnp.zeros((2, 24, 3)).at[1, lidx, 0].set(2.0)
+    monkeypatch.setattr(design, "sample", lambda *a, **kw: coords)
+    monkeypatch.setattr(
+        mpnn_design, "_encode", lambda p, x, am, m, ri, ai, k, lx, lt, lm: (jnp.sum(lx[:, 0] * (lt == 8) * lm),)
+    )
+    monkeypatch.setattr(
+        mpnn_design, "decode_parallel", lambda p, enc, seq, *a: jnp.zeros_like(seq).at[:, 3].set(enc[0])
+    )
+    rec = InverseFoldingSequenceRecovery(
+        MPNN("ligand_mpnn", {}), bias=jnp.zeros((2, 20)).at[:, 0].set(1), temp=0, num_samples=2, jacobi_iterations=2
+    )
+    loss = design.BoltzDesignLoss(model, feats, np.array([2, 0]), output_loss=rec + SugarProbe(), num_samples=2)
+    p = jax.nn.one_hot(jnp.zeros((1, 2), jnp.int32), 20)
+    (vals, aux), grad = batch_value_and_grad(loss, p, jax.random.split(jax.random.key(0), 1))
+    np.testing.assert_allclose(vals, [-0.5])
+    np.testing.assert_array_equal(aux["samples"]["1"]["sugar_coordinates"][0], coords[:, lidx])
+    np.testing.assert_array_equal(aux["samples"]["1"]["elements"][0], np.tile(nums[lidx], (2, 1)))
+    np.testing.assert_allclose(grad, jnp.zeros_like(p).at[:, :, jnp.array([0, 3])].set(-0.25))
+    out = loss.model_output(*loss.trunk(p[0], key=jax.random.key(0)), coordinates=coords[0])
+    validate_output(out, loss.terms.requirements, check_values=True)
+    assert out.backbone_mask is not None
+    assert not out.backbone_mask[3:].any()
+    assert out.backbone_mask[:3].all()
+    assert out.sidechain_context is not None
+    np.testing.assert_array_equal(out.sidechain_context.residue_rows, owner)
+    exp_sc = np.zeros(24, bool)
+    exp_sc[anchor] = True
+    np.testing.assert_array_equal(out.sidechain_context.mask, exp_sc)
 
-        return eqx.filter_jit(fold)(model, feats)
-
-    (masked, masked_conf), (unmasked, unmasked_conf) = run(True), run(False)
-    for name in ("s", "z", "pdistogram"):
-        np.testing.assert_allclose(getattr(unmasked, name), getattr(masked, name), rtol=1e-6, atol=1e-6, err_msg=name)
-    for name in ("plddt", "pae"):
-        np.testing.assert_allclose(unmasked_conf[name], masked_conf[name], rtol=1e-6, atol=1e-6, err_msg=name)
+    bad = prepared_synthetic()[1]
+    bad["mol_type"] = np.array([0, 0, 0, 3, 3, 0])
+    bad["atom_pad_mask"][np.flatnonzero(bad["atom_to_token"].argmax(-1) == 1)[0]] = 0
+    with pytest.raises(ValueError, match="N, CA, C, O"):
+        design.BoltzDesignLoss(model, bad, np.array([2, 0]), output_loss=SugarProbe())

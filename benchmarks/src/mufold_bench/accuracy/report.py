@@ -10,16 +10,25 @@ from typing import Any
 
 import numpy as np
 
+from mufold_bench._report import emit_markdown, fmt_float, md_gate_table, md_table, read_filtered_table, source_label
 from mufold_bench.accuracy.manifest import manifest_sites
 
 _TIER_GATES: dict[str, dict[str, float]] = {
     "anchor": {
-        "lddt_ca_all": -0.010, "tm_score_all": -0.015, "dockq_all": -0.025,
-        "ptm": -0.015, "ligand_max_reg": 0, "shift_max_targets": 0,
+        "lddt_ca_all": -0.010,
+        "tm_score_all": -0.015,
+        "dockq_all": -0.025,
+        "ptm": -0.015,
+        "ligand_max_reg": 0,
+        "shift_max_targets": 0,
     },
     "challenging": {
-        "lddt_ca_all": -0.025, "tm_score_all": -0.030, "dockq_all": -0.050,
-        "false_conf_max": 0.050, "ligand_max_reg": 1, "shift_max_targets": 1,
+        "lddt_ca_all": -0.025,
+        "tm_score_all": -0.030,
+        "dockq_all": -0.050,
+        "false_conf_max": 0.050,
+        "ligand_max_reg": 1,
+        "shift_max_targets": 1,
     },
 }
 PER_TARGET_SHIFT_MAX_DELTA: dict[str, float] = {"lddt_ca": 0.050, "tm_score": 0.050, "dockq": 0.100}
@@ -30,8 +39,17 @@ LIGAND_SUCCESS_RMSD = 2.0
 CATASTROPHIC_CLASH_THRESHOLD = 50
 
 _SAMPLE_FIELDS = (
-    "lddt_ca", "tm_score", "ca_rmsd", "dockq", "i_lddt", "ligand_rmsd",
-    "lddt_pli", "clash_count", "ptm", "iptm", "mean_plddt",
+    "lddt_ca",
+    "tm_score",
+    "ca_rmsd",
+    "dockq",
+    "i_lddt",
+    "ligand_rmsd",
+    "lddt_pli",
+    "clash_count",
+    "ptm",
+    "iptm",
+    "mean_plddt",
 )
 _SAMPLE_ONLY = frozenset((*_SAMPLE_FIELDS, "sample_idx", "rank"))
 type _TierStats = dict[str, tuple[dict[str, Any], dict[str, Any]]]
@@ -99,17 +117,13 @@ def load_records(
     device: str | None = None,
 ) -> list[dict[str, Any]]:
     """Load target-seed accuracy records from a Parquet file, HTTPS URL, or ``r2:...`` ref."""
-    import polars as pl
+    from mufold_bench._store import ACCURACY_TABLE
 
-    from mufold_bench._store import ACCURACY_TABLE, read_table
-
-    df = read_table(source, table=ACCURACY_TABLE)
-    for col, val, lower in (
-        ("model", model, True), ("precision", precision, True),
-        ("hpf_backend", hpf_backend, True), ("device", device, False),
-    ):
-        if val:
-            df = df.filter(pl.col(col).str.to_lowercase() == val.lower() if lower else pl.col(col) == val)
+    df = read_filtered_table(
+        source,
+        table=ACCURACY_TABLE,
+        filters={"model": model, "precision": precision, "hpf_backend": hpf_backend, "device": device},
+    )
     return df_to_accuracy_records(df)
 
 
@@ -120,10 +134,6 @@ def _mean(values: Sequence[float | None]) -> float | None:
 
 def _sub(cand: float | None, base: float | None) -> float | None:
     return None if cand is None or base is None else float(cand) - float(base)
-
-
-def _fmt(val: float | None, digits: int = 3, *, signed: bool = False) -> str:
-    return "-" if val is None else f"{val:{'+' if signed else ''}.{digits}f}"
 
 
 def _is_ok(rec: Mapping[str, Any]) -> bool:
@@ -213,20 +223,27 @@ def _aggregate_by_target(records: Sequence[Mapping[str, Any]]) -> list[dict[str,
             all_s.update(
                 {key: mean, f"{key}_std": std_f, f"{key}_se": se, f"{key}_modes": modes, f"{key}_upper": upper}
             )
-        out.append({
-            "status": "ok" if len(ok) == len(group) else "error",
-            "target_id": tid, "tier": ref.get("tier"), "category": ref.get("category"),
-            "top1": {
-                **{k: _mean([m.get(k) for m in t1s]) for k in ("lddt_ca", "tm_score", "dockq", "ligand_rmsd", "ptm")},
-                **{
-                    f"{k}_std": (float(np.std(vs, ddof=1)) if len(vs := _finite_vals(t1s, k)) > 1 else None)
-                    for k in ("lddt_ca", "tm_score")
+        out.append(
+            {
+                "status": "ok" if len(ok) == len(group) else "error",
+                "target_id": tid,
+                "tier": ref.get("tier"),
+                "category": ref.get("category"),
+                "top1": {
+                    **{
+                        k: _mean([m.get(k) for m in t1s])
+                        for k in ("lddt_ca", "tm_score", "dockq", "ligand_rmsd", "ptm")
+                    },
+                    **{
+                        f"{k}_std": (float(np.std(vs, ddof=1)) if len(vs := _finite_vals(t1s, k)) > 1 else None)
+                        for k in ("lddt_ca", "tm_score")
+                    },
+                    "clash_count": max((int(m.get("clash_count", 0)) for m in t1s), default=0),
                 },
-                "clash_count": max((int(m.get("clash_count", 0)) for m in t1s), default=0),
-            },
-            "best5": {"tm_score": _mean([m.get("tm_score") for m in b5s])},
-            "all_samples": all_s,
-        })
+                "best5": {"tm_score": _mean([m.get("tm_score") for m in b5s])},
+                "all_samples": all_s,
+            }
+        )
     return out
 
 
@@ -249,23 +266,28 @@ def _tier_metrics(
         if r.get("category") == "protein_ligand" and m.get("ligand_rmsd") is not None
     ]
     ptm_d = [
-        float(m["ptm"]) - float(m["tm_score"])
-        for m in t1 if m.get("ptm") is not None and m.get("tm_score") is not None
+        float(m["ptm"]) - float(m["tm_score"]) for m in t1 if m.get("ptm") is not None and m.get("tm_score") is not None
     ]
     return {
-        "n": len(ok_t), "n_seeds": len({int(r.get("seed", 0)) for r in ok_raw}),
+        "n": len(ok_t),
+        "n_seeds": len({int(r.get("seed", 0)) for r in ok_raw}),
         "n_errors": len(attempted) - len(ok_raw),
-        "lddt_ca": _mean([m.get("lddt_ca") for m in t1]), "lddt_ca_std": _mean([m.get("lddt_ca_std") for m in t1]),
+        "lddt_ca": _mean([m.get("lddt_ca") for m in t1]),
+        "lddt_ca_std": _mean([m.get("lddt_ca_std") for m in t1]),
         "lddt_ca_all": _mean([m.get("lddt_ca") for m in all_s]),
-        "tm_score": _mean([m.get("tm_score") for m in t1]), "tm_score_std": _mean([m.get("tm_score_std") for m in t1]),
+        "tm_score": _mean([m.get("tm_score") for m in t1]),
+        "tm_score_std": _mean([m.get("tm_score_std") for m in t1]),
         "tm_score_all": _mean([m.get("tm_score") for m in all_s]),
         "tm_score_best5": _mean([m.get("tm_score") for m in b5]),
         "dockq": _mean([m.get("dockq") for r, m in zip(ok_t, t1, strict=True) if r.get("category") in dq_cats]),
         "dockq_all": _mean([m.get("dockq") for r, m in zip(ok_t, all_s, strict=True) if r.get("category") in dq_cats]),
-        "ligand_pass": sum(v < LIGAND_SUCCESS_RMSD for v in lig_t1), "ligand_total": len(lig_t1),
-        "ptm": _mean([m.get("ptm") for m in t1]), "ptm_minus_tm": _mean(ptm_d),
+        "ligand_pass": sum(v < LIGAND_SUCCESS_RMSD for v in lig_t1),
+        "ligand_total": len(lig_t1),
+        "ptm": _mean([m.get("ptm") for m in t1]),
+        "ptm_minus_tm": _mean(ptm_d),
         "sanity_pass": len(ok_raw) == len(attempted) and finite_ok and clash_ok,
-        "finite_ok": finite_ok, "clash_ok": clash_ok,
+        "finite_ok": finite_ok,
+        "clash_ok": clash_ok,
     }
 
 
@@ -320,7 +342,7 @@ def _find_tier_shifts(
                 if base_bi and not upper_lost and not sig_drop:
                     notes.append(
                         f"{label} multi-site target {tid} {metric} delta {delta:+.4f} within bimodal variance "
-                        f"(SE={se_diff:.3f}, upper={_fmt(c_upper)} vs {_fmt(b_upper)})"
+                        f"(SE={se_diff:.3f}, upper={fmt_float(c_upper)} vs {fmt_float(b_upper)})"
                     )
                     continue
             shifts.append(TargetShift(label, tid, metric, float(cv), float(bv), delta))
@@ -349,7 +371,8 @@ def _evaluate_gates_detailed(
             gates.append(GateResult(_lbl, name, ok, detail))
 
         add(
-            "Finite coords & clashes", bool(cm["sanity_pass"]),
+            "Finite coords & clashes",
+            bool(cm["sanity_pass"]),
             f"errors={cm['n_errors']}, finite={cm['finite_ok']}, "
             f"clashes<{CATASTROPHIC_CLASH_THRESHOLD}={cm['clash_ok']}",
         )
@@ -362,7 +385,8 @@ def _evaluate_gates_detailed(
             if (delta := _sub(cm[key], bm[key])) is not None:
                 thr = cfg[key]
                 add(
-                    name, delta >= thr,
+                    name,
+                    delta >= thr,
                     f"cand={cm[key]:.4f}, base={bm[key]:.4f}, delta={delta:+.4f} (threshold >= {thr:+.3f})",
                 )
 
@@ -376,26 +400,33 @@ def _evaluate_gates_detailed(
 
         if bm["ligand_total"] > 0:
             regs = sum(
-                1 for br, cr in zip(b_t, c_t, strict=True)
-                if br.get("category") == "protein_ligand" and _is_ok(br) and _is_ok(cr)
-                and (bv := br["top1"].get("ligand_rmsd")) is not None and float(bv) < LIGAND_SUCCESS_RMSD
+                1
+                for br, cr in zip(b_t, c_t, strict=True)
+                if br.get("category") == "protein_ligand"
+                and _is_ok(br)
+                and _is_ok(cr)
+                and (bv := br["top1"].get("ligand_rmsd")) is not None
+                and float(bv) < LIGAND_SUCCESS_RMSD
                 and ((cv := cr["top1"].get("ligand_rmsd")) is None or float(cv) >= LIGAND_SUCCESS_RMSD)
             )
             max_reg = int(cfg["ligand_max_reg"])
             add(
-                "Ligand < 2.0 A", regs <= max_reg,
+                "Ligand < 2.0 A",
+                regs <= max_reg,
                 f"cand={cm['ligand_pass']}/{cm['ligand_total']}, base={bm['ligand_pass']}/{bm['ligand_total']}, "
                 f"regressions={regs} (max {max_reg})",
             )
 
         if tier == "anchor" and (d_ptm := _sub(cm["ptm"], bm["ptm"])) is not None:
             add(
-                "Confidence", d_ptm >= cfg["ptm"],
+                "Confidence",
+                d_ptm >= cfg["ptm"],
                 f"pTM cand={cm['ptm']:.4f}, base={bm['ptm']:.4f}, delta={d_ptm:+.4f} (threshold >= {cfg['ptm']:+.3f})",
             )
         elif tier == "challenging" and (jump := _sub(cm["ptm_minus_tm"], bm["ptm_minus_tm"])) is not None:
             add(
-                "Confidence", jump <= cfg["false_conf_max"],
+                "Confidence",
+                jump <= cfg["false_conf_max"],
                 f"pTM-TM cand={cm['ptm_minus_tm']:+.4f}, base={bm['ptm_minus_tm']:+.4f}, "
                 f"jump={jump:+.4f} (threshold <= +{cfg['false_conf_max']:.3f})",
             )
@@ -421,7 +452,7 @@ def evaluate_gates(
 def _fmt_std_delta(ct: Mapping[str, Any], bt: Mapping[str, Any], key: str, digits: int = 3) -> str:
     mean, std = ct.get(key), ct.get(f"{key}_std")
     base = "-" if mean is None else (f"{mean:.{digits}f}±{std:.{digits}f}" if std is not None else f"{mean:.{digits}f}")
-    return f"{base} ({_fmt(_sub(mean, bt.get(key)), digits, signed=True)})"
+    return f"{base} ({fmt_float(_sub(mean, bt.get(key)), digits, signed=True)})"
 
 
 def render_comparison(
@@ -437,17 +468,7 @@ def render_comparison(
     base_targets, cand_targets = _aggregate_by_target(matched_base), _aggregate_by_target(matched_cand)
     n_seeds = len({int(r.get("seed", 0)) for r in matched_cand}) if matched_cand else 0
 
-    lines = [
-        "# Structural Accuracy Benchmark Report", "",
-        f"- **Baseline**: `{baseline_label}` ({len(baseline_records)} records)",
-        f"- **Candidate**: `{candidate_label}` ({len(candidate_records)} records)",
-        f"- **Matched**: {len(cand_targets)} targets x {n_seeds} seed(s) ({len(matched_cand)} records)",
-        f"- **Status**: **{'PASS' if all(g.passed for g in gates) else 'FAIL'}**", "",
-        "## Tier Summary (Top-1 / All-Sample / Oracle Best-5)", "",
-        "| Tier | N | lDDT-CA (d) | TM-score (d) | All-Sample TM (d) "
-        "| Best-5 TM (d) | DockQ (d) | Lig <2A | pTM (pTM-TM) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    tier_rows = []
     for tier in ("anchor", "challenging"):
         if tier not in tier_stats:
             continue
@@ -455,69 +476,147 @@ def render_comparison(
         n_col = f"{cm['n']}x{cm['n_seeds']}" if cm["n_seeds"] > 1 else str(cm["n"])
         lig_col = f"{cm['ligand_pass']}/{cm['ligand_total']}" if cm["ligand_total"] else "-"
         cols = [
-            f"{_fmt(cm[k])} ({_fmt(_sub(cm[k], bm[k]), signed=True)})"
+            f"{fmt_float(cm[k])} ({fmt_float(_sub(cm[k], bm[k]), signed=True)})"
             for k in ("lddt_ca", "tm_score", "tm_score_all", "tm_score_best5", "dockq")
         ]
-        lines.append(
-            f"| {tier.capitalize()} | {n_col} | {' | '.join(cols)} | {lig_col} | "
-            f"{_fmt(cm['ptm'])} ({_fmt(cm['ptm_minus_tm'], signed=True)}) |"
+        tier_rows.append(
+            [
+                tier.capitalize(),
+                n_col,
+                *cols,
+                lig_col,
+                f"{fmt_float(cm['ptm'])} ({fmt_float(cm['ptm_minus_tm'], signed=True)})",
+            ]
         )
 
-    lines.extend(["", "## Checks", "", "| Tier | Check | Status | Detail |", "|---|---|---|---|"])
-    lines.extend(
-        f"| {g.tier} | {g.name.replace('|', r'\|')} | {'PASS' if g.passed else '**FAIL**'} | {g.detail} |"
-        for g in gates
-    )
-    if shifts:
-        lines.extend([
-            "", "## Flagged Per-Target Shifts", "",
-            "| Tier | Target | Metric | Candidate | Baseline | Delta |", "|---|---|---|---:|---:|---:|",
-            *(
-                f"| {s.tier} | `{s.target_id}` | `{s.metric}` | {s.candidate:.3f} | {s.baseline:.3f} | {s.delta:+.3f} |"
-                for s in shifts
+    lines = [
+        "# Structural Accuracy Benchmark Report",
+        "",
+        f"- **Baseline**: `{baseline_label}` ({len(baseline_records)} records)",
+        f"- **Candidate**: `{candidate_label}` ({len(candidate_records)} records)",
+        f"- **Matched**: {len(cand_targets)} targets x {n_seeds} seed(s) ({len(matched_cand)} records)",
+        f"- **Status**: **{'PASS' if all(g.passed for g in gates) else 'FAIL'}**",
+        "",
+        "## Tier Summary (Top-1 / All-Sample / Oracle Best-5)",
+        "",
+        *md_table(
+            (
+                "Tier",
+                "N:",
+                "lDDT-CA (d):",
+                "TM-score (d):",
+                "All-Sample TM (d):",
+                "Best-5 TM (d):",
+                "DockQ (d):",
+                "Lig <2A:",
+                "pTM (pTM-TM):",
             ),
-        ])
+            tier_rows,
+        ),
+        "",
+        "## Checks",
+        "",
+        *md_gate_table("Tier", gates),
+    ]
+    if shifts:
+        lines.extend(
+            [
+                "",
+                "## Flagged Per-Target Shifts",
+                "",
+                *md_table(
+                    ("Tier", "Target", "Metric", "Candidate:", "Baseline:", "Delta:"),
+                    [
+                        [
+                            s.tier,
+                            f"`{s.target_id}`",
+                            f"`{s.metric}`",
+                            f"{s.candidate:.3f}",
+                            f"{s.baseline:.3f}",
+                            f"{s.delta:+.3f}",
+                        ]
+                        for s in shifts
+                    ],
+                ),
+            ]
+        )
     if warnings:
         lines.extend(["", "## Per-Target Warnings", "", *(f"- {w}" for w in warnings)])
 
-    lines.extend([
-        "", "## Per-Target Breakdown", "",
-        "| Target | Tier | Category | lDDT (d) | TM (d) | TM Spread | DockQ (d) | Lig RMSD (d) | pTM | Clashes |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
-    ])
+    target_rows = []
     for br, cr in zip(base_targets, cand_targets, strict=True):
         bt, ct = br.get("top1") or {}, cr.get("top1") or {}
         c_spread = (cr.get("all_samples") or {}).get("tm_score_spread")
-        dq_s = f"{_fmt(ct.get('dockq'))} ({_fmt(_sub(ct.get('dockq'), bt.get('dockq')), signed=True)})"
-        d_lig = _fmt(_sub(ct.get("ligand_rmsd"), bt.get("ligand_rmsd")), 2, signed=True)
-        lig_s = f"{_fmt(ct.get('ligand_rmsd'), 2)} ({d_lig})"
-        lines.append(
-            f"| `{cr['target_id']}` | {cr.get('tier', '')} | {cr.get('category', '')} | "
-            f"{_fmt_std_delta(ct, bt, 'lddt_ca')} | {_fmt_std_delta(ct, bt, 'tm_score')} | "
-            f"{_fmt(c_spread)} | {dq_s} | {lig_s} | {_fmt(ct.get('ptm'))} | {ct.get('clash_count', '-')} |"
+        dq_s = f"{fmt_float(ct.get('dockq'))} ({fmt_float(_sub(ct.get('dockq'), bt.get('dockq')), signed=True)})"
+        d_lig = fmt_float(_sub(ct.get("ligand_rmsd"), bt.get("ligand_rmsd")), 2, signed=True)
+        lig_s = f"{fmt_float(ct.get('ligand_rmsd'), 2)} ({d_lig})"
+        target_rows.append(
+            [
+                f"`{cr['target_id']}`",
+                str(cr.get("tier", "")),
+                str(cr.get("category", "")),
+                _fmt_std_delta(ct, bt, "lddt_ca"),
+                _fmt_std_delta(ct, bt, "tm_score"),
+                fmt_float(c_spread),
+                dq_s,
+                lig_s,
+                fmt_float(ct.get("ptm")),
+                str(ct.get("clash_count", "-")),
+            ]
         )
+    lines.extend(
+        [
+            "",
+            "## Per-Target Breakdown",
+            "",
+            *md_table(
+                (
+                    "Target",
+                    "Tier",
+                    "Category",
+                    "lDDT (d):",
+                    "TM (d):",
+                    "TM Spread:",
+                    "DockQ (d):",
+                    "Lig RMSD (d):",
+                    "pTM:",
+                    "Clashes:",
+                ),
+                target_rows,
+            ),
+        ]
+    )
     return ComparisonReport(markdown="\n".join(lines) + "\n", gates=gates, warnings=warnings, shifts=shifts)
 
 
 def render_summary(records: Sequence[Mapping[str, Any]], *, label: str = "candidate") -> str:
     """Render a standalone Markdown summary table for a single run."""
-    lines = [
-        f"# Structural Accuracy Summary (`{label}`)", "",
-        "| Tier | N | lDDT-CA | TM-score | Best-5 TM | DockQ | Lig <2A | pTM |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    rows = []
     for tier in ("anchor", "challenging"):
         if not (sub := [r for r in records if r.get("tier") == tier]):
             continue
         m = _tier_metrics(sub)
         n_col = f"{m['n']}x{m['n_seeds']}" if m["n_seeds"] > 1 else str(m["n"])
         lig_col = f"{m['ligand_pass']}/{m['ligand_total']}" if m["ligand_total"] else "-"
-        lddt = _fmt(m["lddt_ca"]) if m["lddt_ca_std"] is None else f"{m['lddt_ca']:.3f} ± {m['lddt_ca_std']:.3f}"
-        tm = _fmt(m["tm_score"]) if m["tm_score_std"] is None else f"{m['tm_score']:.3f} ± {m['tm_score_std']:.3f}"
-        lines.append(
-            f"| {tier.capitalize()} | {n_col} | {lddt} | {tm} | {_fmt(m['tm_score_best5'])} | "
-            f"{_fmt(m['dockq'])} | {lig_col} | {_fmt(m['ptm'])} |"
+        lddt = fmt_float(m["lddt_ca"]) if m["lddt_ca_std"] is None else f"{m['lddt_ca']:.3f} ± {m['lddt_ca_std']:.3f}"
+        tm = fmt_float(m["tm_score"]) if m["tm_score_std"] is None else f"{m['tm_score']:.3f} ± {m['tm_score_std']:.3f}"
+        rows.append(
+            [
+                tier.capitalize(),
+                n_col,
+                lddt,
+                tm,
+                fmt_float(m["tm_score_best5"]),
+                fmt_float(m["dockq"]),
+                lig_col,
+                fmt_float(m["ptm"]),
+            ]
         )
+    lines = [
+        f"# Structural Accuracy Summary (`{label}`)",
+        "",
+        *md_table(("Tier", "N:", "lDDT-CA:", "TM-score:", "Best-5 TM:", "DockQ:", "Lig <2A:", "pTM:"), rows),
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -534,16 +633,12 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     return p
 
 
-def _source_label(ref: str, *parts: str | None) -> str:
-    return " ".join([Path(ref.split("?")[0]).stem, *(p for p in parts if p)])
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cand = load_records(
         args.candidate, model=args.model, precision=args.precision, hpf_backend=args.hpf_backend, device=args.device
     )
-    cand_label = _source_label(args.candidate, args.model, args.precision)
+    cand_label = source_label(args.candidate, args.model, args.precision)
     if args.baseline is None:
         md, rc = render_summary(cand, label=cand_label), 0
     else:
@@ -551,15 +646,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         base_dev = None if args.baseline.startswith(("http://", "https://", "r2:baselines/")) else args.device
         base = load_records(args.baseline, model=args.model, precision=base_prec, device=base_dev)
         rep = render_comparison(
-            base, cand,
-            baseline_label=_source_label(args.baseline, args.model, base_prec),
+            base,
+            cand,
+            baseline_label=source_label(args.baseline, args.model, base_prec),
             candidate_label=cand_label,
         )
         md, rc = rep.markdown, (0 if rep.passed else 1)
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(md, encoding="utf-8")
-    print(md, end="")
+    emit_markdown(md, args.out)
     return rc
 
 

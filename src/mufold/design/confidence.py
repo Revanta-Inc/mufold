@@ -1,4 +1,3 @@
-from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Self
 
@@ -7,11 +6,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from mufold._standard_ccd import STANDARD_AMINO_ACIDS
 from mufold.prepared import PreparedJob
 
-from .evaluation import StructureDesignLoss
+from .evaluation import StructureDesignLoss, matmul_precision_scope
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
-from .structure import PROTEIN_ATOM_NAMES, OutputLoss, StructureOutput
+from .structure import (
+    PROTEIN_ATOM_NAMES,
+    OutputLoss,
+    StructureOutput,
+    check_distogram_cutoffs,
+    decode_protein_atom_names,
+)
 
 _CONFIDENCE_FIELDS = ("plddt_token", "plddt_ca", "plddt_contact_rep", "pae", "pae_logits")
 
@@ -35,10 +41,7 @@ class StructureAtomLayout(eqx.Module):
             names = names.argmax(-1)
         if owners.ndim != 1 or names.shape != (len(owners), 4) or mask.shape != owners.shape:
             raise ValueError("atom layout needs owners/mask [A] and ASCII-minus-32 names [A,4]")
-        allowed = jnp.asarray([[ord(c) - 32 for c in name.ljust(4)] for name in PROTEIN_ATOM_NAMES])
-        matches = jnp.all(names[:, None] == allowed[None], -1)
-        ids = jnp.where(matches.any(-1), matches.argmax(-1), -1)
-        return cls(owners, ids, mask.astype(bool), token_mask.astype(bool))
+        return cls(owners, decode_protein_atom_names(names), mask.astype(bool), token_mask.astype(bool))
 
 
 class ProteinAtomMapping(eqx.Module):
@@ -65,29 +68,9 @@ class ProteinAtomMapping(eqx.Module):
         order = np.asarray([index[key] for key in destination_keys], np.int32)
         source_names = source.atom_array.res_name[source.token_atom]
         destination_names = destination.atom_array.res_name[destination.token_atom]
-        canonical = {
-            "ALA",
-            "ARG",
-            "ASN",
-            "ASP",
-            "CYS",
-            "GLN",
-            "GLU",
-            "GLY",
-            "HIS",
-            "ILE",
-            "LEU",
-            "LYS",
-            "MET",
-            "PHE",
-            "PRO",
-            "SER",
-            "THR",
-            "TRP",
-            "TYR",
-            "VAL",
-        }
-        if not set(source_names).issubset(canonical) or not np.array_equal(source_names[order], destination_names):
+        if not set(source_names).issubset(STANDARD_AMINO_ACIDS) or not np.array_equal(
+            source_names[order], destination_names
+        ):
             raise ValueError("confidence jobs must have matching canonical protein sequences")
         self.destination_to_source = jnp.asarray(order)
         self.source_to_destination = jnp.asarray(np.argsort(order), jnp.int32)
@@ -169,14 +152,11 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
         self.evaluation, self.gradients = source.evaluation, source.gradients
         self.validate_requirements()
         required = output_loss.requirements
-        boundaries = getattr(source, "distogram_boundaries", None)
-        if boundaries is not None:
-            try:
-                last = float(np.asarray(boundaries)[-1])
-                if any(float(cutoff) > last for cutoff in output_loss.distogram_cutoffs):
-                    raise ValueError(f"distogram cutoffs exceed the source's last finite boundary, {last:g} A")
-            except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
-                pass
+        check_distogram_cutoffs(
+            output_loss.distogram_cutoffs,
+            getattr(source, "distogram_boundaries", None),
+            label="source's last finite boundary",
+        )
         confidence.validate_requirements(confidence_requirements(required))
         source.validate_requirements(replace(required, **dict.fromkeys(_CONFIDENCE_FIELDS, False)))
         if (
@@ -206,8 +186,7 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
     def trunk(self, sequence: jax.Array, /, *, key: jax.Array) -> tuple[Any, Any]:
         states = []
         for adapter, stream in zip((self.source, self.confidence), jax.random.split(key), strict=True):
-            precision = adapter.evaluation.matmul_precision
-            with nullcontext() if precision is None else jax.default_matmul_precision(precision):
+            with matmul_precision_scope(adapter.evaluation):
                 states.append(adapter.trunk(sequence, key=stream))
         return states[0], states[1]
 
@@ -231,8 +210,7 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
                 self.source.atom_layout(state[0]),
                 self.confidence.atom_layout(state[1]),
             )
-            precision = self.confidence.evaluation.matmul_precision
-            with nullcontext() if precision is None else jax.default_matmul_precision(precision):
+            with matmul_precision_scope(self.confidence.evaluation):
                 scored = self.confidence.output(state[1], mapped, requirements=required_confidence)
             validate_output(scored, required_confidence)
             valid = self.mapping.matching_outputs(output, scored)

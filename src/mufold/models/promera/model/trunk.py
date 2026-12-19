@@ -7,21 +7,15 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.promera.config import NUM_TOKENS, Dims, MSAConfig, PairformerConfig
 from mufold.models.promera.model.encoders import AtomAttentionEncoder
-from mufold.models.promera.nn import (
-    AttentionPairBias,
-    OuterProductMean,
-    PairWeightedAveraging,
-    Transition,
-    TriangleAttention,
-    TriangleMultiplication,
-    linear,
-)
+from mufold.nn.attention import AttentionPairBias
 from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
-from mufold.nn.linear import Linear
-from mufold.nn.msa import msa_row_update
+from mufold.nn.linear import Linear, linear
+from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
+from mufold.nn.transition import Transition
+from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
 from mufold.progress import active_recycle, emit_trunk_block
 
 __all__ = [

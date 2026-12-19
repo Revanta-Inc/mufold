@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import tempfile
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from upstream._common import (
     UPSTREAM_SPECS,
+    PrecisionMode,
     SampleOutput,
     add_common_args,
     coerce_float,
-    is_seed_complete,
-    prepare_run,
-    write_seed_outputs,
+    default_ranking_score,
+    run_inprocess_targets,
 )
 
 
@@ -82,8 +80,7 @@ def _extract_result_samples(result: Any, work_dir: Path, *, num_chains: int) -> 
             ptm, iptm = coerce_float(getattr(item, "ptm", None)), coerce_float(getattr(item, "iptm", None))
             plddt = _tensor_mean(getattr(item, "plddt", None))
             rscore = coerce_float(getattr(item, "ranking_score", None))
-        if rscore is None and ptm is not None:
-            rscore = (0.8 * iptm + 0.2 * ptm) if (num_chains > 1 and iptm is not None) else ptm
+        rscore = default_ranking_score(rscore, ptm, iptm, use_iptm=(num_chains > 1))
         samples.append(SampleOutput(cif, src_idx, rscore, ptm, iptm if num_chains > 1 else None, plddt))
     return samples
 
@@ -92,71 +89,81 @@ def run(args: argparse.Namespace) -> int:
     model_key = "esmfold2:fast" if args.variant == "fast" else "esmfold2"
     use_msa = args.variant != "fast"
     ckpt = args.checkpoint or ("biohub/ESMFold2.1-Fast" if args.variant == "fast" else "biohub/ESMFold2.1")
-    precision, _, seeds, targets, out_dir = prepare_run(model_key, args)
 
-    if args.dry_run:
-        for t in targets:
-            tid = str(t["target_id"])
-            for s in seeds:
-                done = args.resume and is_seed_complete(out_dir, tid, s, args.num_samples)
-                msg = "SKIP (complete)" if done else f"ckpt={ckpt}, msa={use_msa}, loops={args.num_loops}"
-                print(f"[DRY-RUN] {model_key}({precision}) {tid} seed={s}: {msg}")
-        return 0
+    def _load(prec: PrecisionMode) -> tuple[Any, Any, Any, Any, Any]:
+        torch = importlib.import_module("torch")
+        esm_mod = importlib.import_module("esm.models.esmfold2")
+        msa_cls = importlib.import_module("esm.utils.msa").MSA
+        model_cls = getattr(esm_mod, "EsmFold2Model", None) or getattr(esm_mod, "ESMFold2Model", None)
+        if model_cls is None:
+            tf_mod = importlib.import_module("transformers.models.esmfold2.modeling_esmfold2")
+            model_cls = getattr(tf_mod, "EsmFold2Model", None) or tf_mod.ESMFold2Model
+        print(f"=== Loading {ckpt} ({prec}, device={args.device}) ===", flush=True)
+        if prec == "bf16":
+            model = model_cls.from_pretrained(ckpt, device=args.device, esmc_precision="bf16").eval()
+        else:
+            model = model_cls.from_pretrained(
+                ckpt, device=args.device, esmc_precision="fp32", dtype=torch.float32
+            ).eval()
+            orig_ac = torch.amp.autocast
+            torch.amp.autocast = lambda dt, *a, **k: orig_ac(dt, *a, **{**k, "enabled": False})  # type: ignore[assignment]
+        return torch, esm_mod, msa_cls, model, esm_mod.ESMFold2InputBuilder()
 
-    torch = importlib.import_module("torch")
-    esm_mod = importlib.import_module("esm.models.esmfold2")
-    msa_cls = importlib.import_module("esm.utils.msa").MSA
-    model_cls = getattr(esm_mod, "EsmFold2Model", None) or getattr(esm_mod, "ESMFold2Model", None)
-    if model_cls is None:
-        tf_mod = importlib.import_module("transformers.models.esmfold2.modeling_esmfold2")
-        model_cls = getattr(tf_mod, "EsmFold2Model", None) or tf_mod.ESMFold2Model
+    def _prepare(rt: tuple[Any, Any, Any, Any, Any], target: dict[str, Any]) -> tuple[int, Any]:
+        _, esm_mod, msa_cls, _, _ = rt
+        return sum(len(e["chain_ids"]) for e in target["entities"]), _build_spi(
+            target, use_msa=use_msa, esm_mod=esm_mod, msa_cls=msa_cls
+        )
 
-    print(f"=== Loading {ckpt} ({precision}, device={args.device}) ===", flush=True)
-    if precision == "bf16":
-        model = model_cls.from_pretrained(ckpt, device=args.device, esmc_precision="bf16").eval()
-    else:
-        model = model_cls.from_pretrained(ckpt, device=args.device, esmc_precision="fp32", dtype=torch.float32).eval()
-        orig_ac = torch.amp.autocast
-        torch.amp.autocast = lambda dt, *a, **k: orig_ac(dt, *a, **{**k, "enabled": False})  # type: ignore[assignment]
-    builder = esm_mod.ESMFold2InputBuilder()
-
-    for i, target in enumerate(targets, start=1):
-        tid = str(target["target_id"])
-        nchains = sum(len(e["chain_ids"]) for e in target["entities"])
-        spi = _build_spi(target, use_msa=use_msa, esm_mod=esm_mod, msa_cls=msa_cls)
-        for seed in seeds:
-            if args.resume and is_seed_complete(out_dir, tid, seed, args.num_samples):
-                print(f"[{i:02d}/{len(targets):02d}] {model_key}({precision}) {tid} seed={seed}: SKIP (complete)")
-                continue
-            with tempfile.TemporaryDirectory(prefix=f"esmfold2_{tid}_s{seed}_") as tmp:
-                wdir = Path(tmp)
-                t0 = time.perf_counter()
+    def _run_seed(
+        rt: tuple[Any, Any, Any, Any, Any], ctx: tuple[int, Any], _t: dict[str, Any], seed: int, wdir: Path
+    ) -> list[SampleOutput]:
+        torch, _, _, model, builder = rt
+        nchains, spi = ctx
+        with torch.inference_mode():
+            res = builder.fold(
+                model,
+                spi,
+                num_loops=args.num_loops,
+                num_sampling_steps=args.sampling_steps,
+                num_diffusion_samples=args.num_samples,
+                seed=seed,
+            )
+        samples = _extract_result_samples(res, wdir, num_chains=nchains)
+        if len(samples) == 1 and args.num_samples > 1:
+            for extra in range(1, args.num_samples):
                 with torch.inference_mode():
-                    res = builder.fold(
-                        model, spi, num_loops=args.num_loops, num_sampling_steps=args.sampling_steps,
-                        num_diffusion_samples=args.num_samples, seed=seed,
+                    eres = builder.fold(
+                        model,
+                        spi,
+                        num_loops=args.num_loops,
+                        num_sampling_steps=args.sampling_steps,
+                        num_diffusion_samples=1,
+                        seed=seed * 100 + extra,
                     )
-                samples = _extract_result_samples(res, wdir, num_chains=nchains)
-                if len(samples) == 1 and args.num_samples > 1:
-                    for extra in range(1, args.num_samples):
-                        with torch.inference_mode():
-                            eres = builder.fold(
-                                model, spi, num_loops=args.num_loops, num_sampling_steps=args.sampling_steps,
-                                num_diffusion_samples=1, seed=seed * 100 + extra,
-                            )
-                        edir = wdir / f"extra_{extra}"
-                        edir.mkdir(parents=True)
-                        for es in _extract_result_samples(eres, edir, num_chains=nchains):
-                            samples.append(SampleOutput(
-                                es.source_path, extra, es.ranking_score, es.ptm, es.iptm, es.mean_plddt,
-                            ))
-                wall_s = time.perf_counter() - t0
-                write_seed_outputs(
-                    out_dir, target_id=tid, model=model_key, precision=precision,
-                    seed=seed, wall_s=wall_s, samples=samples,
-                )
-                print(f"[{i:02d}/{len(targets):02d}] {model_key}({precision}) {tid} s={seed} {wall_s:.1f}s", flush=True)
-    return 0
+                edir = wdir / f"extra_{extra}"
+                edir.mkdir(parents=True)
+                for es in _extract_result_samples(eres, edir, num_chains=nchains):
+                    samples.append(
+                        SampleOutput(
+                            es.source_path,
+                            extra,
+                            es.ranking_score,
+                            es.ptm,
+                            es.iptm,
+                            es.mean_plddt,
+                        )
+                    )
+        return samples
+
+    return run_inprocess_targets(
+        model_key,
+        args,
+        dry_run_msg=lambda _t, _s, _p: f"ckpt={ckpt}, msa={use_msa}, loops={args.num_loops}",
+        load_runtime=_load,
+        prepare_target=_prepare,
+        run_seed=_run_seed,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

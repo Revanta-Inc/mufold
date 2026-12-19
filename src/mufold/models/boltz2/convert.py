@@ -5,8 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from mufold.convert.dump import MAX_SHARD_BYTES, sha256, write_safetensors
-from mufold.convert.torchzip import read_torch_zip
+from mufold.convert.dump import MAX_SHARD_BYTES, convert_torch_to_safetensors
 
 __all__ = [
     "AFFINITY_PREFIXES",
@@ -23,17 +22,6 @@ BOLTZ2_AFF_SHA256 = "dcc5cd3722b1c9eaa34267e4ae32f55cbbf1963f4c19319381ccfa30fdd
 AFFINITY_PREFIXES = ("affinity_module1.", "affinity_module2.")
 
 
-def _verify(source: Path, expected: str | None) -> str:
-    digest = sha256(source)
-    if expected is not None and digest != expected:
-        raise ValueError(f"{source} sha256 is {digest}, expected {expected}")
-    return digest
-
-
-def _state_dict(source: Path) -> dict[str, np.ndarray]:
-    return read_torch_zip(source, lambda ckpt: ckpt["state_dict"])
-
-
 def convert_conf(
     source: Path,
     destination: Path,
@@ -42,20 +30,15 @@ def convert_conf(
     max_shard_bytes: int = MAX_SHARD_BYTES,
 ) -> dict[str, np.ndarray]:
     """Write the structure + confidence weights (sharded when > ``max_shard_bytes``); returns them for reuse."""
-    digest = _verify(source, expected_sha256)
-    tensors = _state_dict(source)
-    write_safetensors(
-        tensors,
+    return convert_torch_to_safetensors(
+        source,
         destination,
-        {
-            "format": "boltz2-jax/v1",
-            "source_name": source.name,
-            "source_sha256": digest,
-            "n_parameters": str(sum(a.size for a in tensors.values())),
-        },
+        lambda ckpt: ckpt["state_dict"],
+        expected_sha256=expected_sha256,
+        strip_prefix="",
+        format_name="boltz2-jax/v1",
         max_shard_bytes=max_shard_bytes,
     )
-    return tensors
 
 
 def convert_affinity(
@@ -67,31 +50,34 @@ def convert_affinity(
     max_shard_bytes: int = MAX_SHARD_BYTES,
 ) -> dict[str, np.ndarray]:
     """Write the two affinity heads, after checking every other tensor is conf's."""
-    digest = _verify(source, expected_sha256)
-    tensors = _state_dict(source)
-    heads = {k: v for k, v in tensors.items() if k.startswith(AFFINITY_PREFIXES)}
-    rest = {k: v for k, v in tensors.items() if k not in heads}
-    missing = sorted(rest.keys() - conf.keys())
-    differ = sorted(k for k in rest.keys() & conf.keys() if not np.array_equal(rest[k], conf[k]))
-    if missing or differ:
-        raise ValueError(
-            f"{source.name} is not the conf model plus affinity heads: "
-            f"{len(missing)} keys absent from conf (e.g. {missing[:3]}), "
-            f"{len(differ)} tensors differ (e.g. {differ[:3]})"
-        )
-    write_safetensors(
-        heads,
+    shared_count = 0
+
+    def extract_heads(tensors: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        nonlocal shared_count
+        heads = {k: v for k, v in tensors.items() if k.startswith(AFFINITY_PREFIXES)}
+        rest = {k: v for k, v in tensors.items() if k not in heads}
+        missing = sorted(rest.keys() - conf.keys())
+        differ = sorted(k for k in rest.keys() & conf.keys() if not np.array_equal(rest[k], conf[k]))
+        if missing or differ:
+            raise ValueError(
+                f"{source.name} is not the conf model plus affinity heads: "
+                f"{len(missing)} keys absent from conf (e.g. {missing[:3]}), "
+                f"{len(differ)} tensors differ (e.g. {differ[:3]})"
+            )
+        shared_count = len(rest)
+        return heads
+
+    return convert_torch_to_safetensors(
+        source,
         destination,
-        {
-            "format": "boltz2-jax/v1",
-            "source_name": source.name,
-            "source_sha256": digest,
-            "n_parameters": str(sum(a.size for a in heads.values())),
-            "shared_with_conf": str(len(rest)),
-        },
+        lambda ckpt: ckpt["state_dict"],
+        expected_sha256=expected_sha256,
+        strip_prefix="",
+        format_name="boltz2-jax/v1",
+        transform=extract_heads,
+        metadata=lambda _t, _d: {"shared_with_conf": str(shared_count)},
         max_shard_bytes=max_shard_bytes,
     )
-    return heads
 
 
 def main() -> None:

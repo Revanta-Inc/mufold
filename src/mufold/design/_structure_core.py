@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import equinox as eqx
@@ -93,6 +94,43 @@ _SIDE_CHAIN_ATOM_NAMES = (
 PROTEIN_ATOM_NAMES = ("N", "CA", "C", "CB", "O", *_SIDE_CHAIN_ATOM_NAMES)
 
 
+def decode_protein_atom_names(atom_name_chars: jax.Array) -> jax.Array:
+    """Map ``[A, 4]`` ASCII-minus-32 (or ``[A, 4, C]`` one-hot) atom names to atom37 IDs (``-1`` if unknown)."""
+    names = atom_name_chars.argmax(-1) if atom_name_chars.ndim == 3 else atom_name_chars
+    if names.ndim != 2 or names.shape[1] != 4:
+        raise ValueError("atom names must have shape [A,4] after decoding")
+    allowed = jnp.asarray([[ord(c) - 32 for c in name.ljust(4)] for name in PROTEIN_ATOM_NAMES])
+    matches = jnp.all(names[:, None] == allowed[None], -1)
+    return jnp.where(matches.any(-1), matches.argmax(-1), -1)
+
+
+def check_distogram_cutoffs(
+    cutoffs: Sequence[Any],
+    boundaries: Any,
+    *,
+    label: str = "model's last finite boundary",
+) -> None:
+    """Validate that concrete distogram ``cutoffs`` do not exceed the last finite entry of ``boundaries``."""
+    if boundaries is None or not cutoffs:
+        return
+    try:
+        arr = np.asarray(boundaries)
+    except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
+        return
+    if arr.size == 0:
+        return
+    last = float(arr[-1])
+    for cutoff in cutoffs:
+        try:
+            value = np.asarray(cutoff)
+        except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
+            continue
+        if value.shape != () or value.dtype == bool or not np.isfinite(value) or float(value) <= 0:
+            raise ValueError("distogram cutoff must be a positive finite distance")
+        if float(value) > last:
+            raise ValueError(f"distogram cutoff {float(value):g} A exceeds the {label} ({last:g} A)")
+
+
 class SidechainContext(eqx.Module):
     coordinates: jax.Array
     atomic_numbers: jax.Array
@@ -146,12 +184,9 @@ class SidechainContext(eqx.Module):
         mask: jax.Array,
     ) -> "SidechainContext":
         numbers = atomic_numbers.argmax(-1) if atomic_numbers.ndim == 2 else atomic_numbers
-        names = atom_name_chars.argmax(-1) if atom_name_chars.ndim == 3 else atom_name_chars
-        if names.shape != (coordinates.shape[0], 4):
+        ids = decode_protein_atom_names(atom_name_chars)
+        if ids.shape != (coordinates.shape[0],):
             raise ValueError("side-chain atom names must have shape [A,4] after decoding")
-        allowed = jnp.asarray([[ord(c) - 32 for c in name.ljust(4)] for name in PROTEIN_ATOM_NAMES])
-        matches = jnp.all(names[:, None] == allowed[None], -1)
-        ids = jnp.where(matches.any(-1), matches.argmax(-1), -1)
         included = ids >= 5
         return cls(coordinates, numbers, residue_rows, mask.astype(bool) & included & (numbers > 1), atom_name_ids=ids)
 
@@ -265,19 +300,15 @@ def with_loss(metrics: dict[str, Any], value: jax.Array) -> dict[str, Any]:
     return {**metrics, "loss": value}
 
 
-class OutputCombination(OutputLoss):
-    terms: tuple[OutputLoss, ...]
-    weights: tuple[jax.Array, ...]
+class _CompositeOutputLoss(OutputLoss):
+    @property
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        raise NotImplementedError
 
     @property
     def requires_structure(self) -> bool:
-        return any(
-            term.requirements.backbone
-            or term.requirements.coordinates
-            or term.requirements.ligand_context
-            or term.requirements.sidechain_context
-            for term in self.terms
-        )
+        required = self.requirements
+        return required.backbone or required.coordinates or required.ligand_context or required.sidechain_context
 
     @property
     def requires_confidence(self) -> bool:
@@ -285,22 +316,31 @@ class OutputCombination(OutputLoss):
 
     @property
     def requires_sequence(self) -> bool:
-        return any(term.requires_sequence for term in self.terms)
+        return any(term.requires_sequence for term in self._child_terms)
 
     @property
     def backbone_atoms(self) -> tuple[str, ...]:
-        return tuple(dict.fromkeys(atom for term in self.terms for atom in term.backbone_atoms))
+        return tuple(dict.fromkeys(atom for term in self._child_terms for atom in term.backbone_atoms))
 
     @property
     def requirements(self) -> OutputRequirements:
         required = OutputRequirements()
-        for term in self.terms:
+        for term in self._child_terms:
             required |= term.requirements
         return required
 
     @property
     def distogram_cutoffs(self) -> tuple[float, ...]:
-        return tuple(cutoff for term in self.terms for cutoff in term.distogram_cutoffs)
+        return tuple(cutoff for term in self._child_terms for cutoff in term.distogram_cutoffs)
+
+
+class OutputCombination(_CompositeOutputLoss):
+    terms: tuple[OutputLoss, ...]
+    weights: tuple[jax.Array, ...]
+
+    @property
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        return self.terms
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         total, aux = 0.0, {}

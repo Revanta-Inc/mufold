@@ -18,9 +18,9 @@ from mufold.models.promera.model.transformers import (
     DiffusionTransformer,
     LayerCondition,
 )
-from mufold.models.promera.nn import linear
 from mufold.nn.diffusion_transformer import DtWeights, prepare_atom_transformers
 from mufold.nn.kernels import cuda_dt_for_attention, cuda_rt_available
+from mufold.nn.linear import linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, compute_dtype
 from mufold.sampling import edm_c_noise, edm_denoised, edm_input

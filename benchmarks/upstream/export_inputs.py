@@ -9,12 +9,13 @@ import hashlib
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
+from mufold.msa import has_pairing_keys, pairing_key, read_a3m
+from mufold_bench._common import parse_csv, resolve_csv
 from mufold_bench.accuracy.manifest import (
     DEFAULT_MANIFEST_PATH,
     EntitySpec,
@@ -30,11 +31,9 @@ _BENCH_ROOT = str(Path(__file__).resolve().parents[1])
 if _BENCH_ROOT not in sys.path:
     sys.path.insert(0, _BENCH_ROOT)
 
-from upstream._common import DEFAULT_SEEDS, model_slug, parse_seeds  # noqa: E402
+from upstream._common import DEFAULT_SEEDS, UPSTREAM_SPECS, model_slug, parse_seeds  # noqa: E402
 
-ALL_MODELS: tuple[str, ...] = (
-    "boltz2", "opendde2", "protenix2", "mol1", "esmfold2", "esmfold2:fast", "promera", "bioemu2", "simplefold2",
-)
+ALL_MODELS: tuple[str, ...] = tuple(UPSTREAM_SPECS)
 _BOLTZ_MAX_PAIRED, _BOLTZ_MAX_TOTAL = 8192, 16384
 _SPECIES_KEY_BASE, _ESMFOLD2_SPECIES_BASE = 1_000_000_000, 10**12
 _COLABFOLD_PAIR_SUFFIX_RE = re.compile(r"_\d+/$")
@@ -58,8 +57,13 @@ def _write_json(path: Path, payload: Any) -> Path:
 
 def _target_meta(t: TargetSpec, **extra: Any) -> dict[str, Any]:
     return {
-        "target_id": t.target_id, "pdb_id": t.pdb_id, "category": t.category,
-        "tier": t.tier, "smoke": t.smoke, "num_tokens": t.num_tokens, **extra,
+        "target_id": t.target_id,
+        "pdb_id": t.pdb_id,
+        "category": t.category,
+        "tier": t.tier,
+        "smoke": t.smoke,
+        "num_tokens": t.num_tokens,
+        **extra,
     }
 
 
@@ -80,19 +84,59 @@ class _ExportCtx:
 
 
 def _write_manifest(
-    model_dir: Path, model: str, seeds: tuple[int, ...], targets: list[dict[str, Any]],
-    skipped: list[dict[str, Any]] | None = None, **extra: Any,
+    model_dir: Path,
+    model: str,
+    seeds: tuple[int, ...],
+    targets: list[dict[str, Any]],
+    skipped: list[dict[str, Any]] | None = None,
+    **extra: Any,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "schema_version": 1, "model": model, **extra,
-        "seeds": list(seeds), "targets": targets, "skipped_targets": skipped or [],
+        "schema_version": 1,
+        "model": model,
+        **extra,
+        "seeds": list(seeds),
+        "targets": targets,
+        "skipped_targets": skipped or [],
     }
     _write_json(model_dir / "targets.json", payload)
     return payload
 
 
 def _read_a3m(path: Path | None) -> tuple[list[str], list[str]]:
-    return parse_fasta(path.read_text(encoding="utf-8")) if path is not None else ([], [])
+    return read_a3m(path) if path is not None else ([], [])
+
+
+def _clean_msa_seq(seq: str, seen: set[str] | None = None) -> str | None:
+    cleaned = seq.strip()
+    if not cleaned or set(cleaned) <= {"-"}:
+        return None
+    if seen is not None:
+        if (dedup := cleaned.replace("-", "").upper()) in seen:
+            return None
+        seen.add(dedup)
+    return cleaned
+
+
+def _entity_payload(e: EntitySpec, target_id: str, *, prefer_ccd: bool = False) -> tuple[str, str]:
+    if e.kind in ("protein", "dna", "rna"):
+        assert e.sequence is not None
+        return e.kind, e.sequence
+    if e.kind == "ligand":
+        if prefer_ccd:
+            if e.ccd:
+                return "ccd", e.ccd
+            if e.smiles:
+                return "smiles", e.smiles
+            raise ValueError(f"{target_id}: ligand missing CCD code and SMILES")
+        if e.use_smiles:
+            if not e.smiles:
+                raise ValueError(f"{target_id}: ligand marked use_smiles=True missing SMILES")
+            return "smiles", e.smiles
+        if not e.ccd:
+            raise ValueError(f"{target_id}: ligand missing CCD code")
+        return "ccd", e.ccd
+    raise ValueError(f"unsupported entity kind {e.kind!r}")
 
 
 def _protein_msas(e: EntitySpec, files: dict[str, Path]) -> tuple[Path | None, Path | None]:
@@ -123,9 +167,7 @@ def write_boltz_msa_csv(
     seen: set[str] = set()
 
     def _add(key: int, seq: str) -> None:
-        cleaned = seq.strip()
-        if cleaned and not (set(cleaned) <= {"-"}) and (dedup := cleaned.replace("-", "").upper()) not in seen:
-            seen.add(dedup)
+        if (cleaned := _clean_msa_seq(seq, seen)) is not None:
             rows.append((key, cleaned))
 
     _add(0, p_seqs[0] if p_seqs else (u_seqs[0] if u_seqs else query_seq))
@@ -150,28 +192,22 @@ def _format_boltz_yaml(target: TargetSpec, msa_csvs: dict[str, Path]) -> str:
     lines = ["version: 1", "sequences:"]
     for e in target.entities:
         id_val = e.chain_ids[0] if len(e.chain_ids) == 1 else "[" + ", ".join(e.chain_ids) + "]"
-        if e.kind == "protein":
-            assert e.sequence is not None
-            msa_p = msa_csvs.get(e.chain_ids[0])
-            msa = json.dumps(str(msa_p.resolve())) if msa_p is not None else "empty"
-            lines.extend([
-                "  - protein:", f"      id: {id_val}", f"      sequence: {json.dumps(e.sequence)}", f"      msa: {msa}",
-            ])
-        elif e.kind in ("dna", "rna"):
-            assert e.sequence is not None
-            lines.extend([f"  - {e.kind}:", f"      id: {id_val}", f"      sequence: {json.dumps(e.sequence)}"])
-        elif e.kind == "ligand":
-            if e.use_smiles:
-                if not e.smiles:
-                    raise ValueError(f"{target.target_id}: ligand marked use_smiles=True missing SMILES")
-                spec = f"      smiles: {json.dumps(e.smiles)}"
-            else:
-                if not e.ccd:
-                    raise ValueError(f"{target.target_id}: ligand missing CCD code")
-                spec = f"      ccd: {json.dumps(e.ccd)}"
-            lines.extend(["  - ligand:", f"      id: {id_val}", spec])
+        kind, val = _entity_payload(e, target.target_id)
+        if kind == "protein":
+            p = msa_csvs.get(e.chain_ids[0])
+            msa = json.dumps(str(p.resolve())) if p is not None else "empty"
+            lines.extend(
+                [
+                    "  - protein:",
+                    f"      id: {id_val}",
+                    f"      sequence: {json.dumps(val)}",
+                    f"      msa: {msa}",
+                ]
+            )
+        elif kind in ("dna", "rna"):
+            lines.extend([f"  - {kind}:", f"      id: {id_val}", f"      sequence: {json.dumps(val)}"])
         else:
-            raise ValueError(f"unsupported entity kind {e.kind!r}")
+            lines.extend(["  - ligand:", f"      id: {id_val}", f"      {kind}: {json.dumps(val)}"])
     return "\n".join(lines) + "\n"
 
 
@@ -185,7 +221,11 @@ def _export_boltz2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
                 cid = e.chain_ids[0]
                 csv_p = (model_dir / "msas" / t.target_id / f"{cid}.csv").resolve()
                 rows[cid] = write_boltz_msa_csv(
-                    csv_p, query_seq=e.sequence, unpaired_path=msas[0], paired_path=msas[1], species_map=smap,
+                    csv_p,
+                    query_seq=e.sequence,
+                    unpaired_path=msas[0],
+                    paired_path=msas[1],
+                    species_map=smap,
                 )
                 csvs[cid] = csv_p
         yml = (model_dir / "yaml" / f"{t.target_id}.yaml").resolve()
@@ -198,30 +238,21 @@ def _export_boltz2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
 
 
 def _af3_entry(e: EntitySpec, files: dict[str, Path], tid: str) -> dict[str, Any]:
+    kind, val = _entity_payload(e, tid)
     n = len(e.chain_ids)
-    if e.kind == "protein":
-        assert e.sequence is not None
+    if kind == "protein":
         up, pp = _protein_msas(e, files)
-        blk: dict[str, Any] = {"sequence": e.sequence, "count": n}
+        blk: dict[str, Any] = {"sequence": val, "count": n}
         if up is not None:
             blk["unpairedMsaPath"] = str(up.resolve())
         if pp is not None:
             blk["pairedMsaPath"] = str(pp.resolve())
         return {"proteinChain": blk}
-    if e.kind in ("dna", "rna"):
-        assert e.sequence is not None
-        return {f"{e.kind}Sequence": {"sequence": e.sequence, "count": n}}
-    if e.kind == "ligand":
-        if e.use_smiles:
-            if not e.smiles:
-                raise ValueError(f"{tid}: ligand marked use_smiles=True missing SMILES")
-            return {"ligand": {"ligand": e.smiles, "count": n}}
-        if not e.ccd:
-            raise ValueError(f"{tid}: ligand missing CCD code")
-        if e.n_heavy_atoms == 1:
-            return {"ion": {"ion": e.ccd, "count": n}}
-        return {"ligand": {"ligand": f"CCD_{e.ccd}", "count": n}}
-    raise ValueError(f"unsupported entity kind {e.kind!r}")
+    if kind in ("dna", "rna"):
+        return {f"{kind}Sequence": {"sequence": val, "count": n}}
+    if kind == "ccd" and e.n_heavy_atoms == 1:
+        return {"ion": {"ion": val, "count": n}}
+    return {"ligand": {"ligand": f"CCD_{val}" if kind == "ccd" else val, "count": n}}
 
 
 def _export_af3(model: str, ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
@@ -230,10 +261,12 @@ def _export_af3(model: str, ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
         seqs = [_af3_entry(e, ctx.msas(t), t.target_id) for e in t.entities]
         all_jobs.append({"name": t.target_id, "modelSeeds": list(ctx.seeds), "sequences": seqs})
         seed_jsons = {
-            str(s): str(_write_json(
-                model_dir / "jobs" / t.target_id / f"seed_{s}.json",
-                [{"name": t.target_id, "modelSeeds": [s], "sequences": seqs}],
-            ))
+            str(s): str(
+                _write_json(
+                    model_dir / "jobs" / t.target_id / f"seed_{s}.json",
+                    [{"name": t.target_id, "modelSeeds": [s], "sequences": seqs}],
+                )
+            )
             for s in ctx.seeds
         }
         exported.append(_target_meta(t, seed_jsons=seed_jsons))
@@ -252,12 +285,12 @@ def write_esmfold2_keyed_a3m(
     if len(p_seqs) > 1:
         pkeys = _paired_int_keys(p_hdrs[1:], species_map, base=_ESMFOLD2_SPECIES_BASE)
         for hdr, seq, pk in zip(p_hdrs[1:], p_seqs[1:], pkeys, strict=True):
-            if seq and not (set(seq) <= {"-"}):
-                lines.extend([f">{hdr} key={pk}" if pk is not None and "key=" not in hdr else f">{hdr}", seq])
+            if (cleaned := _clean_msa_seq(seq)) is not None:
+                lines.extend([f">{hdr} key={pk}" if pk is not None and "key=" not in hdr else f">{hdr}", cleaned])
                 count += 1
     for hdr, seq in zip(u_hdrs[1:], u_seqs[1:], strict=True):
-        if seq and not (set(seq) <= {"-"}):
-            lines.extend([f">{hdr}", seq])
+        if (cleaned := _clean_msa_seq(seq)) is not None:
+            lines.extend([f">{hdr}", cleaned])
             count += 1
     out_a3m.parent.mkdir(parents=True, exist_ok=True)
     out_a3m.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -299,7 +332,11 @@ def _export_esmfold2(model: str, ctx: _ExportCtx, model_dir: Path) -> dict[str, 
                     assert e.sequence is not None
                     out_a3m = (model_dir / "msas" / t.target_id / f"{e.chain_ids[0]}.a3m").resolve()
                     write_esmfold2_keyed_a3m(
-                        out_a3m, query_seq=e.sequence, unpaired_path=msas[0], paired_path=msas[1], species_map=smap,
+                        out_a3m,
+                        query_seq=e.sequence,
+                        unpaired_path=msas[0],
+                        paired_path=msas[1],
+                        species_map=smap,
                     )
                     merged[e.chain_ids[0]] = out_a3m
         exported.append(_target_meta(t, entities=_norm_entities(t, files, include_msa=use_msa, merged=merged)))
@@ -322,9 +359,7 @@ def write_promera_a3m_gz(
     seen: set[str] = set()
 
     def _add(hdr: str, seq: str) -> None:
-        cleaned = seq.strip()
-        if cleaned and not (set(cleaned) <= {"-"}) and (dedup := cleaned.replace("-", "").upper()) not in seen:
-            seen.add(dedup)
+        if (cleaned := _clean_msa_seq(seq, seen)) is not None:
             lines.extend([f">{hdr}", cleaned])
 
     _add("query", query_seq)
@@ -352,32 +387,25 @@ def _export_promera(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
     for t in ctx.targets:
         files, schema = ctx.msas(t), {}
         for idx, e in enumerate(t.entities, start=1):
-            if e.kind == "protein":
-                assert e.sequence is not None
+            kind, val = _entity_payload(e, t.target_id, prefer_ccd=True)
+            if kind == "protein":
                 up, pp = _protein_msas(e, files)
                 if up is not None or pp is not None:
-                    ups, pps = seq_msas.setdefault(e.sequence, ([], []))
+                    ups, pps = seq_msas.setdefault(val, ([], []))
                     if up is not None and (rup := up.resolve()) not in ups:
                         ups.append(rup)
                     if pp is not None and (rpp := pp.resolve()) not in pps:
                         pps.append(rpp)
                 blk: dict[str, Any] = {
-                    "type": "protein", "sequence": e.sequence, "entity_id": idx,
+                    "type": "protein",
+                    "sequence": val,
+                    "entity_id": idx,
                     "use_msa": up is not None or pp is not None,
                 }
-            elif e.kind in ("dna", "rna"):
-                assert e.sequence is not None
-                blk = {"type": e.kind, "sequence": e.sequence, "entity_id": idx}
-            elif e.kind == "ligand":
-                # tinyprot.Structure.from_schema only reads CCD codes via "sequence".
-                if e.ccd:
-                    blk = {"type": "ligand", "sequence": e.ccd, "entity_id": idx}
-                elif e.smiles:
-                    blk = {"type": "ligand", "smiles": e.smiles, "entity_id": idx}
-                else:
-                    raise ValueError(f"{t.target_id}: ligand missing CCD code and SMILES")
+            elif kind in ("dna", "rna"):
+                blk = {"type": kind, "sequence": val, "entity_id": idx}
             else:
-                raise ValueError(f"unsupported entity kind {e.kind!r}")
+                blk = {"type": "ligand", ("sequence" if kind == "ccd" else "smiles"): val, "entity_id": idx}
             for cid in e.chain_ids:
                 schema[cid] = dict(blk)
         spath = _write_json(model_dir / "schemas" / f"{t.target_id}.json", schema)
@@ -394,27 +422,16 @@ def _export_simplefold2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
         files = ctx.msas(t)
         chains: list[dict[str, Any]] = []
         for e in t.entities:
-            cids = list(e.chain_ids)
-            if e.kind == "protein":
-                assert e.sequence is not None
-                up, _ = _protein_msas(e, files)
-                chain: dict[str, Any] = {"molecule_type": "protein", "chain_ids": cids, "sequence": e.sequence}
-                if up is not None:
+            kind, val = _entity_payload(e, t.target_id)
+            chain: dict[str, Any] = {"molecule_type": e.kind, "chain_ids": list(e.chain_ids)}
+            if kind == "protein":
+                chain["sequence"] = val
+                if (up := _protein_msas(e, files)[0]) is not None:
                     chain["main_msa_file_paths"] = [str(up.resolve())]
-            elif e.kind in ("dna", "rna"):
-                assert e.sequence is not None
-                chain = {"molecule_type": e.kind, "chain_ids": cids, "sequence": e.sequence}
-            elif e.kind == "ligand":
-                if e.use_smiles:
-                    if not e.smiles:
-                        raise ValueError(f"{t.target_id}: ligand marked use_smiles=True missing SMILES")
-                    chain = {"molecule_type": "ligand", "chain_ids": cids, "smiles": e.smiles}
-                else:
-                    if not e.ccd:
-                        raise ValueError(f"{t.target_id}: ligand missing CCD code")
-                    chain = {"molecule_type": "ligand", "chain_ids": cids, "ccd_codes": [e.ccd]}
+            elif kind in ("dna", "rna"):
+                chain["sequence"] = val
             else:
-                raise ValueError(f"unsupported entity kind {e.kind!r}")
+                chain["smiles" if kind == "smiles" else "ccd_codes"] = val if kind == "smiles" else [val]
             chains.append(chain)
         qpath = _write_json(
             model_dir / "queries" / f"{t.target_id}.json",
@@ -428,59 +445,64 @@ def _export_bioemu2(ctx: _ExportCtx, model_dir: Path) -> dict[str, Any]:
     exported, skipped = [], []
     for t in ctx.targets:
         if reason := target_unsupported_reason("bioemu2", t):
-            skipped.append({
-                "target_id": t.target_id, "pdb_id": t.pdb_id,
-                "category": t.category, "tier": t.tier, "reason": reason,
-            })
+            skipped.append(
+                {
+                    "target_id": t.target_id,
+                    "pdb_id": t.pdb_id,
+                    "category": t.category,
+                    "tier": t.tier,
+                    "reason": reason,
+                }
+            )
         else:
             exported.append(_target_meta(t, entities=_norm_entities(t, ctx.msas(t), include_msa=True)))
     return _write_manifest(model_dir, "bioemu2", ctx.seeds, exported, skipped, checkpoint="bioemu2-preview")
 
 
 def export_models(
-    manifest: Manifest, *, cache_dir: Path, out_dir: Path, models: Sequence[str] = ALL_MODELS,
-    suite: SuiteName = "full", targets: Sequence[str] | None = None,
-    seeds: tuple[int, ...] = DEFAULT_SEEDS, local_only: bool = False,
+    manifest: Manifest,
+    *,
+    cache_dir: Path,
+    out_dir: Path,
+    models: Sequence[str] = ALL_MODELS,
+    suite: SuiteName = "full",
+    targets: Sequence[str] | None = None,
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    local_only: bool = False,
 ) -> dict[str, Any]:
-    resolved: list[str] = []
-    for raw in models:
-        if not (name := raw.strip().lower()):
-            continue
-        if name == "all":
-            resolved.extend(ALL_MODELS)
-        elif name in ALL_MODELS:
-            resolved.append(name)
-        else:
-            raise ValueError(f"unknown model {raw!r}; expected 'all' or subset of {', '.join(ALL_MODELS)}")
-    if not (unique := list(dict.fromkeys(resolved))):
+    if not (tokens := parse_csv(models, lower=True)):
         raise ValueError("no models selected for export")
+    unique = resolve_csv(tokens, ALL_MODELS, ALL_MODELS, "model")
 
     selected = manifest.select(suite=suite, targets=targets)
     out_root, resolved_cache = out_dir.expanduser().resolve(), cache_dir.expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     ctx = _ExportCtx(manifest, selected, resolved_cache, seeds, local_only)
     summary: dict[str, Any] = {
-        "schema_version": 1, "cache_dir": str(resolved_cache), "suite": suite,
-        "num_manifest_targets": len(selected), "seeds": list(seeds), "models": {},
+        "schema_version": 1,
+        "cache_dir": str(resolved_cache),
+        "suite": suite,
+        "num_manifest_targets": len(selected),
+        "seeds": list(seeds),
+        "models": {},
+    }
+    exporters: dict[str, Callable[[_ExportCtx, Path], dict[str, Any]]] = {
+        "boltz2": _export_boltz2,
+        "promera": _export_promera,
+        "simplefold2": _export_simplefold2,
+        "bioemu2": _export_bioemu2,
+        **{m: (lambda c, d, m=m: _export_af3(m, c, d)) for m in ("opendde2", "protenix2", "mol1")},
+        **{m: (lambda c, d, m=m: _export_esmfold2(m, c, d)) for m in ("esmfold2", "esmfold2:fast")},
     }
     for model in unique:
         mdir = out_root / model_slug(model)
         mdir.mkdir(parents=True, exist_ok=True)
-        if model == "boltz2":
-            res = _export_boltz2(ctx, mdir)
-        elif model in ("opendde2", "protenix2", "mol1"):
-            res = _export_af3(model, ctx, mdir)
-        elif model in ("esmfold2", "esmfold2:fast"):
-            res = _export_esmfold2(model, ctx, mdir)
-        elif model == "promera":
-            res = _export_promera(ctx, mdir)
-        elif model == "simplefold2":
-            res = _export_simplefold2(ctx, mdir)
-        else:
-            res = _export_bioemu2(ctx, mdir)
+        res = exporters[model](ctx, mdir)
         summary["models"][model] = {
-            "dir": str(mdir), "targets_json": str(mdir / "targets.json"),
-            "exported": len(res["targets"]), "skipped": len(res["skipped_targets"]),
+            "dir": str(mdir),
+            "targets_json": str(mdir / "targets.json"),
+            "exported": len(res["targets"]),
+            "skipped": len(res["skipped_targets"]),
         }
     _write_json(out_root / "export_summary.json", summary)
     return summary
@@ -499,11 +521,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     summary = export_models(
         load_manifest(args.manifest),
-        cache_dir=default_cache_dir() if args.cache_dir is None else args.cache_dir,
+        cache_dir=default_cache_dir(args.cache_dir),
         out_dir=args.out_dir,
-        models=[m.strip() for m in args.models.split(",") if m.strip()],
+        models=parse_csv(args.models),
         suite=args.suite,
-        targets=[t.strip() for t in args.targets.split(",") if t.strip()] if args.targets else None,
+        targets=parse_csv(args.targets) or None,
         seeds=parse_seeds(args.seeds),
         local_only=args.local_only,
     )

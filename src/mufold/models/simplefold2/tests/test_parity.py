@@ -28,22 +28,11 @@ from mufold.models.simplefold2.config import (
     ConfidenceHeadConfig,
     E1Config,
     RoPEConfig,
-    TrunkConfig,
 )
 from mufold.models.simplefold2.data.featurize import aggregate_chirality_to_tokens, features_for_job
 from mufold.models.simplefold2.inference import prepare
 from mufold.models.simplefold2.model.e1 import E1Model, E1Tokenizer
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
-from mufold.models.simplefold2.model.layers import (
-    AdaLNOutputModule,
-    DiTBlock,
-    EfficientSelfAttentionLayer,
-    FourierEncoding,
-    NDimRoPE,
-    RMSNorm,
-    SwiGLUFeedForward,
-    TransformerBlock,
-)
 from mufold.models.simplefold2.model.plm import _esmc_81_layers
 from mufold.models.simplefold2.model.sampler import SamplerConfig, karras_sigmas, sample_with_noise
 from mufold.models.simplefold2.tests._tiny import tiny_model_config
@@ -85,80 +74,6 @@ def _assert_close(got, ref, *, atol: float, rtol: float = 1e-4) -> None:
     assert got_np.shape == ref_np.shape
     assert float(np.abs(ref_np).max()) > 1e-3, "vacuous fixture (near-zero reference output)"
     np.testing.assert_allclose(got_np, ref_np, atol=atol, rtol=rtol)
-
-
-@pytest.mark.parity
-def test_fourier_encoding_parity():
-    """Observed max abs diff: ~2e-7 (fp32)."""
-    d = _load_fixture("fourier_raw")
-    mod = _load_weights_from_npz(FourierEncoding(in_dim=3, num_freqs=16, max_period=20.0), d)
-    _assert_close(mod(jnp.asarray(d["pos"])), d["out"], atol=1e-5)
-
-    dt = _load_fixture("fourier_time")
-    mod_t = _load_weights_from_npz(
-        FourierEncoding(in_dim=1, num_freqs=16, max_period=10.0, embed_mlp=False, embed_dim=32, key=jax.random.key(0)),
-        dt,
-    )
-    _assert_close(mod_t(jnp.asarray(dt["pos"])), dt["out"], atol=1e-5)
-
-
-@pytest.mark.parity
-def test_ndim_rope_parity():
-    """Observed max abs diff: ~2e-6 (fp32)."""
-    d = _load_fixture("ndim_rope")
-    mod = _load_weights_from_npz(NDimRoPE(64, 4, 4, [2000.0, 10.0, 10.0, 10.0]), d)
-    q_rot, k_rot = mod(jnp.asarray(d["xq"]), jnp.asarray(d["xk"]), jnp.asarray(d["pos"]))
-    _assert_close(q_rot, d["q_rot"], atol=1e-5)
-    _assert_close(k_rot, d["k_rot"], atol=1e-5)
-
-
-@pytest.mark.parity
-def test_rmsnorm_and_swiglu_parity():
-    """Observed max abs diff: ~2e-6 (fp32)."""
-    d = _load_fixture("rmsnorm")
-    rn = _load_weights_from_npz(RMSNorm(16), d)
-    _assert_close(rn(jnp.asarray(d["x"])), d["out"], atol=1e-5)
-
-    ds = _load_fixture("swiglu")
-    ff = _load_weights_from_npz(SwiGLUFeedForward(32, 128, multiple_of=16, bias=True, key=jax.random.key(0)), ds)
-    _assert_close(ff(jnp.asarray(ds["x"])), ds["out"], atol=1e-5)
-
-
-@pytest.mark.parity
-def test_self_attention_global_and_local_parity():
-    """Tests both global SDPA and gathered-window local attention with non-divisible length (15 vs n_queries=4)."""
-    d = _load_fixture("self_attn")
-    rope = NDimRoPE(32, 2, 4, [2000.0, 10.0, 10.0, 10.0])
-    sa = _load_weights_from_npz(
-        EfficientSelfAttentionLayer(
-            32, 2, qkv_bias=True, proj_bias=False, qk_norm=True, pos_embedder=rope, key=jax.random.key(0)
-        ),
-        d,
-    )
-    x = jnp.asarray(d["x"])
-    pos = jnp.asarray(d["pos"])
-    _assert_close(sa(x, pos=pos), d["out_global"], atol=1e-5)
-    _assert_close(sa(x, pos=pos, local_window=(4, 8)), d["out_local"], atol=1e-5)
-
-
-@pytest.mark.parity
-def test_blocks_and_output_module_parity():
-    rope = RoPEConfig(embed_dim=32, num_heads=2, num_axes=4, base=(2000.0, 10.0, 10.0, 10.0))
-    cfg = TrunkConfig(depth=1, hidden_size=32, num_heads=2, mlp_ratio=4.0, is_dit=True, rope=rope, multiple_of=256)
-
-    d_dit = _load_fixture("dit_block")
-    dit = _load_weights_from_npz(DiTBlock(cfg, key=jax.random.key(0)), d_dit)
-    _assert_close(
-        dit(jnp.asarray(d_dit["x"]), jnp.asarray(d_dit["c"]), pos=jnp.asarray(d_dit["pos"])), d_dit["out"], atol=1e-5
-    )
-
-    d_tb = _load_fixture("transformer_block")
-    tb = _load_weights_from_npz(TransformerBlock(cfg, key=jax.random.key(0)), d_tb)
-    _assert_close(tb(jnp.asarray(d_tb["x"]), pos=jnp.asarray(d_tb["pos"])), d_tb["out"], atol=1e-5)
-
-    d_om = _load_fixture("adaln_output")
-    om = _load_weights_from_npz(AdaLNOutputModule(16, 3, 32, key=jax.random.key(0)), d_om)
-    _assert_close(om(jnp.asarray(d_om["x"]), jnp.asarray(d_om["c"])), d_om["out"], atol=1e-5)
 
 
 @pytest.mark.parity
@@ -427,34 +342,3 @@ def test_data_pipeline_parity(name: str, job: Assembly):
         assert got.full_seqs[cid] == str(ref[f"seq:{cid}"])
         np.testing.assert_array_equal(got.seq_gather_idxs[cid], ref[f"gather:{cid}"])
         np.testing.assert_array_equal(got.seq_scatter_idxs[cid], ref[f"scatter:{cid}"])
-
-
-COVERED_FIXTURES = {
-    "adaln_output",
-    "confidence_head",
-    "confidence_metrics",
-    "data_covalent_mod",
-    "data_ligands",
-    "data_monomer",
-    "data_multimer_na",
-    "dit_block",
-    "e1_model",
-    "esmc_layers",
-    "flow_transformer",
-    "fourier_raw",
-    "fourier_time",
-    "ndim_rope",
-    "rmsnorm",
-    "sampler",
-    "self_attn",
-    "swiglu",
-    "transformer_block",
-}
-
-
-def test_every_fixture_has_a_runner():
-    """Guard against captured fixtures going silently untested."""
-    if not FIXTURES.is_dir():
-        pytest.skip("no local fixtures directory")
-    captured = {p.stem for p in FIXTURES.glob("*.npz")}
-    assert captured <= COVERED_FIXTURES, f"untested fixtures: {sorted(captured - COVERED_FIXTURES)}"

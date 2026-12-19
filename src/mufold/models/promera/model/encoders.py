@@ -5,17 +5,11 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
-from mufold.models.promera.model.transformers import (
-    AtomTransformer,
-    LayerCondition,
-    indexing_matrix,
-    single_to_keys,
-)
-from mufold.models.promera.nn import linear
-from mufold.nn.atoms import broadcast_to_atoms, mean_over_atoms, mean_over_token_atoms
+from mufold.models.promera.model.transformers import AtomTransformer, LayerCondition
+from mufold.nn.atoms import broadcast_to_atoms, mean_over_atoms, mean_over_token_atoms, single_to_keys
 from mufold.nn.conditioning import FourierEmbedding, PairwiseConditioning, SingleConditioning
 from mufold.nn.embedding import wrap_cyclic_offset
-from mufold.nn.linear import Linear
+from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast
 
@@ -114,7 +108,6 @@ class AtomContext(eqx.Module):
     q: Array  # [N, atom_s] initial queries
     c: Array  # [N, atom_s] single conditioning
     p: Array | None  # [K, W, H, atom_z] windowed pair conditioning; absent without encoder blocks
-    matrix: Array  # key indexing matrix
 
 
 class AtomAttentionEncoder(eqx.Module):
@@ -199,10 +192,9 @@ class AtomAttentionEncoder(eqx.Module):
         atom_mask = feats["atom_pad_mask"].astype(bool)
         n_atoms = atom_mask.shape[0]
         K = n_atoms // W
-        matrix = jnp.asarray(indexing_matrix(K, W, H))
 
         def to_keys(x: Array) -> Array:
-            return single_to_keys(x, matrix, W, H)
+            return single_to_keys(x, W, H)
 
         with autocast(None):
             c = self.embed_atom_features(atom_features(feats))
@@ -249,7 +241,7 @@ class AtomAttentionEncoder(eqx.Module):
                 p = p + _run(self.c_to_p_trans_q, c.reshape(K, W, 1, -1))
                 p = p + _run(self.c_to_p_trans_k, to_keys(c).reshape(K, 1, H, -1))
                 p = p + _run(self.p_mlp, p)
-        return AtomContext(q=q, c=c, p=p, matrix=matrix)
+        return AtomContext(q=q, c=c, p=p)
 
     def pair_biases(self, ctx: AtomContext) -> Array:
         assert ctx.p is not None
@@ -282,7 +274,6 @@ class AtomAttentionEncoder(eqx.Module):
                 ctx.c[None],
                 biases,
                 feats["atom_pad_mask"],
-                ctx.matrix,
                 conditions,
                 bias_includes_mask=bias_includes_mask,
                 atom_dt_bundle=atom_dt_bundle,
@@ -365,7 +356,6 @@ class AtomAttentionDecoder(eqx.Module):
             ctx.c[None],
             biases,
             feats["atom_pad_mask"],
-            ctx.matrix,
             conditions,
             bias_includes_mask=bias_includes_mask,
             atom_dt_bundle=atom_dt_bundle,

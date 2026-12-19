@@ -4,19 +4,16 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import tempfile
-import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from upstream._common import (
     UPSTREAM_SPECS,
+    PrecisionMode,
     SampleOutput,
     add_common_args,
-    is_seed_complete,
-    prepare_run,
-    write_seed_outputs,
+    run_inprocess_targets,
 )
 
 
@@ -75,44 +72,33 @@ def _export_frames_to_cifs(frames: Any, work_dir: Path, bioemu: Any, num_samples
 
 
 def run(args: argparse.Namespace) -> int:
-    precision, _, seeds, targets, out_dir = prepare_run("bioemu2", args)
-    bprec = "bf16-mixed" if precision == "bf16" else "32-true"
-    if args.dry_run:
-        for t in targets:
-            tid = str(t["target_id"])
-            for s in seeds:
-                done = args.resume and is_seed_complete(out_dir, tid, s, args.num_samples)
-                msg = "SKIP (complete)" if done else f"checkpoint={args.checkpoint} precision={bprec} mode={args.mode}"
-                print(f"[DRY-RUN] bioemu2({precision}) {tid} seed={s}: {msg}")
-        return 0
+    def _bprec(prec: PrecisionMode) -> str:
+        return "bf16-mixed" if prec == "bf16" else "32-true"
 
-    bioemu = importlib.import_module("bioemu2")
-    print(f"=== Loading {args.checkpoint} (precision={bprec}, device={args.device}) ===", flush=True)
-    model = bioemu.load_model(checkpoint=args.checkpoint, device=args.device, precision=bprec)
+    def _load(prec: PrecisionMode) -> tuple[Any, Any]:
+        bioemu = importlib.import_module("bioemu2")
+        bprec = _bprec(prec)
+        print(f"=== Loading {args.checkpoint} (precision={bprec}, device={args.device}) ===", flush=True)
+        return bioemu, bioemu.load_model(checkpoint=args.checkpoint, device=args.device, precision=bprec)
 
-    for i, target in enumerate(targets, start=1):
-        tid = str(target["target_id"])
-        pending = [s for s in seeds if not (args.resume and is_seed_complete(out_dir, tid, s, args.num_samples))]
-        if not pending:
-            print(f"[{i:02d}/{len(targets):02d}] bioemu2({precision}) {tid}: SKIP (all seeds complete)")
-            continue
+    def _prepare(rt: tuple[Any, Any], target: dict[str, Any]) -> Any:
+        bioemu, model = rt
         system, msa = _build_system_and_msa(target, bioemu)
-        t_embed = time.perf_counter()
-        session = bioemu.EmuSession(system=system, model=model, msa=msa, mode=args.mode)
-        embed_s = time.perf_counter() - t_embed
+        return bioemu.EmuSession(system=system, model=model, msa=msa, mode=args.mode)
 
-        for seed in pending:
-            with tempfile.TemporaryDirectory(prefix=f"bioemu2_{tid}_s{seed}_") as tmp:
-                t0 = time.perf_counter()
-                frames = session.sample(num_samples=args.num_samples, seed=seed)
-                wall_s, embed_s = embed_s + (time.perf_counter() - t0), 0.0
-                samples = _export_frames_to_cifs(frames, Path(tmp), bioemu, args.num_samples)
-                write_seed_outputs(
-                    out_dir, target_id=tid, model="bioemu2", precision=precision,
-                    seed=seed, wall_s=wall_s, samples=samples,
-                )
-                print(f"[{i:02d}/{len(targets):02d}] bioemu2({precision}) {tid} seed={seed}: {wall_s:.1f}s", flush=True)
-    return 0
+    def _run_seed(rt: tuple[Any, Any], session: Any, _t: dict[str, Any], seed: int, wdir: Path) -> list[SampleOutput]:
+        frames = session.sample(num_samples=args.num_samples, seed=seed)
+        return _export_frames_to_cifs(frames, wdir, rt[0], args.num_samples)
+
+    return run_inprocess_targets(
+        "bioemu2",
+        args,
+        dry_run_msg=lambda _t, _s, prec: f"checkpoint={args.checkpoint} precision={_bprec(prec)} mode={args.mode}",
+        load_runtime=_load,
+        prepare_target=_prepare,
+        run_seed=_run_seed,
+        include_setup_time=True,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

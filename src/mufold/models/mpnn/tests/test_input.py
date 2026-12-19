@@ -1,9 +1,10 @@
+import jax
 import numpy as np
 import pytest
 from tensorferry import exists
 
 from mufold import AtomArray
-from mufold.models.genie3.evaluate import redesign_sequences
+from mufold.models.mpnn import MPNN
 from mufold.models.mpnn.input import DesignSettings, from_atom_array
 from mufold.models.mpnn.model import DEFAULT_WEIGHTS
 from mufold.weights import repo_path
@@ -69,10 +70,16 @@ def test_insertion_codes_keep_same_numbered_residues_separate(ca_only):
     assert inp.atom_mask.all()
 
 
-def test_genie3_redesign_uses_atom_array_in_process():
+def test_ca_mpnn_samples_from_atom_array():
     if not exists(repo_path("mpnn", DEFAULT_WEIGHTS["ca_protein_mpnn"])):
         pytest.skip("converted CA-only checkpoint not present")
-    sequences = redesign_sequences(_ca_complex(), "A", num_sequences=2, seed=7)
+    model = MPNN.from_checkpoint("ca_protein_mpnn")
+    inp = from_atom_array(_ca_complex(), DesignSettings(("A",), 2, 0.1, 7), ca_only=True)
+    output = model.sample(inp, jax.random.PRNGKey(7), num_sequences=2)
+    sequences = [
+        "".join(letter for letter, design in zip(s, inp.designed_mask, strict=True) if design)
+        for s in output.strings(model.alphabet)
+    ]
     assert len(sequences) == 2
     assert all(len(sequence) == 3 for sequence in sequences)
     assert all(set(sequence) <= set("ACDEFGHIKLMNPQRSTVWY") for sequence in sequences)

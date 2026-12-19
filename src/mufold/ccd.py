@@ -6,7 +6,7 @@ import gzip
 import hashlib
 import io
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -27,9 +27,12 @@ __all__ = [
     "ComponentRecord",
     "ConformerStore",
     "components_from_cif",
+    "conformer_cli_main",
+    "convert_heavy_conformers",
     "ideal_conformer_store",
     "parse_components",
     "read_components",
+    "read_conformer_pickle",
 ]
 
 BOND_ORDER_OTHER = 0
@@ -140,22 +143,23 @@ class ConformerStore:
 
         return cls(**load_arrays(path).result())
 
-    def save(self, path: Path | str) -> None:
+    def save(self, path: Path | str, **extra: np.ndarray) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            path,
-            codes=self.codes,
-            offsets=self.offsets,
-            atom_names=self.atom_names,
-            elements=self.elements,
-            coords=self.coords,
-            charges=self.charges,
-            mask=self.mask,
-            leaving=self.leaving,
-            bond_offsets=self.bond_offsets,
-            bond_i=self.bond_i,
-            bond_j=self.bond_j,
-        )
+        arrays: dict[str, Any] = {
+            "codes": self.codes,
+            "offsets": self.offsets,
+            "atom_names": self.atom_names,
+            "elements": self.elements,
+            "coords": self.coords,
+            "charges": self.charges,
+            "mask": self.mask,
+            "leaving": self.leaving,
+            "bond_offsets": self.bond_offsets,
+            "bond_i": self.bond_i,
+            "bond_j": self.bond_j,
+            **extra,
+        }
+        np.savez_compressed(path, **arrays)
 
 
 @dataclass(frozen=True, slots=True)
@@ -930,6 +934,117 @@ def ideal_conformer_store(records: dict[str, ComponentRecord]) -> ConformerStore
             "bonds": np.array([(position[a], position[b]) for a, b in record.bonds if a in position and b in position]),
         }
     return ConformerStore.from_components(components)
+
+
+def read_conformer_pickle(path: Path | str) -> dict[str, Any]:
+    """Load a trusted offline CCD RDKit conformer pickle."""
+    import pickle
+
+    with Path(path).open("rb") as handle:
+        return pickle.load(handle) or {}
+
+
+def _heavy_component(record: ComponentRecord) -> dict[str, np.ndarray] | None:
+    """Heavy-atom arrays matching ``get_component_atom_array(keep_leaving_atoms=True, keep_hydrogens=False)``."""
+    heavy = ~np.isin(record.element, ("H", "D"))
+    if not heavy.any():
+        return None
+    names = np.asarray(record.atom_name[heavy], str)
+    pos = {str(name): i for i, name in enumerate(names)}
+    bonds = sorted(
+        {(min(pos[a], pos[b]), max(pos[a], pos[b])) for a, b in record.bonds if a in pos and b in pos and a != b}
+    )
+    return {
+        "atom_name": names,
+        "element": np.asarray(record.element[heavy], str),
+        "leaving": np.asarray(record.leaving[heavy], bool),
+        "bonds": np.asarray(bonds, np.int32).reshape(-1, 2),
+    }
+
+
+def _lookup_conformer(mol: Any, names: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Coordinates, formal charges and mask for `names`, looked up by name on a pickled RDKit molecule."""
+    n = len(names)
+    coords, charges, mask = np.zeros((n, 3), np.float32), np.zeros(n, np.int16), np.zeros(n, bool)
+    if mol is None or mol.GetNumAtoms() == 0:
+        return coords, charges, mask, False
+    positions = mol.GetConformer(mol.ref_conf_id).GetPositions()
+    formal = np.array([atom.GetFormalCharge() for atom in mol.GetAtoms()])
+    ref_mask = np.asarray(mol.ref_mask, bool)
+    for i, name in enumerate(names):
+        index = mol.atom_map.get(str(name))
+        if index is None:  # Leave residues with missing records masked.
+            continue
+        coords[i], charges[i], mask[i] = positions[index], formal[index], ref_mask[index]
+    return coords, charges, mask, True
+
+
+def convert_heavy_conformers(
+    source: Path,
+    destination: Path,
+    *,
+    components_cif: Path,
+    expected_source_sha256: str | None = None,
+    expected_cif_sha256: str | None = None,
+) -> ConformerStore:
+    """Combine CIF heavy-atom tables and a trusted RDKit conformer pickle into a compressed NPZ store."""
+    if expected_source_sha256 is not None or expected_cif_sha256 is not None:
+        from mufold.convert.dump import verify_sha256
+
+        if expected_source_sha256 is not None:
+            verify_sha256(source, expected_source_sha256)
+        if expected_cif_sha256 is not None:
+            verify_sha256(components_cif, expected_cif_sha256)
+
+    molecules = read_conformer_pickle(source)
+    records = read_components(components_cif)
+
+    components: dict[str, dict[str, np.ndarray]] = {}
+    chem_types, one_letter, has_conformer = [], [], []
+    for code in sorted(records):
+        record = records[code]
+        parts = _heavy_component(record)
+        if parts is None:
+            continue
+        coords, charges, mask, found = _lookup_conformer(molecules.get(code), parts["atom_name"])
+        components[code] = {**parts, "coord": coords, "charge": charges, "mask": mask}
+        chem_types.append((record.comp_type or "?").upper())
+        one_letter.append(record.one_letter_code or "?")
+        has_conformer.append(found)
+
+    store = ConformerStore.from_components(components)
+    store.save(
+        destination,
+        chem_types=np.asarray(chem_types),
+        one_letter_codes=np.asarray(one_letter),
+        has_conformer=np.asarray(has_conformer, bool),
+    )
+    return store
+
+
+def conformer_cli_main(
+    convert: Callable[..., ConformerStore],
+    description: str | None,
+    *,
+    cif_required: bool = True,
+    atom_label: str = "heavy atoms",
+) -> None:
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("source", type=Path, help="components.cif.rdkit_mol.pkl")
+    parser.add_argument("destination", type=Path, help="path to write the .npz store")
+    if cif_required:
+        parser.add_argument("--components-cif", type=Path, required=True, help="components.cif")
+    else:
+        parser.add_argument(
+            "--components-cif",
+            type=Path,
+            default=None,
+            help="components.cif, for leaving-atom flags and bonds",
+        )
+    args = parser.parse_args()
+    store = convert(args.source, args.destination, components_cif=args.components_cif)
+    size_mb = args.destination.stat().st_size / 1e6
+    print(f"wrote {args.destination}: {len(store)} components, {len(store.coords)} {atom_label}, {size_mb:.1f} MB")
 
 
 def main() -> None:

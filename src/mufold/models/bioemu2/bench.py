@@ -4,36 +4,32 @@ import argparse
 import json
 from typing import Any
 
-import numpy as np
+from mufold.benchmark import (
+    design_bench_parser,
+    design_inputs,
+    design_objective,
+    run_design_bench,
+    synthetic_design_job,
+)
 
 KERNELS = ("xla", "highpairformer")
 OBJECTIVES = ("contact", "sampled")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    from mufold.nn.precision import default_precision
-
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kernel", choices=(*KERNELS, "auto"), default="xla")
-    parser.add_argument("--objective", choices=OBJECTIVES, default="contact")
-    parser.add_argument(
-        "--precision",
-        choices=("fp32", "bf16"),
-        default=default_precision(non_mlx="fp32"),
-        help="the trunk's precision",
+    parser = design_bench_parser(
+        __doc__,
+        kernels=(*KERNELS, "auto"),
+        objectives=OBJECTIVES,
+        precision=True,
+        tiny_help="the tests' tiny model (a smoke test of this script)",
+        microbatch=True,
+        microbatch_default=None,
+        recycling_steps=1,
+        sampling_steps=2,
+        sampling_steps_help="EDM steps of --objective sampled (>= 2)",
     )
     parser.add_argument("--sampler-precision", choices=("fp32", "bf16"), default=None)
-    parser.add_argument("--tiny", action="store_true", help="the tests' tiny model (a smoke test of this script)")
-    parser.add_argument("--target-length", type=int, default=150)
-    parser.add_argument("--binder-length", type=int, default=100)
-    parser.add_argument("--designs", type=int, default=1, help="designs per step (the leading axis of [B, L, 20])")
-    parser.add_argument("--microbatch", type=int, default=None, help="designs differentiated at once (default: 1)")
-    parser.add_argument("--recycling-steps", type=int, default=1)
-    parser.add_argument("--sampling-steps", type=int, default=2, help="EDM steps of --objective sampled (>= 2)")
-    parser.add_argument("--no-remat", action="store_true")
-    parser.add_argument("--runs", type=int, default=5, help="steady-state calls to time")
-    parser.add_argument("--cache-dir", default=None, help="JAX compilation cache directory (this process)")
-    parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args(argv)
 
 
@@ -67,29 +63,23 @@ def random_model(tiny: bool, key: Any) -> Any:
 def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
     import jax
 
-    from mufold.alphabet import AMINO_ACIDS
-    from mufold.design import BinderTargetContact, SampledBinderTargetContact, WithinBinderContact
     from mufold.design.evaluation import Unset
-    from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
+    from mufold.models.bioemu2.data import features_for_job
     from mufold.models.bioemu2.design import BioEmu2DesignLoss
     from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures, binder_rows_of_chain
 
-    key = jax.random.key(args.seed)
-    k_model, k_x = jax.random.split(key)
+    k_model, k_x = jax.random.split(jax.random.key(args.seed))
     model = random_model(args.tiny, k_model)
     window = model.config.atoms_per_window_queries
-    rng = np.random.default_rng(args.seed)
-    target = "".join(rng.choice(list(AMINO_ACIDS), args.target_length))
     job = features_for_job(
-        Assembly([Protein("G" * args.binder_length, ids="B"), Protein(target, ids="T")]),
+        synthetic_design_job(args.binder_length, args.target_length, args.seed),
         window_size=window,
     )
     features = BioEmu2DesignFeatures(job, binder_rows_of_chain(job, "B"), window_size=window)
-    sampled = args.objective == "sampled"
     loss = BioEmu2DesignLoss(
         model,
         features,
-        output_loss=SampledBinderTargetContact() if sampled else BinderTargetContact() + WithinBinderContact(),
+        output_loss=design_objective(args.objective),
         kernel=args.kernel,
         trunk_precision=args.precision,
         sampler_precision=args.sampler_precision,
@@ -98,29 +88,24 @@ def build(args: argparse.Namespace) -> tuple[Any, Any, Any]:
         sampling_steps=args.sampling_steps,
         num_samples=1,
         batch_size=Unset.DEFAULT if args.microbatch is None else args.microbatch,
-        coordinate_gradients=sampled,
+        coordinate_gradients=args.objective == "sampled",
     )
-    x = jax.nn.softmax(jax.random.normal(k_x, (args.designs, args.binder_length, 20)))
-    return loss, x, jax.random.split(jax.random.key(args.seed + 1), args.designs)
+    x, keys = design_inputs(k_x, args.designs, args.binder_length, args.seed)
+    return loss, x, keys
 
 
 def run_one(args: argparse.Namespace) -> dict[str, Any]:
-    from mufold.benchmark import time_design_step
-
-    loss, report = time_design_step(lambda: build(args), runs=args.runs, cache_dir=args.cache_dir)
-    return {
-        "kernel": args.kernel,
-        "objective": args.objective,
-        "precision": loss.trunk_precision,
-        "sampler_precision": loss.sampler_precision,
-        "tiny": args.tiny,
-        "target_length": args.target_length,
-        "binder_length": args.binder_length,
-        "atoms": loss.features.capacity,
-        "designs": args.designs,
-        "recycling_steps": args.recycling_steps,
-        "sampling_steps": args.sampling_steps if args.objective == "sampled" else None,
-    } | report
+    return run_design_bench(
+        build,
+        args,
+        fields=("kernel", "objective", "tiny", "target_length", "binder_length", "designs", "recycling_steps"),
+        extra=lambda loss: {
+            "precision": loss.trunk_precision,
+            "sampler_precision": loss.sampler_precision,
+            "atoms": loss.features.capacity,
+            "sampling_steps": args.sampling_steps if args.objective == "sampled" else None,
+        },
+    )
 
 
 def main() -> None:

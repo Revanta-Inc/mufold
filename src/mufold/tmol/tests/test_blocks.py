@@ -269,10 +269,7 @@ class _MockJaxTriton:
 def test_triton_block_pair_and_rotamer_kernels_match_jax_via_cpu_simulator(monkeypatch: pytest.MonkeyPatch):
     import mufold.tmol._triton as triton_mod
 
-    monkeypatch.setattr(triton_mod, "tl", _MockTL)
-    monkeypatch.setattr(triton_mod, "libdevice", _MockLibdevice)
-    monkeypatch.setattr(triton_mod, "_jt_mod", _MockJaxTriton)
-    triton_mod._cached_triton_block_fn.cache_clear()
+    _patch_triton_cpu_sim(monkeypatch, triton_mod)
 
     w_vec = jnp.asarray([1.0, 0.55, 1.0, 1.0, 1.0, 0.92, -0.38, -0.33, -0.33], jnp.float32)
 
@@ -385,3 +382,139 @@ def test_gpu_kernel_dispatch_guards_and_metal_buffer_budget(monkeypatch: pytest.
     monkeypatch.setenv("MUFOLD_TMOL_KERNELS", "0")
     assert triton_available("gpu") is False
     assert metal_available() is False
+
+
+def _patch_triton_cpu_sim(monkeypatch: pytest.MonkeyPatch, triton_mod) -> None:
+    monkeypatch.setattr(triton_mod, "tl", _MockTL)
+    monkeypatch.setattr(triton_mod, "libdevice", _MockLibdevice)
+    monkeypatch.setattr(triton_mod, "_jt_mod", _MockJaxTriton)
+    # When triton is installed (e.g. on CUDA hosts), @_jit wraps helpers in JITFunction;
+    # unwrap to their raw Python functions so the CPU simulator can call them directly.
+    for name, obj in vars(triton_mod).items():
+        raw = getattr(obj, "fn", None)
+        if callable(raw) and not isinstance(obj, type):
+            monkeypatch.setattr(triton_mod, name, raw)
+    triton_mod._cached_triton_block_fn.cache_clear()
+
+
+def test_triton_hbond_chebyshev_and_base_angle_match_jax(monkeypatch: pytest.MonkeyPatch):
+    import mufold.tmol._triton as triton_mod
+    from mufold.tmol.hbond import _base_angle, _polynomial, _polynomial_table, hbond_database
+
+    _patch_triton_cpu_sim(monkeypatch, triton_mod)
+
+    hb_data = hbond_database()
+    _, _, _, _, hb_polys, _ = triton_mod.packed_kernel_tables("cpu")
+    polys_ptr = _MockPtr(np.ascontiguousarray(np.asarray(hb_polys, np.float32)).reshape(-1))
+    hb_idx = np.array([0, 1, 14, 29, 70, 115], dtype=np.int32)
+    dt, at = hb_idx // 14, hb_idx % 14
+    active = np.ones_like(hb_idx, dtype=bool)
+
+    # 1. Direct Chebyshev polynomial value & derivative parity for AHdist, cosAHD, cosBAH.
+    for kind, name in enumerate(("AHdist", "cosAHD", "cosBAH")):
+        table = _polynomial_table(hb_data["polynomials"][name])
+        sub = {k: v[dt, at] for k, v in table.items()}
+        lo = np.asarray(sub["interval"][:, 0], np.float32)
+        hi = np.asarray(sub["interval"][:, 1], np.float32)
+        for frac in (-0.25, 0.25, 0.55, 0.8, 1.25):
+            x_np = (lo + frac * (hi - lo)).astype(np.float32)
+            v_tri, d_tri = triton_mod._hb_poly_vd(x_np, kind, hb_idx, active, polys_ptr)
+            v_jax = _polynomial(jnp.asarray(x_np), sub)
+            d_jax = jax.grad(lambda x, s=sub: jnp.sum(_polynomial(x, s)))(jnp.asarray(x_np))
+            np.testing.assert_allclose(v_tri, v_jax, atol=2e-5, rtol=2e-5)
+            np.testing.assert_allclose(d_tri, d_jax, atol=5e-5, rtol=5e-5)
+
+    # 2. Direct cosBAH base-angle value & (B, A, H) gradient parity.
+    cosbah = {k: v[dt, at] for k, v in _polynomial_table(hb_data["polynomials"]["cosBAH"]).items()}
+    rng = np.random.default_rng(42)
+    b = rng.normal(size=(len(hb_idx), 3)).astype(np.float32)
+    a = b + np.array([1.25, 0.1, -0.2], np.float32)
+    h = a + np.array([1.85, 0.6, 0.2], np.float32)
+    e_tri, gbx, gby, gbz, gax, gay, gaz, ghx, ghy, ghz = triton_mod._base_angle_vd(
+        b[:, 0], b[:, 1], b[:, 2], a[:, 0], a[:, 1], a[:, 2], h[:, 0], h[:, 1], h[:, 2], hb_idx, active, polys_ptr
+    )
+    e_jax = _base_angle(jnp.asarray(b), jnp.asarray(a), jnp.asarray(h), cosbah)
+    gb_j, ga_j, gh_j = jax.grad(lambda bb, aa, hh: jnp.sum(_base_angle(bb, aa, hh, cosbah)), argnums=(0, 1, 2))(
+        jnp.asarray(b), jnp.asarray(a), jnp.asarray(h)
+    )
+    np.testing.assert_allclose(e_tri, e_jax, atol=2e-5, rtol=2e-5)
+    np.testing.assert_allclose(np.stack([gbx, gby, gbz], -1), gb_j, atol=5e-5, rtol=5e-5)
+    np.testing.assert_allclose(np.stack([gax, gay, gaz], -1), ga_j, atol=5e-5, rtol=5e-5)
+    np.testing.assert_allclose(np.stack([ghx, ghy, ghz], -1), gh_j, atol=5e-5, rtol=5e-5)
+
+    # 3. End-to-end active H-bond scoring & gradient parity on a synthetic H-bonded complex.
+    from mufold.atom_array import AtomArray
+    from mufold.tmol import complete_atoms
+
+    def _dipeptide(chain: str) -> AtomArray:
+        coords = np.array(
+            [
+                [-1.46, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.55, 1.42, 0.0],
+                [1.78, 1.56, 0.0],
+                [-0.52, -0.77, -1.21],
+                [-0.35, 2.40, 0.0],
+                [0.08, 3.79, 0.0],
+                [1.60, 3.90, 0.0],
+                [2.15, 5.00, 0.0],
+                [-0.50, 4.55, -1.20],
+            ],
+            np.float32,
+        )
+        atoms = AtomArray(len(coords))
+        atoms.coord = coords
+        atoms.chain_id[:] = chain
+        atoms.res_id[:] = [1] * 5 + [2] * 5
+        atoms.res_name[:] = "ALA"
+        atoms.atom_name[:] = ["N", "CA", "C", "O", "CB"] * 2
+        atoms.element[:] = ["N", "C", "C", "O", "C"] * 2
+        return complete_atoms(atoms).atoms
+
+    # Place chain B's residue-2 amide N-H pointing toward chain A's residue-1 carbonyl C=O (~1.95 A H..O).
+    chain_a = _dipeptide("A")
+    chain_b = _dipeptide("B")
+    c_pos = chain_a.coord[(chain_a.res_id == 1) & (chain_a.atom_name == "C")][0]
+    o_pos = chain_a.coord[(chain_a.res_id == 1) & (chain_a.atom_name == "O")][0]
+    n_pos = chain_b.coord[(chain_b.res_id == 2) & (chain_b.atom_name == "N")][0]
+    h_pos = chain_b.coord[(chain_b.res_id == 2) & (chain_b.atom_name == "H")][0]
+    target_dir = (o_pos - c_pos) / np.linalg.norm(o_pos - c_pos)
+    nh_dir = (h_pos - n_pos) / np.linalg.norm(h_pos - n_pos)
+    # Build an orthonormal rotation aligning N->H opposite to C->O (slightly tilted for non-degenerate angles).
+    want_nh = -(target_dir + np.array([0.0, 0.15, 0.2], np.float32))
+    want_nh = want_nh / np.linalg.norm(want_nh)
+    axis = np.cross(nh_dir, want_nh)
+    s_ang = float(np.linalg.norm(axis))
+    c_ang = float(np.dot(nh_dir, want_nh))
+    k_vec = axis / max(s_ang, 1e-8)
+    k_mat = np.array([[0, -k_vec[2], k_vec[1]], [k_vec[2], 0, -k_vec[0]], [-k_vec[1], k_vec[0], 0]], np.float32)
+    rot = np.eye(3, dtype=np.float32) + s_ang * k_mat + (1.0 - c_ang) * (k_mat @ k_mat)
+    h_target = o_pos + 1.95 * target_dir + np.array([0.0, 0.25, 0.2], np.float32)
+    chain_b.coord = (chain_b.coord - h_pos) @ rot.T + h_target
+
+    sys = prepare(chain_a + chain_b, score_function="beta2016")
+    assert sys.topology is not None
+    sc = BlockScorer.from_system(sys.topology, sys.scorer)
+    topo = sc.blocks
+    coords = jnp.asarray(sys.coordinates, jnp.float32)
+    b0 = topo.gather(coords)
+    r1, r2, valid, _ = block_neighbor_pairs(b0, topo.atom_mask, topo.cutoff)
+
+    def eval_jax(c):
+        b = topo.gather(c)
+        w = build_block_waters(topo, b)
+        return jnp.sum(_score_block_pairs_jax(topo, b[r1], b[r2], r1, r2, valid, w1=w[r1], w2=w[r2]), axis=0)
+
+    def eval_tri(c):
+        b = topo.gather(c)
+        w = build_block_waters(topo, b)
+        return jnp.sum(triton_score_block_pairs(topo, b[r1], b[r2], r1, r2, valid, w1=w[r1], w2=w[r2]), axis=0)
+
+    t_jax, t_tri = jax.jit(eval_jax)(coords), jax.jit(eval_tri)(coords)
+    assert float(t_jax[4]) < -0.5  # Confirm active H-bonds are scored.
+    np.testing.assert_allclose(t_tri, t_jax, atol=2e-4, rtol=2e-5)
+    e_j, g_j = jax.jit(jax.value_and_grad(lambda c: eval_jax(c)[4]))(coords)
+    e_t, g_t = jax.jit(jax.value_and_grad(lambda c: eval_tri(c)[4]))(coords)
+    np.testing.assert_allclose(e_t, e_j, atol=2e-4, rtol=2e-5)
+    np.testing.assert_allclose(g_t, g_j, atol=5e-4, rtol=5e-5)
+    triton_mod._cached_triton_block_fn.cache_clear()

@@ -278,20 +278,6 @@ class StructureDesigner(BilinearDesigner):
         )
 
 
-def test_members_the_pool_cannot_run_are_refused():
-    plain = BilinearDesigner(jax.random.key(14), 5, 1.0)
-    members = (StructureDesigner(jax.random.key(16), 5, 1.0), StructureDesigner(jax.random.key(17), 5, 1.0))
-    with pytest.raises(ValueError, match="coordinate_gradients=True"):
-        PooledDistogramLoss(
-            members,
-            names=("a", "b"),
-            output_loss=BinderTargetContact(),
-            member_loss=ActualRadiusOfGyration(target_radius=10.0),
-        )
-    with pytest.raises(ValueError, match=r"member 'a'.*backbone"):
-        PooledDistogramLoss((plain, plain), names=("a", "b"), output_loss=ActualRadiusOfGyration(10.0))
-
-
 def test_disagreement_metrics_leave_out_self_pairs_and_a_missing_target():
     x = jax.nn.softmax(jax.random.normal(jax.random.key(18), (5, 20)), -1)
     key = jax.random.key(19)
@@ -623,23 +609,6 @@ def test_member_loss_can_force_an_otherwise_poolable_term_to_use_native_bins():
 
 
 @pytest.mark.parametrize(
-    ("term", "message"),
-    [
-        (ESMFoldInterContact(contact_distance=float("nan")), "positive finite"),
-        (ESMFoldInterContact(contact_distance=-1.0), "positive finite"),
-        (DistogramCE(jnp.ones(64)), "81 bins"),
-        (DistogramCE(jnp.zeros((2, len(GRID_EDGES)))), "pooled binder distogram"),
-        (DistogramCE(jnp.ones(len(GRID_EDGES))), "disagreement bin"),
-        (DistogramCE(jnp.array(1.0)), "disagreement bin"),
-    ],
-)
-def test_invalid_settings_are_reported_instead_of_silently_changing_routes(term, message):
-    members = [BilinearDesigner(jax.random.key(k), 5, 1.0) for k in (48, 49)]
-    with pytest.raises(ValueError, match=message):
-        PooledDistogramLoss(members, names=("a", "b"), output_loss=term)
-
-
-@pytest.mark.parametrize(
     ("count", "kwargs", "message"),
     [
         (1, {"names": ("a",)}, "two or more members"),
@@ -650,6 +619,7 @@ def test_invalid_settings_are_reported_instead_of_silently_changing_routes(term,
         (2, {"weights": (float("nan"), 0.5)}, "positive"),
         (2, {"mode": "unknown"}, "unknown pooling mode"),
         (2, {"edges": GRID_EDGES[:-1]}, "from 0 to FAR"),
+        (2, {"output_loss": ESMFoldInterContact(contact_distance=float("nan"))}, "positive finite"),
         (2, {"output_loss": ESMFoldInterContact(contact_distance=-1.0)}, "positive finite"),
         (2, {"output_loss": DistogramCE(jnp.ones(64))}, "81 bins"),
         (2, {"output_loss": DistogramCE(jnp.ones((1, 1, 1, len(GRID_EDGES))))}, "81 bins"),
@@ -663,6 +633,7 @@ def test_invalid_settings_are_reported_instead_of_silently_changing_routes(term,
             "pooled binder distogram",
         ),
         (2, {"output_loss": DistogramCE(jnp.ones(len(GRID_EDGES)))}, "disagreement bin"),
+        (2, {"output_loss": DistogramCE(jnp.array(1.0))}, "disagreement bin"),
     ],
 )
 def test_invalid_pool_arguments_fail_before_any_factory_runs(count, kwargs, message):
@@ -915,6 +886,13 @@ def test_validate_requirements_checks_every_member_and_evaluate_one_and_nesting(
     s_false = StructureDesigner(jax.random.key(81), 5, 1.0, gradients=GradientPolicy(coordinate_gradients=False))
     pool = PooledDistogramLoss([s_true, s_false], names=("a", "b"), output_loss=BinderTargetContact())
 
+    with pytest.raises(ValueError, match=r"member 'b'.*coordinate_gradients=True"):
+        PooledDistogramLoss(
+            [s_true, s_false],
+            names=("a", "b"),
+            output_loss=BinderTargetContact(),
+            member_loss=ActualRadiusOfGyration(4.0),
+        )
     pool.validate_requirements(OutputRequirements(backbone=True))
     with pytest.raises(ValueError, match=r"member 'b'.*coordinate_gradients=True"):
         pool.validate_requirements(OutputRequirements(distogram=True, coordinate_gradients=True))

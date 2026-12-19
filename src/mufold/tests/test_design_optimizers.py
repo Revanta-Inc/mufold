@@ -21,6 +21,29 @@ def quadratic(x, *, key):
     return values, {"squared_error": values}
 
 
+def _uniform(batch: int = 2, length: int = 4) -> jax.Array:
+    return jnp.full((batch, length, 20), 0.05)
+
+
+def _run(
+    loss_function=quadratic,
+    *,
+    x: jax.Array | None = None,
+    n_steps: int = 8,
+    stepsize: float = 0.3,
+    key: int | jax.Array = 0,
+    **kwargs: Any,
+):
+    return batched_simplex_APGM(
+        loss_function=loss_function,
+        x=_uniform() if x is None else x,
+        n_steps=n_steps,
+        stepsize=stepsize,
+        key=jax.random.key(key) if isinstance(key, int) else key,
+        **kwargs,
+    )
+
+
 def test_batch_gradient_has_no_batch_scaling_or_cross_talk():
     x = jax.random.uniform(jax.random.key(1), (3, 4, 20))
     (v, _), g = batch_value_and_grad(quadratic, x, jax.random.split(jax.random.key(2), 3))
@@ -30,29 +53,34 @@ def test_batch_gradient_has_no_batch_scaling_or_cross_talk():
         np.testing.assert_allclose(v[i], vi[0])
 
 
-def test_optimization_and_single_wrapper_and_best_are_evaluated():
-    x = jnp.full((2, 4, 20), 0.05)
+@pytest.mark.parametrize(("logspace", "n_steps", "stepsize"), [(False, 8, 0.3), (True, 40, 1.0)])
+def test_optimization_and_single_wrapper_and_best_are_evaluated(logspace, n_steps, stepsize):
+    x = _uniform()
     seen = []
-
-    def record(metrics, p):
-        seen.append((np.asarray(metrics["loss"]), np.asarray(p)))
-
     kwargs: dict[str, Any] = {
         "loss_function": quadratic,
-        "n_steps": 8,
-        "stepsize": 0.3,
+        "n_steps": n_steps,
+        "stepsize": stepsize,
         "momentum": 0.3,
+        "logspace": logspace,
         "key": jax.random.key(3),
     }
-    final, best, _ = batched_simplex_APGM(x=x, trajectory_fn=record, **kwargs)
+    final, best, _ = batched_simplex_APGM(
+        x=x, trajectory_fn=lambda metrics, p: seen.append((np.asarray(metrics["loss"]), np.asarray(p))), **kwargs
+    )
     single, single_best = simplex_APGM(x=x[0], **kwargs)
     np.testing.assert_allclose(final[0], single)
     np.testing.assert_allclose(best[0], single_best)
+    for design in (final, best):
+        assert bool((design >= 0).all())
+        np.testing.assert_allclose(design.sum(-1), 1, atol=1e-6)
     for i in range(2):
         winner = min(seen, key=lambda p: p[0][i])
         np.testing.assert_allclose(best[i], winner[1][i])
-    np.testing.assert_allclose(final.sum(-1), 1, atol=1e-6)
-    assert float(quadratic(best, key=None)[0].max()) < 1e-4
+    if logspace:
+        assert bool((quadratic(best, key=None)[0] < 0.2 * quadratic(x, key=None)[0]).all())
+    else:
+        assert float(quadratic(best, key=None)[0].max()) < 1e-4
 
 
 def test_projection_and_nonfinite():
@@ -65,7 +93,7 @@ def test_projection_and_nonfinite():
         return x.sum((-2, -1)) * jnp.nan, {}
 
     with pytest.raises(FloatingPointError):
-        batched_simplex_APGM(loss_function=invalid, x=p, n_steps=1, stepsize=0.1, key=jax.random.key(0))
+        _run(invalid, x=p, n_steps=1, stepsize=0.1)
 
 
 def test_loss_composition_differentiates_once_with_correct_weights():
@@ -75,7 +103,7 @@ def test_loss_composition_differentiates_once_with_correct_weights():
         def __call__(self, x, *, key):
             return quadratic(x, key=key)
 
-    x = jnp.full((2, 4, 20), 0.05)
+    x = _uniform()
     keys = jax.random.split(jax.random.key(0), 2)
     term = Quadratic()
     (v, _), g = batch_value_and_grad(term, x, keys)
@@ -95,7 +123,7 @@ def test_a_sweep_of_loss_weights_shares_one_program():
             traces.append(1)
             return quadratic(x, key=key)
 
-    x = jnp.full((2, 4, 20), 0.05)
+    x = _uniform()
     keys = jax.random.split(jax.random.key(0), 2)
     values = [batch_value_and_grad(Quadratic() + weight * Quadratic(), x, keys)[0][0] for weight in (0.1, 0.2, 0.5)]
     assert len(traces) == 2
@@ -104,17 +132,18 @@ def test_a_sweep_of_loss_weights_shares_one_program():
         Quadratic().__rmul__(jnp.ones(2))  # ty: ignore[invalid-argument-type]
 
 
+@pytest.mark.parametrize("logspace", [False, True])
 @pytest.mark.parametrize("n_steps", [3, 20])
-def test_early_stop_returns_and_records_evaluated_point_with_momentum(n_steps):
-    x = jnp.full((2, 4, 20), 0.05)
+def test_early_stop_returns_and_records_evaluated_point_with_momentum(logspace, n_steps):
+    x = _uniform()
     seen = []
-    final, best, history = batched_simplex_APGM(
-        loss_function=quadratic,
+    final, best, history = _run(
         x=x,
         n_steps=n_steps,
-        stepsize=0.1,
+        stepsize=0.5 if logspace else 0.1,
         momentum=0.4,
-        key=jax.random.key(3),
+        logspace=logspace,
+        key=3,
         stop_fn=lambda metrics, p: metrics["step"] == 3,
         trajectory_fn=lambda metrics, p: seen.append((metrics, np.asarray(p))),
     )
@@ -125,7 +154,8 @@ def test_early_stop_returns_and_records_evaluated_point_with_momentum(n_steps):
     for b in range(len(x)):
         winner = min(seen, key=lambda item: float(item[0]["loss"][b]))
         np.testing.assert_array_equal(best[b], winner[1][b])
-    np.testing.assert_allclose(final.sum(-1), 1, atol=1e-6)
+    for _, p in seen:
+        np.testing.assert_allclose(p.sum(-1), 1, atol=1e-6)
 
 
 def test_early_stop_cannot_hide_nonfinite_values():
@@ -133,12 +163,11 @@ def test_early_stop_cannot_hide_nonfinite_values():
         return x.sum((-2, -1)) * jnp.nan, {}
 
     with pytest.raises(FloatingPointError):
-        batched_simplex_APGM(
-            loss_function=invalid,
-            x=jnp.full((1, 2, 20), 0.05),
+        _run(
+            invalid,
+            x=_uniform(1, 2),
             n_steps=1,
             stepsize=0.1,
-            key=jax.random.key(0),
             stop_fn=lambda *args: pytest.fail("checked stop before finiteness"),
         )
 
@@ -156,15 +185,8 @@ def test_logspace_step_is_the_exponentiated_gradient_update():
         return values, {}
 
     stepsize, scale = 0.3, 1.3
-    final, best = batched_simplex_APGM(
-        loss_function=linear,
-        x=p,
-        n_steps=1,
-        stepsize=stepsize,
-        scale=scale,
-        max_gradient_norm=1e6,
-        logspace=True,
-        key=jax.random.key(2),
+    final, best = _run(
+        linear, x=p, n_steps=1, stepsize=stepsize, scale=scale, max_gradient_norm=1e6, logspace=True, key=2
     )
     centered = c - c.mean(-1, keepdims=True)
     expected = jax.nn.softmax(scale * (jnp.log(p + 1e-5) - stepsize * centered), axis=-1)
@@ -172,76 +194,17 @@ def test_logspace_step_is_the_exponentiated_gradient_update():
     np.testing.assert_allclose(best.sum(-1), 1, atol=1e-6)
 
 
-def test_logspace_optimizes_with_probability_inputs_and_outputs():
-    x = jnp.full((2, 4, 20), 0.05)
-    seen = []
-    final, best, _ = batched_simplex_APGM(
-        loss_function=quadratic,
-        x=x,
-        n_steps=40,
-        stepsize=1.0,
-        momentum=0.3,
-        logspace=True,
-        key=jax.random.key(3),
-        trajectory_fn=lambda metrics, p: seen.append((np.asarray(metrics["loss"]), np.asarray(p))),
-    )
-    for design in (final, best):
-        assert bool((design >= 0).all())
-        np.testing.assert_allclose(design.sum(-1), 1, atol=1e-6)
-    initial = quadratic(x, key=None)[0]
-    assert bool((quadratic(best, key=None)[0] < 0.2 * initial).all())
-    for i in range(2):
-        winner = min(seen, key=lambda item: item[0][i])
-        np.testing.assert_allclose(best[i], winner[1][i])
-
-
 def test_logspace_scale_above_one_sharpens():
-    kwargs: dict[str, Any] = {
-        "loss_function": quadratic,
-        "x": jnp.full((1, 4, 20), 0.05),
-        "n_steps": 10,
-        "stepsize": 0.3,
-    }
-    plain, _ = batched_simplex_APGM(logspace=True, scale=1.0, key=jax.random.key(0), **kwargs)
-    sharp, _ = batched_simplex_APGM(logspace=True, scale=1.2, key=jax.random.key(0), **kwargs)
+    plain, _ = _run(x=_uniform(1, 4), n_steps=10, stepsize=0.3, logspace=True, scale=1.0)
+    sharp, _ = _run(x=_uniform(1, 4), n_steps=10, stepsize=0.3, logspace=True, scale=1.2)
     assert entropy(sharp) < entropy(plain)
 
 
 def test_logspace_entries_at_zero_can_recover():
     x = jnp.zeros((1, 4, 20)).at[..., 0].set(1.0)
-    final, _ = batched_simplex_APGM(
-        loss_function=quadratic, x=x, n_steps=30, stepsize=1.0, logspace=True, key=jax.random.key(0)
-    )
+    final, _ = _run(x=x, n_steps=30, stepsize=1.0, logspace=True)
     for position in (1, 2, 3):
         assert float(final[0, position, position]) > 0.5
-
-
-def test_logspace_early_stop_and_single_wrapper():
-    x = jnp.full((2, 4, 20), 0.05)
-    seen = []
-    kwargs: dict[str, Any] = {
-        "loss_function": quadratic,
-        "stepsize": 0.5,
-        "momentum": 0.4,
-        "logspace": True,
-        "key": jax.random.key(3),
-    }
-    final, _, history = batched_simplex_APGM(
-        x=x,
-        n_steps=20,
-        stop_fn=lambda metrics, p: metrics["step"] == 3,
-        trajectory_fn=lambda metrics, p: seen.append((metrics, np.asarray(p))),
-        **kwargs,
-    )
-    assert len(history) == len(seen) == 4
-    assert [m["stopped_early"] for m, _ in seen] == [False, False, False, True]
-    np.testing.assert_array_equal(final, seen[-1][1])
-    for _, p in seen:
-        np.testing.assert_allclose(p.sum(-1), 1, atol=1e-6)
-    single, single_best = simplex_APGM(x=x[0], n_steps=8, **kwargs)
-    batched, batched_best = batched_simplex_APGM(x=x, n_steps=8, **kwargs)
-    np.testing.assert_allclose(batched[0], single)
-    np.testing.assert_allclose(batched_best[0], single_best)
 
 
 @pytest.mark.parametrize("logspace", [False, True])
@@ -254,13 +217,12 @@ def test_backtracking_accepts_each_design_independently_and_preserves_metrics(lo
         return values, {"coordinates": p, "value": values}
 
     seen = []
-    final, best, _ = batched_simplex_APGM(
-        loss_function=curved,
+    final, best, _ = _run(
+        curved,
         x=x,
         n_steps=3,
         stepsize=2,
         scale=1.1,
-        key=jax.random.key(0),
         max_gradient_norm=100,
         logspace=logspace,
         fixed_mask=jnp.array([False, True]),
@@ -286,14 +248,8 @@ def test_backtracking_exhaustion_stops_and_retains_exact_evaluated_input(n_steps
         return ((p - x) ** 2).sum((-2, -1)), {"point": p}
 
     seen = []
-    final, best, _ = batched_simplex_APGM(
-        loss_function=centered,
-        x=x,
-        n_steps=n_steps,
-        stepsize=1,
-        key=jax.random.key(0),
-        backtracking_steps=3,
-        trajectory_fn=lambda m, p: seen.append((m, p)),
+    final, best, _ = _run(
+        centered, x=x, n_steps=n_steps, stepsize=1, backtracking_steps=3, trajectory_fn=lambda m, p: seen.append((m, p))
     )
     assert len(seen) == 2
     assert not seen[0][0]["backtracking_stalled"]
@@ -316,14 +272,7 @@ def test_every_step_passes_new_keys_and_trials_share_their_steps(monkeypatch, ba
 
     monkeypatch.setattr(optimizers, "batch_value_and_grad", evaluate)
     key = jax.random.key(3)
-    batched_simplex_APGM(
-        loss_function=quadratic,
-        x=jnp.full((2, 3, 20), 0.05),
-        n_steps=3,
-        stepsize=0.1,
-        key=key,
-        backtracking_steps=backtracking_steps,
-    )
+    _run(x=_uniform(2, 3), n_steps=3, stepsize=0.1, key=key, backtracking_steps=backtracking_steps)
     runs = [k for i, k in enumerate(passed) if i == 0 or not np.array_equal(k, passed[i - 1])]
     expected = [np.asarray(jax.random.key_data(evaluation_keys(key, 2, step))) for step in range(4)]
     np.testing.assert_array_equal(np.stack(runs), np.stack(expected))
@@ -338,26 +287,17 @@ def test_a_design_does_not_fit_one_random_draw():
 
     key = jax.random.key(0)
     first = evaluation_keys(key, 2, 0)
-    kwargs: dict[str, Any] = {"x": jnp.full((2, 6, 20), 0.05), "n_steps": 40, "stepsize": 0.1, "key": key}
-    final, _ = batched_simplex_APGM(loss_function=drawn, **kwargs)
-    held, _ = batched_simplex_APGM(loss_function=lambda p, *, key: drawn(p, key=first), **kwargs)
+    final, _ = _run(drawn, x=_uniform(2, 6), n_steps=40, stepsize=0.1, key=key)
+    held, _ = _run(lambda p, *, key: drawn(p, key=first), x=_uniform(2, 6), n_steps=40, stepsize=0.1, key=key)
     assert float(drawn(held, key=first)[0].max()) < 0.1
     assert float(drawn(final, key=first)[0].min()) > 3.0
 
 
 def test_backtracking_stalled_design_does_not_stop_improving_batch_members():
     target = jax.nn.one_hot(jnp.arange(2) % 20, 20)
-    x = jnp.full((2, 2, 20), 0.05).at[0].set(target)
+    x = _uniform(2, 2).at[0].set(target)
     seen = []
-    final, best, _ = batched_simplex_APGM(
-        loss_function=quadratic,
-        x=x,
-        n_steps=4,
-        stepsize=0.1,
-        key=jax.random.key(0),
-        backtracking_steps=3,
-        trajectory_fn=lambda m, p: seen.append(m),
-    )
+    final, best, _ = _run(x=x, n_steps=4, stepsize=0.1, backtracking_steps=3, trajectory_fn=lambda m, p: seen.append(m))
     assert [m["step"] for m in seen] == list(range(5))
     assert not any(m["backtracking_stalled"] or m["stopped_early"] for m in seen)
     assert all(m["backtracking_fraction"][0] == 0 for m in seen[1:])
@@ -368,19 +308,18 @@ def test_backtracking_stalled_design_does_not_stop_improving_batch_members():
 
 
 def test_backtracking_rejects_invalid_options_and_nonfinite_trial():
-    kwargs: dict[str, Any] = {"x": jnp.full((1, 2, 20), 0.05), "n_steps": 1, "stepsize": 1, "key": jax.random.key(0)}
     for steps in (-1, True, 1.5):
         with pytest.raises(ValueError, match="backtracking_steps"):
-            batched_simplex_APGM(loss_function=quadratic, backtracking_steps=steps, **kwargs)  # ty: ignore[invalid-argument-type]
+            _run(x=_uniform(1, 2), n_steps=1, stepsize=1, backtracking_steps=steps)
     with pytest.raises(ValueError, match="momentum"):
-        batched_simplex_APGM(loss_function=quadratic, backtracking_steps=2, momentum=0.1, **kwargs)
+        _run(x=_uniform(1, 2), n_steps=1, stepsize=1, backtracking_steps=2, momentum=0.1)
 
     def invalid_trial(p, *, key):
         value = -p[:, 0, 0]
         return jnp.where(p[:, 0, 0] > 0.1, jnp.nan, value), {}
 
     with pytest.raises(FloatingPointError, match="backtracking"):
-        batched_simplex_APGM(loss_function=invalid_trial, backtracking_steps=2, **kwargs)
+        _run(invalid_trial, x=_uniform(1, 2), n_steps=1, stepsize=1, backtracking_steps=2)
 
 
 CYS = 4
@@ -405,15 +344,14 @@ def test_letter_mask_are_exactly_zero_in_every_iterate(logspace, backtracking_st
         values = ((p - jax.nn.one_hot(CYS, 20)) ** 2).sum((-2, -1))
         return values, {"point": p}
 
-    x = jnp.full((2, 4, 20), 0.05).at[:, 0].set(jax.nn.one_hot(CYS, 20))
+    x = _uniform().at[:, 0].set(jax.nn.one_hot(CYS, 20))
     seen = []
-    final, best, _ = batched_simplex_APGM(
-        loss_function=toward_cys,
+    final, best, _ = _run(
+        toward_cys,
         x=x,
         n_steps=6,
         stepsize=0.5,
         scale=1.1,
-        key=jax.random.key(0),
         logspace=logspace,
         backtracking_steps=backtracking_steps,
         letter_mask=FORBID_CYS,
@@ -429,17 +367,15 @@ def test_letter_mask_are_exactly_zero_in_every_iterate(logspace, backtracking_st
 
 
 def test_letter_mask_with_momentum_and_fixed_rows_and_gradient_norm():
-    x = jnp.full((1, 3, 20), 0.05).at[0, 1].set(jax.nn.one_hot(2, 20))
+    x = _uniform(1, 3).at[0, 1].set(jax.nn.one_hot(2, 20))
 
     def run(mask):
         seen = []
-        batched_simplex_APGM(
-            loss_function=quadratic,
+        _run(
             x=x,
             n_steps=4,
             stepsize=0.3,
             momentum=0.3,
-            key=jax.random.key(0),
             fixed_mask=jnp.array([False, True, False]),
             letter_mask=mask,
             trajectory_fn=lambda m, p: seen.append((np.asarray(m["grad_norm"]), np.asarray(p))),
@@ -473,20 +409,19 @@ def test_letter_mask_pass_through_optimize_then_sharpen_and_validation():
         )
         for p in result:
             assert (np.asarray(p)[..., CYS] == 0).all()
-    kwargs: dict[str, Any] = {"loss_function": quadratic, "n_steps": 1, "stepsize": 1, "key": jax.random.key(0)}
     for bad in (jnp.zeros(19, dtype=bool), jnp.zeros(20), jnp.ones(20, dtype=bool)):
         with pytest.raises(ValueError, match="letter_mask"):
-            batched_simplex_APGM(x=x, letter_mask=bad, **kwargs)
+            _run(x=x, n_steps=1, stepsize=1, letter_mask=bad)
     held = jnp.zeros((1, 2, 20)).at[0, 0, CYS].set(1).at[0, 1, 0].set(1)
     with pytest.raises(ValueError, match="forbidden letter"):
-        batched_simplex_APGM(x=held, fixed_mask=jnp.array([True, False]), letter_mask=FORBID_CYS, **kwargs)
+        _run(x=held, n_steps=1, stepsize=1, fixed_mask=jnp.array([True, False]), letter_mask=FORBID_CYS)
     nearly_one_hot = jnp.zeros((1, 2, 20)).at[0, 0, 0].set(1.0).at[0, 0, 1].set(3e-7).at[0, 1, 0].set(1.0)
     with pytest.raises(ValueError, match="one-hot"):
-        batched_simplex_APGM(x=nearly_one_hot, fixed_mask=jnp.array([True, False]), **kwargs)
+        _run(x=nearly_one_hot, n_steps=1, stepsize=1, fixed_mask=jnp.array([True, False]))
 
 
 def test_async_headless_nonfinite_raises_at_any_step():
-    x, root = jnp.full((1, 2, 20), 0.05), jax.random.key(0)
+    x, root = _uniform(1, 2), jax.random.key(0)
     for n_steps, bad_step in ((0, 0), (2, 0), (2, 1), (2, 2)):
         bad_key = jax.random.key_data(evaluation_keys(root, 1, bad_step))
 
@@ -495,7 +430,7 @@ def test_async_headless_nonfinite_raises_at_any_step():
             return jnp.where(hit, jnp.nan, (p**2).sum((-2, -1))), {}
 
         with pytest.raises(FloatingPointError):
-            batched_simplex_APGM(loss_function=bad_loss, x=x, n_steps=n_steps, stepsize=0.1, key=root)
+            _run(bad_loss, x=x, n_steps=n_steps, stepsize=0.1, key=root)
 
 
 def _linear(scale):
@@ -508,16 +443,8 @@ def _linear(scale):
 
 
 def _moved(scale, **kwargs):
-    x = jnp.full((2, 4, 20), 0.05)
-    after, _ = batched_simplex_APGM(
-        loss_function=_linear(scale),
-        x=x,
-        n_steps=1,
-        stepsize=0.01,
-        key=jax.random.key(0),
-        max_gradient_norm=1.0,
-        **kwargs,
-    )
+    x = _uniform()
+    after, _ = _run(_linear(scale), x=x, n_steps=1, stepsize=0.01, max_gradient_norm=1.0, **kwargs)
     return np.asarray(jnp.linalg.norm((after - x).reshape(2, -1), axis=-1))
 
 

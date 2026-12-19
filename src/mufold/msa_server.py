@@ -174,20 +174,27 @@ def run_mmseqs2(
     return [by_id[_FIRST_ID + unique.index(seq)] for seq in seqs]
 
 
-def _request(
-    http: httpx.Client, method: str, url: str, sleep: Callable[[float], None], **kwargs: object
-) -> httpx.Response:
+def _with_retry[T](fn: Callable[[], T], sleep: Callable[[float], None]) -> T:
     for attempt in range(1, _REQUEST_ATTEMPTS + 1):
         check_aborted()
         try:
-            response = http.request(method, url, **kwargs)  # ty: ignore[invalid-argument-type]
-            response.raise_for_status()
-            return response
+            return fn()
         except httpx.HTTPError:
             if attempt == _REQUEST_ATTEMPTS:
                 raise
             sleep(min(30, 2**attempt))
     raise AssertionError("unreachable")
+
+
+def _request(
+    http: httpx.Client, method: str, url: str, sleep: Callable[[float], None], **kwargs: object
+) -> httpx.Response:
+    def send() -> httpx.Response:
+        response = http.request(method, url, **kwargs)  # ty: ignore[invalid-argument-type]
+        response.raise_for_status()
+        return response
+
+    return _with_retry(send, sleep)
 
 
 def _json(response: httpx.Response) -> dict:
@@ -208,25 +215,21 @@ def _download_archive(
         return _request(http, "GET", url, sleep).content
     receiver = obs or progress_observer()
     receiver.on_msa_status("downloading")
-    for attempt in range(1, _REQUEST_ATTEMPTS + 1):
-        check_aborted()
-        try:
-            with http.stream("GET", url) as response:
-                response.raise_for_status()
-                header = response.headers.get("Content-Length")
-                total = int(header) if header and header.isdigit() else None
-                buf = bytearray()
-                receiver.on_msa_download(0, total)
-                for chunk in response.iter_bytes():
-                    check_aborted()
-                    buf.extend(chunk)
-                    receiver.on_msa_download(len(buf), total)
-                return bytes(buf)
-        except httpx.HTTPError:
-            if attempt == _REQUEST_ATTEMPTS:
-                raise
-            sleep(min(30, 2**attempt))
-    raise AssertionError("unreachable")
+
+    def stream() -> bytes:
+        with http.stream("GET", url) as response:
+            response.raise_for_status()
+            header = response.headers.get("Content-Length")
+            total = int(header) if header and header.isdigit() else None
+            buf = bytearray()
+            receiver.on_msa_download(0, total)
+            for chunk in response.iter_bytes():
+                check_aborted()
+                buf.extend(chunk)
+                receiver.on_msa_download(len(buf), total)
+            return bytes(buf)
+
+    return _with_retry(stream, sleep)
 
 
 def _submit_and_wait(

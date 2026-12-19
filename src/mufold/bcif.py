@@ -267,51 +267,31 @@ def _pack_integers(arr: np.ndarray) -> tuple[bytes, list[dict[str, Any]]]:
     if len(arr32) == 0:
         return best
 
-    lo = int(arr32.min())
-    hi = int(arr32.max())
+    lo, hi = int(arr32.min()), int(arr32.max())
     unsigned = lo >= 0
+    arr64: np.ndarray | None = None
 
     for byte_count in (1, 2):
-        if unsigned:
-            upper = (1 << (8 * byte_count)) - 1
-            target = np.dtype("<u1") if byte_count == 1 else np.dtype("<u2")
-            if hi < upper:
-                packed_bytes, ba = _to_byte_array(arr32.astype(target))
-                enc = {"kind": "IntegerPacking", "byteCount": byte_count, "isUnsigned": True, "srcSize": len(arr32)}
-                cand = (packed_bytes, [enc, ba])
-                if (size := _encoded_size(*cand)) < best_size:
-                    best, best_size = cand, size
-                break
-            reps = arr32 // upper + 1
-            total = int(reps.sum(dtype=np.int64))
-            if total * byte_count >= best_size:
-                continue
-            out = np.full(total, upper, dtype=target)
-            ends = np.cumsum(reps, dtype=np.int64) - 1
-            out[ends] = (arr32 % upper).astype(target)
+        bits = 8 * byte_count
+        upper = (1 << (bits if unsigned else bits - 1)) - 1
+        lower = -1 if unsigned else -(1 << (bits - 1))
+        target = np.dtype(f"<{'u' if unsigned else 'i'}{byte_count}")
+        fits = lo > lower and hi < upper
+        if fits:
+            out = arr32.astype(target)
         else:
-            upper = (1 << (8 * byte_count - 1)) - 1
-            lower = -(1 << (8 * byte_count - 1))
-            target = np.dtype("<i1") if byte_count == 1 else np.dtype("<i2")
-            if lo > lower and hi < upper:
-                packed_bytes, ba = _to_byte_array(arr32.astype(target))
-                enc = {"kind": "IntegerPacking", "byteCount": byte_count, "isUnsigned": False, "srcSize": len(arr32)}
-                cand = (packed_bytes, [enc, ba])
-                if (size := _encoded_size(*cand)) < best_size:
-                    best, best_size = cand, size
-                break
-            arr64 = arr32.astype(np.int64)
+            if arr64 is None:
+                arr64 = arr32.astype(np.int64)
             pos_over = np.maximum(arr64, 0) // upper
             neg_over = np.maximum(-arr64, 0) // (-lower)
             reps = pos_over + neg_over + 1
             total = int(reps.sum(dtype=np.int64))
             if total * byte_count >= best_size:
                 continue
-            out = np.empty(total, dtype=target)
             ends = np.cumsum(reps, dtype=np.int64) - 1
             is_pos = arr64 >= 0
             sentinel = np.where(is_pos, upper, lower).astype(target)
-            out[:] = np.repeat(sentinel, reps)
+            out = np.repeat(sentinel, reps)
             rem = np.where(is_pos, arr64 - pos_over * upper, arr64 - neg_over * lower)
             out[ends] = rem.astype(target)
 
@@ -320,6 +300,8 @@ def _pack_integers(arr: np.ndarray) -> tuple[bytes, list[dict[str, Any]]]:
         cand = (packed_bytes, [enc, ba])
         if (size := _encoded_size(*cand)) < best_size:
             best, best_size = cand, size
+        if fits:
+            break
     return best
 
 

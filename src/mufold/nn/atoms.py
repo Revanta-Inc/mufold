@@ -9,7 +9,6 @@ from mufold.nn.kernels import cuda_dt_op
 
 __all__ = [
     "broadcast_to_atoms",
-    "indexing_matrix",
     "mean_over_atoms",
     "mean_over_token_atoms",
     "single_to_keys",
@@ -17,21 +16,8 @@ __all__ = [
 ]
 
 
-def indexing_matrix(K: int, W: int, H: int) -> np.ndarray:
-    assert W % 2 == 0
-    assert H % (W // 2) == 0
-    h = H // (W // 2)
-    assert h % 2 == 0
-    arange = np.arange(2 * K)
-    index = np.clip((arange[None, :] - arange[:, None]) + h // 2, 0, h + 1)
-    index = index.reshape(K, 2, 2 * K)[:, 0, :]
-    onehot = np.eye(h + 2, dtype=np.float32)[index][..., 1:-1].transpose(1, 0, 2)
-    return onehot.reshape(2 * K, h * K)
-
-
-def single_to_keys(single: Array, matrix: Array | None, W: int, H: int) -> Array:
+def single_to_keys(single: Array, W: int, H: int) -> Array:
     """`[..., N, D]` queries -> `[..., K, H, D]` key windows."""
-    del matrix
     *lead, N, D = single.shape
     half = W // 2
     K, h = N // W, H // half

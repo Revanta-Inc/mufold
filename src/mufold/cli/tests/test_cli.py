@@ -23,7 +23,7 @@ from mufold.cli.predict import (
     PredictRequest,
     make_run_dir,
     new_ulid,
-    parse_chains,
+    resolve_chains,
     resolve_run_dir,
     run_predict_command,
 )
@@ -37,6 +37,7 @@ from mufold.nn.stages import StageCache, staged_executables
 from mufold.prediction import RankedPrediction, Sample, make_sample
 from mufold.progress import ProgressObserver, emit_trunk_block, track_progress
 from mufold.sampling import StepDraws, edm_schedule, integrate, karras_schedule
+from mufold.sequences import ResolvedInput
 
 
 class _Recorder(ProgressObserver):
@@ -75,17 +76,18 @@ def test_model_registry_matches_port_catalogs():
         resolve_model("nonexistent:v99")
 
 
-def test_parse_chains_and_run_dir(tmp_path: Path):
-    assert parse_chains([" aaa ", " ggg "]) == ("AAA", "GGG")
-    assert parse_chains(("AAA",)) == ("AAA",)
+def test_resolve_chains_and_run_dir(tmp_path: Path):
+    assert resolve_chains([" aaa ", " ggg "]) == [
+        ResolvedInput(kind="protein", sequence="AAA"),
+        ResolvedInput(kind="protein", sequence="GGG"),
+    ]
+    assert resolve_chains(("AAA",)) == [ResolvedInput(kind="protein", sequence="AAA")]
     with pytest.raises(ValueError, match="unsupported amino-acid"):
-        parse_chains(["AAA123"])
-    with pytest.raises(ValueError, match="unsupported amino-acid"):
-        parse_chains(["AAA:GGG"])
+        resolve_chains(["AAA123"])
     with pytest.raises(ValueError, match="non-empty"):
-        parse_chains([])
-    with pytest.raises(ValueError, match="non-empty"):
-        parse_chains(["AAA", ""])
+        resolve_chains([])
+    with pytest.raises(ValueError, match="empty"):
+        resolve_chains(["AAA", ""])
 
     u1 = new_ulid(timestamp_ms=1_700_000_000_000, randomness=bytes(10))
     u2 = new_ulid(timestamp_ms=1_700_000_000_001, randomness=bytes(10))
@@ -391,7 +393,10 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         mp.setattr(
             predict_mod,
             "resolve_chains",
-            lambda specs: [("MQIF", "pdb:1UBQ:A:1-4"), ("MEE", "uniprot:P04637-2:1-3")],
+            lambda specs: [
+                ResolvedInput(kind="protein", sequence="MQIF", source="pdb:1UBQ:A:1-4"),
+                ResolvedInput(kind="protein", sequence="MEE", source="uniprot:P04637-2:1-3"),
+            ],
         )
         ref_code = main(
             ["predict", "pdb:1UBQ:A:1-4", "uniprot:P04637-2:1-3", "-o", str(tmp_path), "--name", "refs", "-q"]

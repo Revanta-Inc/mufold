@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import importlib
 import io
 import json
 import math
@@ -51,16 +53,35 @@ def collect_runtime_info() -> dict[str, str]:
     devs = jax.local_devices()
     device = devs[0].device_kind if devs else "unknown"
     hpf = str(hpf_jax.active_backend() or "none")
-    if hpf == "cuda_rt" and hasattr(hpf_jax, "gpu_capabilities"):
-        try:
-            caps = hpf_jax.gpu_capabilities()
-            if caps is not None and getattr(caps, "sm_arch", None):
+    if hpf == "mlx":
+        mx: Any = None
+        with contextlib.suppress(ImportError):
+            mx = importlib.import_module("mlx.core")
+        if mx is not None:
+            info: dict[str, Any] = {}
+            for owner in (mx, getattr(mx, "metal", None)):
+                if callable(fn := getattr(owner, "device_info", None)):
+                    with contextlib.suppress(Exception):
+                        if isinstance(res := fn(), dict) and res:
+                            info = res
+                            break
+            mem = info.get("memory_size")
+            parts = [f"{round(mem / (1024**3))} GiB"] if isinstance(mem, (int, float)) and mem > 0 else []
+            with contextlib.suppress(Exception):
+                if gen := getattr(hpf_jax.gpu_capabilities(), "generation", None):
+                    parts.append(f"gen{gen}")
+            name = str(info.get("device_name") or "Apple Silicon")
+            device = f"{name} ({', '.join(parts)})" if parts else name
+    elif hpf == "cuda_rt" and hasattr(hpf_jax, "gpu_capabilities"):
+        with contextlib.suppress(Exception):
+            if (caps := hpf_jax.gpu_capabilities()) is not None and getattr(caps, "sm_arch", None):
                 device = f"CUDA sm_{caps.sm_arch} ({caps.sm_count} SMs, {round(caps.vram_bytes / (1024**3))} GiB)"
-        except Exception:
-            pass
     return {
-        **package_versions(), "git_sha": git_sha(),
-        "jax_backend": str(jax.default_backend()), "hpf_backend": hpf, "device": str(device),
+        **package_versions(),
+        "git_sha": git_sha(),
+        "jax_backend": str(jax.default_backend()),
+        "hpf_backend": hpf,
+        "device": str(device),
     }
 
 
@@ -97,46 +118,59 @@ _GK = "device hpf_backend model target_id binder_length seed"
 _GC = "schema_version:i model target_id binder_length:i seed:i"
 
 ACCURACY_TABLE = _table(
-    "accuracy", "device hpf_backend model precision target_id seed sample_idx",
+    "accuracy",
+    "device hpf_backend model precision target_id seed sample_idx",
     "model precision hpf_backend device target_id category tier num_tokens:i seed:i sample_idx:i rank:i "
     "lddt_ca:f tm_score:f ca_rmsd:f dockq:f i_lddt:f ligand_rmsd:f lddt_pli:f clash_count:i ptm:f iptm:f mean_plddt:f",
     {},
 )
 ENSEMBLE_TABLE = _table(
-    "ensemble", "engine device hpf_backend model target precision sampler_precision kernel seed sample_idx",
+    "ensemble",
+    "engine device hpf_backend model target precision sampler_precision kernel seed sample_idx",
     "schema_version:i engine model target mode sampler precision sampler_precision kernel seed:i batch_size:i "
     "num_samples:i sampling_steps:i msa_depth:i closed_cutoff_a:f sample_idx:i plug_rmsd:f core_rmsd:f clash_count:i "
-    "finite:b closed:b wall_s:f trunk_s:f sample_s:f", _JAX_META,
+    "finite:b closed:b wall_s:f trunk_s:f sample_s:f",
+    _JAX_META,
 )
 GRADIENTS_FD_TABLE = _table(
-    "gradients_fd", f"{_GK} path",
+    "gradients_fd",
+    f"{_GK} path",
     f"{_GC} path status passed:b error value:f grad_norm:f grad_jit_cosine:f grad_jit_rel_l2:f max_dir_rel_err:f "
-    "dir_cosine:f dir_rel_l2:f wall_s:f", _JAX_META,
+    "dir_cosine:f dir_rel_l2:f wall_s:f",
+    _JAX_META,
 )
 GRADIENTS_PARITY_TABLE = _table(
-    "gradients_parity", f"{_GK} path comparison",
+    "gradients_parity",
+    f"{_GK} path comparison",
     f"{_GC} path comparison status passed:b error cosine:f norm_ratio:f rel_l2:f max_abs:f finite:b cand_norm:f "
-    "ref_norm:f cand_wall_s:f ref_wall_s:f wall_s:f", _JAX_META,
+    "ref_norm:f cand_wall_s:f ref_wall_s:f wall_s:f",
+    _JAX_META,
 )
 GRADIENTS_DESCENT_TABLE = _table(
-    "gradients_descent", f"{_GK} mode",
+    "gradients_descent",
+    f"{_GK} mode",
     f"{_GC} mode status passed:b error all_finite:b simplex_valid:b n_steps:i stepsize:f loss_init:f loss_final:f "
-    "loss_min:f loss_delta:f loss_curve:lf wall_s:f", _JAX_META,
+    "loss_min:f loss_delta:f loss_curve:lf wall_s:f",
+    _JAX_META,
 )
 PERF_INFERENCE_TABLE = _table(
-    "perf_inference", "device hpf_backend profile model target config msa_mode precision kernel",
+    "perf_inference",
+    "device hpf_backend profile model target config msa_mode precision kernel",
     "schema_version:i runner model target config msa_mode recycles:i steps:i samples:i precision kernel seed:i profile "
     "tokens:i atoms:i load_s:f feat_ms:f warmup_wall_s:f warm_wall_runs_s:lf warm_wall_min_s:f warm_wall_med_s:f "
-    "lm_med_s:f trunk_med_s:f diff_med_s:f conf_med_s:f peak_mem_mb:f ptm:f iptm:f plddt:f", _PERF_META,
+    "lm_med_s:f trunk_med_s:f diff_med_s:f conf_med_s:f peak_mem_mb:f ptm:f iptm:f plddt:f",
+    _PERF_META,
 )
 PERF_GRADIENTS_TABLE = _table(
-    "perf_gradients", "device hpf_backend profile model target case msa_mode precision kernel",
+    "perf_gradients",
+    "device hpf_backend profile model target case msa_mode precision kernel",
     "schema_version:i runner model target case msa_mode precision kernel seed:i profile tokens:i compile_s:f "
     "warm_wall_runs_s:lf warm_wall_med_s:f warm_wall_min_s:f peak_mem_mb:f grad_norm:f finite:b status error",
     _PERF_META,
 )
 PERF_LARGE_N_TABLE = _table(
-    "perf_large_n", "device hpf_backend model size steps precision kernel",
+    "perf_large_n",
+    "device hpf_backend model size steps precision kernel",
     "schema_version:i runner model size:i status error config recycles:i steps:i samples:i precision kernel seed:i "
     "tokens:i atoms:i load_s:f feat_ms:f wall_s:f lm_s:f trunk_s:f diff_s:f conf_s:f peak_mem_mb:f ptm:f plddt:f",
     _PERF_META,
@@ -144,8 +178,14 @@ PERF_LARGE_N_TABLE = _table(
 TABLES: dict[str, TableSpec] = {
     t.name: t
     for t in (
-        ACCURACY_TABLE, ENSEMBLE_TABLE, GRADIENTS_FD_TABLE, GRADIENTS_PARITY_TABLE,
-        GRADIENTS_DESCENT_TABLE, PERF_INFERENCE_TABLE, PERF_GRADIENTS_TABLE, PERF_LARGE_N_TABLE,
+        ACCURACY_TABLE,
+        ENSEMBLE_TABLE,
+        GRADIENTS_FD_TABLE,
+        GRADIENTS_PARITY_TABLE,
+        GRADIENTS_DESCENT_TABLE,
+        PERF_INFERENCE_TABLE,
+        PERF_GRADIENTS_TABLE,
+        PERF_LARGE_N_TABLE,
     )
 }
 BASELINE_TABLE_SPECS: dict[str, TableSpec] = {"accuracy_upstream": ACCURACY_TABLE}
@@ -161,9 +201,15 @@ def resolve_table_spec(name: str) -> TableSpec:
 def meta_defaults(rec: Mapping[str, Any], *, env: Mapping[str, Any] = {}) -> dict[str, Any]:
     vers = package_versions()
     defaults: dict[str, Any] = {
-        "schema_version": 1, "mufold_version": vers["mufold_version"],
-        "highpairformer_version": vers["highpairformer_version"], "git_sha": "unknown",
-        "jax_backend": "", "backend": "", "hpf_backend": "", "device": "", "timestamp": datetime.now(UTC).isoformat(),
+        "schema_version": 1,
+        "mufold_version": vers["mufold_version"],
+        "highpairformer_version": vers["highpairformer_version"],
+        "git_sha": "unknown",
+        "jax_backend": "",
+        "backend": "",
+        "hpf_backend": "",
+        "device": "",
+        "timestamp": datetime.now(UTC).isoformat(),
     }
     return {k: rec.get(k) or env.get(k) or d for k, d in defaults.items()}
 
@@ -232,8 +278,12 @@ def resolve_source(ref: str | Path) -> tuple[str, str]:
 
 
 def read_table(
-    source: str | Path, *, table: TableSpec | None = None, base_url: str | None = None,
-    r2_cfg: R2Config | None = None, client: httpx.Client | None = None,
+    source: str | Path,
+    *,
+    table: TableSpec | None = None,
+    base_url: str | None = None,
+    r2_cfg: R2Config | None = None,
+    client: httpx.Client | None = None,
 ) -> pl.DataFrame:
     kind, target = resolve_source(source)
     if kind == "local":
@@ -276,10 +326,20 @@ def read_index(
 
 
 def publish_table(
-    table: TableSpec, df: pl.DataFrame, *, release: str | None = None, baseline_name: str | None = None,
-    merge: bool = True, set_latest: bool = True, update_index: bool = True, env_file: Path | None = None,
-    bucket: str = _r2.DEFAULT_BUCKET, prefix: str = _r2.DEFAULT_BENCHMARKS_PREFIX, base_url: str | None = None,
-    r2_cfg: R2Config | None = None, client: httpx.Client | None = None,
+    table: TableSpec,
+    df: pl.DataFrame,
+    *,
+    release: str | None = None,
+    baseline_name: str | None = None,
+    merge: bool = True,
+    set_latest: bool = True,
+    update_index: bool = True,
+    env_file: Path | None = None,
+    bucket: str = _r2.DEFAULT_BUCKET,
+    prefix: str = _r2.DEFAULT_BENCHMARKS_PREFIX,
+    base_url: str | None = None,
+    r2_cfg: R2Config | None = None,
+    client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     if (release is None) == (baseline_name is None):
         raise ValueError("specify exactly one of release or baseline_name")
@@ -296,8 +356,11 @@ def publish_table(
         r2_put_bytes(cfg, rel_key, payload, content_type="application/vnd.apache.parquet", client=http)
 
         meta: dict[str, Any] = {
-            "key": rel_key, "url": f"{pub_url}/{rel_key}", "rows": int(merged.height),
-            "sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload),
+            "key": rel_key,
+            "url": f"{pub_url}/{rel_key}",
+            "rows": int(merged.height),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size_bytes": len(payload),
             "updated_at": datetime.now(UTC).isoformat(),
         }
         for col in ("model", "device", "profile", "precision"):

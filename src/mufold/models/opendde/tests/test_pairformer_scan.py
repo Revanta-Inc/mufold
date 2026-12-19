@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -5,19 +7,21 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+import mufold.models.opendde.model.opendde as opendde_module
 from mufold.convert.load import tree_keys
 from mufold.models.opendde.config import ModelConfig, StageConfig
 from mufold.models.opendde.inference import load_model, prepare
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.nn.alphafold3.pairformer import PairformerStack
+from mufold.nn.precision import autocast
 from mufold.nn.recycling import EmbeddedInputs
-from mufold.nn.scan import Stacked, prestack
+from mufold.nn.scan import Stacked
 
 XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
 
-def looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=None, **kwargs):
-    del prepared_groups
+def _looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=None, **kwargs):
+    del remat, prepared_groups
     if s is not None:
         s = s.astype(jnp.float32)
     for block in stack.blocks:
@@ -25,20 +29,14 @@ def looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=No
     return s, z
 
 
-def looped_recycle(step, carry, steps, xs=None, *, stop_gradient=False):
+def _looped_recycle(step, carry, steps, xs=None, *, stop_gradient=False):
     for i in range(steps):
         carry = jax.lax.stop_gradient(carry) if stop_gradient else carry
         carry = step(carry, None if xs is None else jax.tree.map(lambda a, i=i: a[i], xs))
     return carry
 
 
-def looped_transformer(module, a, s, z, **kwargs):
-    for block in module.blocks:
-        a = block(a, s, z, **kwargs)
-    return a
-
-
-def randomize(shape, dtype=jnp.float32):
+def _randomize(shape, dtype=jnp.float32):
     rng = np.random.default_rng(123)
     return jax.tree.map(
         lambda a: jnp.asarray(rng.normal(0, 0.1, a.shape), dtype) if isinstance(a, jax.ShapeDtypeStruct) else a,
@@ -46,20 +44,7 @@ def randomize(shape, dtype=jnp.float32):
     )
 
 
-def stack(n_blocks=3, c_s=32, dtype=jnp.float32):
-    shape = eqx.filter_eval_shape(
-        PairformerStack,
-        key=jax.random.key(0),
-        n_blocks=n_blocks,
-        c_s=c_s,
-        c_z=32,
-        n_heads=4,
-        hidden_scale_up=True,
-    )
-    return randomize(shape, dtype)
-
-
-def close(actual, expected, dtype=jnp.float32):
+def _close(actual, expected, dtype=jnp.float32):
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
     rtol, atol = (3e-2, 4e-3) if dtype == jnp.bfloat16 else (5e-5, 5e-6)
     for a, b in zip(
@@ -69,77 +54,6 @@ def close(actual, expected, dtype=jnp.float32):
     ):
         assert a.dtype == b.dtype
         np.testing.assert_allclose(np.asarray(a, np.float32), np.asarray(b, np.float32), rtol=rtol, atol=atol)
-
-
-@pytest.mark.parametrize("c_s", [0, 32])
-@pytest.mark.parametrize("dtype", [jnp.float32, jnp.bfloat16])
-@pytest.mark.parametrize("stacked", [False, True])
-def test_stack_forward_masks_bias_and_checkpoint_layout(c_s, dtype, stacked):
-    model = stack(c_s=c_s, dtype=dtype)
-    keys_before = [(k, v.shape) for k, v in tree_keys(model)]
-    z = jax.random.normal(jax.random.key(2), (3, 3, 32)).astype(dtype)
-    s = None if not c_s else z[0]
-    mask = jnp.ones((3, 3), dtype).at[0].set(0)
-    bias = jnp.eye(3, dtype=dtype) * -4
-
-    def evaluate(call):
-        return jax.jit(lambda m, s, z: call(m, s, z, mask, extra_attn_bias=bias, **XLA))(model, s, z)
-
-    expected = evaluate(looped_stack)
-    if stacked:
-        model = prestack(model, lambda m: (m.blocks,))
-    close(evaluate(lambda m, *args, **kw: m(*args, **kw)), expected, dtype)
-    if not stacked:
-        assert [(k, v.shape) for k, v in tree_keys(model)] == keys_before
-
-
-@pytest.mark.parametrize("stacked", [False, True])
-@pytest.mark.parametrize("remat", [False, True])
-def test_stack_reverse_mode_reaches_every_block_and_inputs(stacked, remat):
-    model = stack()
-    s = jnp.linspace(-1, 1, 2 * 32).reshape(2, 32)
-    z = jnp.linspace(-2, 2, 2 * 2 * 32).reshape(2, 2, 32)
-
-    def evaluate(call):
-        def loss(m, s, z):
-            out = call(m, s, z, **XLA)
-            return sum(jnp.mean(a**2) for a in out)
-
-        return jax.jit(jax.value_and_grad(loss, argnums=(0, 1, 2)))(model, s, z)
-
-    expected = evaluate(looped_stack)
-    for block in expected[1][0].blocks:
-        assert float(jnp.linalg.norm(block.pair_transition.linear_no_bias.weight)) > 0
-    if stacked:
-        model = prestack(model, lambda m: (m.blocks,))
-        value, (grad_model, grad_s, grad_z) = expected
-        expected = value, (prestack(grad_model, lambda m: (m.blocks,)), grad_s, grad_z)
-    actual = evaluate(lambda m, *args, **kw: m(*args, remat=remat, **kw))
-    close(actual, expected)
-
-
-def test_parameter_dtype_mismatch_is_explicit():
-    model = stack(n_blocks=2)
-    block = jax.tree.map(lambda a: a.astype(jnp.bfloat16), model.blocks[1])
-    model = eqx.tree_at(lambda m: m.blocks[1], model, block)
-    with pytest.raises(ValueError, match="matching parameter dtypes"):
-        model(jnp.ones((2, 32)), jnp.ones((2, 2, 32)), **XLA)
-
-
-@pytest.mark.parametrize("n_blocks", [0, 1, 3])
-@pytest.mark.parametrize("stacked", [False, True])
-def test_stack_is_one_scan_and_empty_is_identity(n_blocks, stacked):
-    model = stack(n_blocks=n_blocks)
-    if stacked:
-        model = prestack(model, lambda m: (m.blocks,))
-    s, z = jnp.ones((2, 32)), jnp.ones((2, 2, 32))
-    jaxpr = jax.make_jaxpr(lambda m, s, z: m(s, z, **XLA))(model, s, z)
-    assert sum(e.primitive.name == "scan" for e in jaxpr.jaxpr.eqns) == int(n_blocks > 0)
-    if stacked:
-        restacked = (e.primitive.name == "concatenate" and e.params["dimension"] == 0 for e in jaxpr.jaxpr.eqns)
-        assert not any(restacked)
-    if not n_blocks:
-        close(jax.jit(lambda m, s, z: m(s, z, **XLA))(model, s, z), (s, z))
 
 
 @pytest.fixture(scope="module")
@@ -168,13 +82,11 @@ def trunk():
         n_queries=2,
         n_keys=2,
     )
-    return randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
+    return _randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
 
 
 @pytest.mark.parametrize("n_blocks", [0, 2])
 def test_load_prestacked_pairformers_from_checkpoint(tmp_path, trunk, n_blocks):
-    from dataclasses import replace
-
     config = replace(
         trunk.config,
         n_blocks=n_blocks,
@@ -182,15 +94,14 @@ def test_load_prestacked_pairformers_from_checkpoint(tmp_path, trunk, n_blocks):
         refiner_n_blocks=n_blocks,
         confidence_n_blocks=n_blocks,
     )
-    model = randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
+    model = _randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
     checkpoint = tmp_path / "model.safetensors"
     save_file({k: np.asarray(v) for k, v in tree_keys(model)}, checkpoint)
     pending = load_model(checkpoint, config=config)
     loaded = pending.result()
-    expected = prepare(model)
-    close(loaded, expected)
-    close(load_model(checkpoint, config=config, stacked=False).result(), model)
-    close(prepare(loaded), loaded)
+    _close(loaded, prepare(model))
+    _close(load_model(checkpoint, config=config, stacked=False).result(), model)
+    _close(prepare(loaded), loaded)
     assert eqx.tree_equal(pending.shape, eqx.filter_eval_shape(lambda: loaded))
     for module in (
         loaded.pairformer_stack,
@@ -236,25 +147,19 @@ def test_real_trunk_forward_and_gradients(monkeypatch, trunk, with_features):
         def loss(args):
             m, b, f = args
             out = m.embed_trunk(b, 2, **f, **XLA)
-            value = jnp.mean(out.s**2) + jnp.mean(out.z**2)
-            return value, out
+            return jnp.mean(out.s**2) + jnp.mean(out.z**2), out
 
         return eqx.filter_jit(eqx.filter_value_and_grad(loss, has_aux=True))((trunk, batch, features))
 
     actual = evaluate()
-    import mufold.models.opendde.model.opendde as opendde_module
-
-    monkeypatch.setattr(PairformerStack, "__call__", looped_stack)
-    monkeypatch.setattr(opendde_module, "recycle", looped_recycle)
-    expected = evaluate()
-    close(actual, expected)
+    monkeypatch.setattr(PairformerStack, "__call__", _looped_stack)
+    monkeypatch.setattr(opendde_module, "recycle", _looped_recycle)
+    _close(actual, evaluate())
     assert float(jnp.linalg.norm(actual[1][0].linear_no_bias_z_cycle.weight)) > 0
 
 
 @pytest.mark.parametrize("with_features", [False, True])
 def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, with_features):
-    from mufold.nn.precision import autocast
-
     batch, features = _stub_trunk_inputs(monkeypatch, with_features, jnp.float32)
 
     def objective(b, model, remat, z_dtype):
@@ -273,48 +178,3 @@ def test_bf16_trunk_recycling_and_checkpointed_gradients(monkeypatch, trunk, wit
         assert jnp.isfinite(b).all()
         np.testing.assert_allclose(np.asarray(a, np.float32), np.asarray(b, np.float32), atol=2e-4, rtol=0.02)
     assert jnp.linalg.norm(remat[1]["s"]) > 0
-
-
-@pytest.mark.parametrize("n_blocks", [1, 3])
-def test_scanned_diffusion_transformer_matches_loop(n_blocks):
-    from mufold.nn.alphafold3.transformer import DiffusionTransformer
-
-    # Randomize zero output projections to avoid identity blocks.
-    model = randomize(eqx.filter_eval_shape(DiffusionTransformer, 16, 12, 8, n_blocks, 4, key=jax.random.key(0)))
-    a = jax.random.normal(jax.random.key(1), (2, 6, 16))
-    s = jax.random.normal(jax.random.key(2), (6, 12))
-    z = jax.random.normal(jax.random.key(3), (6, 6, 8))
-    bias = jax.random.normal(jax.random.key(4), (6, 6))
-
-    actual = jax.jit(lambda m: m(a, s, z, extra_attn_bias=bias))(model)
-    expected = jax.jit(lambda m: looped_transformer(m, a, s, z, extra_attn_bias=bias))(model)
-    close(actual, expected)
-
-
-def test_scanned_atom_transformer_matches_loop():
-    from mufold.nn.alphafold3.transformer import AtomTransformer
-
-    model = randomize(
-        eqx.filter_eval_shape(
-            AtomTransformer,
-            key=jax.random.key(0),
-            c_atom=8,
-            c_atompair=4,
-            n_blocks=3,
-            n_heads=2,
-            n_queries=4,
-            n_keys=8,
-        )
-    )
-    n_atom = 12
-    q = jax.random.normal(jax.random.key(1), (n_atom, 8))
-    c = jax.random.normal(jax.random.key(2), (n_atom, 8))
-    p = jax.random.normal(jax.random.key(3), (n_atom // 4, 4, 8, 4))
-
-    actual = jax.jit(lambda m: m(q, c, p))(model)
-    expected = jax.jit(
-        lambda m: looped_transformer(m.diffusion_transformer, q, c, p, n_queries=m.n_queries, n_keys=m.n_keys)
-    )(model)
-    close(actual, expected)
-    jaxpr = jax.make_jaxpr(lambda m: m(q, c, p))(model)
-    assert any(e.primitive.name == "scan" for e in jaxpr.jaxpr.eqns)

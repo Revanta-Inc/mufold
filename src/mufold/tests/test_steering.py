@@ -301,9 +301,6 @@ def test_invalid_pairs_are_rejected_instead_of_clamped():
         PairContacts([[0, 1], [1, 0]], cutoff=5)
     with pytest.raises(ValueError, match="out of range"):
         PairContacts([[0, 2**32]], cutoff=5)
-    for probability in (0.0, 1.1, np.nan):
-        with pytest.raises(ValueError, match="target_probability"):
-            PairContacts([[0, 1]], cutoff=5, target_probability=probability)
 
 
 def test_contacts_snap_training_boundaries_and_normalize_over_pairs():
@@ -582,26 +579,38 @@ def test_deterministic_adapter_skips_redundant_best_offset_probe(monkeypatch):
     np.testing.assert_allclose(out_det2.carry.z, out_nd2.carry.z, atol=1e-6)
 
 
+class _StubModel(eqx.Module):
+    attrs: tuple[tuple[str, Any], ...] = eqx.field(static=True)
+
+    def __getattr__(self, name: str) -> Any:
+        for key, value in self.attrs:
+            if key == name:
+                return value
+        raise AttributeError(name)
+
+
+def _stub(**attrs: Any) -> Any:
+    return _StubModel(tuple(attrs.items()))
+
+
 def test_opendde_steering_adapter_forwards_msa_options_and_determinism():
     from mufold.models.opendde.model.opendde import TrunkOutputs
     from mufold.models.opendde.steering import SteeringAdapter
 
     recorded: list[dict] = []
 
-    class FakeModel(eqx.Module):
-        config: Any = eqx.field(static=True)
+    def embed_trunk(batch, *, initial_state, msa_key, msa_depth, **kwargs):
+        recorded.append({"msa_key": msa_key, "msa_depth": msa_depth})
+        return TrunkOutputs(s_inputs=initial_state.s, s=initial_state.s, z=initial_state.z)
 
-        def embed_trunk(self, batch, *, initial_state, msa_key, msa_depth, **kwargs):
-            recorded.append({"msa_key": msa_key, "msa_depth": msa_depth})
-            return TrunkOutputs(s_inputs=initial_state.s, s=initial_state.s, z=initial_state.z)
-
-        def distogram_head(self, z):
-            return jnp.zeros((*z.shape[:2], 4), jnp.float32)
-
+    model = _stub(
+        config=_stub(msa_depth=8),
+        embed_trunk=embed_trunk,
+        distogram_head=lambda z: jnp.zeros((*z.shape[:2], 4), jnp.float32),
+    )
     msa = {"msa": jnp.zeros((10, 3), jnp.int8)}
     dist = DistanceDistribution(jnp.zeros((3, 3, 4), jnp.float32))
     carry = RecyclingState(jnp.zeros((3, 4), jnp.float32), jnp.zeros((3, 3, 4), jnp.float32))
-    model = FakeModel(SimpleNamespace(msa_depth=8))
     key = jax.random.key(7)
 
     def make(msa_val=msa, **kw):
@@ -632,12 +641,10 @@ def test_model_steering_adapters_report_determinism():
     dist = DistanceDistribution(jnp.zeros((3, 3, 2), jnp.float32))
     assert Boltz2Adapter(cast(Any, None), {}, dist, "xla", False, "fp32", False).deterministic
 
-    promera_model = SimpleNamespace(msas_per_trunk_iter=4)
-    assert PromeraAdapter(
-        cast(Any, promera_model), {"msa": jnp.zeros((4, 3), jnp.int8)}, dist, "xla", "fp32", False
-    ).deterministic
+    promera_model = _stub(msas_per_trunk_iter=4)
+    assert PromeraAdapter(promera_model, {"msa": jnp.zeros((4, 3), jnp.int8)}, dist, "xla", "fp32", False).deterministic
     assert not PromeraAdapter(
-        cast(Any, promera_model), {"msa": jnp.zeros((5, 3), jnp.int8)}, dist, "xla", "fp32", False
+        promera_model, {"msa": jnp.zeros((5, 3), jnp.int8)}, dist, "xla", "fp32", False
     ).deterministic
 
     assert Protenix2Adapter(cast(Any, None), {}, dist, "xla", "xla", False, False, "fp32", False).deterministic
@@ -646,8 +653,6 @@ def test_model_steering_adapters_report_determinism():
 
 
 def test_steering_adapters_forward_precomputed_embeddings():
-    from types import SimpleNamespace
-
     from mufold.models.boltz2.model.boltz2 import TrunkOutput
     from mufold.models.boltz2.steering import SteeringAdapter as Boltz2Adapter
     from mufold.models.boltz2.steering import embed_inputs as boltz2_embed_inputs
@@ -662,67 +667,51 @@ def test_steering_adapters_forward_precomputed_embeddings():
 
     dist = DistanceDistribution(jnp.zeros((3, 3, 2)), boundaries=jnp.array([4.0]))
     carry = RecyclingState(jnp.zeros((3, 2)), jnp.zeros((3, 3, 2)))
-    emb3 = (jnp.ones((3, 2)), jnp.ones((3, 2)), jnp.ones((3, 3, 2)))
+    key = jax.random.key(0)
+    ones_s, ones_z = jnp.ones((3, 2), jnp.float32), jnp.ones((3, 3, 2), jnp.float32)
+    zeros_z = jnp.zeros((3, 3, 2), jnp.float32)
+    seen: dict[str, dict[str, Any]] = {name: {} for name in ("boltz2", "opendde", "promera", "protenix2")}
 
-    b2_seen: dict[str, Any] = {}
-    emb_b2 = EmbeddedInputs(
-        s_inputs=emb3[0],
-        s_init=emb3[1],
-        z_init=emb3[2],
-        relpos=emb3[2],
-        msa_num_mask=jnp.ones((3, 3)),
+    def record(name: str, result: Any):
+        def _fn(*_args, **kw):
+            seen[name].update(kw)
+            return result
+
+        return _fn
+
+    # Boltz-2: adapter forwarding + s_inputs reuse without calling input_embedder.
+    emb_b2 = EmbeddedInputs(s_inputs=ones_s, s_init=ones_s, z_init=ones_z, relpos=ones_z, msa_num_mask=jnp.ones((3, 3)))
+    fake_b2 = _stub(
+        trunk=record("boltz2", TrunkOutput(ones_s, carry.s, carry.z, ones_z, jnp.empty((0, 0, 0), carry.z.dtype))),
+        distogram_module=lambda z: z[:, :, None, :],
     )
+    Boltz2Adapter(fake_b2, {}, dist, "xla", False, "bf16", False, embedded=emb_b2).advance(carry, key=key)
+    assert seen["boltz2"]["embedded"] is emb_b2
+    assert seen["boltz2"]["compute_distogram"] is False
 
-    class FakeBoltz2:
-        def trunk(self, feats, **kw):
-            b2_seen.update(kw)
-            return TrunkOutput(emb3[0], carry.s, carry.z, emb3[2], jnp.empty((0, 0, 0), carry.z.dtype))
-
-        def distogram_module(self, z):
-            return z[:, :, None, :]
-
-    Boltz2Adapter(cast(Any, FakeBoltz2()), {}, dist, "xla", False, "bf16", False, embedded=emb_b2).advance(
-        carry, key=jax.random.key(0)
-    )
-    assert b2_seen["embedded"] is emb_b2
-    assert b2_seen["compute_distogram"] is False
-
-    # Verify boltz2 embed_inputs reuses anchor s_inputs without re-calling input_embedder.
     embed_calls = {"n": 0}
 
-    class FakeBoltz2Embed(eqx.Module):
-        def input_embedder(self, f):
-            embed_calls["n"] += 1
-            return jnp.ones((3, 2), jnp.float32)
+    def fail_embedder(_f):
+        embed_calls["n"] += 1
+        return ones_s
 
-        def s_init(self, x):
-            return x * 2.0
-
-        def z_init_1(self, x):
-            return x
-
-        def z_init_2(self, x):
-            return x
-
-        def rel_pos(self, f):
-            return jnp.zeros((3, 3, 2), jnp.float32)
-
-        def token_bonds(self, x):
-            return jnp.zeros((3, 3, 2), jnp.float32)
-
-        def token_bonds_type(self, x):
-            return jnp.zeros((3, 3, 2), jnp.float32)
-
-        def contact_conditioning(self, f):
-            return jnp.zeros((3, 3, 2), jnp.float32)
-
+    fake_b2_embed = _stub(
+        input_embedder=fail_embedder,
+        s_init=lambda x: x * 2.0,
+        z_init_1=lambda x: x,
+        z_init_2=lambda x: x,
+        rel_pos=lambda _f: zeros_z,
+        token_bonds=lambda _x: zeros_z,
+        token_bonds_type=lambda _x: zeros_z,
+        contact_conditioning=lambda _f: zeros_z,
+    )
     b2_feats = {
         "msa_mask": jnp.ones((2, 3), jnp.float32),
         "token_bonds": jnp.zeros((3, 3, 1), jnp.float32),
         "type_bonds": jnp.zeros((3, 3), jnp.int32),
     }
     given_si = jnp.full((3, 2), 3.0, jnp.float32)
-    out_reuse = boltz2_embed_inputs(cast(Any, FakeBoltz2Embed()), b2_feats, "fp32", s_inputs=given_si)
+    out_reuse = boltz2_embed_inputs(fake_b2_embed, b2_feats, "fp32", s_inputs=given_si)
     assert embed_calls["n"] == 0
     np.testing.assert_allclose(out_reuse.s_inputs, given_si)
     assert out_reuse.s_init is not None
@@ -730,99 +719,38 @@ def test_steering_adapters_forward_precomputed_embeddings():
     assert out_reuse.msa_num_mask is not None
     np.testing.assert_allclose(out_reuse.msa_num_mask, jnp.full((3, 3), 2.0))
 
-    od_seen: dict[str, Any] = {}
+    # OpenDDE & Protenix-2: embed_inputs + adapter forwarding.
+    trunk_stub = SimpleNamespace(recycling_state=carry, z=carry.z)
 
-    class FakeOpenDDE(eqx.Module):
-        config: Any = eqx.field(static=True, default_factory=lambda: SimpleNamespace(msa_depth=8))
+    def pair_fn(s_init, _batch):
+        return s_init[:, None] + s_init[None, :]
 
-        def embed_inputs(self, batch, n_token):
-            return EmbeddedInputs(
-                s_inputs=jnp.ones((n_token, 2)),
-                s_init=jnp.full((n_token, 2), 2.0),
-                z_init=jnp.ones((n_token, n_token, 2)),
-            )
+    def make_emb(n):
+        return EmbeddedInputs(s_inputs=jnp.ones((n, 2)), s_init=jnp.full((n, 2), 2.0), z_init=jnp.ones((n, n, 2)))
 
-        def initial_pair(self, s_init, batch):
-            return s_init[:, None] + s_init[None, :]
-
-        def embed_trunk(self, batch, **kw):
-            od_seen.update(kw)
-            return SimpleNamespace(recycling_state=carry, z=carry.z)
-
-        def distogram_head(self, z):
-            return z
-
-    od_emb = opendde_embed_inputs(cast(Any, FakeOpenDDE()), {}, 3)
+    fake_od = _stub(
+        config=_stub(msa_depth=8),
+        embed_inputs=lambda _batch, n_token: make_emb(n_token),
+        initial_pair=pair_fn,
+        embed_trunk=record("opendde", trunk_stub),
+        distogram_head=lambda z: z,
+    )
+    od_emb = opendde_embed_inputs(fake_od, {}, 3)
     assert od_emb.z_init.shape == (3, 3, 2)
-    OpenDDEAdapter(cast(Any, FakeOpenDDE()), {}, None, None, dist, "xla", "xla", "fp32", embedded=od_emb).advance(
-        carry, key=jax.random.key(0)
+    OpenDDEAdapter(fake_od, {}, None, None, dist, "xla", "xla", "fp32", embedded=od_emb).advance(carry, key=key)
+    assert seen["opendde"]["embedded"] is od_emb
+
+    fake_px = _stub(
+        config=_stub(n_cycle=1, msa_depth=4, mc_dropout_rate=0.0, msa_sampling=False),
+        embed_inputs=lambda _batch: make_emb(3),
+        initial_pair=pair_fn,
+        embed_trunk=record("protenix2", trunk_stub),
+        distogram=lambda out: out.z,
     )
-    assert od_seen["embedded"] is od_emb
-
-    pr_seen: dict[str, Any] = {}
-    widened_pr = PromeraTrunkOutputs(
-        s_inputs=jnp.ones((3, 2), jnp.float32),
-        s_init=jnp.ones((3, 2), jnp.float32),
-        z_init=jnp.ones((3, 3, 2), jnp.float32),
-        relpos=jnp.ones((3, 3, 2), jnp.float32),
-        s=carry.s,
-        z=carry.z,
-    )
-    emb_pr_bf16 = embed_from_trunk(widened_pr, "bf16", has_distogram_emb=False)
-    assert emb_pr_bf16.s_inputs.dtype == jnp.float32
-    assert emb_pr_bf16.s_init is not None
-    assert emb_pr_bf16.s_init.dtype == jnp.bfloat16
-    assert emb_pr_bf16.z_init.dtype == jnp.bfloat16
-    assert emb_pr_bf16.relpos is not None
-    assert emb_pr_bf16.relpos.dtype == jnp.bfloat16
-    emb_pr_disto = embed_from_trunk(widened_pr, "bf16", has_distogram_emb=True)
-    assert emb_pr_disto.z_init.dtype == jnp.float32
-
-    class FakePromera:
-        msas_per_trunk_iter = 4
-
-        def pairformer_forward(self, feats, rec, **kw):
-            pr_seen.update(kw)
-            return widened_pr
-
-        def distogram_module(self, z):
-            return z
-
-    PromeraAdapter(
-        cast(Any, FakePromera()), {"msa": jnp.zeros((1, 3), jnp.int8)}, dist, "xla", "bf16", False, embedded=emb_pr_bf16
-    ).advance(carry, key=jax.random.key(0))
-    assert pr_seen["embedded"] is emb_pr_bf16
-    assert pr_seen["compute_distogram"] is False
-
-    px_seen: dict[str, Any] = {}
-
-    class FakeProtenix(eqx.Module):
-        config: Any = eqx.field(
-            static=True,
-            default_factory=lambda: SimpleNamespace(n_cycle=1, msa_depth=4, mc_dropout_rate=0.0, msa_sampling=False),
-        )
-
-        def embed_inputs(self, batch):
-            return EmbeddedInputs(
-                s_inputs=jnp.ones((3, 2)),
-                s_init=jnp.full((3, 2), 2.0),
-                z_init=jnp.ones((3, 3, 2)),
-            )
-
-        def initial_pair(self, s_init, batch):
-            return s_init[:, None] + s_init[None, :]
-
-        def embed_trunk(self, batch, draws, **kw):
-            px_seen.update(kw)
-            return SimpleNamespace(recycling_state=carry, z=carry.z)
-
-        def distogram(self, out):
-            return out.z
-
-    px_emb = protenix2_embed_inputs(cast(Any, FakeProtenix()), {})
+    px_emb = protenix2_embed_inputs(fake_px, {})
     assert px_emb.z_init.shape == (3, 3, 2)
     Protenix2Adapter(
-        cast(Any, FakeProtenix()),
+        fake_px,
         {"msa_row_mask": jnp.ones((2,), bool)},
         dist,
         "xla",
@@ -832,8 +760,30 @@ def test_steering_adapters_forward_precomputed_embeddings():
         "fp32",
         False,
         embedded=px_emb,
-    ).advance(carry, key=jax.random.key(0))
-    assert px_seen["embedded"] is px_emb
+    ).advance(carry, key=key)
+    assert seen["protenix2"]["embedded"] is px_emb
+
+    # Promera: embed_from_trunk dtype restoration + adapter forwarding.
+    widened_pr = PromeraTrunkOutputs(s_inputs=ones_s, s_init=ones_s, z_init=ones_z, relpos=ones_z, s=carry.s, z=carry.z)
+    emb_pr_bf16 = embed_from_trunk(widened_pr, "bf16", has_distogram_emb=False)
+    assert emb_pr_bf16.s_inputs.dtype == jnp.float32
+    assert emb_pr_bf16.s_init is not None
+    assert emb_pr_bf16.s_init.dtype == jnp.bfloat16
+    assert emb_pr_bf16.z_init.dtype == jnp.bfloat16
+    assert emb_pr_bf16.relpos is not None
+    assert emb_pr_bf16.relpos.dtype == jnp.bfloat16
+    assert embed_from_trunk(widened_pr, "bf16", has_distogram_emb=True).z_init.dtype == jnp.float32
+
+    fake_pr = _stub(
+        msas_per_trunk_iter=4,
+        pairformer_forward=record("promera", widened_pr),
+        distogram_module=lambda z: z,
+    )
+    PromeraAdapter(
+        fake_pr, {"msa": jnp.zeros((1, 3), jnp.int8)}, dist, "xla", "bf16", False, embedded=emb_pr_bf16
+    ).advance(carry, key=key)
+    assert seen["promera"]["embedded"] is emb_pr_bf16
+    assert seen["promera"]["compute_distogram"] is False
 
 
 def test_global_rms_preserves_sparse_pair_step_hierarchy():

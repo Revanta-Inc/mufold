@@ -95,7 +95,7 @@ class ChainMSA:
 
     @classmethod
     def from_a3m(cls, text: str, *, max_seqs: int | None = MAX_MSA_SEQS) -> "ChainMSA":
-        return cls.from_rows(((None, seq) for seq in _a3m_sequences(text)), max_seqs=max_seqs)
+        return cls.from_rows(((None, seq) for seq in parse_fasta(text)[0]), max_seqs=max_seqs)
 
 
 def _parse_row(line: str) -> tuple[np.ndarray, np.ndarray]:
@@ -109,24 +109,6 @@ def _parse_row(line: str) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(f"unexpected characters {bad} in MSA row {line[:60]}")
     before = np.cumsum(inserted, dtype=np.int64)[columns]
     return codes.astype(np.int8), np.diff(before, prepend=0).astype(np.int16)
-
-
-def _a3m_sequences(text: str) -> list[str]:
-    records: list[list[str]] = []
-    current: list[str] | None = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith(">"):
-            current = []
-            records.append(current)
-            continue
-        if current is None:
-            current = []
-            records.append(current)
-        current.append(line)
-    return ["".join(record) for record in records]
 
 
 def server_msa_rows(paired: str | None, unpaired: str) -> list[tuple[int, str]]:

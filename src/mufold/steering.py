@@ -12,7 +12,13 @@ from highpairformer import jax as hpf_jax
 
 from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import OutputCombination, OutputLoss, StructureOutput, _PairRestraint
+from mufold.design.structure import (
+    OutputCombination,
+    OutputLoss,
+    StructureOutput,
+    _PairRestraint,
+    check_distogram_cutoffs,
+)
 from mufold.distributions import DistanceDistribution
 from mufold.nn.kernels import fast_inference, is_differentiating
 from mufold.nn.recycling import RecyclingState
@@ -275,20 +281,11 @@ def _validate_objective(objective: OutputLoss, distribution: DistanceDistributio
     OutputCapabilities(OutputRequirements(distogram=True)).validate(objective.requirements)
     if objective.requires_sequence:
         raise ValueError("steering requires an objective independent of sequence")
-    boundaries = distribution.boundaries
-    if boundaries is not None and objective.distogram_cutoffs:
-        arr = np.asarray(boundaries)
-        if arr.size > 0:
-            last = float(arr[-1])
-            for cutoff in objective.distogram_cutoffs:
-                try:
-                    value = float(cutoff)
-                except (jax.errors.TracerArrayConversionError, jax.errors.ConcretizationTypeError):
-                    continue
-                if value > last:
-                    raise ValueError(
-                        f"distogram cutoff {value:g} A exceeds the model's last finite bin boundary ({last:g} A)"
-                    )
+    check_distogram_cutoffs(
+        objective.distogram_cutoffs,
+        distribution.boundaries,
+        label="model's last finite bin boundary",
+    )
 
 
 def bypass_report(objective: OutputLoss, distribution: DistanceDistribution) -> SteeringReport:

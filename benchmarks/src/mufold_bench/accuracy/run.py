@@ -16,6 +16,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold.prediction import Sample
 from mufold.registry import LoadedModel, ModelSpec, resolve_model, run_predict, start_load
+from mufold_bench._common import parse_csv
 from mufold_bench._store import ACCURACY_TABLE, collect_runtime_info, read_table, upsert_parquet
 from mufold_bench.accuracy.manifest import (
     DEFAULT_MANIFEST_PATH,
@@ -42,13 +43,26 @@ def _sample_confidence(sample: Sample) -> dict[str, float | None]:
 
 
 def _run_target(
-    loaded: LoadedModel, target: TargetSpec, *, truth_path: Path, job: Any,
-    precision: Precision | None, kernel: TriangleKernel, num_samples: int, seed: int,
-    save_dir: Path | None, env_info: dict[str, str],
+    loaded: LoadedModel,
+    target: TargetSpec,
+    *,
+    truth_path: Path,
+    job: Any,
+    precision: Precision | None,
+    kernel: TriangleKernel,
+    num_samples: int,
+    seed: int,
+    save_dir: Path | None,
+    env_info: dict[str, str],
 ) -> dict[str, Any]:
     prepared = PreparedPrediction(
-        model=loaded.spec.spec, job=job, seed=seed, recycling_steps=None,
-        sampling_steps=None, num_samples=num_samples, soft_inputs=None,
+        model=loaded.spec.spec,
+        job=job,
+        seed=seed,
+        recycling_steps=None,
+        sampling_steps=None,
+        num_samples=num_samples,
+        soft_inputs=None,
     )
     t0 = time.perf_counter()
     pred = run_predict(loaded, prepared, kernel=kernel, precision=precision)
@@ -61,16 +75,26 @@ def _run_target(
         out_dir.mkdir(parents=True, exist_ok=True)
         for i, s in enumerate(samples):
             write_bcif(
-                s.atoms, out_dir / f"sample_{i}.bcif",
-                name=f"{target.target_id}_seed{seed}_s{i}", components=s.components,
+                s.atoms,
+                out_dir / f"sample_{i}.bcif",
+                name=f"{target.target_id}_seed{seed}_s{i}",
+                components=s.components,
             )
     merged = [{**sc.to_dict(), **_sample_confidence(s)} for sc, s in zip(scores, samples, strict=True)]
     return {
-        "model": loaded.spec.spec, "precision": precision or "default",
-        "hpf_backend": env_info["hpf_backend"], "device": env_info["device"],
-        "target_id": target.target_id, "category": target.category,
-        "tier": target.tier, "num_tokens": target.num_tokens, "seed": seed,
-        "wall_s": round(wall_s, 3), "top1": merged[int(pred.best)], "samples": merged, "ranking": ranking,
+        "model": loaded.spec.spec,
+        "precision": precision or "default",
+        "hpf_backend": env_info["hpf_backend"],
+        "device": env_info["device"],
+        "target_id": target.target_id,
+        "category": target.category,
+        "tier": target.tier,
+        "num_tokens": target.num_tokens,
+        "seed": seed,
+        "wall_s": round(wall_s, 3),
+        "top1": merged[int(pred.best)],
+        "samples": merged,
+        "ranking": ranking,
     }
 
 
@@ -109,11 +133,12 @@ def _load_completed_keys(path: Path) -> set[tuple[str, str, str, str, str, int]]
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     manifest: Manifest = load_manifest(args.manifest)
-    cache_dir = default_cache_dir() if args.cache_dir is None else args.cache_dir.expanduser()
-    csv = lambda v: [x.strip() for x in v.split(",") if x.strip()] if v else None  # noqa: E731
+    cache_dir = default_cache_dir(args.cache_dir)
     suite: SuiteName = args.suite
-    targets = manifest.select(suite=suite, targets=csv(args.targets), categories=csv(args.categories))
-    seeds = [int(s) for s in (csv(args.seeds) or [])] if args.seeds else [int(args.seed)]
+    targets = manifest.select(
+        suite=suite, targets=parse_csv(args.targets) or None, categories=parse_csv(args.categories) or None
+    )
+    seeds = [int(s) for s in parse_csv(args.seeds)] if args.seeds else [int(args.seed)]
 
     env_info = collect_runtime_info()
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -124,15 +149,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.out.unlink()
 
     hpf_backend, device = env_info["hpf_backend"], env_info["device"]
-    for model_name in csv(args.models) or []:
+    for model_name in parse_csv(args.models):
         spec = _EXTRA_MODELS.get(model_name.lower()) or resolve_model(model_name)
-        runnable = [
-            t for t in targets
-            if not (spec.family == "bioemu2" and (t.has_ligands or t.has_nucleic_acid))
-        ]
+        runnable = [t for t in targets if not (spec.family == "bioemu2" and (t.has_ligands or t.has_nucleic_acid))]
         if not any(
             (spec.spec, prec_label, hpf_backend, device, t.target_id, s) not in completed
-            for t in runnable for s in seeds
+            for t in runnable
+            for s in seeds
         ):
             print(f"=== Skipping {spec.spec} ({prec_label}, {kernel}): all records complete ===", flush=True)
             continue
@@ -151,19 +174,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     continue
                 pending = [
-                    s for s in seeds
+                    s
+                    for s in seeds
                     if (spec.spec, prec_label, hpf_backend, device, target.target_id, s) not in completed
                 ]
                 if not pending:
                     continue
 
                 files = ensure_target_files(
-                    manifest, target, cache_dir=cache_dir,
-                    include_msa=loaded.spec.supports_msa, local_only=args.local_only,
+                    manifest,
+                    target,
+                    cache_dir=cache_dir,
+                    include_msa=loaded.spec.supports_msa,
+                    local_only=args.local_only,
                 )
                 job = build_job(
-                    manifest, target, cache_dir=cache_dir,
-                    use_msa=loaded.spec.supports_msa, local_only=args.local_only,
+                    manifest,
+                    target,
+                    cache_dir=cache_dir,
+                    use_msa=loaded.spec.supports_msa,
+                    local_only=args.local_only,
                 )
                 for seed in pending:
                     print(
@@ -173,9 +203,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                     try:
                         rec = _run_target(
-                            loaded, target, truth_path=files[target.truth_path], job=job,
-                            precision=precision, kernel=kernel, num_samples=args.num_samples,
-                            seed=seed, save_dir=args.save_structures_dir, env_info=env_info,
+                            loaded,
+                            target,
+                            truth_path=files[target.truth_path],
+                            job=job,
+                            precision=precision,
+                            kernel=kernel,
+                            num_samples=args.num_samples,
+                            seed=seed,
+                            save_dir=args.save_structures_dir,
+                            env_info=env_info,
                         )
                     except Exception as exc:
                         if args.fail_fast:

@@ -7,7 +7,7 @@ from mufold.models.alphafold2.data.features import (
     parse_a3m,
     species_id,
 )
-from mufold.models.alphafold2.tests.test_monomer_pipeline import load_pipeline_fixture
+from mufold.models.alphafold2.tests.test_pipeline import load_pipeline_fixture
 
 
 @pytest.fixture(scope="module")

@@ -176,7 +176,7 @@ class AtomEncoder(eqx.Module):
 
     def __call__(self, feats: Feats, s_trunk: Array | None = None, z: Array | None = None) -> AtomEncoding:
         W, H = self.atoms_per_window_queries, self.atoms_per_window_keys
-        to_keys = partial(single_to_keys, matrix=None, W=W, H=H)
+        to_keys = partial(single_to_keys, W=W, H=H)
         # Encode atoms in float32.
         with autocast(None):
             ref_pos = feats["ref_pos"].astype(jnp.float32)
