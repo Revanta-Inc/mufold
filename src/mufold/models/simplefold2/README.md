@@ -78,15 +78,20 @@ loss = SimpleFold2DesignLoss(
 
 ## Checkpoints
 
-Released safetensors checkpoints load directly with no offline conversion or key-mapping table:
+Hosted checkpoints are stored as selective-BF16 safetensors (`*_bf16/`): projection weights are pre-cast to
+`bfloat16` (matching `cast_projections(..., jnp.bfloat16)` bit-for-bit), while norms, RoPE bases, Fourier
+encodings, `esm_combine`, `distance_bins`, and `plddt_weight` remain in `float32`. This cuts download size in
+half with zero runtime difference under `precision="bf16"` (and TensorFerry upcasts transparently when
+`precision="fp32"` is requested). The original FP32 checkpoints remain archived under the unsuffixed prefixes.
 
-| Name | Parameters | Upstream source | SHA-256 (index or single file) |
-| --- | --- | --- | --- |
-| `simplefold2_3b` | 3.3B | `apple/simplefold2_3b` | `32f7cbb059c4d8c6cd1f00f19272a73c02789e3e0a476d20fd638aa7b4b37e3f` |
-| `simplefold2_3b_pdbonly` | 3.3B | `apple/simplefold2_3b_pdbonly` | `fa0f15f3d60f416d3c99934a94e38e9ee24d0fe5c74419767b5a71814c676136` |
-| `simplefold2_850m` | 856M | `apple/simplefold2_850m` | `d302...` (see upstream `metadata/simplefold2_850m.json`) |
-| `simplefold2_410m` | 411M | `apple/simplefold2_410m` | see upstream `metadata/simplefold2_410m.json` |
-| `simplefold2_155m` | 155M | `apple/simplefold2_155m` | `8b8dea934025523b885643013755d34957574bffed83957bd4b088d8bc7eb3be` |
-| `simplefold2_confidence` | 3.5B | `apple/simplefold2_confidence` | `1f1d2511d96d3294755f788ca2d754f42e38e2e61795ce1a5c457a58099d3c47` (`confidence.safetensors`) |
-| `e1-600m` | 600M | `Profluent-Bio/E1-600m` (`52d959fb`) | Hugging Face revision `52d959fb87a609d15cf223a485127b29ed5c382a` |
-| `esmc-6b-bf16` | 6B | `biohub/ESMC-6B` (`89c554c4`) | Hugging Face revision `89c554c46a44d825fbfbe3ce2a6bdc539770bdaa` |
+| Name | Bucket folder | Size | Upstream source | SHA-256 (`.safetensors.index.json`) |
+| --- | --- | --- | --- | --- |
+| `simplefold2_3b` | `simplefold2_3b_bf16` | 6.59 GB (15 shards) | `apple/simplefold2_3b` | `01cdc44ccd8eb026ef1202c96d078f4978338c773a8e2e4dcf97c81546042898` |
+| `simplefold2_3b_pdbonly` | `simplefold2_3b_pdbonly_bf16` | 6.59 GB (15 shards) | `apple/simplefold2_3b_pdbonly` | `dd172799227c0e7ba69ddd3839a8717bbec39a1c2808ac980a96da3b4b06e1db` |
+| `simplefold2_850m` | `simplefold2_850m_bf16` | 1.71 GB (4 shards) | `apple/simplefold2_850m` | `59c5b7b8184a2dd92ab1a1c59cc96fe30263853cbf82eef604ffc217641fa935` |
+| `simplefold2_410m` | `simplefold2_410m_bf16` | 0.82 GB (2 shards) | `apple/simplefold2_410m` | `7fd8d7b1a557e94df2cd82ea5a05cfde886de895a952e75bcdfa2d3997ec390b` |
+| `simplefold2_155m` | `simplefold2_155m_bf16` | 0.31 GB (1 shard) | `apple/simplefold2_155m` | `6983028028b1a587ff41809becd9f303db7a9ae2c5943c4b7216ed06eded838f` |
+| `simplefold2_confidence` (trunk) | `simplefold2_confidence_bf16` | 6.59 GB (15 shards) | `apple/simplefold2_confidence` | `89cd11356acbb0affa701128c83ca4862699776d76404feefb89a8351d089080` |
+| `simplefold2_confidence` (head) | `simplefold2_confidence_bf16` | 0.44 GB (1 shard) | `apple/simplefold2_confidence` | `17fb220ccd3815151b9c172829015342f1a2e7cefe695a0bc351972f9e38b7bc` |
+| `e1-600m` | `e1-600m` | 600M params | `Profluent-Bio/E1-600m` (`52d959fb`) | Hugging Face revision `52d959fb87a609d15cf223a485127b29ed5c382a` |
+| `esmc-6b-bf16` | `esmc-6b-bf16` | 6B params | `biohub/ESMC-6B` (`89c554c4`) | Hugging Face revision `89c554c46a44d825fbfbe3ce2a6bdc539770bdaa` |

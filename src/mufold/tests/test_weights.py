@@ -70,6 +70,30 @@ def test_write_and_repack_safetensors_enforce_shard_limit(tmp_path):
     repacked = repack_safetensors(single, tmp_path / "repacked" / "model.safetensors.index.json", max_shard_bytes=limit)
     assert set(tf.load_arrays(repacked).result()) == set(tensors)
 
+    casted = repack_safetensors(
+        single,
+        tmp_path / "repacked_bf16" / "model.safetensors.index.json",
+        dtypes={"a.weight": ml_dtypes.bfloat16},
+        metadata={"precision": "selective_bf16"},
+        max_shard_bytes=limit,
+    )
+    cast_meta = json.loads(casted.read_text())["metadata"]
+    assert cast_meta["precision"] == "selective_bf16"
+    assert cast_meta["format"] == "test/v1"
+    cast_loaded = tf.load_arrays(casted).result()
+    assert cast_loaded["a.weight"].dtype == np.dtype(ml_dtypes.bfloat16)
+    assert cast_loaded["b.weight"].dtype == np.float32
+    np.testing.assert_array_equal(
+        cast_loaded["a.weight"].view(np.uint16),
+        tensors["a.weight"].astype(ml_dtypes.bfloat16).view(np.uint16),
+    )
+    np.testing.assert_array_equal(cast_loaded["b.weight"].view(np.uint32), tensors["b.weight"].view(np.uint32))
+    assert cast_meta["total_size"] == sum(arr.nbytes for arr in cast_loaded.values())
+    with pytest.raises(KeyError, match="unknown tensor key"):
+        repack_safetensors(
+            single, tmp_path / "bad_dtype" / "model.safetensors.index.json", dtypes={"missing": np.float32}
+        )
+
 
 def test_corrupt_download_can_resume_without_publishing_the_shard_index(tmp_path, monkeypatch):
     from hashlib import sha256
@@ -170,7 +194,11 @@ def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
     from mufold.models.mol1.catalog import CATALOG as MOL_CAT
     from mufold.models.opendde.catalog import CATALOG as DDE_CAT
     from mufold.models.simplefold2.catalog import CATALOG as SF_CAT
+    from mufold.models.simplefold2.catalog import CONFIDENCE_CHECKPOINT as SF_CONF
     from mufold.weights import resolve_catalog_checkpoint
+
+    assert SF_CONF == "simplefold2_confidence_bf16"
+    assert all(entry.file == f"{name}_bf16/model.safetensors.index.json" for name, entry in SF_CAT.items())
 
     for spec, fam, cat, default, expected in (
         ("esmfold2:fast", "esmfold2", ESM_CAT, "esmfold2", "esmfold2_fast"),

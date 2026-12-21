@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import json
+import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -254,11 +255,13 @@ def repack_safetensors(
     source: str | Path,
     destination: Path,
     *,
+    dtypes: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, str] | None = None,
     max_shard_bytes: int = MAX_SHARD_BYTES,
     verify: bool = True,
     on_shard: Callable[[Path], None] | None = None,
 ) -> Path:
-    """Losslessly repack any local or remote safetensors checkpoint into shards <= `max_shard_bytes`."""
+    """Repack any local or remote safetensors checkpoint into shards <= `max_shard_bytes`, optionally casting keys."""
     import tensorferry as tf
 
     idx = tf.index(source)
@@ -266,12 +269,27 @@ def repack_safetensors(
     for file_meta in idx.metadata.values():
         for k, v in file_meta.items():
             meta.setdefault(str(k), str(v))
-    specs = [(k, t.shape, t.nbytes) for k, t in idx.items()]
+    if metadata:
+        meta.update({str(k): str(v) for k, v in metadata.items()})
+    target_dtypes = {k: np.dtype(v) for k, v in dtypes.items()} if dtypes else {}
+    if unknown := sorted(set(target_dtypes) - set(idx)):
+        raise KeyError(f"dtypes specifies unknown tensor key(s): {unknown[:5]}")
+    specs = [
+        (k, t.shape, math.prod(t.shape) * target_dtypes[k].itemsize if k in target_dtypes else t.nbytes)
+        for k, t in idx.items()
+    ]
+
+    def load_shard(keys: Sequence[str]) -> dict[str, np.ndarray]:
+        raw = tf.load_arrays(source, names=keys, cache=False).result()
+        return {
+            k: _contiguous(v.astype(target_dtypes[k], copy=False) if k in target_dtypes else v) for k, v in raw.items()
+        }
+
     return _write_sharded(
         destination,
         specs,
-        lambda keys: {k: _contiguous(v) for k, v in tf.load_arrays(source, names=keys, cache=False).result().items()},
-        idx.nbytes,
+        load_shard,
+        sum(nbytes for _, _, nbytes in specs),
         meta,
         max_shard_bytes=max_shard_bytes,
         verify=verify,
