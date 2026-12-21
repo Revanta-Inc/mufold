@@ -17,9 +17,9 @@ __all__ = ["prepare", "sample"]
 _CACHE = StageCache()
 
 
-def prepare(model: RFD4, *, scan: bool = True, dtype: Any = None) -> RFD4:
-    """Build a scanned runtime view after loading the checkpoint, without mutation."""
-    if not scan:
+def prepare(model: RFD4, *, stacked: bool = True, dtype: Any = None) -> RFD4:
+    """Build a stacked/scanned runtime view after loading the checkpoint, without mutation."""
+    if not stacked:
         return cast_projections(model, dtype)
 
     def stack(blocks: Any) -> Any:
@@ -29,7 +29,7 @@ def prepare(model: RFD4, *, scan: bool = True, dtype: Any = None) -> RFD4:
         selected = [blocks[i] for i in indices]
         return Stacked(*stack_blocks(selected, "RFD4"), checkpoint_indices=indices) if selected else []
 
-    stacked = eqx.tree_at(
+    prepared = eqx.tree_at(
         lambda m: (
             m.nn.transformer_layers,
             m.nn.pair_update_layers,
@@ -41,7 +41,7 @@ def prepare(model: RFD4, *, scan: bool = True, dtype: Any = None) -> RFD4:
         model,
         replace_fn=stack,
     )
-    return cast_projections(stacked, dtype)
+    return cast_projections(prepared, dtype)
 
 
 def _bind(static: Any, options: Mapping[str, Any]) -> tuple:

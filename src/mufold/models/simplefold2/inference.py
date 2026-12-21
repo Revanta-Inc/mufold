@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Unpack, overload
@@ -16,7 +17,14 @@ from mufold.convert import check_weight_precision, load_prepare, load_weights_as
 from mufold.distributions import DistanceDistribution
 from mufold.job import Assembly
 from mufold.models.esmc.model import EsmcModel
-from mufold.models.simplefold2.catalog import CATALOG, CONFIDENCE_CHECKPOINT, CONFIDENCE_HEAD_FILE, DEFAULT_MODEL
+from mufold.models.simplefold2.catalog import (
+    CATALOG,
+    CONFIDENCE_CHECKPOINT,
+    CONFIDENCE_HEAD_FILE,
+    DEFAULT_E1,
+    DEFAULT_ESMC,
+    DEFAULT_MODEL,
+)
 from mufold.models.simplefold2.confidence.head import ConfidenceHead, SimpleFold2Confidence
 from mufold.models.simplefold2.confidence.metrics import ConfidenceSummary, rank_samples, summarize_confidence
 from mufold.models.simplefold2.config import (
@@ -65,7 +73,8 @@ from mufold.soft import (
     resolve_soft_rows,
     rounded_metadata,
 )
-from mufold.weights import checkpoint_path
+from mufold.weights import AUTO, Auto, checkpoint_path, combine_pending, resolve_catalog_checkpoint, resolve_model
+from mufold.weights import path as weights_path
 
 __all__ = [
     "DEFAULT_WEIGHTS",
@@ -153,43 +162,71 @@ def _validate_plm[M: (EsmcModel, E1Model)](
 
 
 def load_model(
-    weights: str | Path = DEFAULT_WEIGHTS,
+    weights: str | Path | None = DEFAULT_WEIGHTS,
     *,
-    esmc: Pending[EsmcModel] | EsmcModel | None = None,
-    e1: Pending[E1Model] | E1Model | None = None,
+    esmc: Pending[EsmcModel] | EsmcModel | Auto | None = AUTO,
+    e1: Pending[E1Model] | E1Model | Auto | None = AUTO,
     config: ModelConfig | None = None,
     stacked: bool = True,
     precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[BioMoleculeFlowTransformer]:
-    """Stream a SimpleFold2 checkpoint into a ``Pending[BioMoleculeFlowTransformer]``."""
-    entry = CATALOG.get(str(weights))
+    """Stream a SimpleFold2 checkpoint (auto-loads ESM-C and E1 unless passed explicitly or ``None``)."""
+    entry, source = resolve_catalog_checkpoint(weights, family="simplefold2", catalog=CATALOG, default=DEFAULT_WEIGHTS)
     config = config or (entry.config() if entry is not None else simplefold2_3b())
-    source = checkpoint_path(
-        None if entry is not None else weights, "simplefold2", (entry or CATALOG[DEFAULT_WEIGHTS]).file
-    )
-    esmc_shape = _validate_plm(
-        esmc, EsmcModel, "esmc", "ESM-C", (config.resolved_plm_dims[1], config.resolved_plm_num_layers[1])
-    )
-    e1_shape = _validate_plm(e1, E1Model, "e1", "E1", (config.resolved_plm_dims[0], config.resolved_plm_num_layers[0]))
+    esmc_expected = (config.resolved_plm_dims[1], config.resolved_plm_num_layers[1])
+    e1_expected = (config.resolved_plm_dims[0], config.resolved_plm_num_layers[0])
+    esmc_shape = None if isinstance(esmc, Auto) else _validate_plm(esmc, EsmcModel, "esmc", "ESM-C", esmc_expected)
+    e1_shape = None if isinstance(e1, Auto) else _validate_plm(e1, E1Model, "e1", "E1", e1_expected)
 
     shape = eqx.filter_eval_shape(BioMoleculeFlowTransformer, config, key=jax.random.key(0))
     prep = load_prepare(
         _prepare_trunks, stacked=stacked, precision=precision, default=default_precision(non_mlx="fp32")
     )
-    pending = load_weights_async(shape, source, prepare=prep, cache=cache)
-    fold = pending.then(_pack_swiglu, shape=eqx.filter_eval_shape(_pack_swiglu, pending.shape))
-    if esmc is None and e1 is None:
+    with ExitStack() as stack:
+        pending = load_weights_async(shape, source, prepare=prep, cache=cache)
+        fold = stack.enter_context(pending.then(_pack_swiglu, shape=eqx.filter_eval_shape(_pack_swiglu, pending.shape)))
+        owned: list[Pending[Any]] = [fold]
+
+        def resolve_auto(
+            val: Any, cls: Any, arg: str, label: str, exp: tuple[int, int], load_fn: Any
+        ) -> tuple[Any, Any]:
+            if not isinstance(val, Auto):
+                return val, _validate_plm(val, cls, arg, label, exp)
+            handle = stack.enter_context(load_fn())
+            owned.append(handle)
+            return handle, _validate_plm(handle, cls, arg, label, exp)
+
+        def load_default_esmc() -> Pending[EsmcModel]:
+            from mufold.models.esmc.loading import load_model as load_esmc
+
+            return load_esmc(weights_path("esmc", entry.esmc if entry else DEFAULT_ESMC), stacked=True, cache=cache)
+
+        esmc_handle, esmc_shape = resolve_auto(esmc, EsmcModel, "esmc", "ESM-C", esmc_expected, load_default_esmc)
+        e1_handle, e1_shape = resolve_auto(
+            e1,
+            E1Model,
+            "e1",
+            "E1",
+            e1_expected,
+            lambda: load_e1(weights_path("e1", entry.e1 if entry else DEFAULT_E1), stacked=True, cache=cache),
+        )
+        stack.pop_all()
+
+    if esmc_handle is None and e1_handle is None:
         return fold
-
-    def attach(_: Pending[BioMoleculeFlowTransformer]) -> BioMoleculeFlowTransformer:
-        lm_esmc = esmc.result() if isinstance(esmc, Pending) else esmc
-        lm_e1 = e1.result() if isinstance(e1, Pending) else e1
-        return eqx.tree_at(lambda m: (m.esmc, m.e1), fold.result(), (lm_esmc, lm_e1), is_leaf=lambda x: x is None)
-
-    return Pending(
-        attach,
+    return combine_pending(
+        lambda _: eqx.tree_at(
+            lambda m: (m.esmc, m.e1),
+            fold.result(),
+            (
+                None if esmc_handle is None else resolve_model(esmc_handle),
+                None if e1_handle is None else resolve_model(e1_handle),
+            ),
+            is_leaf=lambda x: x is None,
+        ),
         shape=eqx.tree_at(lambda m: (m.esmc, m.e1), fold.shape, (esmc_shape, e1_shape), is_leaf=lambda x: x is None),
+        owned=owned,
     )
 
 
@@ -212,20 +249,24 @@ def load_confidence_model(
         cache=cache,
     )
     pending_trunk = pending_trunk.then(_pack_swiglu, shape=eqx.filter_eval_shape(_pack_swiglu, pending_trunk.shape))
-    pending_head = load_weights_async(
-        eqx.filter_eval_shape(ConfidenceHead, head_config or default_head, key=jax.random.key(0)),
-        checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, CONFIDENCE_HEAD_FILE),
-        prepare=load_prepare(
-            lambda h, dtype=None: prepare_model(h, dtype=dtype),
-            stacked=False,
-            precision=precision,
-            default=default_prec,
-        ),
-        cache=cache,
-    )
-    return Pending(
+    with ExitStack() as stack:
+        stack.enter_context(pending_trunk)
+        pending_head = load_weights_async(
+            eqx.filter_eval_shape(ConfidenceHead, head_config or default_head, key=jax.random.key(0)),
+            checkpoint_path(weights, "simplefold2", CONFIDENCE_CHECKPOINT, CONFIDENCE_HEAD_FILE),
+            prepare=load_prepare(
+                lambda h, dtype=None: prepare_model(h, dtype=dtype),
+                stacked=False,
+                precision=precision,
+                default=default_prec,
+            ),
+            cache=cache,
+        )
+        stack.pop_all()
+    return combine_pending(
         lambda _: SimpleFold2Confidence(arch=pending_trunk.result(), head=pending_head.result()),
         shape=SimpleFold2Confidence(arch=pending_trunk.shape, head=pending_head.shape),
+        owned=(pending_trunk, pending_head),
     )
 
 

@@ -40,16 +40,16 @@ res_types = [
     for r in heavy_atoms.res_name[get_residue_starts(heavy_atoms)]
 ]
 completed = complete_atoms(heavy_atoms, residue_types=res_types)
-system = prepare(completed.atoms, score_function="beta2016")
+system = prepare(completed.atoms)
 
 relaxed = fast_relax(system)
 print(f"beta2016: {relaxed.initial_energy:.2f} -> {relaxed.energy:.2f}")
 print(system.scorer.terms(relaxed.coordinates))  # unweighted per-term scores
 ```
 
-Defaults: `prepare(..., score_function="subset")` (10 terms; pass
-`score_function="beta2016"` for the full 20-term force field required by
-`fast_relax`), `FastRelaxOptions(repeats=2)` with the 4-stage MonomerRelax2019
+Defaults: `prepare(..., score_function="beta2016")` (all 20 terms; pass
+`score_function="subset"` for the 10-term nonbonded/hbond/cartbonded subset),
+`FastRelaxOptions(repeats=2)` with the 4-stage MonomerRelax2019
 ramp, `MinimizationOptions(max_iter=200, atol=1e-2)`.
 
 ## Usage
@@ -59,11 +59,12 @@ ramp, `MinimizationOptions(max_iter=200, atol=1e-2)`.
 `prepare` supports two score functions, both returning Tmol score units (an
 interface score is not a binding free energy or affinity):
 
-- `"subset"` (default) — 10 terms in `TERMS` order (`fa_ljatr`, `fa_ljrep`,
+- `"beta2016"` (default) — all 20 active terms in `BETA2016_TERMS` order,
+  combining `TERMS` with `lk_ball_iso`, `lk_ball`, `lk_bridge`,
+  `lk_bridge_uncpl`, `omega`, `rama`, `dunbrack_rot`, `dunbrack_rotdev`,
+  `dunbrack_semirot`, and `ref`.
+- `"subset"` — 10 terms in `TERMS` order (`fa_ljatr`, `fa_ljrep`,
   `fa_lk`, `fa_elec`, `hbond`, and the five `cart_*` bonded terms).
-- `"beta2016"` — all 20 active terms in `BETA2016_TERMS` order, adding
-  `lk_ball_iso`, `lk_ball`, `lk_bridge`, `lk_bridge_uncpl`, `omega`, `rama`,
-  `dunbrack_rot`, `dunbrack_rotdev`, `dunbrack_semirot`, and `ref`.
 
 Pass `weights=` to override term weights, or call `system.scorer.interface(region_a, region_b)`
 with disjoint per-atom boolean masks to score cross-interface interactions only.

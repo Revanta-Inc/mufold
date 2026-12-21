@@ -4,7 +4,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
+from mufold import Assembly, Protein, fetch_msas
+from mufold.models.bioemu2.data import features_for_job
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -62,7 +63,6 @@ def test_duplicate_paired_rows_keep_cross_chain_partners_and_row_budget(max_rows
 )
 def test_fetch_msas_preserves_explicit_alignments_for_repeated_sequences(monkeypatch, unpaired, paired):
     from mufold import msa_server
-    from mufold.models.bioemu2.data import fetch_msas
     from mufold.msa_server import ChainAlignments
 
     supplied = Protein("ACD", ids="A", unpaired_msa=unpaired, paired_msa=paired)
@@ -77,7 +77,10 @@ def test_fetch_msas_preserves_explicit_alignments_for_repeated_sequences(monkeyp
     monkeypatch.setattr(msa_server, "fetch_alignments", fetch)
     job = Assembly([supplied, missing, other])
     result = fetch_msas(job, pairing=False, host_url="https://example.test/msa")
-    assert calls == [(["ACD", "GW"], {"pairing": False, "host_url": "https://example.test/msa"})]
+    assert len(calls) == 1
+    assert calls[0][0] == ["ACD", "GW"]
+    assert calls[0][1]["pairing"] is False
+    assert calls[0][1]["host_url"] == "https://example.test/msa"
     assert result.components[0] is supplied
     assert result.components[0].unpaired_msa == unpaired
     assert result.components[0].paired_msa == paired
@@ -111,4 +114,4 @@ def test_unknown_residue_x_uses_unk_template_and_rejects_other_noncanonical_lett
 
     for bad in ("GBW", "gxw"):
         with pytest.raises(ValueError, match="canonical uppercase amino acids or 'X'"):
-            Protein(bad, ids="A")
+            features_for_job(Assembly([Protein(bad, ids="A")]))

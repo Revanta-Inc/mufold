@@ -54,21 +54,21 @@ def test_preparation_bases_and_interface_gradients(name):
 def test_unified_score_uses_explicit_hbond_weight():
     data = fixture("sp2")
     weights = np.array([0, 0, 0, 0, 2, 0, 0, 0, 0, 0], np.float32)
-    system = prepare(structure(data), weights=weights)
+    system = prepare(structure(data), weights=weights, score_function="subset")
     actual, gradient = evaluate(system.scorer, system.coordinates)
     np.testing.assert_allclose(actual, 2 * data["values"][0, -1], atol=3e-5, rtol=3e-5)
     np.testing.assert_allclose(gradient, 2 * data["gradients"][0, -1], atol=5e-5, rtol=3e-5)
     assert tuple(system.scorer.terms(system.coordinates)) == TERMS
     np.testing.assert_allclose(system.scorer.values(system.coordinates)[4], data["values"][0, -1], atol=2e-5)
     with pytest.raises(ValueError, match="ten finite"):
-        prepare(structure(data), weights=np.ones(4))
+        prepare(structure(data), weights=np.ones(4), score_function="subset")
 
 
 @pytest.mark.parity
 @pytest.mark.parametrize("name", CASES)
 def test_all_five_terms_and_weighted_gradients_together(name):
     data = fixture(name)
-    prepared = prepare(structure(data), weights=np.array([1, 0.55, 1, 1, 1, 0, 0, 0, 0, 0]))
+    prepared = prepare(structure(data), weights=np.array([1, 0.55, 1, 1, 1, 0, 0, 0, 0, 0]), score_function="subset")
     for system, key in (
         (prepared.scorer, ""),
         (prepared.scorer.interface(data["region"], ~data["region"]), "interface_"),

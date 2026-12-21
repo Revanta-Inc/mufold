@@ -7,8 +7,8 @@ from typing import Any
 import numpy as np
 
 from mufold.atom_array import AtomArray, connect_via_residue_names
-from mufold.job import Assembly as MuFoldAssembly
-from mufold.models.bioemu2.data.job import Assembly, Protein, chains_for_job, coerce_job
+from mufold.job import Assembly, Protein
+from mufold.models.bioemu2.data.job import chains_for_job
 from mufold.msa import parse_fasta, split_insertions
 from mufold.padding import PadTo
 from mufold.prepared import PreparedJob
@@ -141,14 +141,13 @@ def msa_features(chains: tuple[tuple[Protein, str, int, int], ...], *, max_rows:
 
 
 def features_for_job(
-    job: Assembly | MuFoldAssembly, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
+    job: Assembly, *, mode: str = "equilibrium", window_size: int = 32, msa_max_rows: int = 4092
 ) -> JobFeatures:
     if mode not in ("equilibrium", "structure"):
         raise ValueError("mode must be 'equilibrium' or 'structure'")
     if window_size < 2 or window_size % 2:
         raise ValueError("window_size must be positive and even")
-    native_job = coerce_job(job)
-    chains, templates = chains_for_job(native_job), polymer_templates()
+    chains, templates = chains_for_job(job), polymer_templates()
     parts: dict[str, list[np.ndarray]] = {k: [] for k in ("template_coords", "element", "charge", "name_encoding")}
     owners, restypes, asym, entity, sym, centers, disto = [], [], [], [], [], [], []
     chain_ids, res_ids, res_names, atom_names, atom_entity = [], [], [], [], []

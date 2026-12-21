@@ -665,13 +665,24 @@ def _predict(
     **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport | None]:
     cfg, kernel, precision, keep_logits, pad_to, (k_feat, k_struct, k_aff_feat, k_aff) = _parse_options(options, key)
+    affinity = options.get("affinity")
+    affinity_model = options.get("affinity_model")
+    has_affinity = affinity is not None or (isinstance(job, JobFeatures) and job.target.affinity is not None)
+    if has_affinity and affinity_model is None:
+        raise ValueError("affinity requires affinity_model (load one with boltz2.load_model(affinity=True))")
+    if affinity_model is not None and not has_affinity:
+        raise ValueError("affinity_model requires affinity (pass affinity=<ligand_chain_id>)")
+    if affinity_model is not None:
+        aff_shape = affinity_model.shape if isinstance(affinity_model, Pending) else affinity_model
+        if aff_shape.affinity_module1 is None:
+            raise ValueError("affinity_model has no affinity head (load one with boltz2.load_model(affinity=True))")
     soft_inputs = options.get("soft_inputs")
     seed = random_seed(k_feat)
     built, feats_np, rounded, probs_by_pos = _prepare_job(
         job,
         constraints=options.get("constraints") or (),
         templates=options.get("templates") or (),
-        affinity=options.get("affinity"),
+        affinity=affinity,
         method=options.get("method"),
         msas=options.get("msas"),
         seed=seed,
@@ -741,8 +752,7 @@ def _predict(
         pbfactor=pbfactor,
         rounded_residues=rounded,
     )
-    affinity_model = options.get("affinity_model")
-    if affinity_model is None or target.affinity is None:
+    if affinity_model is None:
         return result, report
 
     aff_cfg = options.get("affinity_cfg") or AFFINITY_INFERENCE

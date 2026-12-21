@@ -37,9 +37,9 @@ def test_an_amino_acid_numbered_apart_from_the_chain_is_not_part_of_it():
 
 def test_a_map_places_residues_and_leaves_the_others_out():
     structure = chain([10, 11, 12], ["GLY", "ALA", "SER"])
-    placed = place_residues(structure, "A", 4, residue_map={11: 0, 12: 3, 99: 1})
+    placed = place_residues(structure, "A", 4, residue_map={11: 1, 12: 4, 99: 2})
     assert [(position, str(residue.res_name[0])) for position, residue in placed] == [(0, "ALA"), (3, "SER")]
-    assert query_positions([10, 11, 12], 4, residue_map={11: 0, 12: 3}).tolist() == [-1, 0, 3]
+    assert query_positions([10, 11, 12], 4, residue_map={11: 1, 12: 4}).tolist() == [-1, 0, 3]
 
 
 @pytest.mark.parametrize(
@@ -47,11 +47,12 @@ def test_a_map_places_residues_and_leaves_the_others_out():
     [
         ([1, 2, 7], 6, None, "outside the query's 6 residues"),
         ([0, 1], 6, None, "outside the query"),
-        ([1, 2], 6, {1: 6}, "outside the query's 6 positions"),
-        ([1, 2], 6, {1: 0, 2: 0}, "two template residues at one query position"),
+        ([1, 2], 6, {1: 0}, "outside the query's 6 positions"),
+        ([1, 2], 6, {1: 7}, "outside the query's 6 positions"),
+        ([1, 2], 6, {1: 1, 2: 1}, "two template residues at one query position"),
         ([1, 1], 6, None, "repeat"),
         ([1, 2], 6, {}, "places no template residue"),
-        ([1, 2], 6, {101: 0, 102: 1}, "places no template residue"),
+        ([1, 2], 6, {101: 1, 102: 2}, "places no template residue"),
     ],
 )
 def test_placements_that_cannot_hold_are_refused(numbers, length, residue_map, message):
@@ -70,3 +71,16 @@ def test_insertion_codes_alternate_locations_and_missing_chains_are_refused():
         place_residues(doubled, "A", 4)
     with pytest.raises(ValueError, match="no amino-acid chain 'B'"):
         place_residues(chain([1, 2], ["GLY", "ALA"]), "B", 4)
+
+
+def test_residue_map_rejects_non_integer_and_non_positive_entries():
+    from mufold.templates import Template
+
+    atoms = chain([1, 2], ["GLY", "ALA"])
+    for bad in ({True: 1}, {1: True}, {1: 1.5}, {"1": 1}, {1: "1"}):
+        with pytest.raises(TypeError, match="integer pairs"):
+            Template(atoms, "A", residue_map=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="integer pairs"):
+            query_positions([1, 2], 4, residue_map=bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="1-based"):
+        Template(atoms, "A", residue_map={1: 0})

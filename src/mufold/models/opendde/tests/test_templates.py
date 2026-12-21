@@ -61,7 +61,7 @@ def test_residues_are_placed_by_number_and_an_unresolved_one_is_a_gap():
 
 def test_a_map_places_residues_and_a_homolog_keeps_its_own_types():
     atoms = structure([10, 11, 12], ["TRP", "LYS", "GLY"])
-    template = encode_template(Template(atoms, "A", residue_map={11: 0, 12: 3, 99: 1}), "AAAA")
+    template = encode_template(Template(atoms, "A", residue_map={11: 1, 12: 4, 99: 2}), "AAAA")
     assert template.aatype.tolist() == [RESTYPE_INDEX["LYS"], GAP_RESTYPE, GAP_RESTYPE, RESTYPE_INDEX["GLY"]]
     np.testing.assert_array_equal(template.atom_positions[0, slot("LYS", "CA")], atom(atoms, 11, "CA"))
     np.testing.assert_array_equal(template.atom_positions[3, slot("GLY", "CA")], atom(atoms, 12, "CA"))
@@ -74,7 +74,7 @@ def test_every_amino_acid_fills_the_slots_the_geometry_tables_read():
         names = [a for a in RES_ATOM_ORDER[name] if a not in BACKBONE and a != "CB"]
         extra = {k + 1: {a: (0.1 * i, 0.2 * i, 0.3) for i, a in enumerate(names)}}
         atoms = structure([k + 1, k + 2], [name, "GLY"], extra=extra)
-        template = encode_template(Template(atoms, "A", residue_map={k + 1: 0}), "A")
+        template = encode_template(Template(atoms, "A", residue_map={k + 1: 1}), "A")
         restype = RESTYPE_INDEX[name]
         assert template.aatype[0] == restype
         assert int(template.atom_mask[0].sum()) == len(RES_ATOM_ORDER[name]) - ("OXT" in RES_ATOM_ORDER[name])

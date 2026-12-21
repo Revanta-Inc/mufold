@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from mufold import Assembly, Protein
 from mufold import Assembly as EsmAssembly
 from mufold import Protein as EsmProtein
 from mufold.alphabet import AMINO_ACIDS
@@ -28,7 +29,7 @@ from mufold.design.outputs import OutputRequirements, validate_output
 from mufold.design.validation import check_batch_independence, check_directional_derivatives, tangent_direction
 from mufold.models.bioemu2 import BioEmu2
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
+from mufold.models.bioemu2.data import features_for_job
 from mufold.models.bioemu2.design import BioEmu2DesignLoss
 from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures, binder_rows_of_chain
 from mufold.models.esmfold2.data import features_for_job as esm_features_for_job

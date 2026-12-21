@@ -35,14 +35,10 @@ Not ported:
 ```python
 from mufold import Assembly, Ligand, Protein
 from mufold.models import simplefold2
-from mufold.models.esmc.loading import load_model as load_esmc
-from mufold.weights import path as weights_path
 
 job = Assembly([Protein("MKTAYIAKQRQISFVKSHFSRQLE", ids="A"), Ligand("ATP", ids="B")])
 
-lm_esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"), stacked=True)
-lm_e1 = simplefold2.load_e1(weights_path("e1", "e1-600m"), stacked=True)
-model = simplefold2.load_model("simplefold2_3b", esmc=lm_esmc, e1=lm_e1)
+model = simplefold2.load_model("simplefold2_3b")  # auto-loads ESM-C 6B and E1-600M
 conf = simplefold2.load_confidence_model()
 
 pred = simplefold2.predict(model, job, confidence_model=conf, num_samples=5)

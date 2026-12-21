@@ -7,12 +7,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from mufold import Assembly, Protein
 from mufold.convert import load_weights
 from mufold.design import BinderTargetContact, SampledBinderTargetContact
 from mufold.design.evaluation import EvaluationOptions, GradientPolicy
 from mufold.models.bioemu2 import BioEmu2
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
+from mufold.models.bioemu2.data import features_for_job
 from mufold.models.bioemu2.design import BioEmu2DesignLoss
 from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures, binder_rows_of_chain
 from mufold.models.bioemu2.distogram import distogram_bin_centers, distogram_boundaries

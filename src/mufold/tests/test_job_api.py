@@ -148,7 +148,7 @@ def test_template_from_file_supports_pdb_cif_bcif_and_gzip(tmp_path: Path):
     with pytest.raises(ValueError, match="unsupported template format"):
         Template.from_bytes(b"hello", "T", "xyz")  # ty: ignore[invalid-argument-type]
 
-    mapped = Template(atoms, "T", residue_map={1: 0, 2: 1})
+    mapped = Template(atoms, "T", residue_map={1: 1, 2: 2})
     assert mapped.residue_map is not None
     with pytest.raises(TypeError):
         mapped.residue_map[3] = 2  # ty: ignore[invalid-assignment]

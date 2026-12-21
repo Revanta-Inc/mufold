@@ -1,16 +1,18 @@
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from mufold.ccd import Component
+from mufold.job import Assembly, Entry, Ligand, Protein, resolved_chain_ids
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol, CCDStore, ccd_store
-from mufold.models.nesso1.data.job import Assembly, Entry, Ligand, Protein, entity_key
+from mufold.requests import InputCapabilities
 
 __all__ = [
+    "CAPABILITIES",
     "CONFORMER_SEED",
     "Atom",
     "Bond",
@@ -27,6 +29,10 @@ __all__ = [
     "ligand_mol",
     "standard_residue_atoms",
 ]
+
+CAPABILITIES = InputCapabilities(
+    frozenset(("protein", "ligand")), smiles=True, templates=False, cyclic=False, modifications=False, bonds=False
+)
 
 # ETKDG seed for SMILES ligands.
 CONFORMER_SEED = 42
@@ -221,52 +227,46 @@ def _assign_ligand_atom_names(mol: Any, *, overwrite: bool = False) -> None:
         atom.SetProp("name", f"{atom.GetSymbol().upper()}{int(rank) + 1}"[:4])
 
 
-def ligand_mol(entry: Ligand, *, ccd: CCDStore, seed: int = CONFORMER_SEED) -> CCDMol:
+def _single_ccd_code(entry: Ligand) -> str:
+    if len(entry.ccd_parts) != 1 or isinstance(entry.ccd_parts[0], Component):
+        raise ValueError("Nesso-1 only supports single-residue CCD or SMILES ligands")
+    return entry.ccd_parts[0]
+
+
+def _esm_array(esm: Any, seq_len: int) -> np.ndarray:
+    array = np.asarray(esm, dtype=np.float32)
+    array = array[0] if array.ndim == 3 and array.shape[0] == 1 else array
+    if array.ndim != 2 or array.shape[0] != seq_len + 2:
+        raise ValueError(f"esm must have shape [{seq_len + 2} (sequence + BOS + EOS), dim], got {array.shape}")
+    return array
+
+
+def ligand_mol(entry: Ligand, *, ccd: CCDStore, chain_id: str | None = None, seed: int = CONFORMER_SEED) -> CCDMol:
     from rdkit import Chem
 
-    if entry.ccd is not None:
-        # ``_ligand_ccd_residue``: RemoveHs, name any unnamed atom, ensure a
-        # conformer. Every CCD atom is already named and every CCD molecule
-        # already has conformers, so this reduces to the store's heavy atoms.
-        if entry.ccd not in ccd:
-            raise KeyError(f"CCD component {entry.ccd} not found!")
-        return ccd[entry.ccd]
+    if entry.smiles is None:
+        code = _single_ccd_code(entry)
+        if code not in ccd:
+            raise KeyError(f"CCD component {code} not found!")
+        return ccd[code]
 
-    if entry.conformer is not None:
-        mol = Chem.Mol(entry.conformer)
-        conformers = mol.GetConformers()
-        if len(conformers) > 0 and conformers[0].GetId() != 0:
-            conf = Chem.Conformer(conformers[0])
-            conf.SetId(0)
-            mol.RemoveAllConformers()
-            mol.AddConformer(conf, assignId=False)
-        _assign_ligand_atom_names(mol, overwrite=True)
-    elif entry.smiles is not None:
-        mol = Chem.MolFromSmiles(entry.smiles)
-        if mol is None:
-            raise ValueError(f"Invalid SMILES: {entry.smiles!r}")
-        mol = Chem.AddHs(mol)
-        Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
-        _embed_conformer(mol, seed)
-        mol = Chem.RemoveHs(mol, sanitize=False)
-        _assign_ligand_atom_names(mol)
-    else:
-        path = Path(entry.sdf)  # ty: ignore[invalid-argument-type]
-        if not path.exists():
-            raise FileNotFoundError(f"SDF file not found: {path}")
-        mol = Chem.MolFromMolFile(str(path), removeHs=True, sanitize=True)
-        if mol is None:
-            raise ValueError(f"Invalid SDF: {path}")
-        _assign_ligand_atom_names(mol)
-        _embed_conformer(mol, seed)
-
-    return CCDMol.from_rdkit(_ligand_residue_name(entry), mol)
+    mol = Chem.MolFromSmiles(entry.smiles)
+    if mol is None:
+        raise ValueError(f"Invalid SMILES: {entry.smiles!r}")
+    mol = Chem.AddHs(mol)
+    Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
+    _embed_conformer(mol, entry.seed if entry.seed != 0 else seed)
+    mol = Chem.RemoveHs(mol, sanitize=False)
+    _assign_ligand_atom_names(mol)
+    return CCDMol.from_rdkit(_ligand_residue_name(entry, chain_id), mol)
 
 
-def _ligand_residue_name(entry: Ligand) -> str:
-    if entry.ccd is not None:
-        return entry.ccd[:5]
-    return entry.chain_ids[0][:5]
+def _ligand_residue_name(entry: Ligand, chain_id: str | None = None) -> str:
+    return (
+        _single_ccd_code(entry)[:5]
+        if entry.smiles is None
+        else (chain_id or (entry.ids[0] if entry.ids else "LIG"))[:5]
+    )
 
 
 def standard_residue_atoms(name: str, mol: CCDMol) -> list[dict[str, Any]]:
@@ -344,12 +344,23 @@ class _ChainData:
     residues: list[dict[str, Any]]
 
 
-def _group_entities(job: Assembly) -> list[tuple[Entry, list[Entry]]]:
+def _entity_key(entry: Entry) -> tuple:
+    if isinstance(entry, Protein):
+        return ("protein", entry.sequence)
+    assert isinstance(entry, Ligand)
+    return (
+        ("ligand", "smiles", entry.smiles) if entry.smiles is not None else ("ligand", "ccd", _single_ccd_code(entry))
+    )
+
+
+def _group_entities(
+    job: Assembly, assigned: list[tuple[str, ...]]
+) -> list[tuple[Entry, list[tuple[Entry, tuple[str, ...]]]]]:
     """``parse_schema``'s ``defaultdict`` grouping: entity order is first-appearance order."""
-    groups: dict[tuple, list[Entry]] = {}
-    for entry in job.components:
-        groups.setdefault(entity_key(entry), []).append(entry)
-    return [(entries[0], entries) for entries in groups.values()]
+    groups: dict[tuple, list[tuple[Entry, tuple[str, ...]]]] = {}
+    for entry, cids in zip(job.components, assigned, strict=True):
+        groups.setdefault(_entity_key(entry), []).append((entry, cids))
+    return [(items[0][0], items) for items in groups.values()]
 
 
 def _structure_from_chains(chains_map: dict[str, _ChainData], chain_order: list[str]) -> Structure:
@@ -424,13 +435,32 @@ def _structure_from_chains(chains_map: dict[str, _ChainData], chain_order: list[
     )
 
 
+def _validate_job(job: Assembly, affinity_binder: str | None) -> list[tuple[str, ...]]:
+    if not isinstance(job, Assembly):
+        raise TypeError(f"expected mufold.Assembly, got {type(job).__name__}")
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    assigned = resolved_chain_ids(job)
+    for entry in job.components:
+        if isinstance(entry, Ligand) and entry.smiles is None:
+            _single_ccd_code(entry)
+    if affinity_binder is not None:
+        by_chain = {cid: entry for entry, cids in zip(job.components, assigned, strict=True) for cid in cids}
+        if affinity_binder not in by_chain:
+            raise ValueError(f"affinity_binder {affinity_binder!r} does not match any chain id")
+        if not isinstance(by_chain[affinity_binder], Ligand):
+            raise ValueError(f"affinity_binder {affinity_binder!r} refers to a protein chain; must be a ligand chain")
+    return assigned
+
+
 def build_structure(
     job: Assembly,
     *,
     ccd: CCDStore | None = None,
     esm: Mapping[str, np.ndarray] | None = None,
     conformer_seed: int = CONFORMER_SEED,
+    affinity_binder: str | None = None,
 ) -> Target:
+    assigned = _validate_job(job, affinity_binder)
     ccd = ccd if ccd is not None else ccd_store()
 
     chains_map: dict[str, _ChainData] = {}
@@ -440,7 +470,7 @@ def build_structure(
     entity_to_esm: dict[int, np.ndarray] = {}
     molecules: dict[str, CCDMol] = {aa: ccd[aa] for aa in const.canonical_tokens}
 
-    for entity_id, (first, entries) in enumerate(_group_entities(job)):
+    for entity_id, (first, items) in enumerate(_group_entities(job, assigned)):
         if isinstance(first, Protein):
             data = _ChainData(
                 mol_type=const.chain_type_ids["PROTEIN"],
@@ -448,27 +478,28 @@ def build_structure(
                 residues=_protein_residues(first.sequence, ccd),
             )
             entity_to_seq[entity_id] = first.sequence
-            embedding = first.esm if esm is None else esm.get(first.sequence, first.esm)
-            if embedding is not None:
-                entity_to_esm[entity_id] = np.asarray(embedding, np.float32)
+            if esm is not None and first.sequence in esm:
+                entity_to_esm[entity_id] = _esm_array(esm[first.sequence], len(first.sequence))
         else:
-            mol = ligand_mol(first, ccd=ccd, seed=conformer_seed)
-            res_name = _ligand_residue_name(first)
+            assert isinstance(first, Ligand)
+            first_cid = items[0][1][0]
+            mol = ligand_mol(first, ccd=ccd, chain_id=first_cid, seed=conformer_seed)
+            res_name = _ligand_residue_name(first, first_cid)
             molecules.setdefault(res_name, mol)
             data = _ChainData(
                 mol_type=const.chain_type_ids["NONPOLYMER"],
                 entity_id=entity_id,
                 residues=[_ligand_residue(mol, res_name)],
             )
-        for entry in entries:
-            for chain_id in entry.chain_ids:
+        for _, cids in items:
+            for chain_id in cids:
                 if chain_id not in chains_map:
                     chain_order.append(chain_id)
                 chains_map[chain_id] = data
                 chain_to_entity[chain_id] = entity_id
 
     structure = _structure_from_chains(chains_map, chain_order)
-    binder_asym_id = chain_order.index(job.affinity_binder) if job.affinity_binder is not None else None
+    binder_asym_id = chain_order.index(affinity_binder) if affinity_binder is not None else None
     record = _record(structure, entity_to_seq, binder_asym_id)
 
     # ``InferenceDataset.__getitem__``, in order: drop invalid chains (which

@@ -137,7 +137,7 @@ def test_a_residue_map_places_a_repeat_on_the_copy_the_alignment_does_not_choose
     )
     aligned = DistanceConditioning.from_atoms(job, atoms)
     assert aligned.mask.tolist() == [True] * 3 + [False] * 3 + [True, True, False, False]
-    mapped = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {101: 3, 102: 4, 103: 5}})
+    mapped = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {101: 4, 102: 5, 103: 6}})
     assert mapped.mask.tolist() == [False] * 3 + [True] * 3 + [True, True, False, False]
     np.testing.assert_array_equal(mapped.coordinates[mapped.mask, 0], [1, 2, 3, 5, 6])
 
@@ -145,17 +145,17 @@ def test_a_residue_map_places_a_repeat_on_the_copy_the_alignment_does_not_choose
 def test_a_mapped_residue_the_structure_lacks_stays_unconditioned(small_templates):
     job = Assembly((Protein("ACDEF", ids="T"),))
     atoms = template("T", [(1, "A", 0.0), (2, "C", 1.0), (4, "E", 3.0), (5, "F", 4.0)])
-    condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 0, 2: 1, 3: 2, 4: 3}})
+    condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 1, 2: 2, 3: 3, 4: 4}})
     assert condition.mask.tolist() == [True, True, False, True, False]
     np.testing.assert_array_equal(condition.coordinates[condition.mask, 0], [0, 1, 3])
     with pytest.raises(ValueError, match="places no template residue"):
-        DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {3: 2}})
+        DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {3: 3}})
 
 
 def test_a_residue_map_counts_tokens_by_the_jobs_own_layout(small_templates):
     job = Assembly((Ligand("ATP", ids="L"), Protein("AXDE", ids="T", modifications=[Modification(2, "SEP")])))
     atoms = template("T", [(11, "A", 0.0), (12, "S", 1.0), (13, "D", 2.0), (14, "E", 3.0)])
-    condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {11: 0, 12: 1, 13: 2, 14: 3}})
+    condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {11: 1, 12: 2, 13: 3, 14: 4}})
     assert condition.coordinates.shape == (11, 3)
     assert np.flatnonzero(condition.mask).tolist() == [4, 9, 10]
     np.testing.assert_array_equal(condition.coordinates[[4, 9, 10], 0], [0, 2, 3])
@@ -164,14 +164,14 @@ def test_a_residue_map_counts_tokens_by_the_jobs_own_layout(small_templates):
 @pytest.mark.parametrize(
     ("residue_maps", "chains", "message"),
     [
-        ({"T": {1: 4}}, None, "outside the query's 4 positions"),
-        ({"T": {1: -1}}, None, "outside the query"),
-        ({"T": {9: 4}}, None, "outside the query"),
-        ({"T": {1: 0, 2: 0}}, None, "two template residues at one query position"),
-        ({"T": {1: 1, 2: 2, 3: 3}}, None, "matches the sequence"),
-        ({"Z": {1: 0}}, None, "unknown job chains"),
-        ({"L": {1: 0}}, None, "residue map but no template chain"),
-        ({"T": {1: 0}}, {}, "residue map but no template chain"),
+        ({"T": {1: 5}}, None, "outside the query's 4 positions"),
+        ({"T": {1: 0}}, None, "outside the query"),
+        ({"T": {9: 5}}, None, "outside the query"),
+        ({"T": {1: 1, 2: 1}}, None, "two template residues at one query position"),
+        ({"T": {1: 2, 2: 3, 3: 4}}, None, "matches the sequence"),
+        ({"Z": {1: 1}}, None, "unknown job chains"),
+        ({"L": {1: 1}}, None, "residue map but no template chain"),
+        ({"T": {1: 1}}, {}, "residue map but no template chain"),
     ],
 )
 def test_a_residue_map_that_cannot_hold_is_refused(small_templates, residue_maps, chains, message):
@@ -184,8 +184,8 @@ def test_a_residue_map_that_cannot_hold_is_refused(small_templates, residue_maps
 def test_a_homologs_map_needs_a_lower_identity_and_insertion_codes_are_refused(small_templates):
     job = Assembly((Protein("ACDE", ids="T"),))
     atoms = template("T", [(1, "A", 0.0), (2, "C", 1.0), (3, "D", 2.0)])
-    shifted = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 1, 2: 2, 3: 3}}, min_identity=0.0)
+    shifted = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 2, 2: 3, 3: 4}}, min_identity=0.0)
     assert shifted.mask.tolist() == [False, True, True, True]
     atoms.ins_code[atoms.res_id == 3] = "A"
     with pytest.raises(ValueError, match="insertion codes"):
-        DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 0}})
+        DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 1}})

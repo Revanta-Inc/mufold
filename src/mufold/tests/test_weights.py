@@ -161,3 +161,64 @@ def test_weights_configures_tensorferry_user_agent_and_respects_overrides(monkey
         assert tf.user_agent() == "custom-call/2.0"
     finally:
         tf.set_user_agent(prev if prev != tf.default_user_agent() else None)
+
+
+def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
+    from pathlib import Path
+
+    from mufold.models.esmfold2.catalog import CATALOG as ESM_CAT
+    from mufold.models.mol1.catalog import CATALOG as MOL_CAT
+    from mufold.models.opendde.catalog import CATALOG as DDE_CAT
+    from mufold.models.simplefold2.catalog import CATALOG as SF_CAT
+    from mufold.weights import resolve_catalog_checkpoint
+
+    for spec, fam, cat, default, expected in (
+        ("esmfold2:fast", "esmfold2", ESM_CAT, "esmfold2", "esmfold2_fast"),
+        ("opendde2:co", "opendde", DDE_CAT, "opendde-v1", "opendde-v2-co"),
+        (" OPENDDE-V2-CO ", "opendde", DDE_CAT, "opendde-v1", "opendde-v2-co"),
+        ("simplefold2:3b-pdbonly", "simplefold2", SF_CAT, "simplefold2_3b", "simplefold2_3b_pdbonly"),
+        ("mol1", "mol1", MOL_CAT, "mol-1-base", "mol-1-base"),
+    ):
+        entry, _ = resolve_catalog_checkpoint(spec, family=fam, catalog=cat, default=default)
+        assert entry is not None
+        assert entry.name == expected
+    for bad, fam, cat, default in (
+        ("opendde2:typo", "opendde", DDE_CAT, "opendde-v1"),
+        ("", "opendde", DDE_CAT, "opendde-v1"),
+        ("esmfold2-fast", "esmfold2", ESM_CAT, "esmfold2"),
+    ):
+        with pytest.raises(ValueError, match=f"unknown {fam} checkpoint"):
+            resolve_catalog_checkpoint(bad, family=fam, catalog=cat, default=default)
+    local_entry, local_src = resolve_catalog_checkpoint(
+        tmp_path, family="opendde", catalog=DDE_CAT, default="opendde-v1"
+    )
+    assert local_entry is None
+    assert Path(local_src).parent == tmp_path
+    url_entry, url_src = resolve_catalog_checkpoint("s3://b/c", family="opendde", catalog=DDE_CAT, default="opendde-v1")
+    assert url_entry is None
+    assert str(url_src).startswith("s3://b/c/")
+
+
+def test_combine_pending_propagates_lifecycle_and_progress():
+    from mufold.weights import combine_pending
+
+    owned = tf.Pending(lambda _: "owned", shape="owned")
+    shared = tf.Pending(lambda _: "shared", shape="shared")
+    combined = combine_pending(lambda _: (owned.result(), shared.result()), shape=None, owned=(owned,))
+    assert combined.result(timeout=5) == ("owned", "shared")
+    owned._done_bytes, owned._total_bytes = 30, 100
+    assert combined.progress == (30, 100)
+    combined.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        owned.result()
+    assert shared.result(timeout=5) == "shared"
+
+    gate = threading.Event()
+    slow = tf.Pending(lambda _: (gate.wait(5), "slow")[1], shape="slow")
+    boom = tf.Pending(lambda _: (_ for _ in ()).throw(RuntimeError("boom")), shape="boom")
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            combine_pending(lambda _: (boom.result(), slow.result()), shape=None, owned=(boom, slow)).result(timeout=5)
+        assert slow._cancelled.is_set()
+    finally:
+        gate.set()

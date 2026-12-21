@@ -150,12 +150,12 @@ def test_promera_rfd4_bioemu2_nesso1_prepare_bf16(on_cpu) -> None:
     fp32_score = pm_fp32_sampler.structure_module.score_model
     assert fp32_score.token_transformer.layers.params.pair_bias_attn.proj_q.weight.dtype == jnp.float32
 
-    # RFD4 (scanned and unscanned)
+    # RFD4 (stacked/scanned and unstacked)
     rfd_shape = eqx.filter_eval_shape(RFD4, rfd4_release(), key=jax.random.key(0))
-    rfd_scan = eqx.filter_eval_shape(prepare_rfd4, rfd_shape, scan=True, dtype=jnp.bfloat16)
+    rfd_scan = eqx.filter_eval_shape(prepare_rfd4, rfd_shape, stacked=True, dtype=jnp.bfloat16)
     assert isinstance(rfd_scan.nn.transformer_layers, Stacked)
     assert rfd_scan.nn.transformer_layers.params.mhba.adaln.to_beta.weight.dtype == jnp.bfloat16
-    rfd_plain = eqx.filter_eval_shape(prepare_rfd4, rfd_shape, scan=False, dtype=jnp.bfloat16)
+    rfd_plain = eqx.filter_eval_shape(prepare_rfd4, rfd_shape, stacked=False, dtype=jnp.bfloat16)
     assert rfd_plain.nn.transformer_layers[0].mhba.adaln.to_beta.weight.dtype == jnp.bfloat16
 
     # BioEmu-2 (custom FourierEmbedding stays fp32; structure_module skip supported)

@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from mufold import Assembly, Protein
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Assembly, JobFeatures, Protein, features_for_job, pad_features
+from mufold.models.bioemu2.data import JobFeatures, features_for_job, pad_features
 from mufold.models.bioemu2.distogram import DISTOGRAM_GRID, distogram_bin_centers, distogram_boundaries
 from mufold.models.bioemu2.predict import load_model, predict
 from mufold.output import write_prediction

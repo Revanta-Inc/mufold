@@ -120,7 +120,7 @@ def test_insertion_codes_add_no_placeholder_and_a_decreasing_number_is_refused()
 def test_an_explicit_map_replaces_the_alignment():
     observed = "".join(QUERY[n - 1] for n in GAPPED)
     atoms = partial(GAPPED)
-    mapping = {n: i for i, n in enumerate(GAPPED)}
+    mapping = {n: i + 1 for i, n in enumerate(GAPPED)}
     f = template_features(
         np.zeros(8),
         np.arange(8),
@@ -133,7 +133,7 @@ def test_an_explicit_map_replaces_the_alignment():
 
 
 def test_an_explicit_map_templates_only_what_it_names():
-    f = features(partial(list(range(1, 11))), residue_map={2: 5, 3: 6})
+    f = features(partial(list(range(1, 11))), residue_map={2: 6, 3: 7})
     ca = ca_x(f)
     assert ca[5] == pytest.approx(3.8 * 2)
     assert ca[6] == pytest.approx(3.8 * 3)
@@ -142,7 +142,7 @@ def test_an_explicit_map_templates_only_what_it_names():
         "t",
         {"A": QUERY},
         read_template_chains(partial(GAPPED)),
-        residue_map={1: 0, 2: 1},
+        residue_map={1: 1, 2: 2},
         chain_id="A",
         template_id="A",
     )
@@ -154,11 +154,11 @@ def test_an_explicit_map_templates_only_what_it_names():
 @pytest.mark.parametrize(
     ("residue_map", "match"),
     [
-        ({1: 10}, "outside the query's 10 positions"),
-        ({1: -1}, "outside the query"),
-        ({99: 10}, "outside the query"),
-        ({1: 0, 2: 0}, "two template residues at one query position"),
-        ({1: 0, 5: 0}, "two template residues at one query position"),
+        ({1: 11}, "outside the query's 10 positions"),
+        ({1: 0}, "outside the query"),
+        ({99: 11}, "outside the query"),
+        ({1: 1, 2: 1}, "two template residues at one query position"),
+        ({1: 1, 5: 1}, "two template residues at one query position"),
     ],
 )
 def test_an_explicit_map_is_checked(residue_map, match):
@@ -176,19 +176,19 @@ def test_an_explicit_map_needs_one_query_chain_and_one_template_chain():
     )
     chains = read_template_chains(atoms)
     with pytest.raises(ValueError, match="exactly one query chain and one template chain"):
-        template_records("t", {"A": QUERY}, chains, residue_map={1: 0})
+        template_records("t", {"A": QUERY}, chains, residue_map={1: 1})
     with pytest.raises(ValueError, match="exactly one query chain and one template chain"):
-        template_records("t", {"A": QUERY, "B": QUERY}, {"A": chains["A"]}, residue_map={1: 0})
-    assert template_records("t", {"A": QUERY}, chains, residue_map={1: 0}, template_id="B")[0].template_chain == "B"
+        template_records("t", {"A": QUERY, "B": QUERY}, {"A": chains["A"]}, residue_map={1: 1})
+    assert template_records("t", {"A": QUERY}, chains, residue_map={1: 1}, template_id="B")[0].template_chain == "B"
 
 
 def test_a_mapped_residue_the_structure_lacks_stays_a_gap():
-    f = features(partial(GAPPED), residue_map={4: 3, 5: 4, 99: 5, 7: 6})
+    f = features(partial(GAPPED), residue_map={4: 4, 5: 5, 99: 6, 7: 7})
     np.testing.assert_array_equal(f["template_mask"][0], [0, 0, 0, 1, 0, 0, 1, 0, 0, 0])
     np.testing.assert_allclose(ca_x(f)[[3, 6]], 3.8 * np.array([4, 7]))
     assert f["template_restype"][0, [4, 5]].argmax(-1).tolist() == [0, 0]
     with pytest.raises(ValueError, match="places no template residue"):
-        features(partial(GAPPED), residue_map={99: 0})
+        features(partial(GAPPED), residue_map={99: 1})
 
 
 def test_a_mapped_residue_a_file_leaves_unresolved_stays_a_gap(tmp_path):
@@ -201,15 +201,15 @@ def test_a_mapped_residue_a_file_leaves_unresolved_stays_a_gap(tmp_path):
     path = tmp_path / "unresolved.cif"
     file.write(path)
     np.testing.assert_array_equal(features(path)["template_mask"][0, :4], [1, 1, 1, 1])
-    f = features(path, residue_map={1: 0, 2: 1, 3: 2, 4: 3})
+    f = features(path, residue_map={1: 1, 2: 2, 3: 3, 4: 4})
     np.testing.assert_array_equal(f["template_mask"][0], [1, 1, 0, 1, 0, 0, 0, 0, 0, 0])
     assert f["template_restype"][0, 2].argmax() == 0
 
 
 def test_a_map_places_residues_in_any_order_and_refuses_two_of_one_number():
     backwards = array([*residue_atoms("A", 5), *residue_atoms("C", 3)])
-    f = features(backwards, residue_map={5: 0, 3: 1})
+    f = features(backwards, residue_map={5: 1, 3: 2})
     np.testing.assert_allclose(ca_x(f)[:2], 3.8 * np.array([5, 3]))
     inserted = array([*residue_atoms("A", 1), *residue_atoms("C", 2), *residue_atoms("D", 2, ins="A")])
     with pytest.raises(ValueError, match=r"numbers \[2\] repeat"):
-        features(inserted, residue_map={1: 0})
+        features(inserted, residue_map={1: 1})

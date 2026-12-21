@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,10 +54,13 @@ class MPNNOutput:
     log_probs: Array
     probs: Array
     decoding_order: Array
+    alphabet: Sequence[str]
 
-    def strings(self, alphabet: str) -> list[str]:
+    @property
+    def sequences(self) -> list[str]:
+        """Decode sampled sequences with the model's own alphabet."""
         seq = np.asarray(self.sequence)
-        return ["".join(alphabet[int(i)] for i in row) for row in seq]
+        return ["".join(self.alphabet[int(i)] for i in row) for row in seq]
 
 
 @dataclass(frozen=True)
@@ -424,4 +428,4 @@ def sample(
         kind=resolved.kind,
         precision=precision,
     )
-    return MPNNOutput(seq, logits, lp, prob, order)
+    return MPNNOutput(seq, logits, lp, prob, order, alphabet=resolved.alphabet)

@@ -197,7 +197,7 @@ def test_from_atoms_places_residues_by_number():
 
 def test_from_atoms_follows_a_residue_map():
     atoms = _structure([(10, "GLY"), (11, "ALA"), (12, "SER"), (13, "VAL")])
-    template = encode_template(Template(atoms, "A", residue_map={11: 0, 13: 4, 99: 2}), "AKGSVL")
+    template = encode_template(Template(atoms, "A", residue_map={11: 1, 13: 5, 99: 3}), "AKGSVL")
     assert template.aatype.tolist() == _types("ALA", "-", "-", "-", "VAL", "-")
     assert _resolved(template, 0) == ["N", "CA", "C", "CB", "O"]
     np.testing.assert_array_equal(template.atom_positions[4, ATOM37_ORDER["CB"]], _coord(atoms, 13, "CB"))

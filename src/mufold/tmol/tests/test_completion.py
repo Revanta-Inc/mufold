@@ -148,7 +148,7 @@ def test_complete_inputs_feed_native_differentiable_scoring(name):
     data = fixture(name)
     atoms = input_atoms(data)
     completed = complete_atoms(atoms)
-    system = prepare(completed.atoms, weights=np.array([1, 0.55, 1, 1, 1, 0, 0, 0, 0, 0]))
+    system = prepare(completed.atoms, weights=np.array([1, 0.55, 1, 1, 1, 0, 0, 0, 0, 0]), score_function="subset")
     objective = eqx.filter_jit(lambda s, b, x: jax.value_and_grad(lambda y: s(b(y)))(x))
     value, gradient = jax.vmap(lambda x: objective(system.scorer, completed.builder, x))(
         jnp.asarray(data["input_coordinates"])

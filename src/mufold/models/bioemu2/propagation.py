@@ -11,9 +11,9 @@ from highpairformer import jax as hpf_jax
 from tensorferry import Pending
 
 from mufold.atom_array import AtomArrayStack, connect_via_residue_names, filter_amino_acids
-from mufold.job import Assembly as MuFoldAssembly
+from mufold.job import Assembly
 from mufold.models.bioemu2._structure import Frames, atom_stack, frame_arrays
-from mufold.models.bioemu2.data import Assembly, JobFeatures
+from mufold.models.bioemu2.data import JobFeatures
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.physicality import (
     PhysicalityFilterMode,
@@ -215,7 +215,7 @@ def propagate_with_embeddings(
 
 def propagate(
     model: BioEmu2 | Pending[BioEmu2],
-    job: Assembly | MuFoldAssembly | JobFeatures,
+    job: Assembly | JobFeatures,
     *,
     x0: Frames,
     lag_time_ns: float,

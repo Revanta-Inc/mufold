@@ -64,30 +64,30 @@ def test_residues_are_placed_by_number_and_a_gap_stays_a_gap():
 
 def test_a_residue_map_places_residues_and_leaves_the_others_out():
     structure = _chain("ACDEF", [11, 12, 13, 14, 15])
-    features = template_features("XXXXXX", structure, "A", residue_map={11: 5, 13: 0, 14: 2, 99: 3})
+    features = template_features("XXXXXX", structure, "A", residue_map={11: 6, 13: 1, 14: 3, 99: 4})
     assert features["template_sequence"][0] == b"D-E--A"
     assert _placed_numbers(features) == [13, 0, 14, 0, 0, 11]
     with pytest.raises(ValueError, match="outside the query"):
-        template_features("XXXXXX", structure, "A", residue_map={11: 6})
+        template_features("XXXXXX", structure, "A", residue_map={11: 7})
 
 
 @pytest.mark.parametrize(
     ("query", "sequence", "numbers", "expected_sequence", "expected_map"),
     [
-        ("MKTAYIAKQR", "MKTAYIAKQR", list(range(11, 21)), "MKTAYIAKQR", {11 + i: i for i in range(10)}),
+        ("MKTAYIAKQR", "MKTAYIAKQR", list(range(11, 21)), "MKTAYIAKQR", {11 + i: i + 1 for i in range(10)}),
         (
             "MKTAYIAKQRQISFVKSHFSRQ",
             "HHHHHHMKTAFIAKQQISFVKSHFSRQ",
             list(range(95, 122)),
             "MKTAFIAKQ-QISFVKSHFSRQ",
-            {101 + i: i for i in range(9)} | {110 + i: 10 + i for i in range(12)},
+            {101 + i: i + 1 for i in range(9)} | {110 + i: 11 + i for i in range(12)},
         ),
         (
             "GAGAGAGAGA",
             "GAGAGAGA",
             [1, 2, 3, 4, 7, 8, 9, 10],
             "--GAGAGAGA",
-            {n: n + 1 for n in (1, 2, 3, 4)} | {n: n - 1 for n in (7, 8, 9, 10)},
+            {n: n + 2 for n in (1, 2, 3, 4)} | {n: n for n in (7, 8, 9, 10)},
         ),
     ],
 )
@@ -97,7 +97,9 @@ def test_the_alignment_map_reproduces_the_old_default(query, sequence, numbers, 
     assert residue_map == expected_map
     features = template_features(query, structure, "A", residue_map=residue_map)
     assert features["template_sequence"][0] == expected_sequence.encode()
-    assert _placed_numbers(features) == [{q: t for t, q in expected_map.items()}.get(q, 0) for q in range(len(query))]
+    assert _placed_numbers(features) == [
+        {q - 1: t for t, q in expected_map.items()}.get(q, 0) for q in range(len(query))
+    ]
 
 
 def test_selenomethionine_arginine_and_modified_residues_are_read_as_the_reference_does():
@@ -145,7 +147,7 @@ def _far_apart() -> struc.AtomArray:
     [
         (_with_insertion_code(), "A", "ACDEF", None, ValueError, "insertion codes"),
         (_far_apart(), "A", "AC", None, TemplateError, "C-alpha distance"),
-        (_chain("GA", [1, 2]), "A", "GA", {1: 0}, TemplateError, "fewer than 5 aligned atoms"),
+        (_chain("GA", [1, 2]), "A", "GA", {1: 1}, TemplateError, "fewer than 5 aligned atoms"),
         (_chain("ACDEF", [1, 2, 3, 4, 5]), "A", "ACD", None, ValueError, "outside the query"),
         (_chain("AC", [1, 2]), "B", "AC", None, ValueError, "no amino-acid chain 'B'"),
     ],

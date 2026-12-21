@@ -102,7 +102,7 @@ Exiting the `with` block unloads the model weights and frees device memory autom
 
 `result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its `AtomArray` in `best.atoms` (call `best.atoms.to_biotite()` for Biotite interop) and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
 
-To add MSAs, call `fetch_msas(job, cache=True)` (or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for loading its ESM-C 6B backbone). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
+To add MSAs, call `fetch_msas(job)` (cached on disk by default; pass `cache=False` to disable, or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, `simplefold2`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for the embed-then-unload pattern on memory-constrained machines). `alphafold2` is protein-only and needs `profile="colabfold"` when passing `num_samples`. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
 Shared prediction options across the diffusion folding ports:
 
@@ -163,13 +163,8 @@ XLA compiles one executable per input tensor shape. When screening a library of 
 ```python
 from mufold import PadTo
 from mufold.models import esmfold2
-from mufold.models.esmc.loading import load_model as load_esmc
-from mufold.weights import path as weights_path
 
-with (
-    load_esmc(weights_path("esmc", "esmc-6b-bf16")) as esmc,
-    esmfold2.load_model("esmfold2_fast", esmc=esmc) as model,
-):
+with esmfold2.load_model("esmfold2_fast") as model:
     bucket = PadTo.fit(jobs, featurize=esmfold2.features_for_job)
     results = [esmfold2.predict(model, job, pad_to=bucket) for job in jobs]
 ```
@@ -190,19 +185,16 @@ import numpy as np
 from mufold import Assembly, Protein
 from mufold.design import AMINO_ACIDS, BinderTargetContact, WithinBinderContact, optimize_then_sharpen
 from mufold.models import esmfold2, mpnn, opendde
-from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.models.esmfold2.design import ESMFold2DesignLoss
 from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures
 from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
-from mufold.weights import path as weights_path
 
 target = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG"
 job = Assembly([Protein(target), Protein("A" * 40)])
 prepared = esmfold2.features_for_job(job)
 binder_rows = np.flatnonzero(prepared.token_chain_id == "B")  # second chain
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"))
-model = esmfold2.load_model("esmfold2_fast", esmc=esmc)
+model = esmfold2.load_model("esmfold2_fast")
 
 objective = (
     2.0 * BinderTargetContact(epitope_idx=[7, 43, 69])  # target hotspot residues (0-based on target)
@@ -242,15 +234,14 @@ For backbone-first binder generation, `mufold.models.rfd4` generates conditioned
 import jax
 from mufold.design.conditions import BinderDesign, Range, Span
 from mufold.models import mpnn, rfd4
-from mufold.models.mpnn.alphabet import RESTYPE_ALPHABET
 
 condition = BinderDesign(target_atoms, binder_length=Range(50, 70), interface=(Span("A", 8, 44),))
-sample = rfd4.generate(rfd4.load_model(scan=True), condition, key=jax.random.key(0))
+sample = rfd4.generate(rfd4.load_model(), condition, key=jax.random.key(0))
 atoms = rfd4.to_atom_array(sample)  # generated binder is chain A; target follows on chain B
 
 inp = mpnn.from_atom_array(atoms, mpnn.DesignSettings(("A",)))
 redesigned = mpnn.sample(mpnn.load_model("soluble_mpnn"), inp, key=jax.random.key(1), num_sequences=8)
-print(redesigned.strings(RESTYPE_ALPHABET))
+print(redesigned.sequences)
 ```
 
 See the individual guides for full workflows:
@@ -277,7 +268,7 @@ from mufold.tmol import complete_atoms, fast_relax, prepare
 heavy_atoms = best.atoms[best.atoms.chain_id == "A"]
 res_types = ["HIS" if r == "HIS" else None for r in heavy_atoms.res_name[get_residue_starts(heavy_atoms)]]
 completed = complete_atoms(heavy_atoms, residue_types=res_types)
-system = prepare(completed.atoms, score_function="beta2016")
+system = prepare(completed.atoms)
 
 # Cartesian FastRelax (side-chain repacking + ramped minimization)
 relaxed = fast_relax(system)
@@ -290,7 +281,7 @@ energy_and_grad = eqx.filter_jit(
 energy, grad = energy_and_grad(system.scorer, completed.builder, jnp.asarray(heavy_atoms.coord))
 ```
 
-`relaxed.energy` and `energy` are in Tmol score units (`grad` is in score units per Ångström). Note that `prepare` defaults to `score_function="subset"` (10 terms); pass `score_function="beta2016"` for the full 20-term force field and `fast_relax`. See the [Tmol guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) for details on residue templates, `pack_rotamers`, and `relax`.
+`relaxed.energy` and `energy` are in Tmol score units (`grad` is in score units per Ångström). `prepare` defaults to `score_function="beta2016"` (all 20 terms; pass `score_function="subset"` for the 10-term subset). See the [Tmol guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) for details on residue templates, `pack_rotamers`, and `relax`.
 
 ## Performance & hardware notes
 
@@ -327,7 +318,7 @@ Public checkpoints and Tmol scoring tables stream on demand from `https://mufold
 | `TENSORFERRY_CACHE` | Local checkpoint cache (enabled by default in `~/.cache/tensorferry`; set to a path to redirect, or `0` to disable). |
 | `TENSORFERRY_CACHE_MAX_BYTES` | Optional byte limit for the local tensorferry disk cache. |
 | `MUFOLD_WEIGHTS` | Override the checkpoint root with a local directory, HTTP URL, or object-store prefix (`s3://`, `gs://`, `az://`). |
-| `MUFOLD_MSA_CACHE` | Directory for cached ColabFold MSAs (enabled by default in the CLI in `~/.cache/mufold/msa`; opt-in in Python via `cache=True` or setting this variable; set to `0` to disable). |
+| `MUFOLD_MSA_CACHE` | Directory for cached ColabFold MSAs (enabled by default in `~/.cache/mufold/msa`; set to `0` or pass `cache=False` to disable). |
 | `MMSEQS_SERVICE_HOST_URL` | Override the ColabFold MMseqs2 API endpoint (default `https://api.colabfold.com`). |
 | `JAX_COMPILATION_CACHE_DIR` | Persist compiled XLA executables across processes (pairs with `PadTo` for multi-target sweeps). |
 | `HIGHPAIRFORMER_MLX` | Set to `0` on Apple Silicon to disable MLX and run JAX on CPU. |

@@ -89,12 +89,14 @@ def test_scanned_checkpoint_loads_directly_in_runtime_layout(tmp_path, tiny_mode
     original = RFD4(cfg, key=jax.random.key(1))
     source = tmp_path / "model.safetensors"
     save_file({k: np.asarray(v) for k, v in tree_keys(original)}, source)
-    actual = load_model(source, cfg=cfg, scan=True).result()
+    actual = load_model(source, cfg=cfg).result()
     expected = prepare(original)
     assert isinstance(actual.nn.pair_update_layers, Stacked)
     assert actual.nn.pair_update_layers.checkpoint_indices == (0, 2, 4)
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(a, b)
+    unstacked = load_model(source, cfg=cfg, stacked=False).result()
+    assert isinstance(unstacked.nn.transformer_layers, list)
 
 
 @pytest.mark.parametrize("decoded", [False, True])

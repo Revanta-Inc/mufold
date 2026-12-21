@@ -94,7 +94,7 @@ from mufold.steering import (
     sampled_report,
     steer,
 )
-from mufold.weights import DEFAULT_ROOT, checkpoint_path, root
+from mufold.weights import DEFAULT_ROOT, checkpoint_path, resolve_catalog_checkpoint, root
 
 __all__ = [
     "FoldOptions",
@@ -111,7 +111,7 @@ __all__ = [
 
 
 def load_model(
-    weights: str | Path = DEFAULT_WEIGHTS,
+    weights: str | Path | None = DEFAULT_WEIGHTS,
     *,
     config: ModelConfig | None = None,
     stacked: bool = True,
@@ -119,19 +119,19 @@ def load_model(
     cache: CacheLike = None,
 ) -> Pending[Protenix]:
     """Start loading a converted checkpoint. The default catalog entry is `protenix-v2`."""
-    entry = CATALOG.get(str(weights))
+    entry, resolved = resolve_catalog_checkpoint(weights, family="protenix2", catalog=CATALOG, default=DEFAULT_WEIGHTS)
     if entry is not None:
         if root().rstrip("/") in {DEFAULT_ROOT.rstrip("/"), "s3://mu-fold/v1/weights"}:
             raise ValueError("Protenix-v2 requires a private MUFOLD_WEIGHTS root or an explicit checkpoint path")
         config = config or entry.config()
-    source = None if entry is not None else weights
     filename = (entry or CATALOG[DEFAULT_WEIGHTS]).file
-    weights = checkpoint_path(source, "protenix2", filename)
-    if (source is None or str(source) != str(weights)) and not exists(weights):
-        weights = checkpoint_path(source, "protenix2", filename.removesuffix(".index.json"))
+    if (entry is not None or str(weights) != str(resolved)) and not exists(resolved):
+        resolved = checkpoint_path(
+            None if entry is not None else weights, "protenix2", filename.removesuffix(".index.json")
+        )
     shape = eqx.filter_eval_shape(Protenix, config or protenix_v2(), key=jax.random.key(0))
     prep = load_prepare(prepare, stacked=stacked, precision=precision)
-    return load_weights_async(shape, weights, prepare=prep, cache=cache)
+    return load_weights_async(shape, resolved, prepare=prep, cache=cache)
 
 
 def prepare(model: Protenix, *, dtype: Any = None) -> Protenix:

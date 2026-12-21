@@ -56,7 +56,7 @@ def _bond_distances(n: int, bonds: set[tuple[int, int]]) -> np.ndarray:
 
 
 def prepare(
-    atoms: AtomArray, *, tile_size: int = 32, weights: np.ndarray | None = None, score_function: str = "subset"
+    atoms: AtomArray, *, tile_size: int = 32, weights: np.ndarray | None = None, score_function: str = "beta2016"
 ) -> PreparedSystem:
     """Type a complete all-atom protein, preserving coordinates and atom order."""
     if score_function not in ("subset", "beta2016"):

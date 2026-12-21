@@ -46,7 +46,7 @@ def test_ten_term_cartesian_trajectory_and_exact_fixed_atoms(name):
     assert str(data["revision"]) == REFERENCE_REVISION
     atoms = structure(data)
     before = atoms.coord.copy()
-    system = prepare(atoms)
+    system = prepare(atoms, score_function="subset")
     result = relax(system, movable=data["movable"], options=options(data, record_trajectory=True))
     assert result.coordinate_history is not None
     np.testing.assert_allclose(result.coordinate_history, data["coordinates"], atol=4e-4, rtol=2e-5)
@@ -90,7 +90,7 @@ def test_convergence_patience_gradient_tolerance_and_fixed_iterations():
 @pytest.mark.parity
 def test_protein_convergence_matches_native_stopping_and_retains_fixed_heavy_atoms():
     data = fixture("hydrogens_converged")
-    system = prepare(structure(data))
+    system = prepare(structure(data), score_function="subset")
     result = relax(system, movable=data["movable"], options=options(data, record_trajectory=True))
     assert result.status == str(data["status"]) == "converged"
     assert result.iterations == len(data["steps"]) == 37

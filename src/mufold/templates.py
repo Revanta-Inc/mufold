@@ -49,8 +49,21 @@ def _read_structure_bytes(
     return atoms
 
 
+def _normalize_residue_map(residue_map: Mapping[int, int], *, check_positive: bool = True) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for k, v in residue_map.items():
+        if not all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in (k, v)):
+            raise TypeError(f"residue_map entries must be integer pairs, got {k!r}: {v!r}")
+        if check_positive and int(v) < 1:
+            raise ValueError(f"residue_map query position {int(v)} must be >= 1 (1-based)")
+        out[int(k)] = int(v)
+    return out
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class Template:
+    """Structure template for a protein chain (``residue_map`` uses 1-based query positions)."""
+
     atoms: AtomArray
     chain_id: str
     residue_map: Mapping[int, int] | None = None
@@ -67,7 +80,7 @@ class Template:
         if not isinstance(self.chain_id, str) or not self.chain_id:
             raise ValueError("template chain_id must be a non-empty string")
         if self.residue_map is not None:
-            object.__setattr__(self, "residue_map", MappingProxyType(dict(self.residue_map)))
+            object.__setattr__(self, "residue_map", MappingProxyType(_normalize_residue_map(self.residue_map)))
         if self.threshold is not None:
             if (
                 isinstance(self.threshold, bool)
@@ -171,12 +184,13 @@ def query_positions(
                 "number: give a residue_map"
             )
         return positions
-    targets = np.array(list(residue_map.values()), np.int64)
+    normalized = _normalize_residue_map(residue_map, check_positive=False)
+    targets = np.array(list(normalized.values()), np.int64) - 1
     if ((targets < 0) | (targets >= length)).any():
-        raise ValueError(f"the residue map places residues outside the query's {length} positions")
+        raise ValueError(f"the residue map places residues outside the query's {length} positions (1-based)")
     if len(np.unique(targets)) != len(targets):
         raise ValueError("the residue map places two template residues at one query position")
-    positions = np.array([residue_map.get(int(n), -1) for n in numbers], np.int64)
+    positions = np.array([normalized[int(n)] - 1 if int(n) in normalized else -1 for n in numbers], np.int64)
     if not (positions >= 0).any():
         raise ValueError("the residue map places no template residue: are its keys the structure's residue numbers?")
     return positions

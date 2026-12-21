@@ -3,9 +3,9 @@ from typing import Any
 
 import numpy as np
 
+from mufold.job import Assembly
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol
-from mufold.models.nesso1.data.job import Assembly
 from mufold.models.nesso1.data.structure import Target, build_structure
 from mufold.models.nesso1.data.tokenize import Tokenized, tokenize_structure
 
@@ -317,8 +317,9 @@ def features_for_job(
     augment: bool = True,
     augment_rng: np.random.Generator | None = None,
     atoms_per_window_queries: int = ATOMS_PER_WINDOW,
+    affinity_binder: str | None = None,
 ) -> dict[str, np.ndarray]:
-    target = build_structure(job, ccd=ccd, esm=esm)
+    target = build_structure(job, ccd=ccd, esm=esm, affinity_binder=affinity_binder)
     by_chain = {
         chain: target.entity_to_esm[entity]
         for chain, entity in target.chain_to_entity.items()

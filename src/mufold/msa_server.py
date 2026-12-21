@@ -63,7 +63,7 @@ def default_msa_cache_dir() -> Path:
     return root / "mufold" / "msa"
 
 
-def resolve_msa_cache(cache: MsaCacheLike = None, *, default: bool = False) -> Path | None:
+def resolve_msa_cache(cache: MsaCacheLike = None, *, default: bool = True) -> Path | None:
     """Resolve an explicit cache option or ``MUFOLD_MSA_CACHE`` environment variable."""
     if cache is False:
         return None
@@ -409,8 +409,10 @@ def fetch_alignments(
 ) -> dict[str, ChainAlignments]:
     resolved_host = default_host_url() if host_url is None else host_url
     distinct = sorted(set(seqs))
-    cache_dir = resolve_msa_cache(cache)
-    cache_paths = msa_cache_paths(distinct, pairing=pairing, host_url=resolved_host, cache=cache_dir)
+    cache_dir = resolve_msa_cache(cache, default=client is None)
+    cache_paths = msa_cache_paths(
+        distinct, pairing=pairing, host_url=resolved_host, cache=False if cache_dir is None else cache_dir
+    )
     kwargs: dict[str, Any] = {"host_url": resolved_host, "client": client, "sleep": sleep}
     todo = [s for s in distinct if unpaired is None or s in unpaired]
 

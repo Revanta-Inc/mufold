@@ -77,8 +77,7 @@ def test_ca_mpnn_samples_from_atom_array():
     inp = from_atom_array(_ca_complex(), DesignSettings(("A",), 2, 0.1, 7), ca_only=True)
     output = model.sample(inp, jax.random.PRNGKey(7), num_sequences=2)
     sequences = [
-        "".join(letter for letter, design in zip(s, inp.designed_mask, strict=True) if design)
-        for s in output.strings(model.alphabet)
+        "".join(letter for letter, design in zip(s, inp.designed_mask, strict=True) if design) for s in output.sequences
     ]
     assert len(sequences) == 2
     assert all(len(sequence) == 3 for sequence in sequences)

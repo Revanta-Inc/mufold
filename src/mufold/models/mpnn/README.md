@@ -26,13 +26,12 @@ Checkpoints available via `mpnn.load_model(kind)` (or `MPNN.from_checkpoint_asyn
 import jax
 
 from mufold.models.mpnn import DesignSettings, from_atom_array, load_model, sample
-from mufold.models.mpnn.alphabet import RESTYPE_ALPHABET
 
 model = load_model("ligand_mpnn")  # loads in the background
 inp = from_atom_array(atoms, DesignSettings(design_chains=("A",), temperature=0.1))
 
 out = sample(model, inp, key=jax.random.key(0), num_sequences=8)
-print(out.strings(RESTYPE_ALPHABET))
+print(out.sequences)
 ```
 
 ## Usage

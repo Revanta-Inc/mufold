@@ -186,7 +186,7 @@ def _with_remote_msas(
     search_pairs = paired_key is not None and paired_ids is None
     a3ms: dict[str, str] = {}
     if None in ids.values() or search_pairs:
-        cache = resolve_msa_cache(None, default=True)
+        cache = resolve_msa_cache()
         found = fetch_alignments(sequences, pairing=search_pairs, host_url=request.msa_server, cache=cache)
         a3ms = {path: a3m for seq, path in unpaired_paths.items() if ids[path] is None and (a3m := found[seq].unpaired)}
         paired_paths: dict[str, str] = {}
@@ -429,7 +429,7 @@ def run_predict_command(
                         cleanup.callback(sig.on_abort(lambda _r, p=pending: p.cancel()))
                 progress.track_weights(loaded.all_pendings, downloads)
                 if request.msa:
-                    cache = resolve_msa_cache(None, default=True)
+                    cache = resolve_msa_cache()
                     fetched = fetch_msas(prepared.job, host_url=request.msa_server, cache=cache)
                     job_input = _with_msas(job_input, fetched, run_dir)
                     job_input.write_yaml(run_yaml)

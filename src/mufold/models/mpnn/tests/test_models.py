@@ -139,3 +139,16 @@ def test_ligand_context_and_empty_ligand(fixture):
     )
     np.testing.assert_allclose(np.asarray(h_v), f["h_V"], atol=2e-5, rtol=2e-5)
     np.testing.assert_allclose(np.asarray(h_e), f["h_E"], atol=2e-5, rtol=2e-5)
+
+
+def test_mpnn_output_sequences_uses_model_alphabet_and_handles_ev6():
+    from mufold.models.mpnn.alphabet import LEGACY_ALPHABET, RESTYPE_ALPHABET
+    from mufold.models.mpnn.model import MPNNOutput
+    from mufold.models.proton_potts.alphabet import CANONICAL, TOKEN_TO_IDX
+
+    z, order = jnp.zeros((1, 3, 21)), jnp.array([[0, 1, 2]])
+    idx = jnp.array([[0, 1, 2]])
+    assert MPNNOutput(idx, z, z, z, order, alphabet=RESTYPE_ALPHABET).sequences == ["ARN"]
+    assert MPNNOutput(idx, z, z, z, order, alphabet=LEGACY_ALPHABET).sequences == ["ACD"]
+    ev6 = jnp.array([[TOKEN_TO_IDX["ALA"], TOKEN_TO_IDX["HIS-P"], TOKEN_TO_IDX["GLU-D"]]])
+    assert MPNNOutput(ev6, z, z, z, order, alphabet=CANONICAL).sequences == ["AHE"]
