@@ -24,7 +24,7 @@ __all__ = [
 DEFAULT_MODEL = "simplefold2_3b"
 DEFAULT_ESMC = "esmc-6b-bf16"
 DEFAULT_E1 = "e1-600m"
-CONFIDENCE_CHECKPOINT = "simplefold2_confidence"
+CONFIDENCE_CHECKPOINT = "simplefold2_confidence_bf16"
 CONFIDENCE_HEAD_FILE = "confidence.safetensors.index.json"
 
 
@@ -35,7 +35,7 @@ class Checkpoint(BaseCheckpoint[ModelConfig]):
 
 
 def _entry(name: str, config: Callable[[], ModelConfig]) -> Checkpoint:
-    return Checkpoint(name=name, file=f"{name}/model.safetensors.index.json", config=config)
+    return Checkpoint(name=name, file=f"{name}_bf16/model.safetensors.index.json", config=config)
 
 
 CATALOG: dict[str, Checkpoint] = {
