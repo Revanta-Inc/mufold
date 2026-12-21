@@ -202,8 +202,8 @@ def alignment_residue_map(
 ) -> dict[int, int]:
     numbers, template_sequence, _, _ = chain_residues(structure, chain_id)
     if query_sequence == template_sequence:
-        return {int(t): q for q, t in enumerate(numbers)}
-    return {int(numbers[t]): q for q, t in _align_semiglobal(query_sequence, template_sequence)}
+        return {int(t): q + 1 for q, t in enumerate(numbers)}
+    return {int(numbers[t]): q + 1 for q, t in _align_semiglobal(query_sequence, template_sequence)}
 
 
 def template_features(

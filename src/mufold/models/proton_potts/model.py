@@ -11,7 +11,7 @@ from tensorferry.cache import CacheLike
 
 from mufold.models.mpnn.layers import dec_layer, linear
 from mufold.models.mpnn.model import MPNNInput, MPNNOutput, _decode, _encode
-from mufold.models.proton_potts.alphabet import valid_tokens
+from mufold.models.proton_potts.alphabet import CANONICAL, valid_tokens
 from mufold.models.proton_potts.input import ProtonInput
 from mufold.models.proton_potts.weights import FILENAME, validate_weights
 from mufold.nn.precision import Precision, precision_jit
@@ -291,7 +291,8 @@ class ProtonPottsMPNN(eqx.Module):
                     None if decoding_order is None else jnp.asarray(decoding_order),
                     jnp.asarray(replay),
                     precision=precision,
-                )
+                ),
+                alphabet=CANONICAL,
             )
         outputs, orders = [], []
         for draw_key in jax.random.split(key, num_sequences):
@@ -328,7 +329,7 @@ class ProtonPottsMPNN(eqx.Module):
             )
             orders.append(order)
         sequence, logits, log_probs, probs = (jnp.stack(x) for x in zip(*outputs, strict=True))
-        return MPNNOutput(sequence, logits, log_probs, probs, jnp.stack(orders))
+        return MPNNOutput(sequence, logits, log_probs, probs, jnp.stack(orders), alphabet=CANONICAL)
 
 
 def load_model(path: str | Path | None = None, *, cache: CacheLike = None) -> Pending[ProtonPottsMPNN]:

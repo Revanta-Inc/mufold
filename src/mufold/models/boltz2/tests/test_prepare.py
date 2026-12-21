@@ -224,3 +224,27 @@ def test_prepare_bf16_matches_fp32_under_bf16_autocast(on_cpu) -> None:
     np.testing.assert_allclose(np.asarray(got_coords), np.asarray(ref_coords), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(got_plddt), np.asarray(ref_plddt), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.asarray(got_pae), np.asarray(ref_pae), rtol=1e-5, atol=1e-5)
+
+
+def test_predict_rejects_mismatched_affinity_and_affinity_model() -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from mufold import Assembly, Ligand, Protein
+    from mufold.models.boltz2.data.features import JobFeatures
+    from mufold.models.boltz2.inference import predict
+
+    model = _toy_model(_toy_config(use_templates=False))
+    aff_model = _toy_model(_toy_config(use_templates=False, affinity=True))
+    job = Assembly([Protein("ACDE", ids="A"), Ligand("ATP", ids="B")])
+    built = lambda aff: JobFeatures({}, SimpleNamespace(), SimpleNamespace(affinity=aff))  # type: ignore[arg-type]  # noqa: E731
+    for target, kwargs, msg in (
+        (job, {"affinity": "B"}, "affinity requires affinity_model"),
+        (job, {"affinity_model": aff_model}, "affinity_model requires affinity"),
+        (job, {"affinity": "B", "affinity_model": model}, "no affinity head"),
+        (built(None), {"affinity_model": aff_model}, "affinity_model requires affinity"),
+        (built(SimpleNamespace(chain_id=1, mw=100.0)), {}, "affinity requires affinity_model"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            predict(model, target, **kwargs)

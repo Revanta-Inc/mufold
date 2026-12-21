@@ -19,8 +19,8 @@ differentiable with respect to the protein sequence, based on
 ## Quick start
 
 ```python
+from mufold import Assembly, Ligand, Protein
 from mufold.models import nesso1
-from mufold.models.nesso1 import Assembly, Ligand, Protein
 
 model = nesso1.load_model()  # loads Nesso-1 and ESM-2 in the background
 

@@ -5,12 +5,12 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
+from mufold import DNA, Assembly, Bond, Ligand, Modification, Protein
 from mufold.models.nesso1.data import const
 from mufold.models.nesso1.data.ccd import CCDMol, ccd_store, default_store_path
 from mufold.models.nesso1.data.crop import select_pocket_token_indices
 from mufold.models.nesso1.data.featurizer import features_for_job, random_rotations
-from mufold.models.nesso1.data.job import Assembly, Ligand, Protein
-from mufold.models.nesso1.data.structure import build_structure
+from mufold.models.nesso1.data.structure import _esm_array, _validate_job, build_structure
 from mufold.models.nesso1.data.tokenize import tokenize_structure
 from mufold.models.nesso1.tests import _fixtures as fx
 from mufold.weights import repo_path
@@ -35,35 +35,39 @@ def store():
     return ccd_store(STORE if exists(STORE) else None)
 
 
-def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> Assembly:
+def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> tuple[Assembly, dict[str, np.ndarray], str | None]:
     entries: list[Protein | Ligand] = []
+    esm_by_seq: dict[str, np.ndarray] = {}
     for item in schema["sequences"]:
         kind = next(iter(item))
         block = item[kind]
         ids = block["id"]
         first = ids if isinstance(ids, str) else ids[0]
         if kind == "protein":
-            entries.append(Protein(ids, block["sequence"], esm=esm[first]))
+            entries.append(Protein(block["sequence"], ids=ids))
+            esm_by_seq[block["sequence"]] = esm[first]
+        elif block.get("smiles") is not None:
+            entries.append(Ligand(smiles=block["smiles"], ids=ids))
         else:
-            entries.append(Ligand(ids, smiles=block.get("smiles"), ccd=block.get("ccd"), sdf=block.get("sdf")))
+            entries.append(Ligand(block["ccd"], ids=ids))
     binder = None
     for prop in schema.get("properties") or []:
         affinity = prop.get("affinity")
         if isinstance(affinity, dict) and "binder" in affinity:
             binder = affinity["binder"]
-    return Assembly(components=entries, affinity_binder=binder)
+    return Assembly(components=entries), esm_by_seq, binder
 
 
-def load_case(case: str) -> tuple[Assembly, dict[str, np.ndarray]]:
+def load_case(case: str) -> tuple[Assembly, dict[str, np.ndarray], str | None, dict[str, np.ndarray]]:
     fixture = fx.load_fixture("pipeline", f"pipeline_{case}")
     meta = json.loads(str(fixture["meta"]))
     esm = {k.removeprefix("in.esm."): v for k, v in fixture.items() if k.startswith("in.esm.")}
-    job = job_from_schema(meta["schema"], esm)
+    job, esm_by_seq, binder = job_from_schema(meta["schema"], esm)
     reference = {k.removeprefix("out."): v for k, v in fixture.items() if k.startswith("out.")}
-    return job, reference
+    return job, esm_by_seq, binder, reference
 
 
-def load_end_to_end_case() -> tuple[Assembly, dict[str, np.ndarray]]:
+def load_end_to_end_case() -> tuple[Assembly, dict[str, np.ndarray], str | None, dict[str, np.ndarray]]:
     fixture = fx.load_fixture("end_to_end", "smiles")
     schema = json.loads(str(fixture["meta"]))["yaml"]
     reference = {k.removeprefix("feat:"): v for k, v in fixture.items() if k.startswith("feat:")}
@@ -74,14 +78,15 @@ def load_end_to_end_case() -> tuple[Assembly, dict[str, np.ndarray]]:
     embedding = np.zeros((len(sequence) + 2, reference["s_esm"].shape[-1]), np.float32)
     embedding[1:-1][reference["residue_index"][protein]] = reference["s_esm"][protein]
     esm = {e["protein"]["id"]: embedding for e in schema["sequences"] if "protein" in e}
-    return job_from_schema(schema, esm), reference
+    job, esm_by_seq, binder = job_from_schema(schema, esm)
+    return job, esm_by_seq, binder, reference
 
 
 @needs_store
 @pytest.mark.parametrize("case", [*CASES, "end_to_end"])
 def test_features_match_the_reference(case: str) -> None:
-    job, reference = load_end_to_end_case() if case == "end_to_end" else load_case(case)
-    got = features_for_job(job, ccd=store(), augment=False, conformer_seed=0)
+    job, esm, binder, reference = load_end_to_end_case() if case == "end_to_end" else load_case(case)
+    got = features_for_job(job, esm=esm, ccd=store(), augment=False, conformer_seed=0, affinity_binder=binder)
 
     assert set(got) == set(reference), (
         f"keys differ: only in port {sorted(set(got) - set(reference))}, "
@@ -105,9 +110,11 @@ def test_random_rotations_are_rotations() -> None:
 
 @needs_store
 def test_augmentation_moves_each_residue_as_its_own_rigid_body() -> None:
-    job, _ = load_case("prot_smiles")
-    plain = features_for_job(job, ccd=store(), augment=False)
-    moved = features_for_job(job, ccd=store(), augment=True, augment_rng=np.random.default_rng(0))
+    job, esm, binder, _ = load_case("prot_smiles")
+    plain = features_for_job(job, esm=esm, ccd=store(), augment=False, affinity_binder=binder)
+    moved = features_for_job(
+        job, esm=esm, ccd=store(), augment=True, augment_rng=np.random.default_rng(0), affinity_binder=binder
+    )
     uid, pad = plain["ref_space_uid"], plain["atom_pad_mask"] > 0
     offsets = []
     for i in np.unique(uid[pad]):
@@ -160,9 +167,9 @@ def test_pocket_crop_always_keeps_every_ligand_token() -> None:
 def test_chains_are_ordered_entity_by_entity() -> None:
     job = Assembly(
         components=(
-            Protein("A", "MADQL"),
-            Ligand("B", ccd="ATP"),
-            Protein("C", "MADQL"),
+            Protein("MADQL", ids="A"),
+            Ligand("ATP", ids="B"),
+            Protein("MADQL", ids="C"),
         )
     )
     target = build_structure(job, ccd=store())
@@ -176,12 +183,12 @@ def test_chains_are_ordered_entity_by_entity() -> None:
 @needs_store
 def test_gap_character_is_rejected() -> None:
     with pytest.raises(ValueError, match="Unsupported or unknown residue token"):
-        build_structure(Assembly(components=(Protein("A", "MA-D"),)), ccd=store())
+        build_structure(Assembly(components=(Protein("MA-D", ids="A"),)), ccd=store())
 
 
 @needs_store
 def test_s_esm_rejects_a_length_mismatch() -> None:
-    job = Assembly(components=(Protein("A", "MADQL"),))
+    job = Assembly(components=(Protein("MADQL", ids="A"),))
     target = build_structure(job, ccd=store())
     tokens, _ = tokenize_structure(target.structure)
     from mufold.models.nesso1.data.featurizer import esm_features
@@ -196,9 +203,9 @@ def test_s_esm_rejects_a_length_mismatch() -> None:
         esm_features(data, {"A": np.zeros((5, 4), np.float32)}, esm_emb_dim=4)
 
 
-def test_protein_rejects_a_wrongly_shaped_embedding() -> None:
-    with pytest.raises(ValueError, match="sequence \\+ BOS \\+ EOS"):
-        Protein("A", "MADQL", esm=np.zeros((5, 1280), np.float32))
+def test_esm_array_rejects_a_wrongly_shaped_embedding() -> None:
+    with pytest.raises(ValueError, match=r"sequence \+ BOS \+ EOS"):
+        _esm_array(np.zeros((5, 1280), np.float32), 5)
 
 
 @needs_store
@@ -213,10 +220,35 @@ def test_store_matches_the_reference_pickle() -> None:
 def test_ccd_mol_from_rdkit_round_trips_a_smiles_ligand() -> None:
     from mufold.models.nesso1.data.structure import ligand_mol
 
-    mol = ligand_mol(Ligand("B", smiles="CC(=O)Oc1ccccc1C(=O)O"), ccd=store(), seed=42)
+    mol = ligand_mol(Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"), ccd=store(), seed=42)
     assert isinstance(mol, CCDMol)
     assert mol.num_atoms == 13
     assert mol.num_conformers == 1
     assert (mol.element != 1).all()
-    again = ligand_mol(Ligand("B", smiles="CC(=O)Oc1ccccc1C(=O)O"), ccd=store(), seed=42)
+    again = ligand_mol(Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"), ccd=store(), seed=42)
     np.testing.assert_array_equal(mol.conformers, again.conformers)
+
+
+def test_nesso1_validates_mufold_assembly_and_affinity_binder() -> None:
+    from mufold.models.nesso1.predict import predict
+
+    job = Assembly([Protein("MADQL", ids="A"), Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"), Ligand("ATP", ids="C")])
+    assert _validate_job(job, "B") == [("A",), ("B",), ("C",)]
+    assert _validate_job(Assembly([Protein("MADQL"), Ligand("ATP")]), None) == [("A",), ("B",)]
+
+    for bad_job, binder, msg in (
+        (job, "Z", "does not match any chain id"),
+        (job, "A", "refers to a protein chain"),
+        (Assembly([DNA("ACGT")]), None, "molecule type 'dna'"),
+        (Assembly([Protein("MADQL", modifications=[Modification(1, "MSE")])]), None, "modifications"),
+        (
+            Assembly([Protein("MADQL", ids="A"), Ligand("ATP", ids="B")], bonds=[Bond(("A", 1, "CA"), ("B", 1, "C1"))]),
+            None,
+            "covalent bonds",
+        ),
+        (Assembly([Ligand(["NAG", "NAG"])]), None, "single-residue CCD"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            _validate_job(bad_job, binder)
+    with pytest.raises(TypeError, match="prebuilt feats"):
+        predict(None, None, feats={}, affinity_binder="B")  # type: ignore[arg-type]

@@ -9,18 +9,15 @@ from mufold.models.nesso1.data.featurizer import (
     featurize,
     token_features,
 )
-from mufold.models.nesso1.data.job import Assembly, Ligand, Protein
-from mufold.models.nesso1.data.structure import Record, Structure, Target, build_structure
+from mufold.models.nesso1.data.structure import CAPABILITIES, Record, Structure, Target, build_structure
 from mufold.models.nesso1.data.tokenize import Tokenized, tokenize_structure
 
 __all__ = [
     "ATOMS_PER_WINDOW",
+    "CAPABILITIES",
     "ESM_EMB_DIM",
-    "Assembly",
     "CCDMol",
     "CCDStore",
-    "Ligand",
-    "Protein",
     "Record",
     "Structure",
     "Target",

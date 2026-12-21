@@ -25,9 +25,11 @@ from mufold.models.simplefold2.data.constants import (
     RNA_STANDARD,
     STANDARD_POLYMER_RESIDUES,
 )
-from mufold.requests import NamedBond, collect_components
+from mufold.requests import InputCapabilities, NamedBond, collect_components
 
-__all__ = ["ChainSpec", "StructureBundle", "build_structure"]
+__all__ = ["CAPABILITIES", "ChainSpec", "StructureBundle", "build_structure"]
+
+CAPABILITIES = InputCapabilities(smiles=True, templates=False, cyclic=True, rna_msa=False)
 
 _SEQ_TABLE: dict[str, dict[str, str]] = {"protein": PROTEIN_1TO3, "dna": DNA_1TO3, "rna": RNA_1TO3}
 _POLYMER_LINK: dict[str, tuple[str, str]] = {"protein": ("C", "N"), "dna": ("O3'", "P"), "rna": ("O3'", "P")}
@@ -114,6 +116,10 @@ def build_structure(
     smiles_to_ccd: bool = True,
 ) -> StructureBundle:
     """Build an all-heavy-atom ``AtomArray`` and reference annotations from an ``Assembly``."""
+    CAPABILITIES.validate(job.components, bonds=job.bonds)
+    for entry in job.components:
+        if isinstance(entry, Protein) and (entry.paired_msa or "").strip() and not (entry.unpaired_msa or "").strip():
+            raise ValueError("SimpleFold2 does not support paired_msa alone; provide unpaired_msa")
     custom_components = collect_components(job.components)
     entries: dict[str, CCDEntry] = {code: ccd_entry_from_component(comp) for code, comp in custom_components.items()}
     exported_components: dict[str, Component] = dict(custom_components)

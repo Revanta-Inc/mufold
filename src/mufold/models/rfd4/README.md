@@ -28,7 +28,7 @@ import jax
 
 from mufold.models import rfd4
 
-model = rfd4.load_model(scan=True)
+model = rfd4.load_model()
 
 sample = rfd4.generate(model, 100, key=jax.random.key(0))
 rfd4.to_cif(sample, "out/design.cif")

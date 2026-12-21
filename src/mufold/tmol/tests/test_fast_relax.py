@@ -145,8 +145,8 @@ def test_fast_relax_validates_score_masks_and_schedule():
     data = fixture()
     atoms = structure(data)
     with pytest.raises(ValueError, match="beta2016"):
-        fast_relax(prepare(atoms))
-    system = prepare(atoms, score_function="beta2016")
+        fast_relax(prepare(atoms, score_function="subset"))
+    system = prepare(atoms)
     with pytest.raises(ValueError, match="movable"):
         fast_relax(system, movable=np.ones(len(atoms), int))
     with pytest.raises(ValueError, match="packable"):

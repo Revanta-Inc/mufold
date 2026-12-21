@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,10 +15,10 @@ from tensorferry.cache import CacheLike
 from mufold.alphabet import AMINO_ACIDS
 from mufold.convert import check_weight_precision, load_prepare, load_weights_async, prepare_model
 from mufold.distributions import DistanceDistribution
+from mufold.job import Assembly, Protein
 from mufold.models.esm2 import embed_sequence, embed_soft_sequence, load_esm2_async
 from mufold.models.nesso1.config import NessoConfig, nesso1
-from mufold.models.nesso1.data import Assembly, features_for_job
-from mufold.models.nesso1.data.job import Protein
+from mufold.models.nesso1.data import features_for_job
 from mufold.models.nesso1.distogram import compute_distogram_entropy, distogram_bin_centers
 from mufold.models.nesso1.model.crop import refine_crop_size
 from mufold.models.nesso1.model.nesso1 import Nesso1
@@ -41,7 +42,7 @@ from mufold.nn.stages import (
 )
 from mufold.options import RandomKey, random_seed
 from mufold.progress import run_stage
-from mufold.weights import checkpoint_path, resolve_model
+from mufold.weights import checkpoint_path, combine_pending, resolve_model
 
 __all__ = [
     "CompilationRecord",
@@ -55,7 +56,6 @@ __all__ = [
     "crop_size",
     "featurize",
     "load_model",
-    "load_model_async",
     "predict",
     "prepare",
     "res_type_probabilities",
@@ -96,20 +96,19 @@ def load_model(
     shaped = eqx.filter_eval_shape(lambda k: Nesso1(config, key=k), jax.random.key(0))
     default_prec = default_precision(non_mlx="fp32")
     prep = load_prepare(prepare, stacked=stacked, precision=precision, default=default_prec)
-    network = load_weights_async(
-        shaped,
-        checkpoint_path(weights, "nesso", "nesso1.safetensors"),
-        prepare=prep,
-        cache=cache,
-    )
-    esm = load_esm2_async(cache=cache) if esm is None else esm
-    shape = Model(network.shape, esm.shape if isinstance(esm, Pending) else esm, config)
-    return Pending(
-        lambda _: Model(network.result(), esm.result() if isinstance(esm, Pending) else esm, config), shape=shape
-    )
-
-
-load_model_async = load_model
+    with ExitStack() as stack:
+        network = stack.enter_context(
+            load_weights_async(
+                shaped, checkpoint_path(weights, "nesso", "nesso1.safetensors"), prepare=prep, cache=cache
+            )
+        )
+        owned: list[Pending[Any]] = [network]
+        if esm is None:
+            esm = stack.enter_context(load_esm2_async(cache=cache))
+            owned.append(esm)
+        shape = Model(network.shape, esm.shape if isinstance(esm, Pending) else esm, config)
+        stack.pop_all()
+    return combine_pending(lambda _: Model(network.result(), resolve_model(esm), config), shape=shape, owned=owned)
 
 
 def _sequences(job: Assembly) -> list[str]:
@@ -117,7 +116,12 @@ def _sequences(job: Assembly) -> list[str]:
 
 
 def featurize(
-    model: Model | Pending[Model], job: Assembly | None, *, precision: Precision | None = None, **kwargs: Any
+    model: Model | Pending[Model],
+    job: Assembly | None,
+    *,
+    precision: Precision | None = None,
+    affinity_binder: str | None = None,
+    **kwargs: Any,
 ) -> dict[str, np.ndarray]:
     if job is None:
         raise ValueError("provide a job or prebuilt features")
@@ -126,7 +130,7 @@ def featurize(
         sequence: np.asarray(embed_sequence(resolved.esm, sequence, precision=precision)[0])
         for sequence in dict.fromkeys(_sequences(job))
     }
-    return features_for_job(job, esm=embeddings, **kwargs)
+    return features_for_job(job, esm=embeddings, affinity_binder=affinity_binder, **kwargs)
 
 
 @dataclass
@@ -245,6 +249,7 @@ def predict(
     job: Assembly | None,
     *,
     feats: dict[str, np.ndarray] | None = None,
+    affinity_binder: str | None = None,
     key: RandomKey | None = None,
     kernel: TriangleKernel = "auto",
     precision: Precision | None = None,
@@ -256,6 +261,8 @@ def predict(
     default_prec = default_precision(non_mlx="fp32")
     precision = resolve_precision(precision, default=default_prec)
     kernel = check_kernel(kernel)
+    if feats is not None and (affinity_binder is not None or featurize_kwargs):
+        raise TypeError("featurization options (affinity_binder, ...) cannot be passed alongside prebuilt feats")
     if key is not None:
         if "augment_rng" in featurize_kwargs:
             raise TypeError("provide key or augment_rng, not both")
@@ -264,7 +271,13 @@ def predict(
     built = (
         feats
         if feats is not None
-        else featurize(resolved, job, precision=precision if default_prec == "bf16" else None, **featurize_kwargs)
+        else featurize(
+            resolved,
+            job,
+            precision=precision if default_prec == "bf16" else None,
+            affinity_binder=affinity_binder,
+            **featurize_kwargs,
+        )
     )
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
     size = crop_size(resolved.network.config, built)
@@ -336,6 +349,7 @@ def affinity_of_sequence(
     job: Assembly | None,
     *,
     feats: dict[str, np.ndarray] | None = None,
+    affinity_binder: str | None = None,
     chain: int = 0,
     kernel: TriangleKernel = "auto",
     reference_gradients: bool = False,
@@ -346,7 +360,9 @@ def affinity_of_sequence(
     """
     resolved = resolve_model(model)
     check_weight_precision(resolved.network, resolve_precision(precision, default=default_precision(non_mlx="fp32")))
-    built = feats if feats is not None else featurize(resolved, job)
+    if feats is not None and affinity_binder is not None:
+        raise TypeError("affinity_binder cannot be passed alongside prebuilt feats")
+    built = feats if feats is not None else featurize(resolved, job, affinity_binder=affinity_binder)
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
 
     # ESM-2 sees the relaxed sequence directly; its embedding is the trunk's

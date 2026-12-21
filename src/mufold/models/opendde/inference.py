@@ -90,7 +90,7 @@ from mufold.steering import (
     sampled_report,
     steer,
 )
-from mufold.weights import checkpoint_path
+from mufold.weights import resolve_catalog_checkpoint
 
 __all__ = [
     "CATALOG",
@@ -118,14 +118,9 @@ def load_model(
     dtype: Any = None,
 ) -> Pending[OpenDDE]:
     """Start loading a converted checkpoint. The default catalog entry is `opendde-v1`."""
-    entry = CATALOG.get(DEFAULT_WEIGHTS if weights is None else str(weights))
+    entry, resolved = resolve_catalog_checkpoint(weights, family="opendde", catalog=CATALOG, default=DEFAULT_WEIGHTS)
     if entry is not None:
         config = config or entry.config()
-    resolved = checkpoint_path(
-        None if entry is not None else weights,
-        "opendde",
-        (entry or CATALOG[DEFAULT_WEIGHTS]).file,
-    )
     shape = eqx.filter_eval_shape(OpenDDE, config or opendde_v1(), key=jax.random.key(0))
     prep = load_prepare(prepare, stacked=stacked, precision=precision, cast=dtype is None)
     return load_weights_async(

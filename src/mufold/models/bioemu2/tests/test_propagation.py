@@ -9,11 +9,12 @@ import numpy as np
 import pytest
 
 import mufold.models.bioemu2.propagation as propagation
+from mufold import Assembly, Protein
 from mufold.atom_array import AtomArrayStack
 from mufold.convert import load_weights
 from mufold.models.bioemu2._structure import atom_stack
 from mufold.models.bioemu2.config import tiny_config
-from mufold.models.bioemu2.data import Assembly, Protein, features_for_job
+from mufold.models.bioemu2.data import features_for_job
 from mufold.models.bioemu2.model import BioEmu2
 from mufold.models.bioemu2.predict import compilation_cache, embed, predict
 from mufold.models.bioemu2.sampler import sampler_from_preset

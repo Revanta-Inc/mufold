@@ -75,7 +75,7 @@ def test_bonded_float64_reference_separates_planar_rounding_from_formula_errors(
 @pytest.mark.parity
 def test_all_ten_terms_and_weighted_gradients():
     data = fixture("mixed")
-    prepared = prepare(structure(data))
+    prepared = prepare(structure(data), score_function="subset")
     for system, prefix in (
         (prepared.scorer, ""),
         (prepared.scorer.interface(data["region"], ~data["region"]), "interface_"),
@@ -105,7 +105,7 @@ def test_atom_order_invariance_and_observed_coordinate_vjp():
     np.testing.assert_allclose(gradients[:, :, ::-1], original_grad, atol=1e-4, rtol=2e-5)
     partial = atoms[data["observed"]]
     completed = complete_atoms(partial)
-    system = prepare(completed.atoms).scorer
+    system = prepare(completed.atoms, score_function="subset").scorer
     value, gradient = eqx.filter_jit(lambda s, b, x: jax.vmap(jax.value_and_grad(lambda y: s(b(y))))(x))(
         system, completed.builder, jnp.asarray(data["input_coordinates"])
     )

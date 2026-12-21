@@ -28,12 +28,9 @@ inside a single `Protein` entry.
 ```python
 from mufold import Assembly, Protein
 from mufold.models import esmfold2
-from mufold.models.esmc.loading import load_model as load_esmc
 from mufold.output import write_prediction
-from mufold.weights import path as weights_path
 
-esmc = load_esmc(weights_path("esmc", "esmc-6b-bf16"))
-model = esmfold2.load_model("esmfold2", esmc=esmc)  # loads in the background
+model = esmfold2.load_model("esmfold2")  # auto-loads matching ESM-C in the background
 
 job = Assembly(components=[Protein("MKLVRQ...", ids="A")])
 
@@ -96,7 +93,7 @@ from mufold.models.esmfold2 import features_for_job, load_model
 from mufold.models.esmfold2.design import ESMFold2DesignLoss
 from mufold.models.esmfold2.design_features import ESMFold2DesignFeatures
 
-pending = load_model("esmfold2", esmc=esmc)
+pending = load_model("esmfold2")
 design_feats = ESMFold2DesignFeatures(features_for_job(job), binder_rows)
 loss = ESMFold2DesignLoss(pending.result(), design_feats, output_loss=objective)
 ```

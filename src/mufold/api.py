@@ -248,12 +248,12 @@ def _template(spec: Mapping[str, Any], resolve_file: FileResolver) -> Template:
         suffixes.pop()
     if not suffixes or suffixes[-1] not in _STRUCTURE_SUFFIXES:
         raise ValueError(f"template file {path.name!r} must be named .cif, .mmcif, .bcif, or .pdb (optionally .gz)")
-    residue_map = (
-        # API positions are 1-based like every other query position; Template wants 0-based indices.
-        {int(r["template_residue"]): int(r["position"]) - 1 for r in spec["residue_map"]}
-        if spec.get("residue_map")
-        else None
-    )
+    raw_map = spec.get("residue_map")
+    residue_map: dict[int, int] | None = None
+    if raw_map:
+        residue_map = {int(r["template_residue"]): int(r["position"]) for r in raw_map}
+        if len(residue_map) != len(raw_map):
+            raise ValueError("template residue_map lists the same template_residue more than once")
     return Template.from_file(
         path,
         spec["template_chain_id"],

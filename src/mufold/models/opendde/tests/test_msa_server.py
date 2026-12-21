@@ -163,3 +163,28 @@ def test_client_sends_a_user_agent():
     with pytest.raises(MsaServerError):
         run_mmseqs2([A], client=httpx.Client(transport=httpx.MockTransport(handler)), sleep=no_sleep)
     assert seen["ua"] == msa_server.USER_AGENT
+
+
+def test_fetch_alignments_caches_by_default_without_explicit_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("MUFOLD_MSA_CACHE", raising=False)
+    calls = 0
+
+    def fake_run(seqs, *, pairing=False, **kwargs):
+        nonlocal calls
+        calls += 1
+        return [f">101\n{s}\n>h1\n{s}\n" for s in seqs]
+
+    monkeypatch.setattr(msa_server, "run_mmseqs2", fake_run)
+    assert fetch_alignments([A])[A].unpaired == fetch_alignments([A])[A].unpaired
+    assert calls == 1
+
+    env_cache = tmp_path / "env_cache"
+    monkeypatch.setenv("MUFOLD_MSA_CACHE", str(env_cache))
+    fetch_alignments([A], cache=False)
+    assert calls == 2
+    assert not env_cache.exists()
+
+    monkeypatch.setenv("MUFOLD_MSA_CACHE", "0")
+    fetch_alignments([A])
+    assert calls == 3

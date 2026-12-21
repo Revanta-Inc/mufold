@@ -306,3 +306,46 @@ def test_shared_plm_load_failure_reaches_both_fold_models(spec: _ModelSpec):
         for model in models:
             with pytest.raises(RuntimeError, match=f"shared {failing} load failed"):
                 model.result(timeout=30)
+
+
+def test_default_load_model_auto_loads_plms_and_closes_only_owned_encoders(spec: _ModelSpec, monkeypatch):
+    import mufold.models.esmc.loading as esmc_loading
+
+    path, config = next(iter(spec.folds.values()))
+    created: dict[str, list[Pending]] = {k: [] for k in spec.plms}
+
+    def fake_loader(name: str):
+        enc = spec.plms[name]
+
+        def load(loc, *, stacked=False, cache=None):
+            assert stacked is True
+            p = Pending(lambda _: enc, shape=eqx.filter_eval_shape(lambda: enc))
+            created[name].append(p)
+            return p
+
+        return load
+
+    monkeypatch.setattr(esmc_loading, "load_model", fake_loader("esmc"))
+    if "e1" in spec.plms:
+        monkeypatch.setattr(simplefold2_inference, "load_e1", fake_loader("e1"))
+
+    with spec.load(path, config, {}) as auto_loaded:
+        loaded = auto_loaded.result(timeout=30)
+        for attr, expected in spec.plms.items():
+            assert getattr(auto_loaded.shape, attr) is not None
+            assert all(
+                a is b for a, b in zip(jax.tree.leaves(getattr(loaded, attr)), jax.tree.leaves(expected), strict=True)
+            )
+    for handles in created.values():
+        assert len(handles) == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            handles[0].result()
+
+    shared = Pending(lambda _: spec.plms["esmc"], shape=eqx.filter_eval_shape(lambda: spec.plms["esmc"]))
+    borrowed = {"esmc": shared, **({"e1": None} if "e1" in spec.plms else {})}
+    with spec.load(path, config, borrowed) as m:
+        assert all(
+            a is b
+            for a, b in zip(jax.tree.leaves(m.result(timeout=30).esmc), jax.tree.leaves(spec.plms["esmc"]), strict=True)
+        )
+    assert shared.result(timeout=30) is spec.plms["esmc"]

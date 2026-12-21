@@ -413,7 +413,7 @@ def _protein_templates(
             starts = get_residue_starts(clean)
             numbers = clean.res_id[starts]
             positions = query_positions(numbers, len(entry.sequence), residue_map=tmpl.residue_map)
-            rmap = {int(n): int(p) for n, p in zip(numbers, positions, strict=True) if p >= 0}
+            rmap = {int(n): int(p) + 1 for n, p in zip(numbers, positions, strict=True) if p >= 0}
             for cid in entry_ids:
                 base = tmpl.name or f"template_{cid}_{idx}"
                 name = base

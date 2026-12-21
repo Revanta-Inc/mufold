@@ -51,7 +51,7 @@ def nanobody_templates_from_atoms() -> tuple[Template, ...]:
         atoms = pdbx.get_structure(pdbx.CIFFile.read(io.StringIO(entry["mmcif"])), model=1, altloc="occupancy")
         numbers = atoms.res_id[get_residue_starts(atoms)]
         pairs = zip(entry["queryIndices"], entry["templateIndices"], strict=True)
-        residue_map = {int(numbers[t]): q for q, t in pairs if 0 <= t < len(numbers)}
+        residue_map = {int(numbers[t]): q + 1 for q, t in pairs if 0 <= t < len(numbers)}
         templates.append(Template(atoms, "H", residue_map=residue_map))
     return tuple(templates)
 

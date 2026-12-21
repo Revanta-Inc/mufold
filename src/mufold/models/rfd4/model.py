@@ -326,14 +326,14 @@ def load_model(
     source: str | Path | None = None,
     *,
     cfg: RFD4Config | None = None,
-    scan: bool = False,
+    stacked: bool = True,
     precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[RFD4]:
     """Start loading the released bundle through TensorFerry, allocating parameters once."""
     from mufold.models.rfd4.inference import prepare as _prepare
 
-    prep = load_prepare(_prepare, stacked=scan, precision=precision)
+    prep = load_prepare(_prepare, stacked=stacked, precision=precision)
     shape = eqx.filter_eval_shape(RFD4, cfg, key=jax.random.key(0))
     return load_weights_async(
         shape,

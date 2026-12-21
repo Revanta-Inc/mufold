@@ -1,4 +1,5 @@
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Unpack
@@ -33,7 +34,7 @@ from mufold.models.esmfold2._inference_stages import (
 from mufold.models.esmfold2._inference_stages import (
     _stage_args as _stage_args,
 )
-from mufold.models.esmfold2.catalog import CATALOG
+from mufold.models.esmfold2.catalog import CATALOG, DEFAULT_ESMC
 from mufold.models.esmfold2.config import ModelConfig, esmfold2
 from mufold.models.esmfold2.data.features import pad_features
 from mufold.models.esmfold2.data.lm import lm_inputs
@@ -93,7 +94,8 @@ from mufold.steering import (
     sampled_report,
     steer,
 )
-from mufold.weights import checkpoint_path
+from mufold.weights import AUTO, Auto, combine_pending, resolve_catalog_checkpoint, resolve_model
+from mufold.weights import path as weights_path
 
 __all__ = [
     "DEFAULT_WEIGHTS",
@@ -140,44 +142,57 @@ def _lm_bucket(length: int) -> int:
     return -(-length // LM_BUCKET) * LM_BUCKET
 
 
+def _validate_esmc(esmc: Pending[EsmcModel] | EsmcModel, config: ModelConfig) -> EsmcModel:
+    backbone_shape = esmc.shape if isinstance(esmc, Pending) else esmc
+    if not isinstance(backbone_shape, EsmcModel):
+        raise TypeError("esmc must be an EsmcModel, Pending[EsmcModel], or None")
+    if backbone_shape.config.hidden_size != config.lm_d_model:
+        raise ValueError("ESM-C hidden_size must match the fold config's lm_d_model")
+    if backbone_shape.config.num_hidden_layers != config.lm_num_layers:
+        raise ValueError("ESM-C num_hidden_layers must match the fold config's lm_num_layers")
+    return backbone_shape
+
+
 def load_model(
-    weights: str | Path = DEFAULT_WEIGHTS,
+    weights: str | Path | None = DEFAULT_WEIGHTS,
     *,
-    esmc: Pending[EsmcModel] | EsmcModel | None = None,
+    esmc: Pending[EsmcModel] | EsmcModel | Auto | None = AUTO,
     config: ModelConfig | None = None,
     stacked: bool = True,
     precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Model]:
-    entry = CATALOG.get(str(weights))
-    if entry is not None:
-        config = config or entry.config()
-    weights = checkpoint_path(
-        None if entry is not None else weights, "esmfold2", (entry or CATALOG[DEFAULT_WEIGHTS]).file
-    )
-    config = config or esmfold2()
-    backbone_shape: EsmcModel | None = None
-    if esmc is not None:
-        backbone_shape = esmc.shape if isinstance(esmc, Pending) else esmc
-        if not isinstance(backbone_shape, EsmcModel):
-            raise TypeError("esmc must be an EsmcModel, Pending[EsmcModel], or None")
-        if backbone_shape.config.hidden_size != config.lm_d_model:
-            raise ValueError("ESM-C hidden_size must match the fold config's lm_d_model")
-        if backbone_shape.config.num_hidden_layers != config.lm_num_layers:
-            raise ValueError("ESM-C num_hidden_layers must match the fold config's lm_num_layers")
+    """Stream an ESMFold2 checkpoint (auto-loads ESM-C unless passed explicitly or ``None``)."""
+    entry, resolved = resolve_catalog_checkpoint(weights, family="esmfold2", catalog=CATALOG, default=DEFAULT_WEIGHTS)
+    config = config or (entry.config() if entry is not None else esmfold2())
+    backbone_shape = None if isinstance(esmc, Auto) or esmc is None else _validate_esmc(esmc, config)
 
     cls = ESMFold2 if config.type == "release" else ESMFold2Experimental
     shape = eqx.filter_eval_shape(lambda: cls(config, key=jax.random.key(0)))
     prep = load_prepare(prepare, stacked=stacked, precision=precision)
-    fold = load_weights_async(shape, weights, prepare=prep, cache=cache)
-    if esmc is None:
+    with ExitStack() as stack:
+        fold = stack.enter_context(load_weights_async(shape, resolved, prepare=prep, cache=cache))
+        owned: list[Pending[Any]] = [fold]
+        if isinstance(esmc, Auto):
+            from mufold.models.esmc.loading import load_model as load_esmc
+
+            esmc_name = entry.esmc if entry is not None else DEFAULT_ESMC
+            esmc_handle: Pending[EsmcModel] | EsmcModel | None = stack.enter_context(
+                load_esmc(weights_path("esmc", esmc_name), stacked=True, cache=cache)
+            )
+            owned.append(esmc_handle)
+            backbone_shape = _validate_esmc(esmc_handle, config)
+        else:
+            esmc_handle = esmc
+        stack.pop_all()
+
+    if esmc_handle is None:
         return fold
-
-    def attach(_: Pending[Model]) -> Model:
-        encoder = esmc.result() if isinstance(esmc, Pending) else esmc
-        return eqx.tree_at(lambda m: m.esmc, fold.result(), encoder, is_leaf=lambda x: x is None)
-
-    return Pending(attach, shape=eqx.tree_at(lambda m: m.esmc, fold.shape, backbone_shape, is_leaf=lambda x: x is None))
+    return combine_pending(
+        lambda _: eqx.tree_at(lambda m: m.esmc, fold.result(), resolve_model(esmc_handle), is_leaf=lambda x: x is None),
+        shape=eqx.tree_at(lambda m: m.esmc, fold.shape, backbone_shape, is_leaf=lambda x: x is None),
+        owned=owned,
+    )
 
 
 def prepare(model: Model, *, dtype: Any = None) -> Model:

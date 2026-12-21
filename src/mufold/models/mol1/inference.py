@@ -24,7 +24,7 @@ from mufold.nn.precision import Precision
 from mufold.options import RandomKey
 from mufold.padding import PadTo as PadTo
 from mufold.steering import DEFAULT_STEERING_CONFIG, SteeringConfig, SteeringReport
-from mufold.weights import checkpoint_path
+from mufold.weights import resolve_catalog_checkpoint
 
 __all__ = [
     "FoldOptions",
@@ -41,17 +41,16 @@ __all__ = [
 
 
 def load_model(
-    weights: str | Path = DEFAULT_WEIGHTS,
+    weights: str | Path | None = DEFAULT_WEIGHTS,
     *,
     config: ModelConfig | None = None,
     stacked: bool = True,
     precision: Precision | None = None,
     cache: CacheLike = None,
 ) -> Pending[Mol]:
-    entry = CATALOG.get(str(weights))
+    entry, source = resolve_catalog_checkpoint(weights, family="mol1", catalog=CATALOG, default=DEFAULT_WEIGHTS)
     if entry is not None:
         config = config or entry.config()
-    source = checkpoint_path(None if entry is not None else weights, "mol1", (entry or CATALOG[DEFAULT_WEIGHTS]).file)
     shape = eqx.filter_eval_shape(Mol, config or mol1_base(), key=jax.random.key(0))
     prep = load_prepare(prepare, stacked=stacked, precision=precision)
     return load_weights_async(shape, source, prepare=prep, cache=cache)

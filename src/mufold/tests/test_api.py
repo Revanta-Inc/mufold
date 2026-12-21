@@ -148,6 +148,6 @@ def test_prepare_prediction_maps_one_based_template_positions(tmp_path: Path):
     prepared = prepare_prediction(job_input("model.pdb"), resolve_file=lambda ref: tmp_path / ref)
     entry = prepared.job.components[0]
     assert isinstance(entry, Protein)
-    assert dict(entry.templates[0].residue_map or {}) == {10: 0, 11: 1}
+    assert dict(entry.templates[0].residue_map or {}) == {10: 1, 11: 2}
     with pytest.raises(ValueError, match=r"'model\.pdb\.tmp' must be named"):
         prepare_prediction(job_input("model.pdb.tmp"), resolve_file=lambda ref: tmp_path / ref)

@@ -63,3 +63,29 @@ def test_pad_features_preserves_real_count_and_masks():
     assert int(padded["token_pad_mask"].sum()) == prepared.n_token
     assert int(padded["atom_pad_mask"].sum()) == prepared.n_atom
     assert np.all(padded["ref_space_uid"][prepared.n_atom :] < 0)
+
+
+def test_input_capabilities_reject_unsupported_inputs_and_allow_fetched_paired_msa(monkeypatch):
+    import pytest
+
+    from mufold import Template
+    from mufold.models.simplefold2.data import structure as sf_structure
+    from mufold.tests.test_templates import chain as template_chain
+
+    for job, msg in (
+        (
+            Assembly([Protein("GA", ids="A", templates=[Template(template_chain([1, 2], ["GLY", "ALA"]), "A")])]),
+            "templates",
+        ),
+        (Assembly([RNA("GU", ids="A", unpaired_msa=">q\nGU\n")]), "RNA MSA"),
+        (Assembly([Protein("GA:AC", ids="A")]), "chain breaks"),
+        (Assembly([Protein("GA", ids="A", paired_msa=">q\nGA\n>h1\nGG\n")]), "paired_msa"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            features_for_job(job)
+
+    monkeypatch.setattr(sf_structure, "ccd_entry", lambda _: (_ for _ in ()).throw(RuntimeError("reached_ccd")))
+    with pytest.raises(RuntimeError, match="reached_ccd"):
+        sf_structure.build_structure(
+            Assembly([Protein("GA", ids="A", unpaired_msa=">q\nGA\n>h1\nGG\n", paired_msa=">q\nGA\n>p1\nGA\n")])
+        )
