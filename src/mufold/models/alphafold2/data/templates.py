@@ -22,7 +22,6 @@ __all__ = [
 type FeatureDict = dict[str, np.ndarray]
 
 MAX_CA_CA_DISTANCE = 150.0
-_THREE_TO_ONE = {**residue_constants.restype_3to1, "MSE": "M"}
 
 
 class TemplateError(ValueError):
@@ -48,7 +47,7 @@ def chain_residues(
     structure: struc.AtomArray | Path | str, chain_id: str
 ) -> tuple[np.ndarray, str, np.ndarray, np.ndarray]:
     """One chain's resolved residues: numbers, one-letter sequence, atom37 positions and mask."""
-    atoms = template_chain(_read(structure), chain_id)
+    atoms = struc.mse_to_met(template_chain(_read(structure), chain_id))
     starts = struc.get_residue_starts(atoms)
     n = len(starts)
     positions = np.zeros((n, residue_constants.atom_type_num, 3), np.float32)
@@ -59,14 +58,11 @@ def chain_residues(
     for i, (start, stop) in enumerate(itertools.pairwise(bounds)):
         residue = atoms[start:stop]
         res_name = str(residue.res_name[0])
-        sequence.append(_THREE_TO_ONE.get(res_name, "X"))
+        sequence.append(residue_constants.restype_3to1.get(res_name, "X"))
         for name, coord in zip(residue.atom_name, residue.coord, strict=True):
             if name in order:
                 positions[i, order[name]] = coord
                 mask[i, order[name]] = 1.0
-            elif name.upper() == "SE" and res_name == "MSE":
-                positions[i, order["SD"]] = coord
-                mask[i, order["SD"]] = 1.0
         cd, nh1, nh2 = order["CD"], order["NH1"], order["NH2"]
         if (
             res_name == "ARG"
