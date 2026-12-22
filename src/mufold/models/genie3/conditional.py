@@ -3,7 +3,7 @@ from typing import Literal
 
 import numpy as np
 
-from mufold.atom_array import filter_amino_acids
+from mufold.atom_array import AtomArray, filter_amino_acids, mse_to_met
 from mufold.design.conditions import BinderDesign, Condition, MotifScaffolding, sample_layout
 from mufold.models.genie3.features import (
     ATOM_SYMBOLS,
@@ -153,11 +153,16 @@ def features_from_condition(
     raise TypeError(f"unsupported condition {type(condition).__name__}")
 
 
+def _protein(atoms: AtomArray) -> AtomArray:
+    atoms = mse_to_met(atoms)
+    return atoms[filter_amino_acids(atoms)]
+
+
 def _motif_features(
     condition: MotifScaffolding, representation: Representation, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
     accumulator = _Accumulator()
-    structures = [motif.structure[filter_amino_acids(motif.structure)] for motif in condition.motifs]
+    structures = [_protein(motif.structure) for motif in condition.motifs]
     for item in sample_layout(condition, rng):
         if isinstance(item, int):
             if item:
@@ -192,7 +197,7 @@ def _binder_features(
     length = int(rng.integers(condition.binder_length.minimum, condition.binder_length.maximum + 1))
     accumulator.add_scaffold(length, chain=(0, 0, 0))
 
-    target = condition.target[filter_amino_acids(condition.target)]
+    target = _protein(condition.target)
     if condition.target_chain is not None:
         target = target[target.chain_id == condition.target_chain]
         if not len(target):
