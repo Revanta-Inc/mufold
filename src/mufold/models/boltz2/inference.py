@@ -148,7 +148,7 @@ class Prediction(RankedPrediction):
             "confidence_score": conf.ranking_score,
             "ptm": conf.ptm,
             "iptm": conf.iptm,
-            "pair_chains_iptm": conf.chain_pair_iptm,
+            "pair_chains_iptm": np.swapaxes(conf.chain_pair_iptm, -1, -2),  # Boltz writes [scored][aligned]
             **conf.extra,
         }
         return [
@@ -167,7 +167,7 @@ class Prediction(RankedPrediction):
                 summary=confidence_summary(summary_inputs, i, chain_ids),
                 components=self.job.components,
                 chain_ptm=None if conf.chain_ptm is None else conf.chain_ptm[i],
-                chain_pair_iptm=None if conf.chain_pair_iptm is None else np.asarray(conf.chain_pair_iptm[i]).T,
+                chain_pair_iptm=None if conf.chain_pair_iptm is None else conf.chain_pair_iptm[i],
                 token_chain_index=token_chain_index.reshape(-1),
             )
             for i in range(len(self.coords))
@@ -726,7 +726,7 @@ def _predict(
         )
         if k in conf
     }
-    chain_pair_iptm = np.asarray(conf["pair_chains_iptm"], dtype=np.float32)[:, :n_chains, :n_chains]
+    chain_pair_iptm = np.asarray(conf["pair_chains_iptm"], dtype=np.float32)[:, :n_chains, :n_chains].swapaxes(-1, -2)
     confidence_out = ConfidenceOutputs(
         plddt_token=np.asarray(conf["plddt"], dtype=np.float32),
         plddt_atom=None,
