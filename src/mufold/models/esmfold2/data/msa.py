@@ -12,7 +12,7 @@ from mufold.models.esmfold2.data.constants import (
     PROTEIN_UNK_RES_TYPE,
 )
 from mufold.models.esmfold2.data.structure import Chain
-from mufold.msa import pairing_key, parse_fasta
+from mufold.msa import integer_key, paired_row_keys, parse_fasta
 
 __all__ = [
     "MAX_PAIRED_ROWS",
@@ -96,32 +96,6 @@ def alignment_from_a3m(text: str) -> Alignment:
     return alignment_from_records(headers, sequences)
 
 
-_SPECIES_KEY_BASE = 10**12
-_ROW_KEY_BASE = 2 * 10**12
-_MAX_DIRECT_KEY = _SPECIES_KEY_BASE - 1
-
-
-def _keyed_paired_headers(headers: Sequence[str], species_ids: dict[str, int]) -> list[str]:
-    """Make cross-chain pairing keys explicit as ``key=<N>`` tokens on paired rows."""
-    has_explicit = any(_KEY.search(header) or pairing_key(header) is not None for header in headers)
-    if not has_explicit:
-        return [f"{header} key={_ROW_KEY_BASE + row}" for row, header in enumerate(headers, start=1)]
-    out: list[str] = []
-    for header in headers:
-        if _KEY.search(header):
-            out.append(header)
-            continue
-        token = pairing_key(header)
-        if token is None:
-            out.append(header)
-        elif token.isdigit() and int(token) <= _MAX_DIRECT_KEY:
-            out.append(f"{header} key={int(token)}")
-        else:
-            key = species_ids.setdefault(token, _SPECIES_KEY_BASE + len(species_ids))
-            out.append(f"{header} key={key}")
-    return out
-
-
 def entry_alignment(entry: Protein, *, species_ids: dict[str, int] | None = None) -> Alignment | None:
     if not entry.has_msa():
         return None
@@ -129,13 +103,14 @@ def entry_alignment(entry: Protein, *, species_ids: dict[str, int] | None = None
     paired_sequences, paired_headers = parse_fasta(entry.paired_msa or "")
     head = (unpaired_headers, unpaired_sequences) if unpaired_sequences else (paired_headers, paired_sequences)
     species_map = {} if species_ids is None else species_ids
+    keys = paired_row_keys(paired_sequences, paired_headers)
     paired = [
-        (hdr, seq)
-        for hdr, seq in zip(_keyed_paired_headers(paired_headers[1:], species_map), paired_sequences[1:], strict=True)
-        if not (set(seq) <= {"-"})
+        (header if key is None else f"{header} key={integer_key(key, species_map)}", sequence)
+        for header, sequence, key in zip(paired_headers[1:], paired_sequences[1:], keys[1:], strict=True)
+        if set(sequence) - {"-"}
     ]
-    headers = [*head[0][:1], *(hdr for hdr, _ in paired), *unpaired_headers[1:]]
-    sequences = [*head[1][:1], *(seq for _, seq in paired), *unpaired_sequences[1:]]
+    headers = [*head[0][:1], *(header for header, _ in paired), *unpaired_headers[1:]]
+    sequences = [*head[1][:1], *(sequence for _, sequence in paired), *unpaired_sequences[1:]]
     return alignment_from_records(headers, sequences)
 
 

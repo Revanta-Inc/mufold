@@ -25,7 +25,7 @@ from mufold.models.esmfold2.data import features_for_job as esmfold2_features
 from mufold.models.mol1.data import features_for_job as mol1_features
 from mufold.models.opendde.data import features_for_job as opendde_features
 from mufold.models.promera.data import features_for_job as promera_features
-from mufold.msa import has_pairing_keys, pairing_key
+from mufold.msa import has_pairing_keys, integer_key, paired_row_keys, pairing_key
 from mufold.msa_server import ChainAlignments
 from mufold.pdb import write_pdb
 from mufold.tests._helpers import (
@@ -218,6 +218,18 @@ def test_pairing_key_recognizes_all_standard_header_formats():
     assert has_pairing_keys(["query", "tr|P00001|P1_HUMAN"])
     assert not has_pairing_keys(["query", "UniRef100_P12345\t100\tfoo_bar"])
     assert not has_pairing_keys(["query", "hit_1", "hit_2"])
+
+
+def test_rows_without_keys_pair_by_position_and_never_with_a_taxonomy_id():
+    names: dict[str, int] = {}
+    unkeyed = paired_row_keys(["AC", "AA", "--", "CC"], ["q", "h1", "h2", "h3"])
+    keyed = paired_row_keys(["GH", "GG", "HH", "GI"], ["q", "UniRef100_X_3", "UniRef100_Y_HUMAN", "h"])
+    assert [k is None for k in unkeyed] == [True, False, True, False]
+    assert keyed == [None, "3", "HUMAN", None]
+    assert integer_key("3", names) == 3
+    ids = [integer_key(k, names) for k in (*unkeyed, *keyed) if k is not None]
+    assert len(set(ids)) == 4
+    assert ids == [integer_key(k, names) for k in (*unkeyed, *keyed) if k is not None]
 
 
 _CUSTOM_LIG = Component.from_smiles("CCO", code="XET", seed=0)

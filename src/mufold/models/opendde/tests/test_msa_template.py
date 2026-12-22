@@ -87,6 +87,18 @@ def test_chains_are_laid_out_side_by_side():
     assert float(f["msa_mask"].min()) == 1.0
 
 
+def test_unkeyed_rows_pair_across_chains_but_not_with_taxonomy_ids():
+    a, b, c = "ACDEF", "KLMNP", "GHIKL"
+    rows = _assemble(
+        ChainMsa("protein", a, paired=f">q\n{a}\n>r\nAAAAA\n>r\nCCCCC\n"),
+        ChainMsa("protein", b, paired=f">q\n{b}\n>r\nKKKKK\n>r\nLLLLL\n"),
+        ChainMsa("protein", c, paired=f">q\n{c}\n>UniRef100_X_2\nSSSSS\n"),
+    )["msa"].argmax(-1)
+    paired = rows[1:3]
+    assert (paired[:, :10] != GAP_RESTYPE).all()
+    assert (paired[:, 10:] == GAP_RESTYPE).all()
+
+
 def test_assembling_nothing_is_rejected():
     with pytest.raises(ValueError, match="no alignments"):
         assemble_msa([], np.zeros(0, np.int64))

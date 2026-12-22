@@ -12,7 +12,7 @@ from mufold.models.opendde.data.constants import (
     N_RESTYPES,
 )
 from mufold.models.opendde.data.structure import MolType
-from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
+from mufold.msa import paired_row_keys, pairing_key, parse_fasta
 
 __all__ = [
     "Alignment",
@@ -20,7 +20,6 @@ __all__ = [
     "alignment_from_a3m",
     "assemble_msa",
     "encode_alignment",
-    "species_ids",
     "token_columns",
 ]
 
@@ -127,19 +126,6 @@ class ChainMsa:
     paired: str = ""
 
 
-def species_ids(descriptions: Sequence[str]) -> list[str]:
-    return [pairing_key(d) or "" for d in descriptions]
-
-
-def _paired_species_ids(sequences: Sequence[str], descriptions: Sequence[str]) -> list[str]:
-    """Species/pairing keys for a paired alignment: explicit header keys, or 1-based row indices when unkeyed."""
-    if len(sequences) <= 1:
-        return [""] * len(sequences)
-    if has_pairing_keys(descriptions):
-        return ["", *(pairing_key(d) or "" for d in descriptions[1:])]
-    return ["", *(str(k) if s and not (set(s) <= {"-"}) else "" for k, s in enumerate(sequences[1:], start=1))]
-
-
 @dataclass(slots=True)
 class _Block:
     msa: np.ndarray
@@ -192,8 +178,8 @@ def _raw_msa(
     sequences, descriptions = _records(query, mol_type, a3m, dedup=dedup, depth_limit=depth_limit)
     # Non-polymers are encoded with the protein alphabet: "X" is the unknown residue.
     msa, deletions = encode_alignment(sequences, mol_type if mol_type in _POLYMERS else "protein")
-    ids = _paired_species_ids(sequences, descriptions) if paired else species_ids(descriptions)
-    return _Block(msa, deletions, np.array(ids, dtype=object))
+    keys = paired_row_keys(sequences, descriptions) if paired else map(pairing_key, descriptions)
+    return _Block(msa, deletions, np.array([key or "" for key in keys], dtype=object))
 
 
 def _pair_by_species(paired: list[_Block], max_paired: int, max_per_species: int) -> list[_Block]:

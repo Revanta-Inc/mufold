@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mufold.models.promera.data.ccd import DNA, PROTEIN, RNA, STD_AA, STD_DNA, STD_RNA, TOKEN_INDEX
-from mufold.msa import has_pairing_keys, pairing_key, split_insertions
+from mufold.msa import integer_key, paired_row_keys, split_insertions
 
 __all__ = [
     "MSA",
@@ -51,10 +51,6 @@ type Records = tuple[list[str], list[str]]
 """Sequences and their corresponding descriptions."""
 
 
-_SPECIES_KEY_BASE = 10**12
-_ROW_KEY_BASE = 2 * 10**12
-
-
 def chain_msa(
     unpaired: Records | None,
     paired: Records | None,
@@ -75,22 +71,10 @@ def chain_msa(
 
     if paired is not None:
         p_seqs, p_descs = paired
-        keyed = has_pairing_keys(p_descs)
-        for row_idx, (sequence, description) in enumerate(zip(p_seqs, p_descs, strict=True)):
+        for sequence, key in zip(p_seqs, paired_row_keys(p_seqs, p_descs), strict=True):
             seen.add(sequence.replace("-", "").upper())
-            if row_idx == 0 or not sequence or set(sequence) <= {"-"}:
-                tax = -1
-            elif not keyed:
-                tax = -(_ROW_KEY_BASE + row_idx)
-            else:
-                pk = pairing_key(description)
-                if pk is None:
-                    tax = -1
-                elif pk.isdigit() and int(pk) < _SPECIES_KEY_BASE:
-                    tax = -(int(pk) + 2)
-                else:
-                    tax = -species_map.setdefault(pk, _SPECIES_KEY_BASE + len(species_map) + 2)
-            add(sequence, tax)
+            unpaired_row = key is None or set(sequence) <= {"-"}
+            add(sequence, -1 if unpaired_row else -(integer_key(key, species_map) + 2))
     if unpaired is not None:
         for sequence, description in zip(*unpaired, strict=True):
             dedup = sequence.replace("-", "").upper()
