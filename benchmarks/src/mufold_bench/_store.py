@@ -11,6 +11,7 @@ import math
 import os
 import subprocess
 import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -92,12 +93,16 @@ def default_benchmarks_url(override: str | None = None) -> str:
 @dataclass(frozen=True, slots=True)
 class TableSpec:
     name: str
+    run_cols: tuple[str, ...]
     key_cols: tuple[str, ...]
     schema: Mapping[str, Any]
 
     @property
     def filename(self) -> str:
         return f"{self.name}.parquet"
+
+    def run_key(self, row: Mapping[str, Any], *extra: str) -> tuple[Any, ...]:
+        return tuple(row[c] for c in (*self.run_cols, *extra))
 
 
 _DTYPES: dict[str, Any] = {"i": pl.Int64, "f": pl.Float64, "s": pl.String, "b": pl.Boolean, "lf": pl.List(pl.Float64)}
@@ -109,7 +114,9 @@ def _schema(spec: str, meta: Mapping[str, Any] = {}) -> dict[str, Any]:
 
 
 def _table(name: str, keys: str, cols: str, meta: Mapping[str, Any]) -> TableSpec:
-    return TableSpec(name, tuple(keys.split()), _schema(cols, meta))
+    """``keys`` lists the columns naming a run, then after ``|`` those naming a row within it."""
+    run, _, row = keys.partition("|")
+    return TableSpec(name, tuple(run.split()), (*run.split(), *row.split()), _schema(cols, meta))
 
 
 _JAX_META = _schema("mufold_version highpairformer_version git_sha jax_backend hpf_backend device timestamp")
@@ -119,14 +126,14 @@ _GC = "schema_version:i model target_id binder_length:i seed:i"
 
 ACCURACY_TABLE = _table(
     "accuracy",
-    "device hpf_backend model precision target_id seed sample_idx",
+    "device hpf_backend model precision target_id seed | sample_idx",
     "model precision hpf_backend device target_id category tier num_tokens:i seed:i sample_idx:i rank:i "
     "lddt_ca:f tm_score:f ca_rmsd:f dockq:f i_lddt:f ligand_rmsd:f lddt_pli:f clash_count:i ptm:f iptm:f mean_plddt:f",
     {},
 )
 ENSEMBLE_TABLE = _table(
     "ensemble",
-    "engine device hpf_backend model target precision sampler_precision kernel seed sample_idx",
+    "engine device hpf_backend model target precision sampler_precision kernel seed | sample_idx",
     "schema_version:i engine model target mode sampler precision sampler_precision kernel seed:i batch_size:i "
     "num_samples:i sampling_steps:i msa_depth:i closed_cutoff_a:f sample_idx:i plug_rmsd:f core_rmsd:f clash_count:i "
     "finite:b closed:b wall_s:f trunk_s:f sample_s:f",
@@ -134,21 +141,21 @@ ENSEMBLE_TABLE = _table(
 )
 GRADIENTS_FD_TABLE = _table(
     "gradients_fd",
-    f"{_GK} path",
+    f"{_GK} | path",
     f"{_GC} path status passed:b error value:f grad_norm:f grad_jit_cosine:f grad_jit_rel_l2:f max_dir_rel_err:f "
     "dir_cosine:f dir_rel_l2:f wall_s:f",
     _JAX_META,
 )
 GRADIENTS_PARITY_TABLE = _table(
     "gradients_parity",
-    f"{_GK} path comparison",
+    f"{_GK} | path comparison",
     f"{_GC} path comparison status passed:b error cosine:f norm_ratio:f rel_l2:f max_abs:f finite:b cand_norm:f "
     "ref_norm:f cand_wall_s:f ref_wall_s:f wall_s:f",
     _JAX_META,
 )
 GRADIENTS_DESCENT_TABLE = _table(
     "gradients_descent",
-    f"{_GK} mode",
+    f"{_GK} | mode",
     f"{_GC} mode status passed:b error all_finite:b simplex_valid:b n_steps:i stepsize:f loss_init:f loss_final:f "
     "loss_min:f loss_delta:f loss_curve:lf wall_s:f",
     _JAX_META,
@@ -158,7 +165,7 @@ PERF_INFERENCE_TABLE = _table(
     "device hpf_backend profile model target config msa_mode precision kernel",
     "schema_version:i runner model target config msa_mode recycles:i steps:i samples:i precision kernel seed:i profile "
     "tokens:i atoms:i load_s:f feat_ms:f warmup_wall_s:f warm_wall_runs_s:lf warm_wall_min_s:f warm_wall_med_s:f "
-    "lm_med_s:f trunk_med_s:f diff_med_s:f conf_med_s:f peak_mem_mb:f ptm:f iptm:f plddt:f",
+    "lm_med_s:f trunk_med_s:f diff_med_s:f conf_med_s:f peak_mem_mb:f ptm:f iptm:f plddt:f finite:b",
     _PERF_META,
 )
 PERF_GRADIENTS_TABLE = _table(
@@ -244,11 +251,16 @@ def normalize_df(df: pl.DataFrame, table: TableSpec) -> pl.DataFrame:
 
 
 def merge_dfs(existing: pl.DataFrame | None, incoming: pl.DataFrame, table: TableSpec) -> pl.DataFrame:
-    frames = [normalize_df(f, table) for f in (existing, incoming) if f is not None and not f.is_empty()]
+    """Incoming rows replace every existing row of the same run, not only rows with the same key."""
+    frames = [
+        normalize_df(f, table).with_columns(incoming=pl.lit(new))
+        for f, new in ((existing, False), (incoming, True))
+        if f is not None and not f.is_empty()
+    ]
     if not frames:
         return pl.DataFrame(schema=table.schema)
-    combined = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
-    return combined.unique(subset=list(table.key_cols), keep="last", maintain_order=True)
+    kept = pl.concat(frames).filter(pl.col("incoming") | ~pl.col("incoming").any().over(table.run_cols))
+    return kept.drop("incoming").unique(subset=table.key_cols, keep="last", maintain_order=True)
 
 
 def write_parquet_atomic(df: pl.DataFrame, path: Path) -> Path:
@@ -265,6 +277,16 @@ def upsert_parquet(path: Path, incoming: pl.DataFrame | Sequence[Mapping[str, An
     merged = merge_dfs(pl.read_parquet(path) if path.is_file() else None, inc_df, table)
     write_parquet_atomic(merged, path)
     return merged
+
+
+def finished_runs(path: Path, table: TableSpec, *extra: str) -> Counter[tuple[Any, ...]]:
+    """Rows per finished run, keyed by ``table.run_key(row, *extra)``; a run with an errored row is not finished."""
+    if not path.is_file():
+        return Counter()
+    df, cols = read_table(path, table=table), [*table.run_cols, *extra]
+    if "status" in df.columns:
+        df = df.filter(~(pl.col("status") == "error").any().over(cols))
+    return Counter(df.select(cols).iter_rows())
 
 
 def resolve_source(ref: str | Path) -> tuple[str, str]:

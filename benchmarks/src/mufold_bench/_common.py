@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 
 def parse_csv(spec: str | Sequence[str] | None, *, lower: bool = False) -> list[str]:
@@ -36,6 +38,11 @@ def resolve_csv(
             if item not in out:
                 out.append(item)
     return tuple(out)
+
+
+def natural_key(path: Path) -> list[str | int]:
+    """Sort key that puts ``sample_2`` before ``sample_10``."""
+    return [int(tok) if tok.isdecimal() else tok for tok in re.split(r"(\d+)", str(path))]
 
 
 def trim_a3m(text: str, max_rows: int) -> str:
