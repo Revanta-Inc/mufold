@@ -9,6 +9,7 @@ import pytest
 from highpairformer import jax as hpf_jax
 
 from mufold.convert.load import is_parameter, load_weights_async, to_numpy
+from mufold.nn.scan import prestack
 from mufold.nn.stages import StageCache, partition_params, staged_executables
 
 requires_mlx = pytest.mark.skipif(hpf_jax.active_backend() != "mlx", reason="requires MLX on Apple Silicon GPU")
@@ -93,3 +94,16 @@ def test_direct_mlx_weight_loading_single_copy_and_grad(tmp_path) -> None:
     )
     np.testing.assert_allclose(np.asarray(val_mx), np.asarray(val_ref), atol=1e-3, rtol=1e-3)
     np.testing.assert_allclose(np.asarray(grad_mx), np.asarray(grad_ref), atol=1e-3, rtol=1e-3)
+
+
+@requires_mlx
+def test_prestacking_mlx_blocks_keeps_them_on_mlx() -> None:
+    mx = pytest.importorskip("mlx.core")
+    rng = np.random.default_rng(0)
+    blocks = [_TinyNet(rng.normal(size=(8, n)).astype(np.float32), np.ones(8, np.float32), 0.5) for n in (6, 6, 4)]
+    expected = prestack(blocks, lambda b: (b,))
+    actual = prestack(jax.tree.map(mx.array, blocks), lambda b: (b,))
+    assert [len(group) for group in actual.groups] == [2, 1]
+    assert all(isinstance(leaf, mx.array) for leaf in jax.tree.leaves(actual))
+    for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_array_equal(to_numpy(got), want)

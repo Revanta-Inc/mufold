@@ -86,7 +86,8 @@ def test_a_saved_stacked_encoder_loads_and_runs_like_the_plain_one(models, tmp_p
     def hidden(model):
         return model(IDS, sequence_id=SEQUENCE_ID).last_hidden_state
 
-    np.testing.assert_allclose(hidden(loaded), hidden(plain), atol=1e-5, rtol=1e-5)
+    for encoder in (loaded, loaded.prestacked()):
+        np.testing.assert_allclose(hidden(encoder), hidden(plain), atol=1e-5, rtol=1e-5)
 
 
 def test_hoisted_rotary_stays_bf16_under_autocast_with_fp32_x(models, monkeypatch):
