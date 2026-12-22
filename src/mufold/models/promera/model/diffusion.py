@@ -89,7 +89,6 @@ class DiffusionModule(eqx.Module):
             2 * token_s,
             2 * token_s,
             token_z,
-            fp32_attention=True,
             fp32_residual=True,
             key=keys[4],
         )

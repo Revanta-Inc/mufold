@@ -53,7 +53,6 @@ class AtomTransformer(eqx.Module):
             dim,
             dim_single_cond,
             dim_pairwise,
-            fp32_attention=True,
             fp32_residual=True,
             fp32_conditions=True,
             key=key,
