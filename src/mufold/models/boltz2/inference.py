@@ -104,7 +104,10 @@ __all__ = [
 
 
 class FoldOptions(PredictionOptions, total=False):
-    """Shared prediction options plus Boltz-2 configuration, constraints, templates, MSAs, and affinity."""
+    """Shared prediction options plus Boltz-2 configuration, constraints, templates, MSAs, and affinity.
+
+    ``zero_deletions`` (default False) drops the deletion counts of every MSA row but the query, as Boltz 2.2+ does.
+    """
 
     cfg: InferenceConfig | None
     constraints: Sequence[Constraint]
