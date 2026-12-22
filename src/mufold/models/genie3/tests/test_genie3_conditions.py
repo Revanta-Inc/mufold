@@ -91,11 +91,20 @@ def _scaffold(structure: AtomArray, end: int, total_length: Range | None = None)
     return MotifScaffolding((motif,), (Gap(Range(0, 10)), Place(0)), total_length)
 
 
+def _with_insertion() -> AtomArray:
+    atoms = BINDER.target.copy()
+    atoms.res_id[4:] = 2
+    atoms.ins_code[4:] = "A"
+    return atoms
+
+
 @pytest.mark.parametrize(
     ("condition", "match"),
     [
         (_scaffold(BINDER.target, 3, Range(2, 2)), "total_length is shorter than the motifs"),
         (_scaffold(_with_water("T"), 4), "no protein residue T4"),
+        (_scaffold(_with_insertion(), 2), "T2 differ only by insertion code"),
+        (replace(BINDER, target=_with_insertion(), interface=()), "T2 differ only by insertion code"),
         (replace(BINDER, interface=(Span("A", 1, 1),)), "absent from the target: A1$"),
         (replace(BINDER, interface=(Span("T", 3, 5),)), "absent from the target: T4, T5$"),
         (replace(BINDER, target=_with_water("W"), interface=(Span("W", 4, 4),)), "absent from the target: W4$"),
