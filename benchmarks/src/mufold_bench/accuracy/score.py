@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from rdkit import Chem
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import KDTree
 
-from mufold_bench._common import parse_csv
+from mufold_bench._common import natural_key, parse_csv
 from mufold_bench.accuracy._parsing import (
     LigandChain,
     ParsedStructure,
@@ -492,55 +493,52 @@ def primary_rank_key(category: str, score: StructureScore | Mapping[str, Any]) -
     return float(tm) if tm is not None else -1e9
 
 
-def _find_prediction_groups(preds_dir: Path, target: TargetSpec) -> list[tuple[int | None, Path | None, list[Path]]]:
+class PredictionGroup(NamedTuple):
+    seed: int | None
+    meta: dict[str, Any]
+    files: list[Path]
+
+
+def _read_group(seed: int | None, files: Sequence[Path]) -> PredictionGroup:
+    """Attach ``confidence.json``. The files it lists win over the directory, which may hold samples of older runs."""
+    conf = files[0].parent / "confidence.json"
+    meta = json.loads(conf.read_text("utf-8")) if conf.is_file() else {}
+    group = sorted(files, key=natural_key)
+    if listed := [e["file"] for e in meta.get("samples", []) if e.get("file")]:
+        by_name = {p.name: p for p in files}
+        group = [by_name[name] for name in listed if name in by_name]
+    if sorted(meta.get("ranking") or [0]) != list(range(len(group))):
+        raise ValueError(f"{conf} must rank the {len(group)} samples found next to it, or the top-1 sample is unknown")
+    return PredictionGroup(seed, meta, group)
+
+
+def _find_prediction_groups(preds_dir: Path, target: TargetSpec) -> list[PredictionGroup]:
     stems = {target.target_id.lower(), target.pdb_id.lower()}
-    seed_groups: dict[int, tuple[Path | None, list[Path]]] = {}
-    for child in sorted(preds_dir.iterdir()) if preds_dir.is_dir() else ():
-        if not child.is_dir() or child.name.lower() not in stems:
-            continue
-        for sub in sorted(child.iterdir()):
-            if (
-                sub.is_dir()
-                and sub.name.startswith("seed_")
-                and sub.name[5:].lstrip("-").isdigit()
-                and (cifs := sorted(p for p in sub.iterdir() if p.is_file() and p.suffix.lower() in (".bcif", ".cif")))
-            ):
-                conf = sub / "confidence.json"
-                seed_groups[int(sub.name[5:])] = (conf if conf.is_file() else None, cifs)
-    if seed_groups:
-        return [(s, c, files) for s, (c, files) in sorted(seed_groups.items())]
+    structures = [p for p in preds_dir.rglob("*") if p.is_file() and p.suffix.lower() in (".bcif", ".cif")]
+    by_seed: dict[int, list[Path]] = {}
+    for p in structures:
+        rel = p.relative_to(preds_dir).parts
+        if len(rel) == 3 and rel[0].lower() in stems and (m := re.fullmatch(r"seed_(-?\d+)", rel[1])):
+            by_seed.setdefault(int(m[1]), []).append(p)
+    if by_seed:
+        return [_read_group(seed, files) for seed, files in sorted(by_seed.items())]
 
     flat = [
         p
-        for p in sorted(preds_dir.rglob("*"))
-        if p.is_file()
-        and p.suffix.lower() in (".bcif", ".cif")
-        and (
-            p.stem.lower() in stems
-            or p.parent.name.lower() in stems
-            or any(p.stem.lower().startswith((f"{s}_", f"{s}-")) for s in stems)
-        )
+        for p in structures
+        if p.stem.lower() in stems
+        or p.parent.name.lower() in stems
+        or any(p.stem.lower().startswith((f"{s}_", f"{s}-")) for s in stems)
     ]
-    if not flat:
-        return []
-    conf = flat[0].parent / "confidence.json"
-    return [(None, conf if conf.is_file() else None, flat)]
+    return [_read_group(None, flat)] if flat else []
 
 
-def _merge_confidence(
-    pred_files: Sequence[Path], sample_scores: Sequence[StructureScore], conf_path: Path | None
-) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
-    meta = json.loads(conf_path.read_text("utf-8")) if conf_path is not None and conf_path.is_file() else {}
-    by_file = {str(e["file"]): e for e in meta.get("samples", []) if isinstance(e, dict) and e.get("file")}
-    merged: list[dict[str, Any]] = []
-    for pfile, sc in zip(pred_files, sample_scores, strict=True):
-        row = sc.to_dict()
-        if (cent := by_file.get(pfile.name)) is not None:
-            row.update({k: cent[k] for k in ("ptm", "iptm", "mean_plddt") if k in cent})
-        merged.append(row)
-    ranking = meta.get("ranking")
-    top1_idx = int(ranking[0]) if isinstance(ranking, list) and ranking and 0 <= int(ranking[0]) < len(merged) else 0
-    return merged, top1_idx, meta
+def _merge_confidence(group: PredictionGroup, sample_scores: Sequence[StructureScore]) -> list[dict[str, Any]]:
+    by_file = {e.get("file"): e for e in group.meta.get("samples", [])}
+    return [
+        sc.to_dict() | {k: v for k, v in by_file.get(p.name, {}).items() if k in ("ptm", "iptm", "mean_plddt")}
+        for p, sc in zip(group.files, sample_scores, strict=True)
+    ]
 
 
 def accuracy_record_to_rows(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -585,17 +583,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     cache_dir = default_cache_dir(args.cache_dir)
     wanted = parse_csv(args.targets) or None
 
+    found = [(t, _find_prediction_groups(args.preds_dir, t)) for t in manifest.select(suite="full", targets=wanted)]
     all_rows, scored = [], 0
-    for target in manifest.select(suite="full", targets=wanted):
-        if not (groups := _find_prediction_groups(args.preds_dir, target)):
+    for target, groups in found:
+        if not groups:
             continue
         truth_path = ensure_target_files(
             manifest, target, cache_dir=cache_dir, include_msa=False, local_only=args.local_only
         )[target.truth_path]
-        for seed, conf_path, pred_files in groups:
-            scores = [score_structure(truth_path, pf, target=target) for pf in pred_files]
-            merged, top1_idx, meta = _merge_confidence(pred_files, scores, conf_path)
-            top1, rec_seed = merged[top1_idx], (seed if seed is not None else meta.get("seed"))
+        for group in groups:
+            meta = group.meta
+            merged = _merge_confidence(group, [score_structure(truth_path, pf, target=target) for pf in group.files])
+            ranking = meta.get("ranking") or [0]
+            top1, rec_seed = merged[ranking[0]], (group.seed if group.seed is not None else meta.get("seed"))
             record: dict[str, Any] = {
                 "target_id": target.target_id,
                 "category": target.category,
@@ -605,7 +605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "precision": args.precision or meta.get("precision") or "unknown",
                 "seed": int(rec_seed) if rec_seed is not None else 0,
                 "samples": merged,
-                "ranking": meta.get("ranking") or list(range(len(merged))),
+                "ranking": ranking,
             }
             all_rows.extend(accuracy_record_to_rows(record))
             scored += 1

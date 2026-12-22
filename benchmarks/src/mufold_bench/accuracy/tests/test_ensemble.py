@@ -9,6 +9,7 @@ from typing import Any
 import biotite.structure as struc
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from mufold.cif import write_bcif
 from mufold_bench._store import ENSEMBLE_TABLE, upsert_parquet
@@ -27,14 +28,6 @@ from mufold_bench.accuracy.ensemble import (
 )
 
 _AA1_TO_3 = {v: k for k, v in _AA3_TO_1.items() if k != "MSE"}
-
-
-def _rotation_matrix(axis: np.ndarray, angle_rad: float) -> np.ndarray:
-    u = axis / np.linalg.norm(axis)
-    c, s = math.cos(angle_rad), math.sin(angle_rad)
-    ux, uy, uz = u
-    k = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=np.float64)
-    return c * np.eye(3) + s * k + (1.0 - c) * np.outer(u, u)
 
 
 def _synthetic_tesk2_ca(seed: int = 7) -> np.ndarray:
@@ -88,7 +81,7 @@ def _make_record(
 
 def test_kabsch_core_alignment_and_plug_rmsd_math() -> None:
     ref_ca = _synthetic_tesk2_ca()
-    R, t = _rotation_matrix(np.array([1.0, -2.0, 0.5]), 1.23), np.array([42.0, -17.5, 9.25])
+    R, t = Rotation.from_rotvec([0.5, -1.1, 0.3]).as_matrix(), np.array([42.0, -17.5, 9.25])
 
     plug_r, core_r, finite = score_ca_sample(ref_ca, ref_ca @ R.T + t)
     assert finite
@@ -183,9 +176,10 @@ def test_paired_gates_auto_detect_pass_and_fail(tmp_path: Path) -> None:
     _, gates_drift, _ = evaluate_ensemble_gates(base, cand_drift)
     assert not next(g for g in gates_drift if g.name == "Median paired |d plug RMSD|").passed
 
-    base_pq, ok_pq, fail_pq = tmp_path / "base.parquet", tmp_path / "ok.parquet", tmp_path / "fail.parquet"
+    base_pq, ok_pq, fail_pq, nan_pq = (tmp_path / f"{n}.parquet" for n in ("base", "ok", "fail", "nan"))
     out_md = tmp_path / "report.md"
-    for p, rec in ((base_pq, base), (ok_pq, cand_ok), (fail_pq, cand_drift)):
+    cand_nan = _make_record(base_plug, all_finite=False)
+    for p, rec in ((base_pq, base), (ok_pq, cand_ok), (fail_pq, cand_drift), (nan_pq, cand_nan)):
         upsert_parquet(p, ensemble_record_to_rows(rec), ENSEMBLE_TABLE)
 
     md, passed = render_ensemble_report(base, cand_ok, baseline_label="fp32", candidate_label="bf16")
@@ -193,4 +187,5 @@ def test_paired_gates_auto_detect_pass_and_fail(tmp_path: Path) -> None:
     assert "TESK2 WT Equilibrium Ensemble Report" in md
     assert main(["report", "--baseline", str(base_pq), "--candidate", str(ok_pq), "--out", str(out_md)]) == 0
     assert out_md.is_file()
-    assert main(["report", "--baseline", str(base_pq), "--candidate", str(fail_pq), "--paired"]) == 1
+    for bad_pq in (fail_pq, nan_pq):
+        assert main(["report", "--baseline", str(base_pq), "--candidate", str(bad_pq), "--paired"]) == 1

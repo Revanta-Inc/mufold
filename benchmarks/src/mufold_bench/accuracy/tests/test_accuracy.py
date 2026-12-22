@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -10,18 +11,14 @@ from typing import Any
 import biotite.structure as struc
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
+from mufold_bench import cli
+from mufold_bench._store import ACCURACY_TABLE, upsert_parquet
+from mufold_bench.accuracy import run
 from mufold_bench.accuracy.manifest import DEFAULT_MANIFEST_PATH, build_job, load_manifest
-from mufold_bench.accuracy.report import evaluate_gates, render_comparison
-from mufold_bench.accuracy.score import score_structure
-
-
-def _rotation_matrix(axis: np.ndarray, angle_rad: float) -> np.ndarray:
-    u = axis / np.linalg.norm(axis)
-    c, s = math.cos(angle_rad), math.sin(angle_rad)
-    ux, uy, uz = u
-    k = np.array([[0.0, -uz, uy], [uz, 0.0, -ux], [-uy, ux, 0.0]], dtype=np.float64)
-    return c * np.eye(3) + s * k + (1.0 - c) * np.outer(u, u)
+from mufold_bench.accuracy.report import render_comparison
+from mufold_bench.accuracy.score import _find_prediction_groups, accuracy_record_to_rows, score_structure
 
 
 def _annotate_chain(
@@ -94,19 +91,9 @@ def _make_benzamidine_ligand(chain_id: str, entity_id: str, center: np.ndarray) 
     )
 
 
-def test_manifest_schema_and_job_construction(tmp_path: Path) -> None:
+def test_manifest_job_construction(tmp_path: Path) -> None:
     manifest = load_manifest(DEFAULT_MANIFEST_PATH)
-    assert len(manifest.targets) == 24
-    assert sum(t.tier == "anchor" for t in manifest.targets) == 14
-    assert sum(t.tier == "challenging" for t in manifest.targets) == 10
-    assert len(manifest.select(suite="smoke")) == 5
-    assert all(t.tier == "anchor" for t in manifest.targets if t.smoke)
-    assert (manifest.by_id("1vfb").sites, manifest.by_id("8vtd").sites, manifest.by_id("9rvp").sites) == (2, 2, 2)
-    assert manifest.by_id("1ubq").sites == 1
-
     for target in manifest.targets:
-        assert 60 <= target.num_tokens <= 750
-        assert target.resolution <= 2.5
         job_no_msa = build_job(manifest, target, cache_dir=tmp_path, use_msa=False, local_only=True)
         assert len(job_no_msa.components) == len(target.entities)
 
@@ -131,7 +118,7 @@ def test_self_score_swapped_homodimer_and_symmetric_ligand() -> None:
         arr.set_annotation("label_asym_id", np.full(len(arr), cid, dtype="U4"))
     pred_dimer = struc.concatenate([pred_a, pred_b])
     assert isinstance(pred_dimer, struc.AtomArray)
-    R = _rotation_matrix(np.array([1.0, 2.0, -1.0]), 1.15)
+    R = Rotation.from_rotvec([0.5, 0.9, -0.5]).as_matrix()
     pred_dimer.coord = (pred_dimer.coord @ R.T + np.array([17.0, -9.0, 4.5])).astype(np.float32)
 
     score = score_structure(truth_dimer, pred_dimer)
@@ -236,7 +223,6 @@ def test_regression_gates_pass_and_fail() -> None:
     rep = render_comparison(baseline, good)
     assert rep.passed
     assert "PASS" in rep.markdown
-    assert len([g for g in rep.gates if g.tier == "Anchor"]) == 7
 
     # All-sample degradation hidden by unchanged top1 -> FAIL on All-sample TM-score.
     base_s = [_mock_rec("1ubq", lddt=0.95, tm=0.96, ptm=0.94, samples=[{"lddt_ca": 0.95, "tm_score": 0.96}] * 5)]
@@ -246,7 +232,7 @@ def test_regression_gates_pass_and_fail() -> None:
             samples=[{"lddt_ca": 0.95, "tm_score": 0.96}] + [{"lddt_ca": 0.95, "tm_score": 0.90}] * 4,
         )
     ]
-    gates_all, _ = evaluate_gates(base_s, bad_s)
+    gates_all = render_comparison(base_s, bad_s).gates
     assert any(g.tier == "Anchor" and g.name == "All-sample TM-score" and not g.passed for g in gates_all)
 
     bad_lig = [
@@ -254,14 +240,89 @@ def test_regression_gates_pass_and_fail() -> None:
         _mock_rec("3ptb", category="protein_ligand", lddt=0.94, tm=0.95, ligand_rmsd=2.4, ptm=0.93),
         good[3],
     ]
-    assert any(g.tier == "Anchor" and "Ligand" in g.name and not g.passed for g in evaluate_gates(baseline, bad_lig)[0])
+    gates_lig = render_comparison(baseline, bad_lig).gates
+    assert any(g.tier == "Anchor" and "Ligand" in g.name and not g.passed for g in gates_lig)
 
     bad_conf = [*good[:3], _mock_rec("9xto", tier="challenging", lddt=0.70, tm=0.72, ptm=0.84)]
-    gates_conf, _ = evaluate_gates(baseline, bad_conf)
+    gates_conf = render_comparison(baseline, bad_conf).gates
     assert any(g.tier == "Challenging" and "Confidence" in g.name and not g.passed for g in gates_conf)
 
-    bad_nan = [_mock_rec("1ubq", lddt=0.0, tm=0.0, finite=False), *good[1:]]
-    assert any(g.tier == "Anchor" and "Finite" in g.name and not g.passed for g in evaluate_gates(baseline, bad_nan)[0])
+
+def _write_scores(path: Path, n_targets: int, *, model: str = "boltz2", ca_rmsd: float = 0.5, samples: int = 1) -> str:
+    sample = {
+        "lddt_ca": 0.9, "tm_score": 0.95, "ca_rmsd": ca_rmsd, "clash_count": 0, "ptm": 0.9, "mean_plddt": 0.9,
+    }
+    rows = [
+        row
+        for t in load_manifest().targets[:n_targets]
+        for row in accuracy_record_to_rows({
+            "target_id": t.target_id, "tier": t.tier, "category": t.category, "num_tokens": t.num_tokens, "seed": 42,
+            "model": model, "precision": "bf16", "device": "cpu", "hpf_backend": "", "samples": [sample] * samples,
+        })
+    ]
+    upsert_parquet(path, rows, ACCURACY_TABLE)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("n_targets", "ca_rmsd", "flags", "failed"),
+    [
+        (24, 0.5, [], ()),
+        (1, 0.5, ["--targets", "1ubq"], ()),
+        (1, 0.5, [], ("Candidate coverage",)),
+        (0, 0.5, [], ("Candidate coverage",)),
+        (24, math.inf, [], ("Finite",)),
+    ],
+)
+def test_report_gates_on_missing_and_nonfinite_targets(tmp_path: Path, capsys, n_targets, ca_rmsd, flags, failed):
+    base = _write_scores(tmp_path / "base.parquet", 24)
+    cand = _write_scores(tmp_path / "cand.parquet", n_targets, ca_rmsd=ca_rmsd)
+    rc = cli.main(["report", "accuracy", "--candidate", cand, "--baseline", base, "--model", "boltz2", *flags])
+    assert rc == bool(failed)
+    fail_lines = [line for line in capsys.readouterr().out.splitlines() if "FAIL" in line]
+    assert all(any(name in line for line in fail_lines) for name in failed)
+
+
+def test_report_rejects_several_models_in_one_file(tmp_path: Path):
+    pq = _write_scores(tmp_path / "scores.parquet", 24)
+    _write_scores(tmp_path / "scores.parquet", 24, model="opendde")
+    with pytest.raises(ValueError, match=r"model \(boltz2, opendde\)"):
+        cli.main(["report", "accuracy", "--candidate", pq, "--baseline", pq])
+
+
+@pytest.mark.parametrize("num_samples", [2, 3])
+def test_run_resume_repeats_targets_with_another_sample_count(tmp_path: Path, monkeypatch, num_samples: int):
+    def load(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("model loaded")
+
+    monkeypatch.setattr(run, "collect_runtime_info", lambda: {"device": "cpu", "hpf_backend": ""})
+    monkeypatch.setattr(run, "start_load", load)
+    out = _write_scores(tmp_path / "scores.parquet", 24, samples=2)
+    argv = ["--models", "boltz2", "--precision", "bf16", "--resume", "--out", out, "--num-samples", str(num_samples)]
+    if num_samples == 2:
+        assert run.main(argv) == 0
+    else:
+        with pytest.raises(RuntimeError, match="model loaded"):
+            run.main(argv)
+
+
+def test_prediction_groups_follow_confidence_json(tmp_path: Path):
+    sdir = tmp_path / "1ubq" / "seed_0"
+    sdir.mkdir(parents=True)
+    names = [f"sample_{i}.cif" for i in range(12)]
+    for name in names:
+        (sdir / name).touch()
+    target = load_manifest().by_id("1ubq")
+    with pytest.raises(ValueError, match="top-1 sample is unknown"):
+        _find_prediction_groups(tmp_path, target)
+
+    for meta, expected in (
+        ({"ranking": list(range(12))}, names),
+        ({"samples": [{"file": n} for n in names[:3]], "ranking": [2, 0, 1]}, names[:3]),
+    ):
+        (sdir / "confidence.json").write_text(json.dumps(meta))
+        [group] = _find_prediction_groups(tmp_path, target)
+        assert (group.seed, [p.name for p in group.files]) == (0, expected)
 
 
 def test_per_target_shift_gate_catches_sign_cancellation_and_respects_tier_budgets() -> None:

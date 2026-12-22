@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from mufold_bench._report import emit_markdown, fmt_float, md_gate_table, md_table, read_filtered_table, source_label
-from mufold_bench.accuracy.manifest import manifest_sites
+from mufold_bench._common import parse_csv
+from mufold_bench._report import (
+    Coverage,
+    emit_markdown,
+    fmt_float,
+    md_gate_table,
+    md_table,
+    read_filtered_table,
+    source_label,
+)
+from mufold_bench.accuracy.manifest import load_manifest, manifest_sites, supported_targets
 
 _TIER_GATES: dict[str, dict[str, float]] = {
     "anchor": {
@@ -99,7 +108,11 @@ def df_to_accuracy_records(df: Any) -> list[dict[str, Any]]:
         rows = grp.sort("sample_idx").to_dicts()
         first = rows[0]
         rec = {k: v for k, v in first.items() if k not in _SAMPLE_ONLY}
-        samples = [{k: row[k] for k in _SAMPLE_FIELDS} for row in rows]
+        # The scorer gives a non-finite structure an infinite CA RMSD.
+        samples = [
+            {**{k: row[k] for k in _SAMPLE_FIELDS}, "finite_coords": row["ca_rmsd"] not in (None, np.inf)}
+            for row in rows
+        ]
         ranking = [i for _, i in sorted((r["rank"] if r["rank"] is not None else i, i) for i, r in enumerate(rows))]
         cat = str(first.get("category") or "")
         best_idx = max(range(len(samples)), key=lambda i: primary_rank_key(cat, samples[i]))
@@ -123,6 +136,7 @@ def load_records(
         source,
         table=ACCURACY_TABLE,
         filters={"model": model, "precision": precision, "hpf_backend": hpf_backend, "device": device},
+        single=("model", "precision", "hpf_backend", "device"),
     )
     return df_to_accuracy_records(df)
 
@@ -349,7 +363,7 @@ def _find_tier_shifts(
     return shifts, notes
 
 
-def _evaluate_gates_detailed(
+def _evaluate_gates(
     matched_base: Sequence[Mapping[str, Any]], matched_cand: Sequence[Mapping[str, Any]]
 ) -> tuple[tuple[GateResult, ...], tuple[str, ...], tuple[TargetShift, ...], _TierStats]:
     gates: list[GateResult] = []
@@ -441,12 +455,13 @@ def _evaluate_gates_detailed(
     return tuple(gates), tuple(warnings), tuple(shifts), tier_stats
 
 
-def evaluate_gates(
-    baseline_records: Sequence[Mapping[str, Any]], candidate_records: Sequence[Mapping[str, Any]]
-) -> tuple[tuple[GateResult, ...], tuple[str, ...]]:
-    """Evaluate all Anchor and Challenging threshold checks on matched (target, seed) pairs."""
-    gates, warnings, _, _ = _evaluate_gates_detailed(*_match_records(baseline_records, candidate_records))
-    return gates, warnings
+def _coverage(
+    records: Sequence[Mapping[str, Any]], targets: Collection[str], seed_source: Sequence[Mapping[str, Any]]
+) -> Coverage:
+    """Every target is expected for every seed that ``seed_source`` scored at least once."""
+    seeds = sorted({int(r.get("seed", 0)) for r in seed_source})
+    finished = {(str(r["target_id"]), int(r.get("seed", 0))) for r in records if _is_ok(r)}
+    return Coverage.of(((t, s) for t in targets for s in seeds), finished)
 
 
 def _fmt_std_delta(ct: Mapping[str, Any], bt: Mapping[str, Any], key: str, digits: int = 3) -> str:
@@ -459,12 +474,20 @@ def render_comparison(
     baseline_records: Sequence[Mapping[str, Any]],
     candidate_records: Sequence[Mapping[str, Any]],
     *,
+    targets: Collection[str] | None = None,
     baseline_label: str = "baseline",
     candidate_label: str = "candidate",
 ) -> ComparisonReport:
-    """Render Anchor vs. Challenging Markdown tables and check verdict."""
+    """Render Anchor vs. Challenging Markdown tables and check verdict. ``targets`` defaults to the baseline's."""
+    if targets is None:
+        targets = list(dict.fromkeys(str(r["target_id"]) for r in baseline_records))
+    baseline_records = [r for r in baseline_records if r["target_id"] in targets]
+    candidate_records = [r for r in candidate_records if r["target_id"] in targets]
     matched_base, matched_cand = _match_records(baseline_records, candidate_records)
-    gates, warnings, shifts, tier_stats = _evaluate_gates_detailed(matched_base, matched_cand)
+    gates, warnings, shifts, tier_stats = _evaluate_gates(matched_base, matched_cand)
+    for role, records in (("Baseline", baseline_records), ("Candidate", candidate_records)):
+        coverage = _coverage(records, targets, candidate_records or baseline_records)
+        gates = (GateResult("All", f"{role} coverage", coverage.complete, str(coverage)), *gates)
     base_targets, cand_targets = _aggregate_by_target(matched_base), _aggregate_by_target(matched_cand)
     n_seeds = len({int(r.get("seed", 0)) for r in matched_cand}) if matched_cand else 0
 
@@ -589,9 +612,9 @@ def render_comparison(
     return ComparisonReport(markdown="\n".join(lines) + "\n", gates=gates, warnings=warnings, shifts=shifts)
 
 
-def render_summary(records: Sequence[Mapping[str, Any]], *, label: str = "candidate") -> str:
+def render_summary(records: Sequence[Mapping[str, Any]], *, targets: Collection[str], label: str = "candidate") -> str:
     """Render a standalone Markdown summary table for a single run."""
-    rows = []
+    rows, records = [], [r for r in records if r["target_id"] in targets]
     for tier in ("anchor", "challenging"):
         if not (sub := [r for r in records if r.get("tier") == tier]):
             continue
@@ -615,6 +638,8 @@ def render_summary(records: Sequence[Mapping[str, Any]], *, label: str = "candid
     lines = [
         f"# Structural Accuracy Summary (`{label}`)",
         "",
+        f"- **Coverage**: {_coverage(records, targets, records)}",
+        "",
         *md_table(("Tier", "N:", "lDDT-CA:", "TM-score:", "Best-5 TM:", "DockQ:", "Lig <2A:", "pTM:"), rows),
     ]
     return "\n".join(lines) + "\n"
@@ -625,8 +650,11 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     p.add_argument("--baseline", type=str, default=None)
     p.add_argument("--candidate", type=str, required=True)
     p.add_argument("--model", type=str, default=None)
+    p.add_argument("--suite", choices=("smoke", "full"), default="full", help="Targets the run must have scored.")
+    p.add_argument("--targets", type=str, default=None, help="Comma-separated target IDs, instead of --suite.")
     p.add_argument("--precision", type=str, default=None)
     p.add_argument("--baseline-precision", type=str, default=None)
+    p.add_argument("--baseline-device", type=str, default=None)
     p.add_argument("--hpf-backend", type=str, default=None)
     p.add_argument("--device", type=str, default=None)
     p.add_argument("--out", type=Path, default=None)
@@ -639,15 +667,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.candidate, model=args.model, precision=args.precision, hpf_backend=args.hpf_backend, device=args.device
     )
     cand_label = source_label(args.candidate, args.model, args.precision)
+    model = cand[0]["model"] if cand else args.model or ""
+    selected = load_manifest().select(suite=args.suite, targets=parse_csv(args.targets) or None)
+    targets = [t.target_id for t in supported_targets(model, selected)]
     if args.baseline is None:
-        md, rc = render_summary(cand, label=cand_label), 0
+        md, rc = render_summary(cand, targets=targets, label=cand_label), 0
     else:
         base_prec = args.baseline_precision or args.precision
-        base_dev = None if args.baseline.startswith(("http://", "https://", "r2:baselines/")) else args.device
-        base = load_records(args.baseline, model=args.model, precision=base_prec, device=base_dev)
+        base = load_records(args.baseline, model=model, precision=base_prec, device=args.baseline_device)
         rep = render_comparison(
             base,
             cand,
+            targets=targets,
             baseline_label=source_label(args.baseline, args.model, base_prec),
             candidate_label=cand_label,
         )
