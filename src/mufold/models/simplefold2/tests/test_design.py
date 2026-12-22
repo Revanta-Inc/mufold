@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from mufold import Assembly, Ligand, Protein
-from mufold.design import BinderTargetContact, BinderTargetPAE, HelixLoss, IPTMLoss, PLDDTLoss, WithinBinderContact
+from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PLDDTLoss, WithinBinderContact
+from mufold.design.optimizers import batch_value_and_grad
+from mufold.design.validation import check_directional_derivatives, tangent_direction
 from mufold.models.esmc.config import EsmcConfig
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.simplefold2.data.featurize import features_for_job
@@ -19,13 +21,8 @@ from mufold.models.simplefold2.design_features import (
 )
 from mufold.models.simplefold2.inference import embed, prepare
 from mufold.models.simplefold2.tests._tiny import spread_tree, tiny_confidence_model, tiny_e1_model, tiny_model
+from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.tests._helpers import BackboneLoss, one_hot_sequence, soft_probabilities
-
-
-@pytest.fixture(autouse=True, scope="module")
-def highest_precision():
-    with jax.default_matmul_precision("highest"):
-        yield
 
 
 @functools.cache
@@ -47,17 +44,16 @@ def templates():
     return build_atom_templates()
 
 
-def _job(binder="WARCK", *, ligand: str | None = "ATP"):
-    extra = (Ligand(ligand, ids="L"),) if ligand else ()
-    return features_for_job(Assembly((Protein("DCEN", ids="T"), Protein(binder, ids="B"), *extra)))
+def _job(binder):
+    return features_for_job(Assembly((Protein("DCEN", ids="T"), Protein(binder, ids="B"), Ligand("ATP", ids="L"))))
 
 
-def _make_loss(templates, objective, *, ligand="ATP", **kw):
+def _make_loss(templates, objective, *, kernel="xla", **kw):
     model, conf = _bundle()
-    base = _job("GGGGG", ligand=ligand)
+    base = _job("GGGGG")
     feats = SimpleFold2DesignFeatures(base, binder_rows_of_chain(base, "B"), templates=templates, straight_through=())
     return SimpleFold2DesignLoss(
-        model, feats, confidence_model=conf, output_loss=objective, kernel="xla", trunk_precision="fp32", **kw
+        model, feats, confidence_model=conf, output_loss=objective, kernel=kernel, trunk_precision="fp32", **kw
     )
 
 
@@ -92,18 +88,16 @@ def test_hard_lm_drops_plm_gradients_while_keeping_restype_gradients(templates):
     assert not np.allclose(np.asarray(grads[0]), np.asarray(grads[1]), atol=1e-6)
 
 
-def test_combined_backbone_and_helix_loss_with_confidence_model(templates):
-    loss = _make_loss(
-        templates,
-        BackboneLoss(scale=1e-3) + HelixLoss(),
-        ligand=None,
-        sampling_steps=2,
-        coordinate_gradients=True,
-        remat=True,
-        lm_input="soft",
-    )
-    val, grad = jax.value_and_grad(lambda p: loss.evaluate_one(p, key=jax.random.key(2))[0])(
-        soft_probabilities("WARCK")
-    )
-    assert np.isfinite(float(val))
-    assert float(jnp.linalg.norm(grad)) > 1e-6
+@pytest.mark.parametrize(
+    "objective",
+    [BackboneLoss(), BinderTargetContact(contact_distance=20.0) + PLDDTLoss() + BinderTargetPAE()],
+    ids=["backbone", "confidence"],
+)
+def test_gradient_on_the_active_backend_matches_finite_differences(templates, objective):
+    x, keys = soft_probabilities("WARCK")[None], jax.random.split(jax.random.key(2), 1)
+    with jax.default_device(None):
+        loss = _make_loss(templates, objective, kernel="auto", sampling_steps=2, coordinate_gradients=True)
+        grad = batch_value_and_grad(loss, x, keys)[1]
+        check_directional_derivatives(
+            lambda p: batch_value_and_grad(loss, p, keys)[0][0][0], x, grad, tangent_direction(grad), rtol=0.01
+        )

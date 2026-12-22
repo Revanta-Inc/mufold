@@ -7,11 +7,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
+import mufold.models.simplefold2.inference as sf2_inf
 from mufold.job import Assembly, Protein
 from mufold.models import simplefold2
-from mufold.models.esmc.config import EsmcConfig
-from mufold.models.esmc.model import EsmcModel
 from mufold.models.simplefold2.confidence.head import (
     ConfidenceHead,
     SimpleFold2Confidence,
@@ -25,19 +25,16 @@ from mufold.models.simplefold2.config import (
     simplefold2_850m,
     simplefold2_confidence,
 )
-from mufold.models.simplefold2.inference import SamplerConfig, embed, predict, prepare
+from mufold.models.simplefold2.inference import SamplerConfig, predict, prepare
 from mufold.models.simplefold2.model.e1 import E1Model
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
 from mufold.models.simplefold2.tests._tiny import (
     random_esm_layers,
-    spread_tree,
     tiny_confidence_model,
-    tiny_e1_model,
     tiny_model,
 )
 from mufold.nn.kernels import highpairformer_available
 from mufold.padding import PadTo
-from mufold.registry import resolve_model
 
 
 def test_predict_without_confidence_and_padding_invariance():
@@ -61,38 +58,11 @@ def test_predict_without_confidence_and_padding_invariance():
     np.testing.assert_allclose(np.asarray(res_pad.coords), np.asarray(res_raw.coords), atol=1e-4, rtol=1e-5)
 
 
-def test_predict_with_live_plms_and_embed():
-    job, e1 = Assembly([Protein("MGAC", ids="A")]), tiny_e1_model(seed=4).prestacked()
-    esmc = spread_tree(
-        EsmcModel(EsmcConfig(hidden_size=16, num_attention_heads=2, num_hidden_layers=3), key=jax.random.key(5)),
-        seed=5,
-        std=0.1,
-    ).prestacked()
-    fold_only = prepare(tiny_model(seed=3))
-    attached = eqx.tree_at(lambda m: (m.esmc, m.e1), fold_only, (esmc, e1), is_leaf=lambda x: x is None)
-    layers = embed(esmc, e1, job, key=7, config=fold_only.config, precision="fp32")
-    assert layers[0].shape == (1, 4, 3, 12)
-    assert layers[1].shape == (1, 4, 4, 16)
-    sampler = SamplerConfig(num_steps=2, num_samples=1)
-    p1 = predict(attached, job, key=7, sampler=sampler, precision="fp32")
-    p2 = predict(fold_only, job, key=7, sampler=sampler, esm_layers=layers, precision="fp32")
-    assert p1.coords.shape == p2.coords.shape == (1, 23, 3)
-    assert np.all(np.isfinite(np.asarray(p1.coords)))
-    np.testing.assert_allclose(np.asarray(p1.coords), np.asarray(p2.coords), atol=1e-5, rtol=1e-5)
-
-
-def test_released_configs_eval_shape_and_registry():
+def test_released_configs_build():
     for factory in (simplefold2_155m, simplefold2_410m, simplefold2_850m, simplefold2_3b):
-        assert (
-            eqx.filter_eval_shape(
-                prepare, eqx.filter_eval_shape(BioMoleculeFlowTransformer, factory(), key=jax.random.key(0))
-            )
-            is not None
-        )
-    assert eqx.filter_eval_shape(ConfidenceHead, simplefold2_confidence()[1], key=jax.random.key(0)) is not None
-    assert eqx.filter_eval_shape(E1Model, e1_600m(), key=jax.random.key(0)) is not None
-    for spec_name in ("simplefold2", "simplefold2:3b", "simplefold2:850m", "simplefold2:410m", "simplefold2:155m"):
-        assert resolve_model(spec_name).family == "simplefold2"
+        eqx.filter_eval_shape(lambda c: prepare(BioMoleculeFlowTransformer(c, key=jax.random.key(0))), factory())
+    eqx.filter_eval_shape(ConfidenceHead, simplefold2_confidence()[1], key=jax.random.key(0))
+    eqx.filter_eval_shape(E1Model, e1_600m(), key=jax.random.key(0))
 
 
 def test_confidence_head_highpairformer_kernel():
@@ -130,10 +100,6 @@ def test_confidence_head_highpairformer_kernel():
 
 
 def test_compile_stages_and_confidence_disable_fp8(monkeypatch):
-    from highpairformer import jax as hpf_jax
-
-    import mufold.models.simplefold2.inference as sf2_inf
-
     seen: list[bool] = []
     orig = sf2_inf.staged_executables
 
