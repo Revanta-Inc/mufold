@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.tmol import MinimizationOptions, minimize, prepare, relax
+from mufold.tmol import MinimizationOptions, PoseStack, minimize, prepare, relax, relax_batch
 from mufold.tmol.nonbonded import REFERENCE_REVISION
 from mufold.tmol.tests.test_nonbonded import structure
 
@@ -187,6 +187,11 @@ def test_invalid_layout_mask_and_initial_derivatives_raise():
         relax(system, coordinates=jnp.zeros((1, 3)))
     with pytest.raises(ValueError, match="boolean mask"):
         relax(system, movable=np.ones(len(system.coordinates), np.int32))
+    with pytest.raises(ValueError, match="record_trajectory"):
+        relax_batch(
+            PoseStack.from_coordinates(system, system.coordinates[None]),
+            options=MinimizationOptions(record_trajectory=True),
+        )
     with pytest.raises(ValueError, match="finite"):
         minimize(jnp.sum, jnp.array([jnp.nan]))
     with pytest.raises(FloatingPointError, match="initial"):
