@@ -54,12 +54,9 @@ Defaults: `recycling_steps=3` (4 passes), `sampling_steps=200`, `num_samples=5`.
 - **Epitopes**: pass `epitopes={"A": [12, 13, 14]}` (1-based residue indices).
 - **Taxonomy & distance conditioning**: pass `taxonomy=` or `conditioning=`
   (`DistanceConditioning`) to `predict()` or `features_for_job()`.
-- **Pair-state steering**: call `promera.steered_predict(model, job, objective=...)`
-  ([docs/steering.md](../../../../docs/steering.md)).
+- **Pair-state steering**: call `promera.steered_predict(model, job, objective=...)`.
 
 ### Sequence design
-
-See [docs/promera-design.md](../../../../docs/promera-design.md) for full details:
 
 ```python
 from mufold.models.promera import features_for_job, load_model
