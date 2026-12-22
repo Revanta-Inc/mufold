@@ -11,13 +11,14 @@ from tensorferry import exists
 
 from mufold.convert import load_weights
 from mufold.models.boltz2.config import boltz2_affinity
+from mufold.models.boltz2.data.features import pad_features
 from mufold.models.boltz2.model.affinity import (
     AffinityModule,
     affinity_modules,
     affinity_pair_mask,
     predict_affinity,
 )
-from mufold.models.boltz2.tests._fixtures import FIXTURES, compare, load_fixture, weights
+from mufold.models.boltz2.tests._fixtures import FIXTURES, compare, features, inputs, load, load_fixture
 from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
 
@@ -31,44 +32,27 @@ COMPLEX = FIXTURES / "reference" / "complex.npz"
 type Fixture = dict[str, np.ndarray]
 
 
-def feats_of(fx: Fixture) -> dict[str, jax.Array]:
-    return {k.removeprefix("in.feat."): jnp.asarray(v) for k, v in fx.items() if k.startswith("in.feat.")}
+def feats_of(fx: Fixture, prefix: str = "in.feat.") -> dict[str, jax.Array]:
+    return {k: jnp.asarray(v) for k, v in features(fx, prefix).items()}
 
 
-def inp(fx: Fixture, name: str) -> jax.Array:
-    return jnp.asarray(fx[f"in.{name}"])
-
-
-def small_pair() -> tuple[AffinityModule, AffinityModule]:
-    return (
-        AffinityModule(C_S, C_Z, 2, 8, 2, key=jax.random.key(1)),
-        AffinityModule(C_S, C_Z, 1, 8, 2, key=jax.random.key(2)),
-    )
+def load_module(fx: Fixture, prefix: str = "", blocks: int = 2) -> AffinityModule:
+    return load(AffinityModule(C_S, C_Z, blocks, 8, 2, key=KEY), fx, prefix)
 
 
 def load_pair(fx: Fixture) -> tuple[AffinityModule, AffinityModule]:
-    first, second = small_pair()
-    return (
-        load_weights(first, weights(fx, "affinity_module1")),
-        load_weights(second, weights(fx, "affinity_module2")),
-    )
+    return load_module(fx, "affinity_module1"), load_module(fx, "affinity_module2", blocks=1)
 
 
 def run_module(fx: Fixture) -> dict[str, Any]:
-    module = load_weights(AffinityModule(C_S, C_Z, 2, 8, 2, key=KEY), weights(fx))
-    return eqx.filter_jit(module)(inp(fx, "s_inputs"), inp(fx, "z"), inp(fx, "x_pred"), feats_of(fx), kernel="xla")
+    inp = inputs(fx)
+    return eqx.filter_jit(load_module(fx))(inp["s_inputs"], inp["z"], inp["x_pred"], feats_of(fx), kernel="xla")
 
 
 def run_branch(fx: Fixture, *, mw_correction: bool) -> dict[str, Any]:
+    args = (inputs(fx)[k] for k in ("s_inputs", "z", "x_pred", "iptm"))
     return eqx.filter_jit(predict_affinity)(
-        load_pair(fx),
-        inp(fx, "s_inputs"),
-        inp(fx, "z"),
-        inp(fx, "x_pred"),
-        inp(fx, "iptm"),
-        feats_of(fx),
-        mw_correction=mw_correction,
-        kernel="xla",
+        load_pair(fx), *args, feats_of(fx), mw_correction=mw_correction, kernel="xla"
     )
 
 
@@ -82,16 +66,14 @@ RUNNERS: dict[str, Callable[[Fixture], Any]] = {
 @pytest.mark.parametrize("name", sorted(RUNNERS))
 def test_module_parity(name: str) -> None:
     fx = load_fixture(AREA, name)
-    worst = compare(RUNNERS[name](fx), fx, atol=ATOL, rtol=RTOL)
-    print(f"{name}: worst |d| = {worst:.2e}")
+    compare(RUNNERS[name](fx), fx, atol=ATOL, rtol=RTOL)
 
 
 def test_fully_masked_rows_do_not_leak() -> None:
     fx = load_fixture(AREA, "affinity_module")
-    module = load_weights(AffinityModule(C_S, C_Z, 2, 8, 2, key=KEY), weights(fx))
-    feats = feats_of(fx)
+    feats, inp = feats_of(fx), inputs(fx)
     other = (np.asarray(feats["mol_type"]) != 0) & (np.asarray(feats["affinity_token_mask"]) == 0)
-    s_inputs, z, x = inp(fx, "s_inputs"), inp(fx, "z"), inp(fx, "x_pred")
+    s_inputs, z, x = inp["s_inputs"], inp["z"], inp["x_pred"]
     k1, k2, k3 = jax.random.split(jax.random.key(7), 3)
     rows = jnp.asarray(other)
     pair = rows[:, None] | rows[None, :]
@@ -99,7 +81,7 @@ def test_fully_masked_rows_do_not_leak() -> None:
     z2 = jnp.where(pair[..., None], 5 * jax.random.normal(k1, z.shape), z)
     s2 = jnp.where(rows[:, None], 5 * jax.random.normal(k2, s_inputs.shape), s_inputs)
     x2 = jnp.where(atoms[:, None], 10 * jax.random.normal(k3, x.shape), x)
-    run = eqx.filter_jit(module)
+    run = eqx.filter_jit(load_module(fx))
     want = run(s_inputs, z, x, feats, kernel="xla")
     got = run(s2, z2, x2, feats, kernel="xla")
     for key in want:
@@ -108,26 +90,11 @@ def test_fully_masked_rows_do_not_leak() -> None:
 
 def test_padding_does_not_change_affinity() -> None:
     fx = load_fixture(AREA, "affinity_branch_mw")
-    feats = {k: np.asarray(v) for k, v in feats_of(fx).items()}
-    n, pt, pa = feats["asym_id"].shape[0], 3, 8
-    padded = {}
-    for k, v in feats.items():
-        if k == "atom_to_token":
-            padded[k] = np.pad(v, ((0, pa), (0, pt)))
-        elif k == "token_to_rep_atom":
-            padded[k] = np.pad(v, ((0, pt), (0, pa)))
-        elif k == "atom_pad_mask":
-            padded[k] = np.pad(v, (0, pa))
-        elif k == "frames_idx":
-            padded[k] = np.pad(v, ((0, 0), (0, pt), (0, 0)))
-        elif v.ndim >= 1 and v.shape[0] == n:
-            padded[k] = np.pad(v, [(0, pt) if d == n else (0, 0) for d in v.shape])
-        else:
-            padded[k] = v
-    assert (padded["mol_type"][n:] == 0).all()
+    s_inputs, z, x, iptm = (inputs(fx)[k] for k in ("s_inputs", "z", "x_pred", "iptm"))
+    pt, pa = 3, 24
+    padded = pad_features(features(fx, "in.feat."), max_tokens=z.shape[0] + pt, max_atoms=x.shape[1] + pa)
     pair = load_pair(fx)
     run = eqx.filter_jit(predict_affinity)
-    s_inputs, z, x, iptm = (inp(fx, k) for k in ("s_inputs", "z", "x_pred", "iptm"))
     want = run(pair, s_inputs, z, x, iptm, feats_of(fx), mw_correction=True, kernel="xla")
     got = run(
         pair,
@@ -169,9 +136,8 @@ def released_modules() -> tuple[AffinityModule, AffinityModule]:
 @pytest.mark.parametrize("mw_correction", [False, True])
 def test_released_affinity_matches_reference(mw_correction: bool) -> None:
     want = load_fixture(AREA, "released_complex")
-    with np.load(COMPLEX) as f:
-        ref = dict(f)
-    feats = {k.removeprefix("feat."): jnp.asarray(v) for k, v in ref.items() if k.startswith("feat.")}
+    ref = load_fixture("reference", "complex")
+    feats = feats_of(ref, "feat.")
     feats["affinity_token_mask"] = jnp.asarray(want["in.affinity_token_mask"])
     feats["affinity_mw"] = jnp.asarray(want["in.affinity_mw"])
     out = eqx.filter_jit(predict_affinity)(
@@ -186,6 +152,4 @@ def test_released_affinity_matches_reference(mw_correction: bool) -> None:
     )
     tag = "mw." if mw_correction else ""
     for key, value in out.items():
-        expected = want[f"out.{tag}{key}"]
-        print(f"{key}: {float(value):.6f} vs {float(expected):.6f}")
-        np.testing.assert_allclose(value, expected, atol=ATOL, rtol=RTOL, err_msg=key)
+        np.testing.assert_allclose(value, want[f"out.{tag}{key}"], atol=ATOL, rtol=RTOL, err_msg=key)

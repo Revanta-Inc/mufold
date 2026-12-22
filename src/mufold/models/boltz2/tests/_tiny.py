@@ -1,3 +1,4 @@
+import dataclasses
 import functools
 from typing import Any
 
@@ -8,17 +9,8 @@ import numpy as np
 import pytest
 from tensorferry import exists
 
-from mufold.models.boltz2.config import (
-    AffinityConfig,
-    Boltz2Config,
-    ConfidenceConfig,
-    Dims,
-    EmbedderConfig,
-    MSAConfig,
-    PairformerConfig,
-    ScoreModelConfig,
-    TemplateConfig,
-)
+from mufold.models.boltz2 import bench
+from mufold.models.boltz2.config import AffinityConfig, Boltz2Config
 from mufold.models.boltz2.data.mols import default_store_path
 from mufold.models.boltz2.model.boltz2 import Boltz2
 
@@ -37,29 +29,14 @@ needs_store = pytest.mark.skipif(
 
 
 def tiny_config(*, use_templates: bool = False, affinity: bool = False, **overrides: Any) -> Boltz2Config:
-    pf = PairformerConfig(num_blocks=1, num_heads=2, pairwise_head_width=4, pairwise_num_heads=2)
-    defaults: dict[str, Any] = {
-        "dims": Dims(atom_s=16, atom_z=4, token_s=16, token_z=8),
-        "embedder": EmbedderConfig(atom_encoder_depth=1, atom_encoder_heads=2),
-        "msa": MSAConfig(msa_s=8, msa_blocks=1, pairwise_head_width=4, pairwise_num_heads=2),
-        "pairformer": pf,
+    base = bench.tiny_config()
+    variant = {
+        "pairformer": base.confidence.pairformer,
         "use_templates": use_templates,
-        "template": TemplateConfig(template_dim=8, template_blocks=1),
-        "score_model": ScoreModelConfig(
-            dim_fourier=16,
-            atom_encoder_depth=1,
-            atom_encoder_heads=2,
-            token_transformer_depth=1,
-            token_transformer_heads=2,
-            atom_decoder_depth=1,
-            atom_decoder_heads=2,
-            conditioning_transition_layers=1,
-        ),
         "predict_bfactor": not affinity,
-        "confidence": ConfidenceConfig(pairformer=pf),
         "affinity": AffinityConfig(pairformer_blocks=(2, 2)) if affinity else None,
     }
-    return Boltz2Config(**(defaults | overrides))
+    return dataclasses.replace(base, **(variant | overrides))
 
 
 @functools.cache

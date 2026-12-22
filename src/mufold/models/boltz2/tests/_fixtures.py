@@ -1,4 +1,7 @@
+from collections.abc import Mapping
 from pathlib import Path
+
+import numpy as np
 
 from mufold.tests._fixtures import FixtureSet
 from mufold.tests._fixtures import Runner as Runner
@@ -28,3 +31,7 @@ available = _fixtures.available
 needs = _fixtures.needs
 fixture_path = _fixtures.fixture_path
 load_fixture = _fixtures.load_fixture
+
+
+def features(fixture: Mapping[str, np.ndarray], prefix: str = "feat.") -> dict[str, np.ndarray]:
+    return {k.removeprefix(prefix): v for k, v in fixture.items() if k.startswith(prefix)}

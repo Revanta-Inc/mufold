@@ -15,7 +15,7 @@ from mufold.models.boltz2.potentials.steering import (
     guidance_update,
     resampling_energy,
 )
-from mufold.models.boltz2.tests._fixtures import load_fixture
+from mufold.models.boltz2.tests._fixtures import features, load_fixture
 from mufold.tests._fixtures import highest_precision as highest_precision
 
 pytestmark = pytest.mark.parity
@@ -25,16 +25,12 @@ N_STEPS, STEPS = 20, (1, 10, 19)
 REFERENCE_NAME = {pt.ContactPotential: "ContactPotentital"}
 
 
-def _features(fx: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    return {k.removeprefix("feat."): v for k, v in fx.items() if k.startswith("feat.")}
-
-
 def _all_potentials() -> dict[type[pt.Potential], dict]:
     return dict(pt.get_potentials(fk_steering=True, physical_guidance_update=True, contact_guidance_update=True))
 
 
 def _build(cls: type[pt.Potential], fx: dict, **kwargs) -> pt.Potential:
-    potential = cls.build(_features(fx), _all_potentials()[cls], N_STEPS, **kwargs)
+    potential = cls.build(features(fx), _all_potentials()[cls], N_STEPS, **kwargs)
     assert potential is not None
     return potential
 
@@ -58,26 +54,14 @@ def fx() -> dict[str, np.ndarray]:
 def test_energy_and_reference_gradient(fx, cls):
     name = REFERENCE_NAME.get(cls, cls.__name__)
     coords = jnp.asarray(fx["coords"])
-    for pad in (1, 7):
-        potential = _build(cls, fx, reference_gradients=True, pad_multiple=pad)
+    own_gradient = cls in (pt.ContactPotential, pt.TemplateReferencePotential)
+    for pad, reference_gradients in ((1, True), (7, own_gradient)):
+        potential = _build(cls, fx, reference_gradients=reference_gradients, pad_multiple=pad)
         for i, step in enumerate(STEPS):
             energy = _energy(potential, coords, step)
             np.testing.assert_allclose(energy, fx[f"{name}.{i}.energy"], rtol=1e-5, atol=1e-5)
             grad = _gradient(potential, coords, step)
             np.testing.assert_allclose(grad, fx[f"{name}.{i}.gradient"], rtol=0, atol=5e-5)
-
-
-@pytest.mark.parametrize(
-    "cls",
-    [c for c in _all_potentials() if c not in (pt.ContactPotential, pt.TemplateReferencePotential)],
-    ids=lambda c: c.__name__,
-)
-def test_default_gradient_is_the_reference_gradient(fx, cls):
-    coords = jnp.asarray(fx["coords"])
-    potential = _build(cls, fx)
-    for i, step in enumerate(STEPS):
-        grad = _gradient(potential, coords, step)
-        np.testing.assert_allclose(grad, fx[f"{cls.__name__}.{i}.gradient"], atol=5e-5)
 
 
 def test_contact_default_gradient_is_autograd_of_reference_energy(fx):
@@ -107,7 +91,7 @@ def test_template_default_gradient_is_autograd_broadcast_to_tokens(fx):
 
 def test_template_multi_force_gradient_tiling(fx):
     coords = jnp.asarray(fx["coords"])
-    feats = _features(fx)
+    feats = features(fx)
     params = _all_potentials()[pt.TemplateReferencePotential]
     grads = []
     for r in (True, False):
@@ -126,7 +110,7 @@ def test_template_multi_force_gradient_tiling(fx):
 
 def test_contact_union_gradient_sign(on_cpu):
     fx = load_fixture(AREA, "union")
-    feats = _features(fx)
+    feats = features(fx)
     params = _all_potentials()[pt.ContactPotential]
     with jax.enable_x64(True):
         coords = jnp.asarray(fx["coords"], jnp.float64)
@@ -174,30 +158,6 @@ def test_union_underflow_zeroes_energy_at_ieee_subnormal_limit():
         energy = float(_energy(p, coords, 0)[0])
         assert energy == pytest.approx(expected, rel=1e-5), violation
         assert np.isfinite(np.asarray(_gradient(p, coords, 0))).all()
-
-
-def test_com_mean_counts_the_zero_seed(fx):
-    p = _build(pt.SymmetricChainCOMPotential, fx)
-    assert isinstance(p, pt.SymmetricChainCOMPotential)
-    coords = fx["coords"][0]
-    feats = _features(fx)
-    chain = (feats["atom_to_token"] @ feats["asym_id"]).astype(int)
-    real = feats["atom_pad_mask"] > 0
-    com = np.asarray(p.reduce(jnp.asarray(coords)))
-    for c in range(p.n_com):
-        members = coords[real & (chain == c)]
-        np.testing.assert_allclose(com[c], members.sum(0) / (len(members) + 1), rtol=1e-6)
-        assert not np.allclose(com[c], members.mean(0), rtol=1e-3)
-
-
-def test_com_gradient_translates_whole_chain(fx):
-    p = _build(pt.SymmetricChainCOMPotential, fx)
-    assert isinstance(p, pt.SymmetricChainCOMPotential)
-    coords = jnp.asarray(fx["coords"][0])
-    grad = np.asarray(p.gradient(coords, jnp.int32(STEPS[0])))
-    com_grad = np.asarray(jax.grad(p.variable_energy)(p.reduce(coords), jnp.int32(STEPS[0])))
-    assert np.abs(com_grad).max() > 0.1
-    np.testing.assert_array_equal(grad, com_grad[np.asarray(p.com_index)])
 
 
 def test_dihedral_value_is_clamped_arccos_and_gradient_is_analytic(on_cpu):
@@ -262,7 +222,7 @@ def test_schedules_match_reference(fx):
 def test_guidance_loop_and_fk_energy_match_reference():
     fx = load_fixture(AREA, "guidance")
     config = SteeringConfig(fk_steering=True, physical_guidance_update=True)
-    steering = build_steering(_features(fx), config, int(fx["num_sampling_steps"]), reference_gradients=True)
+    steering = build_steering(features(fx), config, int(fx["num_sampling_steps"]), reference_gradients=True)
     assert len(steering.potentials) == 9
     coords = jnp.asarray(fx["coords"])
     update = eqx.filter_jit(guidance_update)

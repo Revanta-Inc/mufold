@@ -14,16 +14,11 @@ from mufold.models.boltz2.data.msa import (
     msa_features,
     server_msa_rows,
 )
-from mufold.models.boltz2.tests._fixtures import fixture_path
+from mufold.models.boltz2.tests._fixtures import features, load_fixture
 
 FIXTURES = Path(__file__).parent / "fixtures" / "msa"
 CASES = sorted(p.stem for p in FIXTURES.glob("*.npz"))
 FLOAT_ATOL = 1e-6
-
-
-def load(case: str) -> dict[str, np.ndarray]:
-    with np.load(fixture_path("msa", f"{case}.npz")) as f:
-        return {k: f[k] for k in f.files}
 
 
 def chain_msas(f: dict[str, np.ndarray]) -> dict[int, ChainMSA]:
@@ -56,11 +51,6 @@ def inputs(
     return asym, res_idx, mol_type, res_types
 
 
-def expected(f: dict[str, np.ndarray], tag: str) -> dict[str, np.ndarray]:
-    prefix = f"out.{tag}."
-    return {k.removeprefix(prefix): v for k, v in f.items() if k.startswith(prefix)}
-
-
 def assert_features(got: dict[str, np.ndarray], want: dict[str, np.ndarray]) -> None:
     assert set(got) == set(want)
     for k, w in want.items():
@@ -79,7 +69,7 @@ def assert_features(got: dict[str, np.ndarray], want: dict[str, np.ndarray]) -> 
 
 @pytest.mark.parametrize("case", CASES)
 def test_parsed_msa_matches_reference(case):
-    f = load(case)
+    f = load_fixture("msa", case)
     for c, m in chain_msas(f).items():
         prefix = f"ref.msa.{c}."
         if f"{prefix}residues" not in f:
@@ -101,7 +91,7 @@ def test_parsed_msa_matches_reference(case):
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("zero_deletions", [False, True], ids=["v20", "stock"])
 def test_msa_features_match_reference(case, zero_deletions):
-    f = load(case)
+    f = load_fixture("msa", case)
     variant = "stock" if zero_deletions else "v20"
     msas = chain_msas(f)
     runs = [False, True] if "in.crop" in f else [False]
@@ -113,8 +103,8 @@ def test_msa_features_match_reference(case, zero_deletions):
             got = msa_features(*args, zero_deletions=zero_deletions)
             got_aff = affinity_msa_features(*args, zero_deletions=zero_deletions)
         assert bool(caught) == (case == "mixed" and not crop)
-        assert_features(got, expected(f, f"{prefix}{variant}"))
-        assert_features(got_aff, expected(f, f"{prefix}affinity_{variant}"))
+        assert_features(got, features(f, f"out.{prefix}{variant}."))
+        assert_features(got_aff, features(f, f"out.{prefix}affinity_{variant}."))
 
 
 def test_paired_rows_repeat_in_unpaired_block():

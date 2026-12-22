@@ -18,7 +18,7 @@ from mufold.models.boltz2.potentials.steering import (
     resampling_energy,
 )
 from mufold.models.boltz2.sampler import sample
-from mufold.models.boltz2.tests._fixtures import load_fixture
+from mufold.models.boltz2.tests._fixtures import features, load_fixture
 from mufold.sampling import SamplerDraws, StepInfo
 from mufold.tests._fixtures import highest_precision as highest_precision
 
@@ -40,10 +40,6 @@ CONFIG = SteeringConfig(
 @pytest.fixture(scope="module")
 def fx() -> dict[str, np.ndarray]:
     return load_fixture("potentials", "sample")
-
-
-def _features(fx: dict) -> dict[str, np.ndarray]:
-    return {k.removeprefix("feat."): v for k, v in fx.items() if k.startswith("feat.")}
 
 
 class _DummyDiffusion:
@@ -96,7 +92,7 @@ class _Recording:
 
 
 def _sample(fx: dict, steering: Any, n_samples: int, *, replay: bool = True, key: int = 0):
-    mask = jnp.asarray(_features(fx)["atom_pad_mask"])
+    mask = jnp.asarray(features(fx)["atom_pad_mask"])
     ctx = SimpleNamespace(n_atoms=mask.shape[0], index=SimpleNamespace(atom_pad_mask=mask))
     draws = None
     if replay:
@@ -121,7 +117,7 @@ def _sample(fx: dict, steering: Any, n_samples: int, *, replay: bool = True, key
 
 @pytest.fixture(scope="module")
 def recorded(fx) -> tuple[_Recording, jax.Array]:
-    steering = build_steering(_features(fx), CONFIG, STEPS, reference_gradients=True)
+    steering = build_steering(features(fx), CONFIG, STEPS, reference_gradients=True)
     steering = dataclasses.replace(steering, replay_draws=jnp.asarray(fx["draws"]))
     recording = _Recording(steering)
     return recording, _sample(fx, recording, SAMPLES * PARTICLES)
@@ -146,7 +142,7 @@ def test_fk_steps_and_final_selection(fx, recorded):
 
 
 def test_steered_sample_with_random_draws(fx):
-    steering = build_steering(_features(fx), CONFIG, STEPS)
+    steering = build_steering(features(fx), CONFIG, STEPS)
     n = SAMPLES * steering.particles_per_sample
     a, b = (_sample(fx, steering, n, replay=False, key=k) for k in (1, 2))
     assert a.shape == (SAMPLES, 48, 3)
@@ -157,7 +153,7 @@ def test_steered_sample_with_random_draws(fx):
 
 def test_disabled_steering_is_bit_identical_to_none(fx):
     off = SteeringConfig(fk_steering=False, physical_guidance_update=False, contact_guidance_update=False)
-    steering = build_steering(_features(fx), off, STEPS)
+    steering = build_steering(features(fx), off, STEPS)
     assert steering.potentials == ()
     assert not steering.guidance
     assert not steering.fk_steering
@@ -165,11 +161,11 @@ def test_disabled_steering_is_bit_identical_to_none(fx):
 
 
 def test_steering_checks_the_sampler_setup(fx):
-    steering = build_steering(_features(fx), CONFIG, STEPS + 1)
+    steering = build_steering(features(fx), CONFIG, STEPS + 1)
     with pytest.raises(ValueError, match="built for 9 steps"):
         _sample(fx, steering, SAMPLES * PARTICLES)
     with pytest.raises(ValueError, match="multiple of 3"):
-        build_steering(_features(fx), CONFIG, STEPS).init(4, 48)
+        build_steering(features(fx), CONFIG, STEPS).init(4, 48)
 
 
 def test_fk_draw_distribution():

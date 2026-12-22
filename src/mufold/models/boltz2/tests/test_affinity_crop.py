@@ -1,12 +1,11 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 from mufold.models.boltz2.data.affinity import affinity_crop, affinity_mw
-from mufold.models.boltz2.tests._fixtures import fixture_path
+from mufold.models.boltz2.data.mols import mol_store
+from mufold.models.boltz2.tests._fixtures import load_fixture
+from mufold.models.boltz2.tests._tiny import needs_store
 
-FIXTURES = Path(__file__).parent / "fixtures" / "affinity"
 FIELDS = (
     "asym_id",
     "res_idx",
@@ -16,19 +15,12 @@ FIELDS = (
     "resolved_mask",
     "affinity_mask",
 )
-
-
-@pytest.fixture(scope="module")
-def ref() -> dict[str, np.ndarray]:
-    with np.load(fixture_path("affinity", "crop.npz")) as f:
-        return {k: f[k] for k in f.files}
-
-
 CASES = ("protein_budget", "atom_budget", "fits", "residue_windows")
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_affinity_crop_matches_reference(ref, case):
+def test_affinity_crop_matches_reference(case):
+    ref = load_fixture("affinity", "crop")
     kept = affinity_crop(*(ref[f"in.{case}.{k}"] for k in FIELDS))
     np.testing.assert_array_equal(kept, ref[f"out.{case}.kept"])
 
@@ -51,12 +43,8 @@ def test_nucleic_acids_count_as_protein_tokens():
     np.testing.assert_array_equal(affinity_crop(*args, max_tokens_protein=2), [0, 1, 2])
 
 
-def test_affinity_mw_matches_reference(ref):
-    import pickle
-
-    path = Path("~/.boltz/mols").expanduser() / f"{ref['in.mw.ccd']}.pkl"
-    if not path.exists():
-        pytest.skip("Boltz CCD molecules (~/.boltz/mols) not available")
-    with path.open("rb") as f:
-        mol = pickle.load(f)
+@needs_store
+def test_affinity_mw_matches_reference():
+    ref = load_fixture("affinity", "crop")
+    mol = mol_store()[str(ref["in.mw.ccd"])].rdkit()
     assert affinity_mw(mol) == float(ref["out.mw.affinity_mw"])
