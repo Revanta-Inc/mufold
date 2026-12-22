@@ -238,12 +238,10 @@ def _cif_chains(path: Path) -> dict[str, _Chain]:
 
 def _array_chains(atoms: AtomArray, placeholders: bool) -> dict[str, _Chain]:
     """The array's protein chains by residue number; a number it skips becomes a masked placeholder."""
-    atoms = atoms[~np.isin(atoms.element, ("H", "D"))]
+    atoms = atoms[~np.isin(atoms.element, ("H", "D")) & filter_amino_acids(atoms)]
     chains: dict[str, _Chain] = {}
     for name in dict.fromkeys(atoms.chain_id):
         chain = atoms[atoms.chain_id == name]
-        if not filter_amino_acids(chain).all():
-            continue
         residues: list[_Residue] = []
         numbers: list[int] = []
         gaps: list[bool] = []
@@ -662,8 +660,9 @@ def template_features(
             threshold=template.threshold,
             residue_map=template.residue_map,
         )
-        if records:
-            rows.append(_row_features(asym, res_idx, chain_asym_id, chains, records, len(rows)))
+        if not records:
+            raise ValueError(f"template {name}: none of its protein chains align to a protein chain of the job")
+        rows.append(_row_features(asym, res_idx, chain_asym_id, chains, records, len(rows)))
     if not rows:
         return dummy_template_features(len(asym))
     feats = {k: np.stack([r[k] for r in rows]) for k in rows[0]}
