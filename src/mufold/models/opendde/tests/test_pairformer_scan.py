@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -9,15 +7,18 @@ from safetensors.numpy import save_file
 
 import mufold.models.opendde.model.opendde as opendde_module
 from mufold.convert.load import tree_keys
-from mufold.models.opendde.config import ModelConfig, StageConfig
+from mufold.models.opendde.config import StageConfig
 from mufold.models.opendde.inference import load_model, prepare
 from mufold.models.opendde.model.opendde import OpenDDE
+from mufold.models.opendde.tests._tiny import tiny_model
 from mufold.nn.alphafold3.pairformer import PairformerStack
 from mufold.nn.precision import autocast
 from mufold.nn.recycling import EmbeddedInputs
 from mufold.nn.scan import Stacked
+from mufold.tests._fixtures import highest_precision as highest_precision
 
 XLA = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
+NO_BLOCKS = StageConfig(0, 2)
 
 
 def _looped_stack(stack, s, z, pair_mask=None, *, remat=False, prepared_groups=None, **kwargs):
@@ -36,71 +37,46 @@ def _looped_recycle(step, carry, steps, xs=None, *, stop_gradient=False):
     return carry
 
 
-def _randomize(shape, dtype=jnp.float32):
-    rng = np.random.default_rng(123)
-    return jax.tree.map(
-        lambda a: jnp.asarray(rng.normal(0, 0.1, a.shape), dtype) if isinstance(a, jax.ShapeDtypeStruct) else a,
-        shape,
-    )
-
-
-def _close(actual, expected, dtype=jnp.float32):
+def _close(actual, expected):
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
-    rtol, atol = (3e-2, 4e-3) if dtype == jnp.bfloat16 else (5e-5, 5e-6)
     for a, b in zip(
         jax.tree.leaves(eqx.filter(actual, eqx.is_array)),
         jax.tree.leaves(eqx.filter(expected, eqx.is_array)),
         strict=True,
     ):
         assert a.dtype == b.dtype
-        np.testing.assert_allclose(np.asarray(a, np.float32), np.asarray(b, np.float32), rtol=rtol, atol=atol)
+        np.testing.assert_allclose(np.asarray(a, np.float32), np.asarray(b, np.float32), rtol=5e-5, atol=5e-6)
 
 
 @pytest.fixture(scope="module")
 def trunk():
-    config = ModelConfig(
-        c_s=32,
-        c_z=32,
-        c_s_inputs=73,
-        c_atom=8,
-        c_atompair=4,
-        c_token=8,
-        n_blocks=2,
-        n_heads=4,
+    return tiny_model(
+        seed=123,
         n_cycle=3,
-        c_m=8,
-        msa_n_blocks=1,
-        template_c=32,
-        template_n_blocks=1,
         refiner_n_blocks=0,
         confidence_n_blocks=0,
-        diffusion_c_token=32,
-        c_z_pair_diffusion=8,
-        atom_encoder=StageConfig(0, 2),
-        atom_decoder=StageConfig(0, 2),
-        diffusion_transformer=StageConfig(0, 4),
+        atom_encoder=NO_BLOCKS,
+        atom_decoder=NO_BLOCKS,
+        diffusion_transformer=NO_BLOCKS,
         n_queries=2,
         n_keys=2,
     )
-    return _randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
 
 
 @pytest.mark.parametrize("n_blocks", [0, 2])
-def test_load_prestacked_pairformers_from_checkpoint(tmp_path, trunk, n_blocks):
-    config = replace(
-        trunk.config,
+def test_load_prestacked_pairformers_from_checkpoint(tmp_path, n_blocks):
+    model = tiny_model(
         n_blocks=n_blocks,
         template_n_blocks=n_blocks,
         refiner_n_blocks=n_blocks,
         confidence_n_blocks=n_blocks,
     )
-    model = _randomize(eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0)))
     checkpoint = tmp_path / "model.safetensors"
     save_file({k: np.asarray(v) for k, v in tree_keys(model)}, checkpoint)
-    pending = load_model(checkpoint, config=config)
+    pending = load_model(checkpoint, config=model.config, precision="fp32")
     loaded = pending.result()
     _close(loaded, prepare(model))
-    _close(load_model(checkpoint, config=config, stacked=False).result(), model)
+    _close(load_model(checkpoint, config=model.config, precision="fp32", stacked=False).result(), model)
     _close(prepare(loaded), loaded)
     assert eqx.tree_equal(pending.shape, eqx.filter_eval_shape(lambda: loaded))
     for module in (

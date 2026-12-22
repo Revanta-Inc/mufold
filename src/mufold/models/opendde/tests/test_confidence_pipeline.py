@@ -10,7 +10,6 @@ import pytest
 from tensorferry import exists
 
 from mufold import Assembly, Ligand, Protein
-from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.pipeline import features_for_job
 from mufold.models.opendde.inference import Prediction, _confidence_stage
 from mufold.models.opendde.model.opendde import TrunkOutputs
@@ -20,23 +19,15 @@ from mufold.models.opendde.summary import (
     summarize_sample,
 )
 from mufold.models.opendde.tests._fixtures import fixture_path
+from mufold.models.opendde.tests._tiny import needs_store
 from mufold.nn.alphafold3.confidence import build_af3_confidence_outputs
 from mufold.nn.alphafold3.heads import ConfidencePredictions
+from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
 
 WEIGHTS = repo_path("opendde", "opendde.safetensors.index.json")
 N_SAMPLE = 3
 JOB = Assembly((Protein("MKTAYIAKQR"), Protein("GSHMLE"), Ligand("EDO")))
-
-
-def _store_available() -> bool:
-    try:
-        return get_component("ALA") is not None
-    except FileNotFoundError:
-        return False
-
-
-needs_store = pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 
 
 @functools.cache

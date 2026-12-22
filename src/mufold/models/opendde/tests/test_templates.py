@@ -4,7 +4,6 @@ import pytest
 from mufold import Assembly, Ligand, Protein, Template
 from mufold.atom_array import Atom, AtomArray, array
 from mufold.models.opendde.data import EncodedTemplate, encode_template, features_for_job
-from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.constants import (
     GAP_RESTYPE,
     RES_ATOM_ORDER,
@@ -14,6 +13,7 @@ from mufold.models.opendde.data.constants import (
     UNKNOWN_RESTYPE,
 )
 from mufold.models.opendde.data.template import MAX_TEMPLATES, template_features, template_pair_features
+from mufold.models.opendde.tests._tiny import needs_ccd, needs_store
 
 AMINO_ACIDS = [name for name, restype in RESTYPE_INDEX.items() if restype < UNKNOWN_RESTYPE]
 BACKBONE = {"N": (-1.2, 0.8, 0.0), "CA": (0.0, 0.0, 0.0), "C": (1.3, 0.4, 0.0), "O": (1.9, 1.4, 0.0)}
@@ -86,6 +86,7 @@ def test_every_amino_acid_fills_the_slots_the_geometry_tables_read():
             np.testing.assert_array_equal(template.atom_positions[0, index], atom(atoms, k + 1, backbone), err_msg=name)
 
 
+@needs_ccd
 def test_mse_is_methionine_and_another_modified_residue_is_unknown_keeping_its_n_alone():
     extras = {
         2: {"CG": (0.5, -1.8, 1.6), "SE": (0.4, -3.6, 1.2), "CE": (1.9, -4.2, 2.0)},
@@ -120,16 +121,6 @@ def test_arginine_nitrogens_are_named_by_their_distance_to_cd():
 def test_a_template_needs_the_dense_layout():
     with pytest.raises(ValueError, match="24 atoms per residue"):
         EncodedTemplate(np.zeros(3), np.zeros((3, 14, 3)), np.zeros((3, 14)))
-
-
-def _store_available() -> bool:
-    try:
-        return get_component("ALA") is not None
-    except FileNotFoundError:
-        return False
-
-
-needs_store = pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
 
 
 def template_of(names: list[str], *, shift: float = 0.0) -> Template:

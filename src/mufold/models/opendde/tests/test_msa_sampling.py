@@ -1,24 +1,16 @@
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from mufold import Assembly, Protein
-from mufold.models.opendde.config import ModelConfig, StageConfig, opendde_v1, opendde_v2
-from mufold.models.opendde.data.ccd import get_component
+from mufold.models.opendde.config import StageConfig, opendde_v1, opendde_v2
 from mufold.models.opendde.data.constants import GAP_RESTYPE
 from mufold.models.opendde.data.pipeline import features_for_job
 from mufold.models.opendde.inference import predict
-from mufold.models.opendde.model.opendde import OpenDDE, subsample_msa
+from mufold.models.opendde.model.opendde import subsample_msa
+from mufold.models.opendde.tests._tiny import needs_store, tiny_model
 from mufold.nn.alphafold3.sampler import SamplerConfig
-
-
-def _store_available() -> bool:
-    try:
-        return get_component("ALA") is not None
-    except FileNotFoundError:
-        return False
 
 
 def test_subsample_msa_pins_query_at_row_zero_valid_first():
@@ -73,40 +65,18 @@ def test_subsample_msa_pins_query_at_row_zero_valid_first():
     assert same_mask is all_ones
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 @pytest.mark.parametrize("constraint_embedder", [False, True])
 def test_predict_subsamples_msa_for_v1_and_v2(constraint_embedder: bool):
     assert opendde_v1().msa_depth == 1280
     assert opendde_v2().msa_depth == 1280
 
-    config = ModelConfig(
-        c_s=32,
-        c_z=32,
-        c_s_inputs=73,
-        c_atom=8,
-        c_atompair=4,
-        c_token=8,
+    model = tiny_model(
+        seed=7,
         n_blocks=1,
-        n_heads=4,
-        c_m=8,
-        msa_n_blocks=1,
         msa_depth=3,
-        template_c=32,
-        template_n_blocks=1,
-        refiner_n_blocks=1,
-        confidence_n_blocks=1,
-        diffusion_c_token=32,
-        c_z_pair_diffusion=8,
         constraint_embedder=constraint_embedder,
         atom_encoder=StageConfig(1, 2),
-        atom_decoder=StageConfig(1, 2),
-        diffusion_transformer=StageConfig(1, 4),
-    )
-    shape = eqx.filter_eval_shape(OpenDDE, config, key=jax.random.key(0))
-    rng = np.random.default_rng(7)
-    model = jax.tree.map(
-        lambda x: jnp.asarray(rng.normal(0, 0.1, x.shape), x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x,
-        shape,
     )
     a3m = "".join(
         f">s{i}\n{seq}\n"

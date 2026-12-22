@@ -8,7 +8,9 @@ from mufold import DNA, Assembly, Ligand, Protein
 from mufold.convert import load_weights
 from mufold.models.opendde.model.structural import StructuralTokenExpander
 from mufold.models.opendde.tests._fixtures import fixture_path
+from mufold.models.opendde.tests._tiny import needs_store
 from mufold.models.opendde.tfg import POTENTIALS
+from mufold.tests._fixtures import highest_precision as highest_precision
 
 AREA = "reference"
 
@@ -91,6 +93,7 @@ def _feature_runner(job_spec):
         built = features_for_job(job_spec).features
         # Compare internal geometry to remove the effect of random rotation.
         skip = {"d_lm", "v_lm", "profile", "deletion_mean", "ref_pos"}
+        skip |= {"cyclic_period"}  # Upstream has no cyclic polymers.
         skip |= {"msa", "msa_mask", "has_deletion", "deletion_value", "deletion_matrix"}
         skip |= {k for k in built if k.startswith("template_")}
         return {k: v for k, v in built.items() if k not in skip}
@@ -134,10 +137,13 @@ def _tfg_runner(energy_fn):
 
 RUNNERS = {name.removeprefix("run_"): fn for name, fn in list(globals().items()) if name.startswith("run_")}
 RUNNERS |= {f"tfg_{name}": _tfg_runner(fn) for name, fn in POTENTIALS.items()}
+del RUNNERS["tfg_UserDistanceRestraintPotential"]  # Captured in reference_v2.
 RUNNERS |= {name: _feature_runner(spec) for name, spec in FEATURE_JOBS.items()}
 
 
-@pytest.mark.parametrize("name", sorted(RUNNERS))
+@pytest.mark.parametrize(
+    "name", [pytest.param(name, marks=needs_store if name in FEATURE_JOBS else ()) for name in sorted(RUNNERS)]
+)
 def test_matches_torch_reference(name):
     weights, inputs, expected = load_fixture(name)
     got = RUNNERS[name](weights, inputs)
@@ -160,6 +166,7 @@ def test_matches_torch_reference(name):
         )
 
 
+@needs_store
 @pytest.mark.parametrize("name", sorted(FEATURE_JOBS))
 def test_reference_conformer_geometry_matches(name):
     from mufold.models.opendde.data import features_for_job
