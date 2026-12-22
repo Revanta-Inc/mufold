@@ -40,7 +40,6 @@ def diffusion_transformer(
         dim_single_cond,
         None,
         compute_pair_bias=False,
-        fp32_attention=True,
         fp32_conditions=fp32_conditions,
         key=key,
     )

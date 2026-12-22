@@ -366,7 +366,6 @@ class DiffusionTransformerLayer(eqx.Module):
         dim_pairwise: int | None,
         *,
         compute_pair_bias: bool = True,
-        fp32_attention: bool = False,
         fp32_residual: bool = True,
         fp32_conditions: bool = False,
         key: PRNGKeyArray,
@@ -379,7 +378,6 @@ class DiffusionTransformerLayer(eqx.Module):
             heads,
             initial_norm=False,
             compute_pair_bias=compute_pair_bias,
-            fp32_core=fp32_attention,
             key=keys[1],
         )
         self.output_projection_linear = _gate(dim_single_cond, dim, keys[2])
@@ -448,7 +446,6 @@ class DiffusionTransformer(eqx.Module):
         dim_pairwise: int | None = 128,
         *,
         compute_pair_bias: bool = True,
-        fp32_attention: bool = False,
         fp32_residual: bool = True,
         fp32_conditions: bool = False,
         key: PRNGKeyArray,
@@ -461,7 +458,6 @@ class DiffusionTransformer(eqx.Module):
                 dim_single_cond or dim,
                 dim_pairwise,
                 compute_pair_bias=compute_pair_bias,
-                fp32_attention=fp32_attention,
                 fp32_residual=fp32_residual,
                 fp32_conditions=fp32_conditions,
                 key=k,
