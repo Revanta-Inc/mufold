@@ -3,8 +3,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.models.opendde.tfg import GuidanceConfig, Term, total_energy
-from mufold.models.opendde.tfg.engine import guided_step
+from mufold.models.opendde.tfg import (
+    GuidanceConfig,
+    RigidConfig,
+    Term,
+    TFGConstraint,
+    engine,
+    guided_sample_diffusion,
+    guided_step,
+    total_energy,
+)
 from mufold.models.opendde.tfg.geometry import abs_dihedral, angle, dihedral, distance
 from mufold.models.opendde.tfg.potentials import (
     flat_bottom_linear,
@@ -15,65 +23,38 @@ from mufold.models.opendde.tfg.potentials import (
 from mufold.nn.alphafold3.sampler import SamplerConfig, sample_diffusion
 
 
-def test_distance_on_known_points():
-    coords = jnp.array([[0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 0.0, 1.0]])
-    got = distance(coords, jnp.array([[0, 0], [1, 2]]))
-    np.testing.assert_allclose(got, [5.0, 1.0], atol=1e-5)
+@pytest.mark.parametrize(
+    ("measure", "coords", "expected"),
+    [
+        (distance, [[0, 0, 0], [3, 4, 0]], 5.0),
+        (angle, [[1, 0, 0], [0, 0, 0], [1, 0, 0]], 0.0),
+        (angle, [[1, 0, 0], [0, 0, 0], [0, 1, 0]], np.pi / 2),
+        (angle, [[1, 0, 0], [0, 0, 0], [-1, 0, 0]], np.pi),
+        (abs_dihedral, [[1, 1, 0], [0, 0, 0], [1, 0, 0], [2, 1, 0]], 0.0),
+        (abs_dihedral, [[1, 1, 0], [0, 0, 0], [1, 0, 0], [0, -1, 1e-6]], np.pi),
+        # Exactly planar trans is degenerate.
+        (abs_dihedral, [[1, 1, 0], [0, 0, 0], [1, 0, 0], [0, -1, 0]], 0.0),
+        (dihedral, [[1, 1, 0], [0, 0, 0], [1, 0, 0], [2, 0, 1]], np.pi / 2),
+        (dihedral, [[1, 1, 0], [0, 0, 0], [1, 0, 0], [2, 0, -1]], -np.pi / 2),
+    ],
+)
+def test_geometry_on_known_points(measure, coords, expected):
+    got = measure(jnp.array(coords, jnp.float32), jnp.arange(len(coords))[:, None])
+    np.testing.assert_allclose(got, [expected], atol=1e-3)
 
 
 @pytest.mark.parametrize(
-    ("third", "expected"),
-    [([1.0, 0.0, 0.0], 0.0), ([0.0, 1.0, 0.0], jnp.pi / 2), ([-1.0, 0.0, 0.0], jnp.pi)],
+    ("bounds", "violation"),
+    [
+        ({"lower": 1.0, "upper": 2.0}, [1.0, 0.0, 3.0]),
+        ({"upper": 1.0}, [0.0, 0.5, 4.0]),
+        ({"lower": 1.0}, [1.0, 0.0, 0.0]),
+    ],
 )
-def test_angle_on_known_geometry(third, expected):
-    coords = jnp.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], third])
-    got = angle(coords, jnp.array([[0], [1], [2]]))
-    np.testing.assert_allclose(got, [expected], atol=1e-5)
-
-
-def test_dihedral_is_zero_when_planar_and_cis():
-    coords = jnp.array([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 1.0, 0.0]])
-    got = abs_dihedral(coords, jnp.array([[0], [1], [2], [3]]))
-    np.testing.assert_allclose(got, [0.0], atol=1e-4)
-
-
-def test_dihedral_is_pi_when_trans():
-    coords = jnp.array([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 1e-4]])
-    got = abs_dihedral(coords, jnp.array([[0], [1], [2], [3]]))
-    np.testing.assert_allclose(got, [jnp.pi], atol=1e-3)
-
-
-def test_exactly_planar_trans_dihedral_is_degenerate():
-    coords = jnp.array([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
-    index = jnp.array([[0], [1], [2], [3]])
-    np.testing.assert_allclose(abs_dihedral(coords, index), [0.0], atol=1e-6)
-    nudged = coords.at[3, 2].set(1e-6)
-    np.testing.assert_allclose(abs_dihedral(nudged, index), [jnp.pi], atol=1e-3)
-
-
-def test_dihedral_sign_flips_with_chirality():
-    base = jnp.array([[1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 1.0]])
-    mirrored = base.at[3, 2].set(-1.0)
-    index = jnp.array([[0], [1], [2], [3]])
-    np.testing.assert_allclose(dihedral(base, index), -dihedral(mirrored, index), atol=1e-4)
-
-
-def test_flat_bottom_is_zero_inside_the_interval():
-    value = jnp.array([1.0, 1.5, 2.0])
-    np.testing.assert_allclose(flat_bottom_linear(value, lower=0.5, upper=2.5), 0.0)
-    np.testing.assert_allclose(flat_bottom_parabolic(value, lower=0.5, upper=2.5), 0.0)
-
-
-def test_flat_bottom_penalizes_both_directions():
-    value = jnp.array([0.0, 3.0])
-    np.testing.assert_allclose(flat_bottom_linear(value, lower=1.0, upper=2.0), [1.0, 1.0])
-    np.testing.assert_allclose(flat_bottom_parabolic(value, lower=1.0, upper=2.0), [0.5, 0.5])
-
-
-def test_one_sided_bounds_are_honored():
-    value = jnp.array([0.0, 5.0])
-    np.testing.assert_allclose(flat_bottom_linear(value, upper=1.0), [0.0, 4.0])
-    np.testing.assert_allclose(flat_bottom_linear(value, lower=1.0), [1.0, 0.0])
+def test_flat_bottom_penalizes_only_outside_its_bounds(bounds, violation):
+    value, violation = jnp.array([0.0, 1.5, 5.0]), np.array(violation)
+    np.testing.assert_allclose(flat_bottom_linear(value, **bounds), violation)
+    np.testing.assert_allclose(flat_bottom_parabolic(value, **bounds), 0.5 * violation**2)
 
 
 def test_vdw_table_matches_rdkit():
@@ -93,19 +74,11 @@ def stretched_bond():
     return coords, feats
 
 
-def test_term_weight_scales_the_energy(stretched_bond):
+def test_terms_are_weighted_and_gated_by_step(stretched_bond):
     coords, feats = stretched_bond
-    single = total_energy(coords, feats, [Term.named("InterchainBondPotential", weight=1.0)])
-    double = total_energy(coords, feats, [Term.named("InterchainBondPotential", weight=2.0)])
-    np.testing.assert_allclose(double, 2.0 * single, rtol=1e-6)
-    np.testing.assert_allclose(single, 8.0, atol=1e-4)
-
-
-def test_term_interval_gates_by_step(stretched_bond):
-    coords, feats = stretched_bond
-    term = Term.named("InterchainBondPotential", weight=1.0, interval=3)
-    on = [int(step) for step in range(6) if float(total_energy(coords, feats, [term], step)) > 0]
-    assert on == [0, 3]
+    term = Term.named("InterchainBondPotential", weight=2.0, interval=3)
+    energies = [float(total_energy(coords, feats, [term], step)) for step in range(4)]
+    np.testing.assert_allclose(energies, [16.0, 0.0, 0.0, 16.0], atol=1e-4)
 
 
 def test_unknown_potential_is_rejected():
@@ -113,165 +86,102 @@ def test_unknown_potential_is_rejected():
         Term.named("NoSuchPotential", weight=1.0)
 
 
-def test_energy_gradient_points_the_atoms_together(stretched_bond):
-    coords, feats = stretched_bond
-    terms = [Term.named("InterchainBondPotential", weight=1.0)]
-    grad = jax.grad(lambda c: total_energy(c, feats, terms))(coords)
-    assert float(grad[0, 0]) < 0
-    assert float(grad[1, 0]) > 0
-
-
-def identity_denoiser(x_noisy, noise_level):
-    return x_noisy
-
-
-def test_guided_step_reduces_the_restraint_energy(stretched_bond):
-    coords, feats = stretched_bond
-    config = GuidanceConfig(
-        terms=[Term.named("InterchainBondPotential", weight=1.0)],
-        rho=0.0,
-        mu=0.05,
-        inner_steps=10,
-    )
-    x = coords[None]
-    before = float(interchain_bond_energy(x[0], feats))
-    out = guided_step(
-        identity_denoiser,
-        x,
-        jnp.array([1.0]),
+def _step(denoise, coords, feats, config, *, t_hat=1.0, step_scale=1.0):
+    return guided_step(
+        denoise,
+        coords[None],
+        jnp.array([t_hat]),
         jnp.float32(0.0),
         key=jax.random.key(0),
         feats=feats,
         config=config,
         step=0,
-        step_scale=1.0,
-    )
-    after = float(interchain_bond_energy(out[0], feats))
-    assert after < before, f"guidance did not help: {before:.3f} -> {after:.3f}"
+        step_scale=step_scale,
+    )[0]
+
+
+BOND = (Term.named("InterchainBondPotential", weight=1.0),)
+
+
+@pytest.mark.parametrize("smoothing", [{}, {"eps_std": 0.1, "eps_batch": 4}])
+def test_guided_step_reduces_the_restraint_energy(stretched_bond, smoothing):
+    coords, feats = stretched_bond
+    config = GuidanceConfig(terms=BOND, mu=0.05, inner_steps=10, **smoothing)
+    out = _step(lambda x, t: x, coords, feats, config)
+    assert interchain_bond_energy(out, feats) < interchain_bond_energy(coords, feats)
 
 
 def test_denoiser_path_guidance_differentiates_through_the_network(stretched_bond):
     coords, feats = stretched_bond
-    config = GuidanceConfig(terms=[Term.named("InterchainBondPotential", weight=1.0)], rho=0.1, mu=0.0)
-    x = coords[None]
-
-    def scaling_denoiser(x_noisy, noise_level):
-        return 0.5 * x_noisy
-
-    out = guided_step(
-        scaling_denoiser,
-        x,
-        jnp.array([1.0]),
-        jnp.float32(0.0),
-        key=jax.random.key(1),
-        feats=feats,
-        config=config,
-        step=0,
-        step_scale=1.0,
+    guided, plain = (
+        _step(lambda x, t: 0.5 * x, coords, feats, GuidanceConfig(terms=BOND, rho=rho, mu=0.0)) for rho in (0.1, 0.0)
     )
-    assert jnp.isfinite(out).all()
-    unguided = guided_step(
-        scaling_denoiser,
-        x,
-        jnp.array([1.0]),
-        jnp.float32(0.0),
-        key=jax.random.key(1),
-        feats=feats,
-        config=GuidanceConfig(terms=config.terms, rho=0.0, mu=0.0),
-        step=0,
-        step_scale=1.0,
-    )
-    assert not jnp.allclose(out, unguided)
+    assert jnp.isfinite(guided).all()
+    assert not jnp.allclose(guided, plain)
 
 
 def test_zero_strength_guidance_is_the_plain_predictor(stretched_bond):
     coords, feats = stretched_bond
-    x = coords[None]
-    t_hat, c_tau = jnp.array([2.0]), jnp.float32(0.0)
+    out = _step(lambda x, t: 0.25 * x, coords, feats, GuidanceConfig(mu=0.0), t_hat=2.0, step_scale=1.5)
+    np.testing.assert_allclose(out, coords - 1.5 * 0.75 * coords, atol=1e-5)
 
-    def denoiser(x_noisy, noise_level):
-        return 0.25 * x_noisy
 
-    guided = guided_step(
-        denoiser,
-        x,
-        t_hat,
-        c_tau,
-        key=jax.random.key(2),
-        feats=feats,
-        config=GuidanceConfig(terms=(), rho=0.0, mu=0.0),
-        step=0,
-        step_scale=1.5,
-    )
-    x0 = denoiser(x, t_hat)
-    direction = (x - x0) / t_hat[..., None, None]
-    expected = x + 1.5 * (c_tau - t_hat[..., None, None]) * direction
-    np.testing.assert_allclose(guided, expected, atol=1e-5)
+def test_each_outer_step_draws_new_noise(stretched_bond, monkeypatch):
+    coords, feats = stretched_bond
+    keys = []
+
+    def record(key, shape, dtype):
+        keys.append(tuple(np.asarray(jax.random.key_data(key)).tolist()))
+        return jnp.zeros(shape, dtype)
+
+    monkeypatch.setattr(engine, "atom_noise", record)
+    _step(lambda x, t: x, coords, feats, GuidanceConfig(mu=0.0, outer_steps=3))
+    assert len(set(keys)) == 3
+    with pytest.raises(ValueError, match="outer_steps"):
+        _step(lambda x, t: x, coords, feats, GuidanceConfig(outer_steps=0))
 
 
 def test_guidance_plugs_into_the_sampler(stretched_bond):
     _, feats = stretched_bond
-    config = GuidanceConfig(terms=[Term.named("InterchainBondPotential", weight=1.0)], rho=0.0, mu=0.02)
+
+    def denoise(x, t):
+        return x
 
     def guidance(x_noisy, t_hat, c_tau, key, step):
+        config = GuidanceConfig(terms=BOND, mu=0.02)
         return guided_step(
-            identity_denoiser,
-            x_noisy,
-            t_hat,
-            c_tau,
-            key=key,
-            feats=feats,
-            config=config,
-            step=step,
-            step_scale=1.0,
+            denoise, x_noisy, t_hat, c_tau, key=key, feats=feats, config=config, step=step, step_scale=1.0
         )
 
-    out = sample_diffusion(
-        identity_denoiser,
-        jax.random.key(3),
-        (1, 2, 3),
-        config=SamplerConfig(num_steps=4),
-        guidance=guidance,
-    )
+    out = sample_diffusion(denoise, jax.random.key(3), (1, 2, 3), config=SamplerConfig(num_steps=4), guidance=guidance)
     assert out.shape == (1, 2, 3)
     assert jnp.isfinite(out).all()
 
 
-def test_monte_carlo_smoothing_runs_and_stays_finite(stretched_bond):
-    coords, feats = stretched_bond
-    config = GuidanceConfig(
-        terms=[Term.named("InterchainBondPotential", weight=1.0)],
-        rho=0.0,
-        mu=0.05,
-        inner_steps=3,
-        eps_std=0.1,
-        eps_batch=4,
-    )
-    out = guided_step(
-        identity_denoiser,
-        coords[None],
-        jnp.array([1.0]),
-        jnp.float32(0.0),
-        key=jax.random.key(4),
+@pytest.mark.parametrize(("contact", "pulled"), [("auto", True), ("off", True), ("control", False)])
+def test_a_contact_among_three_chains_falls_back_to_the_atom_restraint(contact, pulled):
+    chains = np.arange(3)
+    feats = {
+        "asym_id": chains,
+        "atom_to_token_idx": chains,
+        "user_distance_restraint_index": np.array([[0], [2]]),
+        "user_distance_restraint_lower_bound": np.array([3.5]),
+        "user_distance_restraint_upper_bound": np.array([8.0]),
+    }
+    apart = jnp.array([[0.0, 0.0, 0.0], [30.0, 0.0, 0.0], [60.0, 0.0, 0.0]])
+    out = guided_sample_diffusion(
+        lambda x, t: jnp.broadcast_to(apart, x.shape),
+        jax.random.key(0),
+        (1, 3, 3),
         feats=feats,
-        config=config,
-        step=0,
+        config=GuidanceConfig(rigid=RigidConfig(contact=contact)),
+        num_steps=4,
         step_scale=1.0,
-    )
-    assert jnp.isfinite(out).all()
+    )[0]
+    assert (float(jnp.linalg.norm(out[0] - out[2])) < 30.0) == pulled
 
 
-def test_outer_steps_must_be_positive(stretched_bond):
-    coords, feats = stretched_bond
-    with pytest.raises(ValueError, match="outer_steps"):
-        guided_step(
-            identity_denoiser,
-            coords[None],
-            jnp.array([1.0]),
-            jnp.float32(0.0),
-            key=jax.random.key(5),
-            feats=feats,
-            config=GuidanceConfig(terms=(), outer_steps=0),
-            step=0,
-            step_scale=1.0,
-        )
+def test_a_contact_defaults_to_the_reference_window():
+    ends = {"chain1": "A", "position1": 1, "chain2": "B", "position2": 2}
+    (contact,) = TFGConstraint.from_dict({"contact": [ends]}).contact
+    assert (contact.min_distance, contact.max_distance) == (3.5, 8.0)

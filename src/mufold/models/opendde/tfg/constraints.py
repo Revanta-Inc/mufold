@@ -92,8 +92,8 @@ class ContactRestraint:
 
     left: ContactAtom
     right: ContactAtom
-    max_distance: float
-    min_distance: float = 0.0
+    max_distance: float = 8.0
+    min_distance: float = 3.5
 
     def __post_init__(self) -> None:
         lo = _strict_number(self.min_distance, "ContactRestraint.min_distance")
@@ -188,8 +188,7 @@ class TFGConstraint:
                 ContactRestraint(
                     left=ContactAtom(position=p1, chain=ch1, entity=e1, copy=c1, atom=a1),
                     right=ContactAtom(position=p2, chain=ch2, entity=e2, copy=c2, atom=a2),
-                    min_distance=item.get("min_distance", 0.0),
-                    max_distance=item["max_distance"],
+                    **{key: item[key] for key in ("min_distance", "max_distance") if key in item},
                 )
             )
 
