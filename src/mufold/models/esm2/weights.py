@@ -123,6 +123,8 @@ def load_esm2_async(
                 return load_weights(shape, fetch(name, folder, verify=verify), ignore=UNUSED_KEYS, cache=cache)
 
         return Pending(load, shape=shape)
+    if verify:
+        raise ValueError("verify=True needs a local MUFOLD_WEIGHTS directory; otherwise load the path fetch() returns")
     suffix = ".safetensors.index.json" if CHECKPOINTS[name].sharded else ".safetensors"
     if source is not None and not is_url(source) and Path(source).is_dir():
         directory = Path(source)
