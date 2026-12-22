@@ -45,7 +45,11 @@ Differentiate predicted binding affinity directly with respect to a soft
 ```python
 import jax
 
-from mufold.models.nesso1.inference import affinity_of_sequence
+from mufold.models.nesso1.inference import affinity_of_sequence, featurize
 
-value, grad = jax.value_and_grad(affinity_of_sequence)(probs, model, job)
+feats = featurize(model, job)  # reusable: only the sequence inputs change between steps
+value, grad = jax.value_and_grad(affinity_of_sequence)(probs, model, None, feats=feats)
 ```
+
+The gradient treats the predicted binding pocket as fixed; the affinity jumps when a
+residue enters or leaves it.

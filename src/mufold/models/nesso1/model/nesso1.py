@@ -97,10 +97,11 @@ class Nesso1(eqx.Module):
         crop_size: int | None = None,
         kernel: TriangleKernel = "auto",
         reference_gradients: bool = False,
+        remat: bool = False,
     ) -> dict[str, Array]:
         """Recycling steps count passes after the first. The optional pocket crop is selected after the first pass."""
         s_inputs, feats, out = self.trunk_forward(
-            feats, recycling_steps=recycling_steps, refine=refine, crop_size=crop_size, kernel=kernel
+            feats, recycling_steps=recycling_steps, refine=refine, crop_size=crop_size, kernel=kernel, remat=remat
         )
         if self.config.affinity_prediction:
             out.update(
@@ -113,6 +114,7 @@ class Nesso1(eqx.Module):
                     num_tokens=out["token_mask"].shape[0],
                     kernel=kernel,
                     reference_gradients=reference_gradients,
+                    remat=remat,
                 )
             )
         return out
@@ -125,6 +127,7 @@ class Nesso1(eqx.Module):
         refine: bool | None = None,
         crop_size: int | None = None,
         kernel: TriangleKernel = "auto",
+        remat: bool = False,
     ) -> tuple[Array, Feats, dict[str, Array]]:
         cfg = self.config
         steps = cfg.inference.recycling_steps if recycling_steps is None else recycling_steps
@@ -144,7 +147,7 @@ class Nesso1(eqx.Module):
             pair_mask = mask[:, None] * mask[None, :]
             z = z_init + self.z_recycle(self.z_norm(z))
             z = self.esm_module(z, s_inputs, feats["s_esm"], pair_mask)
-            return self.pairformer_module(z, pair_mask, kernel=kernel)
+            return self.pairformer_module(z, pair_mask, kernel=kernel, remat=remat)
 
         tracked = step_callbacks_enabled()
         total_passes = steps + 1
@@ -211,6 +214,7 @@ class Nesso1(eqx.Module):
         num_tokens: int | None = None,
         kernel: TriangleKernel = "auto",
         reference_gradients: bool = False,
+        remat: bool = False,
     ) -> dict[str, Array]:
         cfg = self.config
         d_exp = compute_expected_distance(pdistogram, max_dist=cfg.dims.max_dist)
@@ -228,6 +232,7 @@ class Nesso1(eqx.Module):
                 affinity_feats,
                 kernel=kernel,
                 reference_gradients=reference_gradients,
+                remat=remat,
             )
             for module in (self.affinity_module, self.affinity_module2)
         ]

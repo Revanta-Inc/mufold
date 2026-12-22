@@ -128,6 +128,7 @@ class AffinityModule(eqx.Module):
         *,
         kernel: TriangleKernel = "auto",
         reference_gradients: bool = False,
+        remat: bool = False,
     ) -> dict[str, Array]:
         if reference_gradients:
             s_inputs, z, pdistogram = jax.lax.stop_gradient((s_inputs, z, pdistogram))
@@ -141,7 +142,7 @@ class AffinityModule(eqx.Module):
             z = self.z_linear(self.z_norm(z.astype(jnp.float32)))
             z = z + self.s_to_z_prod_in1(s_inputs)[:, None, :] + self.s_to_z_prod_in2(s_inputs)[None, :, :]
             z = z + self.pairwise_conditioner(z, self.distogram_proj(pdistogram))
-            z = self.pairformer_stack(z, affinity_pair_mask(feats), kernel=kernel)
+            z = self.pairformer_stack(z, affinity_pair_mask(feats), kernel=kernel, remat=remat)
             return self.affinity_heads(z, feats)
 
 
