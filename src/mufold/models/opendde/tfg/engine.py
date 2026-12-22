@@ -3,6 +3,7 @@ from collections.abc import Callable, Mapping, Sequence
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.scipy.special import logsumexp
 from jaxtyping import Array, Float, PRNGKeyArray
 
@@ -108,7 +109,7 @@ def guided_step(
         raise ValueError(f"outer_steps must be at least 1, got {config.outer_steps}")
 
     x = x_next = x_noisy
-    for _ in range(config.outer_steps):
+    for outer in range(config.outer_steps):
         # 1. Denoiser-path guidance: differentiate log p of the *prediction*
         #    with respect to the noisy input, straight through the network.
         shift = jnp.zeros_like(x)
@@ -139,7 +140,7 @@ def guided_step(
         # 5. Re-noise, so a further outer iteration starts from the right
         #    marginal. The value returned is the one *before* re-noising.
         sigma = jnp.sqrt(jnp.maximum(t_hat[..., None, None] ** 2 - c_tau**2, 0.0))
-        x = x_next + sigma * atom_noise(key_noise, x_next.shape, x_next.dtype)
+        x = x_next + sigma * atom_noise(jax.random.fold_in(key_noise, outer), x_next.shape, x_next.dtype)
     return x_next
 
 
@@ -170,9 +171,12 @@ def guided_sample_diffusion(
         n_atom=n_atom,
         num_steps=num_steps,
     )
+    restraint = "UserDistanceRestraintPotential"
+    terms = tuple(t for t in config.terms if t.energy is not POTENTIALS[restraint])
     if rigid_plan.mode != "off":
-        active_terms = tuple(t for t in config.terms if t.energy is not POTENTIALS["UserDistanceRestraintPotential"])
-        config = eqx.tree_at(lambda c: c.terms, config, active_terms)
+        config = eqx.tree_at(lambda c: c.terms, config, terms)
+    elif len(terms) == len(config.terms) and np.size(feats.get("user_distance_restraint_index", ())):
+        config = eqx.tree_at(lambda c: c.terms, config, (*terms, Term.named(restraint, weight=0.5)))
 
     schedule = noise_schedule(num_steps, sigma_data=sigma_data, sigma_max=s_max, sigma_min=s_min, rho=rho)
     k_init, key = jax.random.split(key)
