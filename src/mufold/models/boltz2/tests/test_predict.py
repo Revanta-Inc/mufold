@@ -55,6 +55,15 @@ def test_padded_multimodal_samples_preserve_polymer_types(result, padding):
     assert tokens.token_res_id.tolist() == [1, 2, 3, 4, 5] * 2 + [1] * 4 + [1, 2, 3, 1, 2]
 
 
+def test_chain_pair_tables_agree_on_the_aligned_chain(result):
+    sample, table = result.samples()[0], result.confidence.chain_pair_iptm[0]
+    assert not np.allclose(table, table.T)
+    for i, aligned in enumerate(sample.chain_ids):
+        for j, scored in enumerate(sample.chain_ids):
+            assert sample.summary["pair_chains_iptm"][j][i] == table[i, j]
+            assert i == j or sample.chain_pair_iptm[aligned][scored] == table[i, j]
+
+
 def test_streaming_confidence_and_bf16_pair_threshold(monkeypatch):
     model, prepared = tiny_model(), features_for_job(Assembly([Protein("ACDE", ids="A")]))
     pad = replace(PadTo.fit([prepared]), tokens=prepared.n_token + 3, atoms=prepared.n_allocated_atom + 32)
