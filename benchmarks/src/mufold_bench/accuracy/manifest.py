@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -148,6 +148,11 @@ class Manifest:
             str(raw.get("r2_prefix", DEFAULT_PREFIX)),
             tuple(TargetSpec.from_dict(t) for t in raw["targets"]),
         )
+
+
+def supported_targets(model: str, targets: Iterable[TargetSpec]) -> tuple[TargetSpec, ...]:
+    protein_only = model.partition(":")[0].lower() == "bioemu2"
+    return tuple(t for t in targets if not (protein_only and (t.has_ligands or t.has_nucleic_acid)))
 
 
 def default_cache_dir(cache_dir: Path | str | None = None) -> Path:

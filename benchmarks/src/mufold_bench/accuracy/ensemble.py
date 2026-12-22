@@ -18,6 +18,7 @@ import numpy as np
 
 from mufold.cif import write_bcif
 from mufold.job import Assembly, Protein
+from mufold_bench._common import natural_key
 from mufold_bench._r2 import DEFAULT_BUCKET, DEFAULT_PREFIX, DEFAULT_PUBLIC_URL
 from mufold_bench._report import emit_markdown, md_gate_table, md_table, read_filtered_table
 from mufold_bench.accuracy._parsing import _AA3_TO_1, apply_rt, count_clashes, kabsch_align, rmsd
@@ -208,6 +209,8 @@ def summarize_ensemble(
         "plug_rmsd_all": [round(float(v), 4) if np.isfinite(v) else None for v in pa],
         "core_rmsd_all": [round(float(v), 4) if np.isfinite(v) else None for v in ca],
         "clashes_all": [int(c) for c in clashes_all],
+        "finite_all": fmask.tolist(),
+        "closed_cutoff_a": cutoff,
     }
 
 
@@ -545,7 +548,10 @@ def score_upstream_ensemble(
             scored.append((pr, cr, int(np.sum(np.linalg.norm(ca[ii] - ca[jj], axis=-1) < 1.1)) if fin else 0, fin))
     else:
         frame_files = (
-            sorted(p for p in preds_path.iterdir() if p.is_file() and p.suffix.lower() in (".bcif", ".cif", ".pdb"))
+            sorted(
+                (p for p in preds_path.iterdir() if p.is_file() and p.suffix.lower() in (".bcif", ".cif", ".pdb")),
+                key=natural_key,
+            )
             if preds_path.is_dir()
             else [preds_path]
         )
@@ -577,44 +583,20 @@ def ensemble_record_to_rows(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Flatten one ensemble summary record into frame-level rows for ``ENSEMBLE_TABLE``."""
     from mufold_bench._store import meta_defaults
 
-    cutoff = float(rec.get("closed_cutoff_a", 4.0))
-    plugs = list(rec.get("plug_rmsd_all") or rec.get("plug_rmsd") or [])
-    cores = list(rec.get("core_rmsd_all") or rec.get("core_rmsd") or [])
-    clashes = list(rec.get("clashes_all") or rec.get("clash_count") or [])
-    finites_raw = rec.get("finite_all") or rec.get("finite")
-    finites = list(finites_raw) if isinstance(finites_raw, list) else None
-    base = {
-        **rec,
-        **meta_defaults(rec),
-        "engine": rec.get("engine") or "mufold",
-        "model": rec.get("model") or "bioemu2",
-        "target": rec.get("target") or "tesk2_wt",
-        "mode": rec.get("mode") or "equilibrium",
-        "sampler": rec.get("sampler") or "edm",
-        "precision": rec.get("precision") or "",
-        "sampler_precision": rec.get("sampler_precision") or rec.get("precision") or "",
-        "kernel": rec.get("kernel") or "",
-        "num_samples": rec.get("num_samples") or len(plugs),
-        "closed_cutoff_a": cutoff,
-    }
-    rows: list[dict[str, Any]] = []
-    for idx, pv in enumerate(plugs):
-        pf = None if pv is None or np.isnan(float(pv)) else float(pv)
-        cv = cores[idx] if idx < len(cores) else None
-        cf = None if cv is None or np.isnan(float(cv)) else float(cv)
-        fin = bool(finites[idx]) if finites is not None and idx < len(finites) else (pf is not None and cf is not None)
-        rows.append(
-            {
-                **base,
-                "sample_idx": idx,
-                "plug_rmsd": pf,
-                "core_rmsd": cf,
-                "clash_count": clashes[idx] if idx < len(clashes) else None,
-                "finite": fin,
-                "closed": bool(fin and pf is not None and pf < cutoff),
-            }
-        )
-    return rows
+    base = {**rec, **meta_defaults(rec)}
+    frames = zip(rec["plug_rmsd_all"], rec["core_rmsd_all"], rec["clashes_all"], rec["finite_all"], strict=True)
+    return [
+        {
+            **base,
+            "sample_idx": idx,
+            "plug_rmsd": plug,
+            "core_rmsd": core,
+            "clash_count": clashes,
+            "finite": finite,
+            "closed": bool(finite and plug < rec["closed_cutoff_a"]),
+        }
+        for idx, (plug, core, clashes, finite) in enumerate(frames)
+    ]
 
 
 def df_to_ensemble_records(df: Any) -> list[dict[str, Any]]:
@@ -631,7 +613,7 @@ def df_to_ensemble_records(df: Any) -> list[dict[str, Any]]:
         cutoff = float(rows[0]["closed_cutoff_a"] or 4.0)
         plugs = [float("nan") if r["plug_rmsd"] is None else float(r["plug_rmsd"]) for r in rows]
         cores = [float("nan") if r["core_rmsd"] is None else float(r["core_rmsd"]) for r in rows]
-        rec = {k: v for k, v in rows[0].items() if k not in _FRAME_ONLY} | {"closed_cutoff_a": cutoff}
+        rec = {k: v for k, v in rows[0].items() if k not in _FRAME_ONLY}
         rec.update(
             summarize_ensemble(
                 plugs,

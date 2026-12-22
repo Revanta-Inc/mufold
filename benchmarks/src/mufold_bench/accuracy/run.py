@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,7 @@ from mufold.nn.precision import Precision
 from mufold.prediction import Sample
 from mufold.registry import LoadedModel, ModelSpec, resolve_model, run_predict, start_load
 from mufold_bench._common import parse_csv
-from mufold_bench._store import ACCURACY_TABLE, collect_runtime_info, read_table, upsert_parquet
+from mufold_bench._store import ACCURACY_TABLE, collect_runtime_info, finished_runs, upsert_parquet
 from mufold_bench.accuracy.manifest import (
     DEFAULT_MANIFEST_PATH,
     Manifest,
@@ -27,6 +29,7 @@ from mufold_bench.accuracy.manifest import (
     default_cache_dir,
     ensure_target_files,
     load_manifest,
+    supported_targets,
 )
 from mufold_bench.accuracy.score import accuracy_record_to_rows, score_structure
 
@@ -70,6 +73,7 @@ def _run_target(
     samples = list(pred.samples())
     ranking = [int(i) for i in np.asarray(pred.ranking).tolist()] or list(range(len(samples)))
     scores = [score_structure(truth_path, s.atoms, target=target) for s in samples]
+    merged = [{**sc.to_dict(), **_sample_confidence(s)} for sc, s in zip(scores, samples, strict=True)]
     if save_dir is not None:
         out_dir = save_dir / target.target_id / f"seed_{seed}"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +84,14 @@ def _run_target(
                 name=f"{target.target_id}_seed{seed}_s{i}",
                 components=s.components,
             )
-    merged = [{**sc.to_dict(), **_sample_confidence(s)} for sc, s in zip(scores, samples, strict=True)]
+        confidence = {
+            "model": loaded.spec.spec,
+            "precision": precision or "default",
+            "seed": seed,
+            "samples": [{"file": f"sample_{i}.bcif", **_sample_confidence(s)} for i, s in enumerate(samples)],
+            "ranking": ranking,
+        }
+        (out_dir / "confidence.json").write_text(json.dumps(confidence, indent=2) + "\n", encoding="utf-8")
     return {
         "model": loaded.spec.spec,
         "precision": precision or "default",
@@ -120,16 +131,6 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     return p
 
 
-def _load_completed_keys(path: Path) -> set[tuple[str, str, str, str, str, int]]:
-    if not path.is_file() or (df := read_table(path, table=ACCURACY_TABLE)).is_empty():
-        return set()
-    rows = df.select(["model", "precision", "hpf_backend", "device", "target_id", "seed"]).unique()
-    return {
-        (str(m or ""), str(p or "default"), str(hb or ""), str(d or ""), str(t or ""), int(s or 0))
-        for m, p, hb, d, t, s in rows.iter_rows()
-    }
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     manifest: Manifest = load_manifest(args.manifest)
@@ -144,43 +145,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     precision: Precision | None = args.precision
     prec_label, kernel = precision or "default", args.kernel
-    completed = _load_completed_keys(args.out) if args.resume else set()
+    finished = finished_runs(args.out, ACCURACY_TABLE) if args.resume else Counter()
     if not args.resume and args.out.is_file():
         args.out.unlink()
 
-    hpf_backend, device = env_info["hpf_backend"], env_info["device"]
+    def is_finished(model: str, target: TargetSpec, seed: int) -> bool:
+        run = {**env_info, "model": model, "precision": prec_label, "target_id": target.target_id, "seed": seed}
+        return finished[ACCURACY_TABLE.run_key(run)] == args.num_samples
+
+    failed: list[str] = []
     for model_name in parse_csv(args.models):
         spec = _EXTRA_MODELS.get(model_name.lower()) or resolve_model(model_name)
-        runnable = [t for t in targets if not (spec.family == "bioemu2" and (t.has_ligands or t.has_nucleic_acid))]
-        if not any(
-            (spec.spec, prec_label, hpf_backend, device, t.target_id, s) not in completed
-            for t in runnable
-            for s in seeds
-        ):
+        runnable = supported_targets(spec.spec, targets)
+        if skipped := len(targets) - len(runnable):
+            print(f"=== {spec.spec}: skipping {skipped} target(s) that are not protein-only ===", flush=True)
+        pending = [(t, todo) for t in runnable if (todo := [s for s in seeds if not is_finished(spec.spec, t, s)])]
+        if not pending:
             print(f"=== Skipping {spec.spec} ({prec_label}, {kernel}): all records complete ===", flush=True)
             continue
         print(
             f"=== Loading {spec.spec} (precision={prec_label}, kernel={kernel}, "
-            f"seeds={seeds}, hpf={hpf_backend}, device={device}) ===",
+            f"seeds={seeds}, hpf={env_info['hpf_backend']}, device={env_info['device']}) ===",
             flush=True,
         )
         with start_load(spec, weights=args.weights, precision=precision) as loaded:
-            for idx, target in enumerate(targets, start=1):
-                if spec.family == "bioemu2" and (target.has_ligands or target.has_nucleic_acid):
-                    print(
-                        f"[{idx:02d}/{len(targets):02d}] {spec.spec} :: {target.target_id} "
-                        "-> SKIPPED (bioemu2 supports protein-only complexes)",
-                        flush=True,
-                    )
-                    continue
-                pending = [
-                    s
-                    for s in seeds
-                    if (spec.spec, prec_label, hpf_backend, device, target.target_id, s) not in completed
-                ]
-                if not pending:
-                    continue
-
+            for idx, (target, todo) in enumerate(pending, start=1):
                 files = ensure_target_files(
                     manifest,
                     target,
@@ -195,9 +184,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_msa=loaded.spec.supports_msa,
                     local_only=args.local_only,
                 )
-                for seed in pending:
+                for seed in todo:
                     print(
-                        f"[{idx:02d}/{len(targets):02d}] {spec.spec} :: {target.target_id} "
+                        f"[{idx:02d}/{len(pending):02d}] {spec.spec} :: {target.target_id} "
                         f"(seed={seed}, {target.category}/{target.tier}, {target.num_tokens} tok)...",
                         flush=True,
                     )
@@ -218,6 +207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if args.fail_fast:
                             raise
                         print(f"        -> ERROR: {type(exc).__name__}: {exc}", flush=True)
+                        failed.append(f"{spec.spec}/{target.target_id}/{seed}")
                     else:
                         t1 = rec["top1"]
                         print(
@@ -227,11 +217,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"pTM={t1['ptm'] if t1['ptm'] is not None else '-'}",
                             flush=True,
                         )
-                        completed.add((spec.spec, prec_label, hpf_backend, device, target.target_id, seed))
                         upsert_parquet(args.out, accuracy_record_to_rows(rec), ACCURACY_TABLE)
 
     print(f"Wrote benchmark Parquet to {args.out}", flush=True)
-    return 0
+    if failed:
+        print(f"{len(failed)} case(s) failed: {', '.join(failed)}", flush=True)
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
