@@ -9,6 +9,7 @@ from mufold.models.boltz2.metrics import (
     confidence_score,
     confidence_summary,
     plddt_aggregates,
+    predicted_frames,
 )
 from mufold.models.boltz2.tests._fixtures import features, load_fixture
 from mufold.tests._fixtures import highest_precision as highest_precision
@@ -41,6 +42,20 @@ def test_padded_chain_ids_add_empty_rows() -> None:
     assert not got[:, 7:].any()
     with pytest.raises(ValueError, match="exceed"):
         confidence_features(raw, num_chains=3)
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_fewer_than_three_tokens_keep_their_input_frames(n: int) -> None:
+    feats = {
+        "asym_id": np.zeros(n, np.int32),
+        "token_pad_mask": np.ones(n),
+        "atom_pad_mask": np.ones(3 * n),
+        "atom_to_token": np.repeat(np.arange(n), 3),
+        "mol_type": np.zeros(n, np.int32),
+        "frames_idx": np.arange(3 * n).reshape(1, n, 3),
+    }
+    feats = {k: jnp.asarray(v) for k, v in (feats | confidence_features(feats)).items()}
+    np.testing.assert_array_equal(predicted_frames(jnp.ones((3 * n, 3)), feats), feats["frames_idx"][0])
 
 
 def test_padded_tokens_are_not_interface_partners() -> None:

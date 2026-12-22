@@ -180,6 +180,8 @@ def _frames_idx(feats: Feats) -> Array:
 
 def predicted_frames(x: Float[Array, "N 3"], feats: Feats) -> Int[Array, "n 3"]:
     key = feats["conf_frame_key"]
+    if key.shape[0] < 3:
+        return _frames_idx(feats)
     x_row = x[feats["conf_frame_atom"]]
     dist = jnp.sqrt(jnp.sum(jnp.square(x_row[None, :, :] - x_row[:, None, :]), axis=-1))
     same_chain = (key[:, None] == key[None, :]) & (key[None, :] >= 0)
