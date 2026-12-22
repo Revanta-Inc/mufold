@@ -645,9 +645,17 @@ def test_invalid_pool_arguments_fail_before_any_factory_runs(count, kwargs, mess
         PooledDistogramLoss.from_factories([forbidden] * count, **kwargs)
 
 
+class SampledDistogramDesigner(BilinearDesigner):
+    __init__ = BilinearDesigner.__init__
+
+    def _needs_coordinates(self, required: OutputRequirements) -> bool:
+        return required.distogram
+
+
 @pytest.mark.parametrize(
     ("designer", "term", "message"),
     [
+        (SampledDistogramDesigner, BinderTargetContact(), r"member 'a'.*sampled coordinates"),
         (BilinearDesigner, DistogramCE(jnp.zeros((2, len(GRID_EDGES)))), "pooled binder distogram"),
         (BilinearDesigner, ActualRadiusOfGyration(4.0), r"member 'a'.*backbone"),
         (StructureDesigner, ActualRadiusOfGyration(4.0), "coordinate_gradients=True"),

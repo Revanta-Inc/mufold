@@ -486,6 +486,8 @@ class PooledDistogramLoss(StructureDesignLoss):
                 raise ValueError("pooled members must design the same binder length")
             try:
                 member.validate_requirements(needed)
+                if member._needs_coordinates(DISTOGRAM):
+                    raise ValueError("its distogram needs sampled coordinates, which pooling does not supply")
                 _check_member_boundaries(member, self.edges, objective)
             except ValueError as error:
                 raise ValueError(f"member {name!r}: {error}") from error
