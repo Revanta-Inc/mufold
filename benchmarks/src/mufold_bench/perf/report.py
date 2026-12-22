@@ -9,7 +9,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from mufold_bench._report import emit_markdown, fmt_float, md_table, opt_float, read_filtered_table, source_label
+from mufold_bench._report import (
+    Coverage,
+    emit_markdown,
+    fmt_float,
+    md_table,
+    opt_float,
+    read_filtered_table,
+    source_label,
+)
 from mufold_bench.perf.targets import MODEL_SPECS
 
 _OPT_FLOATS = (
@@ -24,6 +32,7 @@ _OPT_FLOATS = (
     "ptm",
     "plddt",
 )
+_FILTERS = ("model", "profile", "device", "precision", "kernel")
 _META_KEYS = ("device", "backend", "hpf_backend", "profile", "precision", "kernel", "git_sha", "timestamp")
 
 
@@ -42,15 +51,9 @@ class PerfReport:
     overall_geomean: float | None
     gradient_geomean: float | None
     failures: tuple[dict[str, Any], ...]
-    max_regression_pct: float | None
-
-    @property
-    def matched_count(self) -> int:
-        return sum(1 for r in (*self.rows, *self.gradient_rows) if r["baseline_med_s"] is not None)
-
-    @property
-    def passed(self) -> bool:
-        return True if self.max_regression_pct is None else (self.matched_count > 0 and not self.failures)
+    coverage: Coverage
+    matched_count: int
+    passed: bool
 
 
 def _normalize_record(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -75,6 +78,7 @@ def _normalize_record(raw: Mapping[str, Any]) -> dict[str, Any]:
         "config": config,
         "msa_mode": msa,
         "status": str(raw.get("status", "ok")).strip().lower(),
+        "finite": raw.get("finite"),
         "warm_wall_med_s": wall,
         "tokens": None if raw.get("tokens") is None else int(raw["tokens"]),
         **{k: opt_float(raw.get(k)) for k in _OPT_FLOATS},
@@ -83,6 +87,10 @@ def _normalize_record(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 def _row_key(r: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
     return (r["kind"], r["model"], r["target"], r["case"] or r["config"], r["msa_mode"])
+
+
+def _finished(r: Mapping[str, Any]) -> bool:
+    return r["status"] == "ok" and r["finite"] is not False and r["warm_wall_med_s"] is not None
 
 
 def load_perf_payload(payload: Any, *, label: str = "mufold") -> PerfDataset:
@@ -97,10 +105,11 @@ def load_perf_payload(payload: Any, *, label: str = "mufold") -> PerfDataset:
     return PerfDataset(tuple(_normalize_record(r) for r in raw_records if isinstance(r, Mapping)), meta, label)
 
 
-def load_perf_file(
-    source: Path | str, *, profile: str | None = None, device: str | None = None, precision: str | None = None
-) -> PerfDataset:
-    df = read_filtered_table(source, filters={"profile": profile, "device": device, "precision": precision})
+def load_perf_file(source: Path | str, **filters: str | None) -> PerfDataset:
+    """Load one run; ``filters`` maps column names to the value to keep."""
+    df = read_filtered_table(
+        source, filters=filters, single=("profile", "device", "hpf_backend", "precision", "kernel")
+    )
     return load_perf_payload(df.to_dicts(), label=source_label(source, use_name=True))
 
 
@@ -123,6 +132,13 @@ def render_report(
     """Compare candidate against optional baseline and render Markdown + regression verdict."""
     cand_latest = {_row_key(r): r for r in candidate.records}
     base_by_key = {_row_key(r): r for r in baseline.records} if baseline is not None else {}
+    coverage = Coverage.of(
+        (
+            *(k for k, r in base_by_key.items() if _finished(r)),
+            *(k for k, r in cand_latest.items() if r["status"] != "skipped"),
+        ),
+        {k for k, r in cand_latest.items() if _finished(r)},
+    )
     inf_rows, grad_rows, failures, inf_sp, grad_sp = [], [], [], [], []
     by_model: dict[str, list[float]] = {}
 
@@ -158,7 +174,7 @@ def render_report(
     overall_gm, grad_gm = _geomean(inf_sp), _geomean(grad_sp)
     all_rows = (*inf_rows, *grad_rows)
     matched = sum(1 for r in all_rows if r["baseline_med_s"] is not None)
-    passed = True if max_regression_pct is None else (matched > 0 and not failures)
+    passed = max_regression_pct is None or (matched > 0 and coverage.complete and not failures)
 
     meta = candidate.metadata
     lines = [f"# MuFold Performance Report (`{label}`)" if label else "# MuFold Performance Report", ""]
@@ -175,6 +191,7 @@ def render_report(
         if baseline is not None
         else f"- **Records**: {len(all_rows)} benchmark cases (no baseline)"
     )
+    lines.append(f"- **Coverage**: {coverage}")
 
     if inf_rows:
         lines.extend(["", "## Headline Comparison", ""])
@@ -251,9 +268,11 @@ def render_report(
         lines.extend(["", "## Regression Gate", ""])
         if matched == 0:
             lines.append("- **FAIL**: 0 candidate records matched the baseline.")
+        elif not coverage.complete:
+            lines.append(f"- **FAIL**: {coverage}.")
         elif not failures:
             lines.append(f"- **PASS**: All {matched} matched cases stayed within `+{max_regression_pct:.1f}%`.")
-        else:
+        if failures:
             lines.append(
                 f"- **FAIL**: {len(failures)}/{matched} matched case(s) regressed beyond `+{max_regression_pct:.1f}%`:"
             )
@@ -272,20 +291,25 @@ def render_report(
         overall_gm,
         grad_gm,
         tuple(failures),
-        max_regression_pct,
+        coverage,
+        matched,
+        passed,
     )
 
 
-def write_report(candidate_src: Path | str, baseline_src: str | None, out_path: Path) -> None:
-    base_ds = load_perf_file(baseline_src) if baseline_src is not None else None
-    emit_markdown(render_report(load_perf_file(candidate_src), base_ds).markdown, out_path, always_print=False)
+def write_report(
+    candidate_src: Path | str, baseline_src: str | None, out_path: Path, *, profile: str, precision: str, kernel: str
+) -> None:
+    cand = load_perf_file(candidate_src, profile=profile, precision=precision, kernel=kernel)
+    base = load_perf_file(baseline_src, profile=profile, precision=precision) if baseline_src is not None else None
+    emit_markdown(render_report(cand, base).markdown, out_path, always_print=False)
     print(f"Wrote {out_path}", flush=True)
 
 
 def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
     p = parser or argparse.ArgumentParser(description="Render a Markdown comparison report from perf Parquet tables.")
     p.add_argument("--candidate", type=str, required=True)
-    for flag in ("--baseline", "--profile", "--device", "--precision", "--label"):
+    for flag in ("--baseline", *(f"--{f}" for f in _FILTERS), "--label"):
         p.add_argument(flag, type=str, default=None)
     p.add_argument("--max-regression-pct", type=float, default=None)
     p.add_argument("--out", type=Path, default=None)
@@ -296,7 +320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.baseline is None and args.max_regression_pct is not None:
         raise ValueError("--max-regression-pct requires --baseline")
-    flt = {"profile": args.profile, "device": args.device, "precision": args.precision}
+    flt = {f: getattr(args, f) for f in _FILTERS}
     cand = load_perf_file(args.candidate, **flt)
     base = load_perf_file(args.baseline, **flt) if args.baseline is not None else None
     report = render_report(cand, base, max_regression_pct=args.max_regression_pct, label=args.label)

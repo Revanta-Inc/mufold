@@ -7,6 +7,7 @@ import importlib
 import math
 import statistics
 import time
+from collections import Counter
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ from mufold.job import Assembly
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold.registry import resolve_model, start_load
-from mufold_bench._store import PERF_GRADIENTS_TABLE, PERF_INFERENCE_TABLE, read_table, upsert_parquet
+from mufold_bench._store import PERF_GRADIENTS_TABLE, PERF_INFERENCE_TABLE, finished_runs, upsert_parquet
 from mufold_bench.perf import _accel, targets
 from mufold_bench.perf.report import write_report
 
@@ -65,28 +66,14 @@ def extract_metrics(pred: Any) -> tuple[float | None, float | None, float | None
     return _opt_round(best.ptm, 4), _opt_round(best.iptm, 4), plddt
 
 
-def _record_key(rec: dict[str, Any]) -> tuple[str, str, str, str, str]:
-    return (
-        str(rec.get("kind", "inference")).strip().lower(), str(rec.get("model", "")).strip().lower(),
-        str(rec.get("target", "")).strip().lower(), str(rec.get("case", rec.get("config", ""))).strip().lower(),
-        str(rec.get("msa_mode", "msa")).strip().lower(),
-    )
+def all_finite(pred: Any) -> bool:
+    return all(np.isfinite(s.atoms.coord).all() for s in pred.samples())
 
 
 def _out_paths(out_dir: Path) -> tuple[Path, Path]:
     if out_dir.suffix.lower() == ".parquet":
         return out_dir, out_dir.with_name(PERF_GRADIENTS_TABLE.filename)
     return out_dir / PERF_INFERENCE_TABLE.filename, out_dir / PERF_GRADIENTS_TABLE.filename
-
-
-def load_existing_records(out_dir: Path) -> list[dict[str, Any]]:
-    inf_path, grad_path = _out_paths(out_dir)
-    records: list[dict[str, Any]] = []
-    if inf_path.is_file():
-        records.extend({**r, "kind": "inference"} for r in read_table(inf_path, table=PERF_INFERENCE_TABLE).to_dicts())
-    if grad_path.is_file() and grad_path != inf_path:
-        records.extend({**r, "kind": "design"} for r in read_table(grad_path, table=PERF_GRADIENTS_TABLE).to_dicts())
-    return records
 
 
 def _featurize(family: str, job: Assembly, *, seed: int) -> tuple[Any, float, int, int]:
@@ -153,32 +140,19 @@ def run_benchmark(
 
     env_info = _accel.runtime_info(profile=resolved_profile)
     inf_path, grad_path = _out_paths(out_dir)
-    records: list[dict[str, Any]] = load_existing_records(out_dir) if resume else []
+    records: list[dict[str, Any]] = []
     if not resume:
         for active, path in ((suite in {"inference", "all"}, inf_path), (suite in {"gradients", "all"}, grad_path)):
             if active and path.is_file():
                 path.unlink()
-    completed = {_record_key(r) for r in records}
-
-    def _persist(recs: list[dict[str, Any]] | None = None) -> None:
-        nonlocal records
-        if recs is not None:
-            records = recs
-        for kind, path, tbl in (
-            ("inference", inf_path, PERF_INFERENCE_TABLE), ("design", grad_path, PERF_GRADIENTS_TABLE),
-        ):
-            rows = [
-                targets.perf_record_to_row(r, envelope=env_info)[1]
-                for r in records if str(r.get("kind", "inference")) == kind
-            ]
-            if rows:
-                upsert_parquet(path, rows, tbl)
 
     if suite in {"inference", "all"}:
         res_targets = (
             prof.inference_targets if target_names is None
             else targets.resolve_csv(target_names, targets.ALL_TARGETS, targets.ALL_TARGETS, "perf benchmark target")
         )
+        finished = finished_runs(inf_path, PERF_INFERENCE_TABLE, "seed") if resume else Counter()
+        arm = {**env_info, "precision": precision, "kernel": kernel, "seed": seed}
         job_cache: dict[tuple[str, targets.MsaMode, bool], Assembly] = {}
         for model_name in targets.resolve_model_names(models):
             bspec = targets.MODEL_SPECS[model_name]
@@ -186,7 +160,9 @@ def run_benchmark(
             modes = targets.resolve_msa_modes(bspec, msa_mode)
             pending = [
                 (cfg, mode, tn) for mode in modes for cfg in configs for tn in res_targets
-                if ("inference", model_name, tn, cfg.name.lower(), mode) not in completed
+                if PERF_INFERENCE_TABLE.run_key(
+                    {**arm, "model": model_name, "target": tn, "config": cfg.name, "msa_mode": mode}, "seed"
+                ) not in finished
             ]
             if not pending:
                 print(f"=== Skipping {model_name}: all {len(configs) * len(modes) * len(res_targets)} cases done ===")
@@ -246,11 +222,11 @@ def run_benchmark(
                         "lm_med_s": _med(st_runs["esmc"]) if spec.family == "esmfold2" else None,
                         "trunk_med_s": _med(st_runs["trunk"]), "diff_med_s": _med(st_runs["diffusion"]),
                         "conf_med_s": _med(st_runs["confidence"]), "peak_mem_mb": peak_mb,
-                        "ptm": ptm, "iptm": iptm, "plddt": plddt,
+                        "ptm": ptm, "iptm": iptm, "plddt": plddt, "finite": all_finite(last_pred),
                     }
                     records.append(rec)
-                    completed.add(_record_key(rec))
-                    _persist()
+                    table, row = targets.perf_record_to_row(rec, envelope=env_info)
+                    upsert_parquet(inf_path, [row], table)
                     mem_s = f"{peak_mb:.0f}MiB" if peak_mb is not None else "-"
                     print(
                         f"  {model_name:14s} {cfg.name:20s} ({mode:3s}) {tname:8s}: med={rec['warm_wall_med_s']:.3f}s "
@@ -267,13 +243,12 @@ def run_benchmark(
         from mufold_bench.perf.gradients import run_gradient_benchmarks
 
         default_gm = targets.GRADIENT_MODELS if suite == "gradients" else models
-        records = run_gradient_benchmarks(
+        records += run_gradient_benchmarks(
             models=default_gm if gradient_models is None else gradient_models, cases=gradient_cases,
             profile=resolved_profile, design_targets=design_targets, precision=precision, kernel=kernel,
             runs=n_runs, msa_mode="default" if msa_mode == "both" else msa_mode, seed=seed,
-            cache_dir=cache_dir, local_only=local_only, existing_records=records, on_record=_persist,
+            cache_dir=cache_dir, local_only=local_only, out=grad_path, resume=resume,
         )
-    _persist()
     return records
 
 
@@ -304,10 +279,13 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     records = run_benchmark(**{k: v for k, v in vars(args).items() if k not in {"report_out", "baseline"}})
-    print(f"Wrote {args.out_dir} ({len(records)} records)", flush=True)
+    print(f"Wrote {args.out_dir} ({len(records)} new records)", flush=True)
     if args.report_out is not None:
         inf_path, grad_path = _out_paths(args.out_dir)
-        write_report(inf_path if inf_path.is_file() else grad_path, args.baseline, args.report_out)
+        write_report(
+            inf_path if inf_path.is_file() else grad_path, args.baseline, args.report_out,
+            profile=_accel.resolve_profile(args.profile), precision=args.precision, kernel=args.kernel,
+        )
     return 0
 
 

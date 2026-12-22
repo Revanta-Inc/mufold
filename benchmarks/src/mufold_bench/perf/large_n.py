@@ -12,8 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from mufold.job import Assembly, Protein
 from mufold.registry import resolve_model, start_load
 from mufold_bench._store import PERF_LARGE_N_TABLE, read_table, upsert_parquet
@@ -22,8 +20,9 @@ from mufold_bench.perf import _accel, run, targets
 PREVIOUS_MAX: dict[str, int] = {"boltz2": 9216, "opendde2": 3584, "esmfold2": 8704, "esmfold2:fast": 9728}
 
 
-def _load_records(out: Path) -> list[dict[str, Any]]:
-    return read_table(out, table=PERF_LARGE_N_TABLE).to_dicts() if out.is_file() else []
+def _load_records(args: argparse.Namespace) -> list[dict[str, Any]]:
+    rows = read_table(args.out, table=PERF_LARGE_N_TABLE).to_dicts() if args.out.is_file() else []
+    return [r for r in rows if all(r[k] == getattr(args, k) for k in ("steps", "precision", "kernel", "seed"))]
 
 
 def _save_record(out: Path, rec: dict[str, Any], env: dict[str, Any], args: argparse.Namespace) -> None:
@@ -68,11 +67,10 @@ def _run_worker(model: str, sizes: Sequence[int], args: argparse.Namespace) -> N
                     seed=args.seed, kernel=args.kernel, precision=args.precision,
                 )
             ptm, _, plddt = run.extract_metrics(pred)
-            finite = all(np.isfinite(s.atoms.coord).all() for s in pred.samples())
             rec = {
                 "runner": "mufold", "kind": "large_n", "model": model, "size": n,
-                "status": "pass" if finite else "nonfinite", "config": cfg.name, "recycles": 0, "steps": cfg.steps,
-                "samples": 1, "precision": args.precision, "kernel": args.kernel, "seed": args.seed,
+                "status": "pass" if run.all_finite(pred) else "nonfinite", "config": cfg.name, "recycles": 0,
+                "steps": cfg.steps, "samples": 1, "precision": args.precision, "kernel": args.kernel, "seed": args.seed,
                 "timestamp": datetime.now(UTC).isoformat(), **env, "tokens": n_tok, "atoms": n_atom,
                 "load_s": load_s, "feat_ms": feat_ms, "wall_s": round(wall_s, 3),
                 "lm_s": round(st.get("esmc", 0.0), 3), "trunk_s": round(st.get("trunk", 0.0), 3),
@@ -102,7 +100,7 @@ def _launch(model: str, sizes: Sequence[int], args: argparse.Namespace) -> str |
 
 def run_large_n(args: argparse.Namespace) -> list[dict[str, Any]]:
     def _done() -> set[tuple[str, int]]:
-        return {(str(r["model"]), int(r["size"])) for r in _load_records(args.out)}
+        return {(str(r["model"]), int(r["size"])) for r in _load_records(args)}
 
     for model in targets.resolve_model_names(args.models):
         sizes = sorted(args.sizes) if args.sizes else [PREVIOUS_MAX[model] + k * args.step for k in range(args.probes)]
@@ -119,12 +117,12 @@ def run_large_n(args: argparse.Namespace) -> list[dict[str, Any]]:
                 "steps": args.steps, "status": "fail", "error": error or "no record written",
             }
             _save_record(args.out, fail, _accel.runtime_info(), args)
-            passed = any(r["model"] == model and r["status"] == "pass" for r in _load_records(args.out))
+            passed = any(r["model"] == model and r["status"] == "pass" for r in _load_records(args))
             if passed or down == 0 or first <= args.step:
                 break
             down -= 1
             todo = [first - args.step]
-    records = sorted(_load_records(args.out), key=lambda r: (str(r["model"]), int(r["size"])))
+    records = sorted(_load_records(args), key=lambda r: (str(r["model"]), int(r["size"])))
     print("\n=== Large-N summary ===")
     for r in records:
         print(_row(r))

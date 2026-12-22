@@ -6,6 +6,7 @@ import argparse
 import math
 import statistics
 import time
+from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,11 +22,10 @@ from mufold.job import Protein
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
 from mufold_bench._common import resolve_csv
-from mufold_bench._store import PERF_GRADIENTS_TABLE, read_table, upsert_parquet
+from mufold_bench._store import PERF_GRADIENTS_TABLE, finished_runs, upsert_parquet
 from mufold_bench.gradients import _adapters, checks
 from mufold_bench.perf import _accel, targets
 from mufold_bench.perf.report import write_report
-from mufold_bench.perf.run import _record_key
 
 type GradientCase = Literal["design_trunk", "design_confidence", "design_diffusion"]
 ALL_GRADIENT_CASES: tuple[GradientCase, ...] = ("design_trunk", "design_confidence", "design_diffusion")
@@ -156,8 +156,8 @@ def run_gradient_benchmarks(
     seed: int = 42,
     cache_dir: Path | str | None = None,
     local_only: bool = False,
-    existing_records: list[dict[str, Any]] | None = None,
-    on_record: Any = None,
+    out: Path,
+    resume: bool = False,
 ) -> list[dict[str, Any]]:
     resolved_profile = _accel.resolve_profile(profile)
     prof = targets.PROFILES[resolved_profile]
@@ -172,13 +172,28 @@ def run_gradient_benchmarks(
         raise ValueError(f"runs must be >= 1, got {n_runs}")
 
     env_info = _accel.runtime_info(profile=resolved_profile)
-    records = list(existing_records) if existing_records is not None else []
-    completed = {_record_key(r) for r in records if r.get("kind") == "design"}
+    records: list[dict[str, Any]] = []
+    finished = finished_runs(out, PERF_GRADIENTS_TABLE, "seed") if resume else Counter()
+    if not resume:
+        out.unlink(missing_ok=True)
     res_models = targets.resolve_csv(models, targets.ALL_GRADIENT_MODELS, targets.GRADIENT_MODELS, "gradient model")
 
     for model_name in res_models:
         mode = _default_msa_mode(model_name, msa_mode)
-        pending = [(t, c) for t in d_targets for c in res_cases if ("design", model_name, t, c, mode) not in completed]
+        arm = {
+            **env_info,
+            "model": model_name,
+            "msa_mode": mode,
+            "precision": precision,
+            "kernel": kernel,
+            "seed": seed,
+        }
+        pending = [
+            (t, c)
+            for t in d_targets
+            for c in res_cases
+            if PERF_GRADIENTS_TABLE.run_key({**arm, "target": t, "case": c}, "seed") not in finished
+        ]
         if not pending:
             print(f"=== Skipping {model_name} gradients: all cases done ===", flush=True)
             continue
@@ -194,16 +209,10 @@ def run_gradient_benchmarks(
                     base = {
                         "runner": "mufold",
                         "kind": "design",
-                        "model": model_name,
                         "target": tname,
                         "case": case,
                         "config": case,
-                        "msa_mode": mode,
-                        "profile": resolved_profile,
-                        "precision": precision,
-                        "kernel": kernel,
-                        "seed": seed,
-                        **env_info,
+                        **arm,
                     }
                     try:
                         if tname not in bcache:
@@ -227,9 +236,7 @@ def run_gradient_benchmarks(
                     except Exception as exc:
                         rec = _make_record(base, status="error", error=f"{type(exc).__name__}: {exc}")
                     records.append(rec)
-                    completed.add(_record_key(rec))
-                    if on_record is not None:
-                        on_record(records)
+                    upsert_parquet(out, [targets.perf_record_to_row(rec)[1]], PERF_GRADIENTS_TABLE)
                     if str(rec["status"]).upper() != "OK":
                         print(
                             f"  {rec['model']:14s} {rec['case']:18s} {rec['target']:12s}: "
@@ -272,24 +279,18 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    resolved_profile = _accel.resolve_profile(args.profile)
-    env_info = _accel.runtime_info(profile=resolved_profile)
-    existing: list[dict[str, Any]] = []
-    if args.resume and args.out.is_file():
-        existing = [{**r, "kind": "design"} for r in read_table(args.out, table=PERF_GRADIENTS_TABLE).to_dicts()]
-    elif not args.resume and args.out.is_file():
-        args.out.unlink()
-
-    def _persist(recs: list[dict[str, Any]]) -> None:
-        rows = [targets.perf_record_to_row({**r, "kind": "design"}, envelope=env_info)[1] for r in recs]
-        upsert_parquet(args.out, rows, PERF_GRADIENTS_TABLE)
-
-    kw = {k: v for k, v in vars(args).items() if k not in {"out", "resume", "report_out", "baseline"}}
-    records = run_gradient_benchmarks(**kw, existing_records=existing, on_record=_persist)
-    _persist(records)
-    print(f"Wrote {args.out} ({len(records)} records)", flush=True)
+    kw = {k: v for k, v in vars(args).items() if k not in {"report_out", "baseline"}}
+    records = run_gradient_benchmarks(**kw)
+    print(f"Wrote {args.out} ({len(records)} new records)", flush=True)
     if args.report_out is not None:
-        write_report(args.out, args.baseline, args.report_out)
+        write_report(
+            args.out,
+            args.baseline,
+            args.report_out,
+            profile=_accel.resolve_profile(args.profile),
+            precision=args.precision,
+            kernel=args.kernel,
+        )
     return 0
 
 

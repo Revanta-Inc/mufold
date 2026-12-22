@@ -36,6 +36,8 @@ def test_driver_retries_crashed_size_once_fresh(monkeypatch, tmp_path: Path, cra
 
     monkeypatch.setattr(large_n, "_launch", fake_launch)
     argv = ["--out", str(tmp_path / "out.parquet"), "--models", "boltz2", "--sizes", "3", "1", "2"]
+    other = large_n.build_parser().parse_args([*argv, "--precision", "fp32"])
+    large_n._save_record(other.out, _pass_rec("boltz2", 1, other.steps), _ENV, other)
     records = large_n.run_large_n(large_n.build_parser().parse_args(argv))
     assert len(calls) == launches
     assert {r["size"]: r["status"] for r in records} == statuses
