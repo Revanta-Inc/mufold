@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import equinox as eqx
@@ -90,6 +91,10 @@ class BlockScorer(eqx.Module):
                 None if self.statistical is None else self.statistical.interface(region_a, region_b),
             ),
         )
+
+    def without_kernels(self) -> BlockScorer:
+        """Score in pure JAX, never on Metal or Triton."""
+        return replace(self, blocks=replace(self.blocks, platform="jax"))
 
     def values(self, coordinates: Array) -> Array:
         pair_terms = score_blocks_whole(self.blocks, self.blocks.gather(coordinates))
