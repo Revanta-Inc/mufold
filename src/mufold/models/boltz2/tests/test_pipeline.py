@@ -280,6 +280,14 @@ def test_provided_alignments_override_query_only_default():
         ),
         (Assembly((Ligand("NOTACODE", ids="A"),)), {}, "not found"),
         (Assembly((Protein("MK", ids="A"),)), {"method": "cryo"}, "not supported"),
+        *(
+            (Assembly((Protein("MK", ids="A"), Ligand("ATP", ids="B"))), {"constraints": (constraint,)}, message)
+            for constraint, message in (
+                (Pocket("B", (("A", 0),)), "no residue 0 in chain A"),
+                (Pocket("B", (("A", 3),)), "no residue 3 in chain A"),
+                (Contact(("A", 1), ("A", 3)), "no residue 3 in chain A"),
+            )
+        ),
     ],
 )
 def test_build_target_errors(job, kwargs, message):
