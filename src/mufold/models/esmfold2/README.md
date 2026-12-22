@@ -98,6 +98,10 @@ design_feats = ESMFold2DesignFeatures(features_for_job(job), binder_rows)
 loss = ESMFold2DesignLoss(pending.result(), design_feats, output_loss=objective)
 ```
 
+Defaults: `recycling_steps=1`, `sampling_steps=20`, `num_samples=1`. Objectives that read only the
+distogram never run the sampler. Objectives that read coordinates or confidence do, and with 10
+steps or fewer they would score mostly noise.
+
 ### Fixed shapes and precompilation
 
 Pass `pad_to=PadTo(...)` to reuse compiled shapes across varying input sizes,

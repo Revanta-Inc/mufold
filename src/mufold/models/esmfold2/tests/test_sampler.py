@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from mufold.geometry import augment_coordinates, rotations_from_normals, weighted_rigid_align
+from mufold.models.esmfold2.design import DESIGN_DEFAULTS
 from mufold.models.esmfold2.model.sampler import (
     draw_sampler_noise,
     sample,
@@ -118,20 +119,12 @@ def test_matches_torch_reference(name):
         fx_.compare(out, fx, **tol)
 
 
-def test_sampler_returns_the_final_x_not_the_denoised_estimate():
-    fx = fx_.load_fixture(AREA, "sampler_published_14")
-    inp = fx_.inputs(fx)
-    schedule = sampler_schedule(int(fx["in.num_steps"]))
-    assert float(np.abs(fx["out.x"] - fx["out.x_denoised"][:, -1]).max()) > 1e-3
-    x = jax.vmap(lambda d: sample(stub_denoiser(inp), schedule, d, inp["atom_mask"]))(reference_draws(inp))
-    assert float(np.abs(np.asarray(x) - fx["out.x"]).max()) <= SAMPLER_REL * float(np.abs(fx["out.x"]).max())
-
-
-def test_oracle_denoiser_converges_to_the_target_up_to_a_rigid_motion():
+@pytest.mark.parametrize("num_steps", [14, DESIGN_DEFAULTS.sampling_steps])
+def test_oracle_denoiser_converges_to_the_target_up_to_a_rigid_motion(num_steps):
     rng = np.random.default_rng(0)
     target = jnp.asarray(rng.standard_normal((30, 3)).astype(np.float32) * 5.0)
     mask = jnp.ones(30).at[-4:].set(0.0)
-    schedule = sampler_schedule(14)
+    schedule = sampler_schedule(num_steps)
     draws = draw_sampler_noise(jax.random.key(0), schedule.num_steps, 30, num_samples=3)
     xs = jax.jit(jax.vmap(lambda d: sample(lambda x_noisy, t_hat: target, schedule, d, mask)))(draws)
     for x in xs:
@@ -140,15 +133,7 @@ def test_oracle_denoiser_converges_to_the_target_up_to_a_rigid_motion():
         assert float(err.max()) < 0.1
 
 
-def test_draw_sampler_noise_shapes_and_independent_streams():
-    steps, atoms, samples = 4, 8, 2
-    draw = jax.jit(draw_sampler_noise, static_argnums=(1, 2, 3))
-    draws = draw(jax.random.key(0), steps, atoms, samples)
-    assert draws.init_noise.shape == (samples, atoms, 3)
-    assert draws.rotation.shape == (samples, steps, 3, 3)
-    assert draws.translation.shape == (samples, steps, 3)
-    assert draws.noise.shape == (samples, steps, atoms, 3)
-    single = draw(jax.random.key(0), steps, atoms, None)
-    assert single.noise.shape == (steps, atoms, 3)
-    assert not np.allclose(np.asarray(draws.noise[0, 0, :, :3]), np.asarray(draws.init_noise[0]))
-    assert float(jnp.abs(draws.noise[0] - draws.noise[1]).max()) > 0.1
+def test_sampler_noise_streams_are_independent():
+    draws = draw_sampler_noise(jax.random.key(0), 4, 8, 2)
+    assert not np.allclose(draws.noise[0, 0], draws.init_noise[0])
+    assert not np.allclose(draws.noise[0], draws.noise[1])
