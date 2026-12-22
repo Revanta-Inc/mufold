@@ -17,7 +17,7 @@ folding, partial diffusion, side-chain packing, and trajectory search based on
 | Side-chain packing | Yes |
 | Trajectory search | Yes |
 
-RFD4 also supports **classifier-free / custom guidance** (`Guidance`,
+RFD4 also supports **gradient guidance** with custom losses (`Guidance`,
 `GuidanceSchedule`), **spatial / per-token release schedules** (`SpatialSampling`,
 `TokenSampling`), and **structural interaction annotations** (`annotate_atoms`).
 
