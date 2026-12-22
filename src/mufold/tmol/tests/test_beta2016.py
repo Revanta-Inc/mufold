@@ -27,7 +27,7 @@ def test_beta2016_provenance_and_compatible_subset():
     assert tuple(system.scorer.terms(system.coordinates)) == BETA2016_TERMS
     with pytest.raises(ValueError, match="score_function"):
         prepare(structure(data), score_function="other")
-    with pytest.raises(ValueError, match="twenty"):
+    with pytest.raises(ValueError, match="twenty-one"):
         prepare(structure(data), score_function="beta2016", weights=np.ones(10))
 
 
@@ -104,8 +104,8 @@ def test_full_beta2016_native_terms_and_weighted_coordinate_gradient():
     data = fixture("fast_relax", "beta2016")
     system = prepare(structure(data), score_function="beta2016")
     values, gradients = evaluate(system.scorer, jnp.asarray(data["coordinates"]))
-    np.testing.assert_allclose(values, data["values"], atol=5e-4, rtol=3e-5)
-    np.testing.assert_allclose(gradients, data["gradients"], atol=0.005, rtol=5e-5)
+    np.testing.assert_allclose(values[:, :20], data["values"], atol=5e-4, rtol=3e-5)
+    np.testing.assert_allclose(gradients[:, :20], data["gradients"], atol=0.005, rtol=5e-5)
     value, gradient = eqx.filter_jit(lambda s, x: jax.value_and_grad(s)(x))(system.scorer, system.coordinates)
-    np.testing.assert_allclose(value, data["values"][0] @ np.asarray(system.scorer.weights), atol=5e-4, rtol=2e-5)
+    np.testing.assert_allclose(value, data["values"][0] @ np.asarray(system.scorer.weights)[:20], atol=5e-4, rtol=2e-5)
     np.testing.assert_allclose(gradient, data["weighted_gradients"][0], atol=0.005, rtol=5e-5)

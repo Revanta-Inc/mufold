@@ -143,6 +143,9 @@ def prepare_cartbonded(
             append([int(mapping[a]) for a in local if a >= 0], index)
 
     for first, port1, second, port2 in connections:
+        # Upstream has no nonzero parameters across S-S; dslf_fa13 scores that bond.
+        if port1 == "dslf":
+            continue
         # Native lookup visits both orientations; retain its multiplicity.
         for a, port_a, b, port_b in ((first, port1, second, port2), (second, port2, first, port1)):
             ra, rb = records[a], records[b]

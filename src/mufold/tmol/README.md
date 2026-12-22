@@ -8,10 +8,10 @@ rotamer packing, and Cartesian or torsion-space FastRelax in pure JAX, based on
 
 | Capability | Support |
 | --- | --- |
-| Canonical proteins (monomers & multimers) | Yes (84 templates, incl. `HIS`/`HIS_D` and termini) |
+| Canonical proteins (monomers & multimers) | Yes (incl. `HIS`/`HIS_D`, disulfide-bonded `CYD` and termini) |
 | DNA / RNA / ligands / metals / non-canonical residues | No |
 | Leaf-atom completion (`H`, `O`, `OXT`) | Yes (differentiable via `AtomCompletion`) |
-| `beta2016` energy & gradients | Yes (20 active terms + `dslf_fa13`) |
+| `beta2016` energy & gradients | Yes (21 active terms) |
 | Interface scoring | Yes (`scorer.interface`) |
 | Rotamer packing | Yes (fixed-identity simulated annealing) |
 | Cartesian & torsion minimization | Yes (`relax`, `relax_batch`, `kinematic_relax`) |
@@ -47,8 +47,8 @@ print(f"beta2016: {relaxed.initial_energy:.2f} -> {relaxed.energy:.2f}")
 print(system.scorer.terms(relaxed.coordinates))  # unweighted per-term scores
 ```
 
-Defaults: `prepare(..., score_function="beta2016")` (all 20 terms; pass
-`score_function="subset"` for the 10-term nonbonded/hbond/cartbonded subset),
+Defaults: `prepare(..., score_function="beta2016")` (all 21 terms; pass
+`score_function="subset"` for the 11-term nonbonded/hbond/bonded subset),
 `FastRelaxOptions(repeats=2)` with the 4-stage MonomerRelax2019
 ramp, `MinimizationOptions(max_iter=200, atol=1e-2)`.
 
@@ -59,12 +59,13 @@ ramp, `MinimizationOptions(max_iter=200, atol=1e-2)`.
 `prepare` supports two score functions, both returning Tmol score units (an
 interface score is not a binding free energy or affinity):
 
-- `"beta2016"` (default) — all 20 active terms in `BETA2016_TERMS` order,
+- `"beta2016"` (default) — all 21 active terms in `BETA2016_TERMS` order,
   combining `TERMS` with `lk_ball_iso`, `lk_ball`, `lk_bridge`,
   `lk_bridge_uncpl`, `omega`, `rama`, `dunbrack_rot`, `dunbrack_rotdev`,
   `dunbrack_semirot`, and `ref`.
-- `"subset"` — 10 terms in `TERMS` order (`fa_ljatr`, `fa_ljrep`,
-  `fa_lk`, `fa_elec`, `hbond`, and the five `cart_*` bonded terms).
+- `"subset"` — 11 terms in `TERMS` order (`fa_ljatr`, `fa_ljrep`,
+  `fa_lk`, `fa_elec`, `hbond`, the five `cart_*` bonded terms, and
+  `dslf_fa13`).
 
 Pass `weights=` to override term weights, or call `system.scorer.interface(region_a, region_b)`
 with disjoint per-atom boolean masks to score cross-interface interactions only.
@@ -76,6 +77,12 @@ observed heavy atoms without moving them; all side-chain heavy atoms must be
 present, and ambiguous protonation states (such as neutral `HIS` vs `HIS_D`)
 must be named via `residue_types=` or a per-residue `tmol_residue_type`
 annotation.
+
+Both functions bond each cysteine to the closest one whose SG is within 2.5 Å,
+in the same chain or another, and type the pair as Tmol's `CYD`: no `HG`, and
+`dslf_fa13` instead of nonbonded repulsion across the bond. To declare a longer
+disulfide, add its SG-SG bond to `atoms.bonds`; to keep a close pair reduced,
+name a `CYS` residue type. A bonded cysteine that still carries `HG` is an error.
 
 Because `completed.builder` is a differentiable `AtomCompletion` map, you can
 differentiate `beta2016` directly back to the original heavy-atom coordinates:
@@ -140,18 +147,17 @@ batched = relax_batch(stack)
 For arbitrary scalar JAX objectives over a fixed coordinate layout, call
 `minimize(objective, coordinates, options=...)`.
 
-### Restraints and disulfides
+### Restraints
 
-Compose differentiable coordinate, distance, dihedral, and full-atom disulfide
-(`dslf_fa13`) terms in a `RestraintSet` and pass it via `restraints=` to
-`relax`, `relax_batch`, `kinematic_relax`, or `fast_relax`:
+Compose differentiable coordinate, distance, and dihedral terms in a
+`RestraintSet` and pass it via `restraints=` to `relax`, `relax_batch`,
+`kinematic_relax`, or `fast_relax`:
 
 ```python
 from mufold.tmol import (
     CoordinateRestraint,
     DihedralRestraint,
     DistanceRestraint,
-    DisulfideScore,
     RestraintSet,
     relax,
 )
@@ -160,21 +166,15 @@ restraints = RestraintSet((
     CoordinateRestraint.ca(system, weight=1.0, tolerance=0.5),
     DistanceRestraint.from_pairs([(0, 10)], target=4.0, weight=2.0, upper_only=True),
     DihedralRestraint.from_quads([(0, 1, 2, 3)], target=-1.05, weight=1.0),
-    DisulfideScore.from_system(system, cutoff=2.8),  # auto-detects CYS SG-SG pairs
 ))
 restrained = relax(system, restraints=restraints)
 ```
 
 `CoordinateRestraint` also provides `.backbone(...)`, `.heavy(...)`, and
-`.from_mask(...)`; `DisulfideScore.from_system` also accepts explicit `pairs=`
-as 0-based residue-index pairs.
+`.from_mask(...)`.
 
 In `fast_relax`, restraints act on minimization and on accepting a repeat, not on
 rotamer packing; use `packable=` to hold side chains.
-
-`prepare` rejects an explicit SG-SG bond. Without one, the pair is scored as two
-free cysteines, so `fa_ljrep` outweighs `dslf_fa13` and minimization pulls the
-sulfurs apart; freeze both residues with `movable=` to keep a disulfide.
 
 ### Hardware backends and parameter tables
 

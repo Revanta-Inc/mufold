@@ -73,7 +73,7 @@ def test_bonded_float64_reference_separates_planar_rounding_from_formula_errors(
 
 
 @pytest.mark.parity
-def test_all_ten_terms_and_weighted_gradients():
+def test_all_terms_and_weighted_gradients_without_disulfides():
     data = fixture("mixed")
     prepared = prepare(structure(data), score_function="subset")
     for system, prefix in (
@@ -81,13 +81,16 @@ def test_all_ten_terms_and_weighted_gradients():
         (prepared.scorer.interface(data["region"], ~data["region"]), "interface_"),
     ):
         values, gradients = evaluate(system, jnp.asarray(data["coordinates"]))
-        np.testing.assert_allclose(values, data[f"{prefix}values"], atol=3e-4, rtol=2e-5)
+        np.testing.assert_allclose(values[:, :10], data[f"{prefix}values"], atol=3e-4, rtol=2e-5)
+        np.testing.assert_array_equal(values[:, 10], 0)
         expected = data[f"{prefix}term_gradients" if prefix else "gradients"]
         np.testing.assert_allclose(gradients[:, :5], expected[:, :5], atol=3e-3, rtol=3e-5)
-        assert_bonded_gradients(system.cartbonded, data["coordinates"], gradients[:, -5:], expected[:, -5:])
+        assert_bonded_gradients(system.cartbonded, data["coordinates"], gradients[:, 5:10], expected[:, -5:])
         weighted = eqx.filter_jit(lambda s, x: jax.vmap(jax.value_and_grad(s))(x))
         energy, force = weighted(system, jnp.asarray(data["coordinates"]))
-        np.testing.assert_allclose(energy, data[f"{prefix}values"] @ np.asarray(system.weights), atol=5e-4, rtol=2e-5)
+        np.testing.assert_allclose(
+            energy, data[f"{prefix}values"] @ np.asarray(system.weights)[:10], atol=5e-4, rtol=2e-5
+        )
         expected_force = data[f"{prefix}gradients" if prefix else "weighted_gradients"]
         planar = planar_atoms(system.cartbonded, data["coordinates"])
         np.testing.assert_allclose(np.asarray(force)[~planar], expected_force[~planar], atol=3e-3, rtol=3e-5)
@@ -109,7 +112,7 @@ def test_atom_order_invariance_and_observed_coordinate_vjp():
     value, gradient = eqx.filter_jit(lambda s, b, x: jax.vmap(jax.value_and_grad(lambda y: s(b(y))))(x))(
         system, completed.builder, jnp.asarray(data["input_coordinates"])
     )
-    np.testing.assert_allclose(value, data["completion_values"] @ np.asarray(system.weights), atol=2e-3, rtol=2e-5)
+    np.testing.assert_allclose(value, data["completion_values"] @ np.asarray(system.weights)[:10], atol=2e-3, rtol=2e-5)
     np.testing.assert_allclose(gradient, data["completion_gradients"], atol=4e-2, rtol=3e-5)
     assert np.isfinite(value).all()
     assert np.isfinite(gradient).all()

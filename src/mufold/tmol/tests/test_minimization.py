@@ -41,7 +41,7 @@ def test_quadratic_accepted_trajectory_matches_native_through_history_wrap():
 
 @pytest.mark.parity
 @pytest.mark.parametrize("name", ["peptide", "hydrogens", "fixed_target"])
-def test_ten_term_cartesian_trajectory_and_exact_fixed_atoms(name):
+def test_subset_cartesian_trajectory_and_exact_fixed_atoms(name):
     data = fixture(name)
     assert str(data["revision"]) == REFERENCE_REVISION
     atoms = structure(data)
@@ -64,7 +64,7 @@ def test_ten_term_cartesian_trajectory_and_exact_fixed_atoms(name):
     assert result.status == "max_iter"
     assert not result.converged
     terms = jax.jit(lambda x: system.scorer.values(x))(jnp.asarray(data["coordinates"][-1]))
-    np.testing.assert_allclose(terms, data["endpoint_terms"], atol=5e-4, rtol=2e-5)
+    np.testing.assert_allclose(terms[:10], data["endpoint_terms"], atol=5e-4, rtol=2e-5)
 
 
 def test_convergence_patience_gradient_tolerance_and_fixed_iterations():

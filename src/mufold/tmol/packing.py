@@ -15,6 +15,7 @@ from ._metal import metal_anneal, metal_available, metal_score_rotamer_pairs
 from ._triton import triton_available, triton_score_rotamer_pairs
 from .blocks import BlockScorer, BlockTopology, build_block_waters, score_block_pairs
 from .cartbonded import CartBonded, _dihedral
+from .disulfide import DisulfideScore, disulfide_energies
 from .prepare import PreparedSystem
 from .rotamers import RotamerSet, build_rotamers
 from .scoring import Beta2016
@@ -165,8 +166,12 @@ def _is_const_conf(conformers: np.ndarray, mask: np.ndarray, local_ids: np.ndarr
     return not mask.any() or bool(np.all(conformers[:, local_ids[mask]] == conformers[-1:, local_ids[mask]]))
 
 
+_eval_disulfides = jax.jit(disulfide_energies)
+
+
 def _add_bonded_and_statistical(
     cart: CartBonded,
+    dslf: DisulfideScore,
     stat: StatisticalScore | None,
     weights_host: np.ndarray,
     coordinates_host: np.ndarray,
@@ -177,7 +182,7 @@ def _add_bonded_and_statistical(
     molten_mask: np.ndarray,
     frozen_neighbors: dict[int, set[int]],
 ) -> None:
-    """Accumulate CartBonded, Dunbrack, Backbone, and Ref into one_body and pair_tables."""
+    """Accumulate CartBonded, disulfide, Dunbrack, Backbone, and Ref into one_body and pair_tables."""
     n_atoms = len(coordinates_host)
     res_of = np.empty(n_atoms, np.int32)
     local_of = np.empty(n_atoms, np.int32)
@@ -238,6 +243,18 @@ def _add_bonded_and_statistical(
                         kind, pts.reshape(-1, a_idx.shape[1], 3), np.tile(p_sel, (ca * cb, 1))
                     ).reshape(ca, cb, len(p_sel))
                     pair_tables[a, b] += w * e.sum(axis=2)
+
+    for atoms in np.asarray(dslf.indices)[np.asarray(dslf.active, bool)]:
+        a, b = int(res_of[atoms[0]]), int(res_of[atoms[3]])
+        first, second = conformers_host[a][:, local_of[atoms[:3]]], conformers_host[b][:, local_of[atoms[3:]]]
+        points = np.concatenate(np.broadcast_arrays(first[:, None], second[None]), axis=2)
+        energies = float(weights_host[-1]) * np.asarray(_eval_disulfides(points), np.float64)
+        if molten_mask[a] and molten_mask[b]:
+            pair_tables[a, b] += energies
+        elif molten_mask[a]:
+            one_body[a] += energies[:, 0]
+        elif molten_mask[b]:
+            one_body[b] += energies[0]
 
     if stat is None:
         return
@@ -691,6 +708,7 @@ def _interaction_graph(
 
     _add_bonded_and_statistical(
         blocks.cartbonded,
+        blocks.disulfide,
         blocks.statistical,
         weights_host,
         coordinates_host,
