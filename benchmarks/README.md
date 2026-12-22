@@ -11,7 +11,7 @@ Repo-only upstream PyTorch reference runners live under `benchmarks/upstream/` a
 
 ```sh
 # Inside the repo
-uv sync --extra cli --package mufold-bench
+uv sync --all-packages --extra cli
 # or install alongside the standalone CLI
 uv tool install 'mufold[cli]' --with 'git+https://github.com/Revanta-Inc/mufold.git#subdirectory=benchmarks'
 ```
@@ -38,6 +38,8 @@ v1/benchmarks/
 ```
 
 ## CLI Usage
+
+Report gates fail when expected results are missing, crashed or non-finite. Narrow what is expected with `--suite`/`--targets` (accuracy), `--models`/`--tiers` (gradients) or `--model` (perf). A file holding several runs needs filters that select one.
 
 ```sh
 # Inspect published releases and baselines
