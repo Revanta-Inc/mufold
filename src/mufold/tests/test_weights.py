@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import tensorferry as tf
 
-from mufold.convert.dump import repack_safetensors, write_safetensors
+from mufold.convert.dump import repack_safetensors, to_numpy_state_dict, write_safetensors
 from mufold.weights import load_params
 
 
@@ -43,20 +43,23 @@ def test_write_and_repack_safetensors_enforce_shard_limit(tmp_path):
         "a.weight": rng.standard_normal((16, 16)).astype(np.float32),
         "b.weight": rng.standard_normal((16, 16)).astype(np.float32),
         "c.bf16": rng.standard_normal((16, 16)).astype(ml_dtypes.bfloat16),
-        "scalar": np.asarray(3.5, dtype=np.float32),
+        **to_numpy_state_dict({"scalar": np.float16(3.5)}),
     }
+    assert (tensors["scalar"].shape, tensors["scalar"].dtype) == ((), np.float32)
     meta = {"format": "test/v1"}
 
     single = write_safetensors(tensors, tmp_path / "single" / "model.safetensors", meta, max_shard_bytes=1 << 20)
     assert single.name == "model.safetensors"
 
     limit = 1600
+    sibling = write_safetensors(tensors, tmp_path / "sharded" / "model-v2.safetensors", meta, max_shard_bytes=limit)
     index_path = write_safetensors(tensors, tmp_path / "sharded" / "model.safetensors", meta, max_shard_bytes=limit)
     assert index_path.name == "model.safetensors.index.json"
     shards = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
     assert len(shards) >= 2
     assert all((index_path.parent / s).stat().st_size <= limit for s in shards)
 
+    assert set(tf.load_arrays(sibling).result()) == set(tensors)
     loaded = tf.load_arrays(index_path).result()
     for k, want in tensors.items():
         got = loaded[k]
