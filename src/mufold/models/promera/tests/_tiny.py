@@ -15,6 +15,7 @@ from mufold.models.promera.config import (
     PromeraConfig,
     ScoreModelConfig,
 )
+from mufold.models.promera.data.ccd import ResidueTemplate
 from mufold.models.promera.model import PromeraModel
 from mufold.weights import repo_path
 
@@ -29,6 +30,23 @@ def store_available() -> bool:
 
 
 needs_store = pytest.mark.skipif(not store_available(), reason="no weights/promera/ccd_ideal.npz")
+
+
+@pytest.fixture
+def small_templates(monkeypatch: pytest.MonkeyPatch) -> None:
+    def template(code: str, keep_leaving: bool) -> ResidueTemplate:
+        return ResidueTemplate(
+            code=code,
+            atom_name=np.array(["N", "CA", "C", "CB"]),
+            symbol=np.array(["N", "C", "C", "C"]),
+            atomic_number=np.array([7, 6, 6, 6]),
+            charge=np.zeros(4, dtype=int),
+            n_hydrogens=np.zeros(4, dtype=int),
+            coord=np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [1, 1, 0]], dtype=float),
+            bonds=np.zeros((0, 2), dtype=int),
+        )
+
+    monkeypatch.setattr("mufold.models.promera.data.structure.residue_template", template)
 
 
 def tiny_config(**overrides: Any) -> PromeraConfig:

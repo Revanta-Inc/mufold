@@ -3,8 +3,11 @@ import pytest
 
 from mufold import Assembly, Ligand, Modification, Protein
 from mufold.atom_array import Atom, array
-from mufold.models.promera.data.ccd import STD_AA, ResidueTemplate
+from mufold.models.promera.data.ccd import STD_AA
 from mufold.models.promera.data.conditioning import DistanceConditioning
+from mufold.models.promera.tests._tiny import small_templates as small_templates
+
+pytestmark = pytest.mark.usefixtures("small_templates")
 
 
 def test_pair_selection_preserves_shapes_without_imposing_a_pose():
@@ -39,23 +42,6 @@ def test_invalid_pair_masks_are_rejected(pairs):
         DistanceConditioning(np.zeros((3, 3)), np.ones(3, bool), pair_mask=pairs).features(3)
 
 
-@pytest.fixture(autouse=False)
-def small_templates(monkeypatch):
-    def template(code, keep_leaving):
-        return ResidueTemplate(
-            code=code,
-            atom_name=np.array(["N", "CA", "C", "CB"]),
-            symbol=np.array(["N", "C", "C", "C"]),
-            atomic_number=np.array([7, 6, 6, 6]),
-            charge=np.zeros(4, dtype=int),
-            n_hydrogens=np.zeros(4, dtype=int),
-            coord=np.zeros((4, 3)),
-            bonds=np.zeros((0, 2), dtype=int),
-        )
-
-    monkeypatch.setattr("mufold.models.promera.data.structure.residue_template", template)
-
-
 THREE = {v: k for k, v in STD_AA.items() if k != "MSE"}
 
 
@@ -68,26 +54,41 @@ def template(chain, residues):
     return array(atoms)
 
 
-def test_unresolved_residues_leave_gaps_instead_of_shifting_later_tokens(small_templates):
-    sequence = "ACDEFGHIKL"
-    resolved = [(100 + i, letter, float(i)) for i, letter in enumerate(sequence) if i not in (3, 4)]
-    job = Assembly((Protein("XXX", ids="B"), Protein(sequence, ids="T")))
-    condition = DistanceConditioning.from_atoms(job, template("T", resolved))
-    assert condition.coordinates.shape == (13, 3)
-    expected = [False] * 3 + [i not in (3, 4) for i in range(10)]
-    assert condition.mask.tolist() == expected
-    np.testing.assert_array_equal(condition.coordinates[expected, 0], [i for i in range(10) if i not in (3, 4)])
+@pytest.mark.parametrize(
+    ("proteins", "residues", "resolved"),
+    [
+        pytest.param(
+            {"B": "XXX", "T": "ACDEFGHIKL"},
+            [(100 + i, letter, float(i)) for i, letter in enumerate("ACDEFGHIKL") if i not in (3, 4)],
+            {3 + i: i for i in range(10) if i not in (3, 4)},
+            id="unresolved-residues",
+        ),
+        pytest.param(
+            {"T": "AAAAAA"},
+            [(10, "A", 0.0), (11, "A", 1.0), (14, "A", 4.0), (15, "A", 5.0)],
+            {0: 0, 1: 1, 4: 4, 5: 5},
+            id="gap-inside-a-repeat",
+        ),
+        pytest.param({"T": "ACDE"}, [(1, "A", 0.0), (2, "C", None), (3, "D", 2.0)], {0: 0, 2: 2}, id="no-ca"),
+        pytest.param(
+            {"A": "ACD", "T": "ACD"},
+            [(1, "A", 1.0), (2, "C", 2.0), (3, "D", 3.0)],
+            {3: 1, 4: 2, 5: 3},
+            id="other-chain",
+        ),
+    ],
+)
+def test_template_residues_condition_their_own_tokens(proteins, residues, resolved):
+    job = Assembly(tuple(Protein(sequence, ids=chain) for chain, sequence in proteins.items()))
+    condition = DistanceConditioning.from_atoms(job, template("T", residues))
+    n = sum(map(len, proteins.values()))
+    assert condition.coordinates.shape == (n, 3)
+    assert np.flatnonzero(condition.mask).tolist() == list(resolved)
+    np.testing.assert_array_equal(condition.coordinates[condition.mask, 0], list(resolved.values()))
+    assert condition.features(n)["distogram_mask"].sum() == len(resolved) ** 2
 
 
-def test_numbering_places_gaps_inside_repeats(small_templates):
-    job = Assembly((Protein("AAAAAA", ids="T"),))
-    atoms = template("T", [(10, "A", 0.0), (11, "A", 1.0), (14, "A", 4.0), (15, "A", 5.0)])
-    condition = DistanceConditioning.from_atoms(job, atoms)
-    assert condition.mask.tolist() == [True, True, False, False, True, True]
-    np.testing.assert_array_equal(condition.coordinates[condition.mask, 0], [0, 1, 4, 5])
-
-
-def test_ligand_tokens_and_copies_are_counted_by_the_jobs_own_layout(small_templates):
+def test_ligand_tokens_and_copies_are_counted_by_the_jobs_own_layout():
     sequence = "ACDE"
     job = Assembly((Ligand("ATP", ids="L"), Protein(sequence, ids=("A", "B")), Protein(sequence, ids="C")))
     atoms = array([*template("X", [(1, "A", 0.0), (3, "D", 2.0), (4, "E", 3.0)]), *template("Y", [(1, "A", 9.0)])])
@@ -97,20 +98,7 @@ def test_ligand_tokens_and_copies_are_counted_by_the_jobs_own_layout(small_templ
     np.testing.assert_array_equal(condition.coordinates[[4, 6, 7, 8], 0], [0, 2, 3, 9])
 
 
-def test_unmapped_chains_stay_unconditioned_by_default(small_templates):
-    job = Assembly((Protein("ACD", ids="A"), Protein("ACD", ids="B")))
-    condition = DistanceConditioning.from_atoms(job, template("B", [(1, "A", 1.0), (2, "C", 2.0), (3, "D", 3.0)]))
-    assert condition.mask.tolist() == [False] * 3 + [True] * 3
-
-
-def test_a_residue_without_a_ca_keeps_its_place_but_is_not_conditioned(small_templates):
-    job = Assembly((Protein("ACDE", ids="T"),))
-    condition = DistanceConditioning.from_atoms(job, template("T", [(1, "A", 0.0), (2, "C", None), (3, "D", 2.0)]))
-    assert condition.mask.tolist() == [True, False, True, False]
-    assert condition.features(4)["distogram_mask"].sum() == 4
-
-
-def test_a_template_that_does_not_match_or_cannot_be_placed_is_refused(small_templates):
+def test_a_template_that_does_not_match_or_cannot_be_placed_is_refused():
     job = Assembly((Protein("ACDE", ids="T"), Ligand("ZN", ids="L")))
     wrong = template("T", [(1, "W", 0.0), (2, "W", 1.0), (3, "W", 2.0)])
     with pytest.raises(ValueError, match="matches the sequence"):
@@ -127,7 +115,7 @@ def test_a_template_that_does_not_match_or_cannot_be_placed_is_refused(small_tem
         DistanceConditioning.from_atoms(job, right, chains={"Z": "T"})
 
 
-def test_a_residue_map_places_a_repeat_on_the_copy_the_alignment_does_not_choose(small_templates):
+def test_a_residue_map_places_a_repeat_on_the_copy_the_alignment_does_not_choose():
     job = Assembly((Protein("ACDACD", ids="T"), Protein("ACDE", ids="U")))
     atoms = array(
         [
@@ -142,7 +130,7 @@ def test_a_residue_map_places_a_repeat_on_the_copy_the_alignment_does_not_choose
     np.testing.assert_array_equal(mapped.coordinates[mapped.mask, 0], [1, 2, 3, 5, 6])
 
 
-def test_a_mapped_residue_the_structure_lacks_stays_unconditioned(small_templates):
+def test_a_mapped_residue_the_structure_lacks_stays_unconditioned():
     job = Assembly((Protein("ACDEF", ids="T"),))
     atoms = template("T", [(1, "A", 0.0), (2, "C", 1.0), (4, "E", 3.0), (5, "F", 4.0)])
     condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 1, 2: 2, 3: 3, 4: 4}})
@@ -152,7 +140,7 @@ def test_a_mapped_residue_the_structure_lacks_stays_unconditioned(small_template
         DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {3: 3}})
 
 
-def test_a_residue_map_counts_tokens_by_the_jobs_own_layout(small_templates):
+def test_a_residue_map_counts_tokens_by_the_jobs_own_layout():
     job = Assembly((Ligand("ATP", ids="L"), Protein("AXDE", ids="T", modifications=[Modification(2, "SEP")])))
     atoms = template("T", [(11, "A", 0.0), (12, "S", 1.0), (13, "D", 2.0), (14, "E", 3.0)])
     condition = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {11: 1, 12: 2, 13: 3, 14: 4}})
@@ -174,14 +162,14 @@ def test_a_residue_map_counts_tokens_by_the_jobs_own_layout(small_templates):
         ({"T": {1: 1}}, {}, "residue map but no template chain"),
     ],
 )
-def test_a_residue_map_that_cannot_hold_is_refused(small_templates, residue_maps, chains, message):
+def test_a_residue_map_that_cannot_hold_is_refused(residue_maps, chains, message):
     job = Assembly((Protein("ACDE", ids="T"), Ligand("ZN", ids="L")))
     atoms = template("T", [(1, "A", 0.0), (2, "C", 1.0), (3, "D", 2.0)])
     with pytest.raises(ValueError, match=message):
         DistanceConditioning.from_atoms(job, atoms, chains=chains, residue_maps=residue_maps)
 
 
-def test_a_homologs_map_needs_a_lower_identity_and_insertion_codes_are_refused(small_templates):
+def test_a_homologs_map_needs_a_lower_identity_and_insertion_codes_are_refused():
     job = Assembly((Protein("ACDE", ids="T"),))
     atoms = template("T", [(1, "A", 0.0), (2, "C", 1.0), (3, "D", 2.0)])
     shifted = DistanceConditioning.from_atoms(job, atoms, residue_maps={"T": {1: 2, 2: 3, 3: 4}}, min_identity=0.0)

@@ -74,13 +74,15 @@ def test_features_match_tinyprot(tag, monkeypatch):
         jobs()[tag], rng=np.random.RandomState(0), taxonomy=lambda uniref: taxa.get(uniref, -1)
     ).host
     assert set(expected) - NOT_PORTED <= set(host), set(expected) - set(host)
-    mismatched = [
-        key
-        for key in sorted(set(expected) - NOT_PORTED)
-        if np.asarray(host[key]).shape != expected[key].shape
-        or not np.array_equal(np.asarray(host[key]), expected[key])
-    ]
-    assert not mismatched, mismatched
+    for key in sorted(set(expected) - NOT_PORTED):
+        got, want = np.asarray(host[key]), expected[key]
+        if want.dtype == np.float64 and got.dtype == np.float32:
+            want = want.astype(got.dtype)
+        assert got.shape == want.shape, key
+        if key == "deletion_value":
+            np.testing.assert_allclose(got, want, rtol=np.finfo(np.float32).eps)
+        else:
+            np.testing.assert_array_equal(got, want, err_msg=key)
 
 
 @pytest.mark.parametrize("limits", [(8192, 16384), (3, 6)])

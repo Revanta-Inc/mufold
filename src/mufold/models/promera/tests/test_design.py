@@ -95,7 +95,9 @@ def test_ligand_atoms_match_native_and_condition_the_trunk(model, templates):
         np.testing.assert_array_equal(f[k][:n], native[k][:n].astype(bool), err_msg=k)
     assert not f["frames_mask"][df.ligand_tokens].any()
 
-    loss = PromeraDesignLoss(model, df, output_loss=BinderTargetContact(), augment_geometry=False)
+    loss = PromeraDesignLoss(
+        model, df, output_loss=BinderTargetContact(), augment_geometry=False, trunk_precision="fp32"
+    )
     ref, actual, expected = eqx.filter_jit(
         lambda m, p, nf: (
             *m.trunk(p, key=jax.random.key(0)),
@@ -174,7 +176,9 @@ def test_native_conditioned_prediction(model, templates, scope):
         ref = df(_oh(seq), key=jax.random.key(5))
         for k in ("distogram_emb", "distogram_mask"):
             np.testing.assert_array_equal(ref[k], feats[k])
-    loss = PromeraDesignLoss(model, df, output_loss=BinderTargetContact(), augment_geometry=False)
+    loss = PromeraDesignLoss(
+        model, df, output_loss=BinderTargetContact(), augment_geometry=False, trunk_precision="fp32"
+    )
     _, trunk = eqx.filter_jit(lambda m: m.trunk(_oh("AGW"), key=jax.random.key(0)))(loss)
     res = predict(
         model,
