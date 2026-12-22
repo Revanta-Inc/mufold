@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 
 from mufold.convert import load_weights
 
@@ -16,7 +17,9 @@ type Runner = Callable[[dict[str, np.ndarray], dict[str, Any]], Any]
 
 @pytest.fixture(autouse=True, scope="module")
 def highest_precision() -> Iterator[None]:
-    with jax.default_matmul_precision("highest"):
+    """Pins the CPU under MLX, where weights load as MLX arrays that plain JAX cannot run."""
+    device = jax.devices("cpu")[0] if hpf_jax.active_backend() == "mlx" else None
+    with jax.default_device(device), jax.default_matmul_precision("highest"):
         yield
 
 
