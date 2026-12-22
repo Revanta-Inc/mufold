@@ -88,6 +88,8 @@ def residue_features(structure: AtomArray, chain: str, res_id: int) -> ResidueFe
     if not selection.any():
         raise ValueError(f"the structure has no protein residue {chain}{res_id}")
     atoms = structure[selection]
+    if len(np.unique(atoms.ins_code)) > 1:
+        raise ValueError(f"residues {chain}{res_id} differ only by insertion code: renumber the structure")
     name = str(atoms.res_name[0])
     name = MODIFIED_RESTYPES.get(name, name)
     if name not in AA_ATOM_NAMES:
