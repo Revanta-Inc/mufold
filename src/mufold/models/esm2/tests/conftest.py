@@ -1,6 +1,8 @@
-import os
-
 import jax
+import pytest
 
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-jax.config.update("jax_platforms", os.environ["JAX_PLATFORMS"])
+
+@pytest.fixture(autouse=True, scope="package")
+def full_matmul_precision():
+    with jax.default_matmul_precision("highest"):
+        yield
