@@ -1,3 +1,4 @@
+from collections.abc import Hashable, Sequence
 from itertools import pairwise
 
 import numpy as np
@@ -6,7 +7,21 @@ from scipy.sparse.csgraph import connected_components, shortest_path
 
 from mufold import AtomArray
 from mufold.atom_array import ccd_bonds as bonds_in_residue
-from mufold.models.rfd4.constants import ATOM_NAMES, C_IDXGRP, RESIDUES
+from mufold.models.rfd4.constants import ATOM_NAMES, C_IDXGRP, C_SEQ, RESIDUES
+
+
+def separate_entities(entity: np.ndarray, chains: np.ndarray, rows: np.ndarray) -> None:
+    for chain in np.unique(chains[rows]):
+        entity[chains == chain] = entity.max() + 1
+
+
+def assign_entities(f: dict[str, np.ndarray], tokens: Sequence[Hashable]) -> None:
+    """Identical molecules share an entity. Chains with masked residues get their own."""
+    entities: dict[tuple[Hashable, ...], int] = {}
+    for molecule in np.unique(f["molecule_iid"]):
+        rows = np.flatnonzero(f["molecule_iid"] == molecule).tolist()
+        f["molecule_entity_id"][rows] = entities.setdefault(tuple(tokens[r] for r in rows), len(entities))
+    separate_entities(f["molecule_entity_id"], f["chain_iid"], f[C_SEQ] == 0)
 
 
 def add_protein_bonds(features: dict[str, np.ndarray], sources: list[tuple[AtomArray, np.ndarray]]) -> None:
@@ -69,16 +84,17 @@ def add_protein_bonds(features: dict[str, np.ndarray], sources: list[tuple[AtomA
         if kind in (5, 6, 7, 9):
             f["is_aromatic"][row_a, row_b] = f["is_aromatic"][row_b, row_a] = 1
 
+    graph = csr_matrix(adjacency)
+    f["molecule_iid"] = connected_components(graph, directed=False)[1].astype(np.int32)
+    f[C_IDXGRP] = f["molecule_iid"].copy()
     # Backbone linkages use residue order. Pair features are blank across independent index groups.
     same_group = f[C_IDXGRP][:, None] == f[C_IDXGRP][None, :]
     ordering[~same_group] = 0
     suppress = (ordering != 0) | ~same_group
     for name in ("bond_mask", "bond_order", "is_aromatic"):
         f[name][suppress] = 0
-    graph = csr_matrix(adjacency)
     distances = shortest_path(graph, directed=False, method="D")
     f["token_bond_path_length"] = np.where(same_group & np.isfinite(distances), np.minimum(distances, 65), 0).astype(
         np.int32
     )
-    f["molecule_iid"] = connected_components(graph, directed=False)[1].astype(np.int32)
     f["source_bonds"] = np.asarray([(a, b, kind) for (a, b), kind in atom_edges.items()], np.int32).reshape(-1, 3)

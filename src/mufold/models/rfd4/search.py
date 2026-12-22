@@ -15,6 +15,7 @@ from mufold.design.conditions import Condition
 from mufold.design.search import DesignedSequence, _positive_integer
 from mufold.geometry import weighted_rigid_align
 from mufold.models.mpnn.model import MPNNInput
+from mufold.models.rfd4.bonds import separate_entities
 from mufold.models.rfd4.config import SamplerConfig
 from mufold.models.rfd4.constants import (
     ALLOWED_RESIDUES,
@@ -142,14 +143,10 @@ class RFD4SequenceSampler(eqx.Module):
             features[C_CENTROID] = features[C_CENTROID] + origin
         # Free chains must not inherit relationships inferred from the sequence
         # being discarded, including on partially fixed chains.
-        chains = np.asarray(features["chain_iid"])
         rows = np.asarray(trajectory.design_rows)
         free = rows[np.asarray(features[C_SEQ])[rows] == 0]
-        entity = np.asarray(features["molecule_entity_id"]).copy()
-        next_entity = int(entity.max()) + 1
-        for chain in np.unique(chains[free]):
-            entity[chains == chain] = next_entity
-            next_entity += 1
+        entity = np.array(features["molecule_entity_id"])
+        separate_entities(entity, np.asarray(features["chain_iid"]), free)
         features["molecule_entity_id"] = jnp.asarray(entity)
         times, gt, depths = _sampler_schedule(cfg)
         self.trajectory = replace(

@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 from mufold.atom_array import AtomArray, get_residue_starts
 from mufold.design.conditions import BinderDesign, Condition, MotifScaffolding, Place, sample_layout
 from mufold.models.rfd4.annotations import ATOM_CONDITION_LIMITS, atom_condition_values, import_atom_conditions
-from mufold.models.rfd4.bonds import add_protein_bonds
+from mufold.models.rfd4.bonds import add_protein_bonds, assign_entities, separate_entities
 from mufold.models.rfd4.constants import (
     ATOM_NAMES,
     C_CATH,
@@ -264,22 +264,9 @@ def features_from_backbone(
         f["residue_index"][i] = int(residue.res_id[0])
         code = str(residue.ins_code[0])
         f["insertion_code"][i] = ord(code) if code else 0
-    f[C_IDXGRP] = f["chain_iid"].copy()
-    entities: dict[tuple[int, ...], int] = {}
-    for chain in np.unique(f["chain_iid"]):
-        selected = f["chain_iid"] == chain
-        signature = tuple(f["residue_type"][selected].tolist())
-        if signature not in entities:
-            entities[signature] = len(entities) + 1
-        f["molecule_entity_id"][selected] = entities[signature]
     add_protein_bonds(f, [(backbone, np.repeat(np.arange(n), [len(residue) for residue in residues]))])
     f[C_SEQ][rows[~fixed[rows]]] = 0
-    # Discard source sequence relationships on any chain being redesigned,
-    # while retaining shared entities between fully sequence-conditioned chains.
-    next_entity = len(entities) + 1
-    for chain in np.unique(f["chain_iid"][f[C_SEQ] == 0]):
-        f["molecule_entity_id"][f["chain_iid"] == chain] = next_entity
-        next_entity += 1
+    assign_entities(f, f["residue_type"].tolist())
     result = prepare_features(f, pad_to=pad_to)
     result["design_rows"] = rows.astype(np.int32)
     return result
@@ -335,10 +322,7 @@ def features_from_partial_structure(
     f[C_SEQ][free] = 0
     for name in PROBABILITY_KEYS:
         f[name][free] = np.nan
-    next_entity = int(f["molecule_entity_id"].max()) + 1
-    for chain in np.unique(f["chain_iid"][free]):
-        f["molecule_entity_id"][f["chain_iid"] == chain] = next_entity
-        next_entity += 1
+    separate_entities(f["molecule_entity_id"], f["chain_iid"], free)
     target = ~np.isin(np.arange(n), rows)
     backbone = np.isin(np.arange(37), (0, 1, 2, 4))
     condition = target[:, None] & ((f["token_type"] != 0)[:, None] | backbone) & f["atom37_mask"]
@@ -452,7 +436,7 @@ def features_from_condition(
     else:
         raise TypeError("condition must be a length, BinderDesign, or MotifScaffolding")
     f = _empty(n)
-    f["chain_iid"], f[C_IDXGRP] = chains.copy(), chains.copy()
+    f["chain_iid"] = chains.copy()
     f["residue_index"] = residue_index
     for row, residue, group, backbone, hotspot in placed:
         _put(
@@ -467,14 +451,8 @@ def features_from_condition(
         if isinstance(condition, BinderDesign):
             code = str(residue.ins_code[0])
             f["insertion_code"][row] = ord(code) if code else 0
-    entities: dict[tuple[int, ...], int] = {}
-    for chain in np.unique(chains):
-        selected = chains == chain
-        signature = tuple(f[C_SEQ][selected].tolist())
-        if signature not in entities:
-            entities[signature] = len(entities) + 1
-        f["molecule_entity_id"][selected] = entities[signature]
     add_protein_bonds(f, sources)
+    assign_entities(f, f[C_SEQ].tolist())
     f["reference_coordinates"] = np.nan_to_num(f["coords"])
     resolved_atoms = f["atom37_mask"] & np.isfinite(f["coords"]).all(-1)
     placeholders = (~f["atom37_mask"].any(-1)).sum()
