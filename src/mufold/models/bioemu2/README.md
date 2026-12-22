@@ -13,7 +13,7 @@ propagation, and differentiable sequence design based on
 | Ligands (CCD & SMILES) | No |
 | Modified residues & covalent bonds | No |
 | Cyclic polymers | No |
-| Protein MSAs | Yes |
+| Protein MSAs | Yes (unpaired heteromer MSAs are cut to the shallowest one supplied) |
 | RNA MSAs | No |
 | Templates | No |
 | Confidence (pLDDT, PAE, pTM, ipTM) | No |
