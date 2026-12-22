@@ -1,7 +1,7 @@
 # mufold.models.opendde
 
-All-atom biomolecular co-folding with diffusion, distance constraints, guidance,
-and confidence scoring based on [OpenDDE](https://github.com/aurekaresearch/OpenDDE).
+All-atom biomolecular co-folding with diffusion, distance constraints and
+confidence scoring based on [OpenDDE](https://github.com/aurekaresearch/OpenDDE).
 
 ## Capabilities
 
@@ -20,9 +20,12 @@ and confidence scoring based on [OpenDDE](https://github.com/aurekaresearch/Open
 | Sequence design | Yes |
 
 OpenDDE also supports **antibody–antigen and v2 co-folding checkpoints**
-(`opendde-v1`, `opendde-v1-abag`, `opendde-v2`, `opendde-v2-co`), **v2 distance
-constraints** (`PairDistanceConstraint`, `SiteDistanceConstraint`), and **TFG
-diffusion guidance** (`mufold.models.opendde.tfg`).
+(`opendde-v1`, `opendde-v1-abag`, `opendde-v2`, `opendde-v2-co`) and **v2 distance
+constraints** (`PairDistanceConstraint`, `SiteDistanceConstraint`).
+
+`mufold.models.opendde.tfg` is a standalone TFG guided sampler for contact and
+epitope restraints. `predict` does not use it: call `guided_sample_diffusion` with
+your own denoiser.
 
 ## Quick start
 
@@ -63,12 +66,11 @@ Pass a catalog name to `opendde.load_model(...)`:
 
 - **Distance constraints (v2)**: pass `distance_constraint=DistanceConstraint(...)`
   built from `PairDistanceConstraint` / `SiteDistanceConstraint` (`mufold.models.opendde`).
-- **Pair-state steering**: call `opendde.steered_predict(model, job, objective=...)`
-  ([docs/steering.md](../../../../docs/steering.md)).
+- **Pair-state steering**: call `opendde.steered_predict(model, job, objective=...)`.
 
 ### Sequence design
 
-See [docs/opendde-design.md](../../../../docs/opendde-design.md) for full details:
+Build design features from a prepared job and pass them to the loss:
 
 ```python
 from mufold.models.opendde import features_for_job, load_model
