@@ -1,6 +1,6 @@
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -8,12 +8,13 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import tensorferry.jax as tfj
 from jaxtyping import DTypeLike
 from tensorferry import Index, Part, Pending, Stack, exists, index, join, resolve
 from tensorferry.cache import CacheLike, resolve_cache
 
-from mufold.convert.load import default_backend, stacked_keys, to_numpy, tree_keys
+from mufold.convert.load import default_backend, is_parameter, stacked_keys, to_numpy
 
 
 def read_config(location: str | Path, *, cache: CacheLike = None) -> dict[str, Any]:
@@ -152,6 +153,16 @@ def load_model(
     )
 
 
+def _tensors(model: Any) -> Iterator[tuple[str, np.ndarray]]:
+    keys = stacked_keys(model)
+    for path, leaf in jax.tree_util.tree_leaves_with_path(eqx.filter(model, is_parameter)):
+        key, value = keys(path, leaf), to_numpy(leaf)
+        if isinstance(key, Stack):
+            yield from zip(key.keys, value, strict=True)
+        else:
+            yield key, value
+
+
 def save_pretrained(model: Any, directory: str | Path) -> None:
     """Write the native layout, directly reloadable by this port and Biohub."""
     from safetensors.numpy import save_file
@@ -165,7 +176,7 @@ def save_pretrained(model: Any, directory: str | Path) -> None:
         (directory / "config.json").write_text(json.dumps(raw, indent=2) + "\n")
     # Written beside the destination and renamed: a reader never sees half a file.
     partial = directory / "model.safetensors.partial"
-    save_file({name: to_numpy(value) for name, value in tree_keys(model)}, str(partial))
+    save_file(dict(_tensors(model)), str(partial))
     partial.replace(directory / "model.safetensors")
     # A shard index takes precedence over model.safetensors (see load_model), so one left by an earlier
     # sharded save would reload its old shards. The shards themselves are left in place.

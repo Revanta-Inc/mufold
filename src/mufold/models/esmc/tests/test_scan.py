@@ -77,10 +77,11 @@ def test_one_traced_block_body_whatever_the_depth():
     assert equations(2) == equations(9)
 
 
-def test_a_stacked_checkpoint_loads_and_runs_like_the_plain_one(models, tmp_path):
-    plain, _ = models
-    plain.save_pretrained(tmp_path)
-    loaded = load_model(tmp_path, dtype=jnp.float32, stacked=True).result()
+@pytest.mark.parametrize("stacked", [False, True])
+def test_a_saved_stacked_encoder_loads_and_runs_like_the_plain_one(models, tmp_path, stacked):
+    plain, scanned = models
+    scanned.save_pretrained(tmp_path)
+    loaded = load_model(tmp_path, dtype=jnp.float32, stacked=stacked).result()
 
     def hidden(model):
         return model(IDS, sequence_id=SEQUENCE_ID).last_hidden_state
