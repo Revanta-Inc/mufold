@@ -377,6 +377,8 @@ class TriangleAttention(eqx.Module):
         )
 
         out_dtype = jnp.dtype(compute_dtype() or jnp.result_type(z.dtype, self.mha.linear_o.weight.dtype))
+        if residual:
+            out_dtype = jnp.result_type(z.dtype, out_dtype)
 
         def slab_out(slab: Array, r0: Array | int, n_sl: int) -> Array:
             z_sl = to_rows(slab)

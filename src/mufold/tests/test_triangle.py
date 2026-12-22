@@ -1,3 +1,5 @@
+from itertools import product
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -49,18 +51,16 @@ def test_fused_triangle_attention_chunked_matches_unchunked() -> None:
     n, c, h, d = 18, 64, 2, 32
     keys = jax.random.split(jax.random.key(7), 4)
     mod = TriangleAttention(c, d, h, key=keys[0])
-    z = jax.random.normal(keys[1], (n, n, c), dtype=jnp.bfloat16)
     mask = (jax.random.uniform(keys[2], (n, n)) > 0.2).astype(jnp.bfloat16)
-    for compute in (jnp.bfloat16, None):
+    for compute, z_dtype, transpose, residual in product(
+        (jnp.bfloat16, None), (jnp.bfloat16, jnp.float32), (False, True), (False, True)
+    ):
+        z = jax.random.normal(keys[1], (n, n, c), dtype=z_dtype)
         with autocast(compute):
-            for transpose in (False, True):
-                for residual in (False, True):
-                    full = mod(z, mask, kernel=which, transpose=transpose, residual=residual)
-                    chunked = mod(z, mask, kernel=which, transpose=transpose, residual=residual, fused_row_chunk=7)
-                    assert chunked.dtype == full.dtype
-                    np.testing.assert_allclose(
-                        np.asarray(chunked, np.float32), np.asarray(full, np.float32), rtol=2e-2, atol=2e-2
-                    )
+            full = mod(z, mask, kernel=which, transpose=transpose, residual=residual)
+            chunked = mod(z, mask, kernel=which, transpose=transpose, residual=residual, fused_row_chunk=7)
+        assert chunked.dtype == full.dtype
+        np.testing.assert_allclose(np.asarray(chunked, np.float32), np.asarray(full, np.float32), rtol=2e-2, atol=2e-2)
 
 
 def test_xla_trimul_keeps_fp32_norm_and_accumulation_under_bf16() -> None:
