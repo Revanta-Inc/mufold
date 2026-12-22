@@ -81,7 +81,7 @@ The affinity pass defaults to `recycling_steps=5`, `sampling_steps=200`,
   2.1. Boltz 2.2+ keeps only the query's; pass `zero_deletions=True` to match it.
 - **Potentials & steering**: set `use_potentials=True` for diffusion potentials /
   FK steering, or call `boltz2.steered_predict(model, job, objective=...)` for
-  distogram pair-state steering ([docs/steering.md](../../../../docs/steering.md)).
+  distogram pair-state steering.
 
 ### Sequence design
 
