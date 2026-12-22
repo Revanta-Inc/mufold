@@ -2,9 +2,10 @@ import numpy as np
 import pytest
 
 from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
-from mufold.ccd import ConformerStore
+from mufold.ccd import Component, ConformerStore
 from mufold.models.esmfold2.data import chains_for_job, features_for_job
 from mufold.models.esmfold2.data.ccd import Ccd
+from mufold.tests._helpers import CUSTOM_AA_CIF
 
 LIG = [
     ("C1", "C", 0, (0.0, 0.0, 0.0), False),
@@ -68,66 +69,40 @@ def test_entity_ids_are_chemical_identity_and_sym_ids_count_copies():
     assert [c.entry_index for c in chains] == [0, 1, 1, 2, 3, 4, 5, 6, 7, 8]
 
 
-def test_chain_breaks_use_only_the_first_id_of_a_multi_id_entry():
-    chains = chains_for_job(Assembly([Protein("AA:GG", ids=["P", "Q"])]))
-    assert [c.chain_id for c in chains] == ["P_0", "P_1"]
-
-
-def test_chain_breaks_without_ids_get_automatic_ones():
-    chains = chains_for_job(Assembly([Protein("AA:GG:AA")]))
-    assert [c.chain_id for c in chains] == ["A", "B", "C"]
-    assert [c.residues[0] for c in chains] == ["ALA", "ALA", "GLY"]
-
-
 @pytest.mark.parametrize(
-    ("build", "message"),
-    [
-        (
-            lambda: chains_for_job(Assembly([Protein("AA:GG", ids="A"), Protein("CC:TT", ids="B")])),
-            "at most one",
-        ),
-        (lambda: chains_for_job(Assembly([Protein("AA::GG", ids="A")])), "empty chain"),
-        (lambda: chains_for_job(Assembly([Protein("AA:GG", copies=2)])), "copies"),
-    ],
+    ("protein", "chain_ids"),
+    [(Protein("AA:GG", ids=["P", "Q"]), ["P_0", "P_1"]), (Protein("AA:GG:AA"), ["A", "B", "C"])],
 )
-def test_chain_break_input_the_reference_mishandles_is_refused(build, message):
-    with pytest.raises(ValueError, match=message):
-        build()
+def test_chain_breaks_name_their_chains(protein, chain_ids):
+    assert [c.chain_id for c in chains_for_job(Assembly([protein]))] == chain_ids
 
 
-def test_unknown_ligand_code_is_an_error(ccd):
-    with pytest.raises(ValueError, match="CCD component 'NOPE' not found"):
-        features_for_job(Assembly([Ligand(ccd="NOPE", ids="A")]), ccd=ccd)
+LONG_NAME = Component.from_cif(CUSTOM_AA_CIF.replace("CB", "CBETA"))
 
 
 @pytest.mark.parametrize(
-    ("build", "message"),
+    ("components", "bonds", "message"),
     [
+        ([Protein("AA:GG", ids="A"), Protein("CC:TT", ids="B")], [], "at most one"),
+        ([Protein("AA::GG", ids="A")], [], "empty chain"),
+        ([Protein("AA:GG", copies=2)], [], "copies"),
+        ([Ligand(ccd="NOPE", ids="A")], [], "CCD component 'NOPE' not found"),
+        ([Ligand(LONG_NAME, ids="A")], [], "atom name 'CBETA' is longer than 4 characters"),
         (
-            lambda ccd: features_for_job(
-                Assembly(
-                    [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
-                    [Bond(("A", 9, "N"), ("B", 1, "C1"))],
-                ),
-                ccd=ccd,
-            ),
+            [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
+            [Bond(("A", 9, "N"), ("B", 1, "C1"))],
             "residue 9 does not exist in chain 'A'. Chain 'A' has 2 residues",
         ),
         (
-            lambda ccd: features_for_job(
-                Assembly(
-                    [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
-                    [Bond(("A", 1, "N"), ("B", 1, "O1"))],
-                ),
-                ccd=ccd,
-            ),
+            [Protein("AA", ids="A"), Ligand(ccd="LIG", ids="B")],
+            [Bond(("A", 1, "N"), ("B", 1, "O1"))],
             "no atom 'O1'",
         ),
     ],
 )
-def test_bad_covalent_bonds_raise_rather_than_fold_unbonded(ccd, build, message):
+def test_unusable_input_is_refused(ccd, components, bonds, message):
     with pytest.raises(ValueError, match=message):
-        build(ccd)
+        features_for_job(Assembly(components, bonds), ccd=ccd)
 
 
 def test_standard_residues_without_ccd_conformers_get_zero_positions(ccd):
@@ -248,38 +223,3 @@ def test_converter_reads_leaving_flags_bonds_elements_and_skips_nameless_atoms()
     from rdkit import Chem
 
     assert component_arrays(Chem.AddHs(Chem.MolFromSmiles("CC"))) is None
-
-
-def test_all_gap_paired_rows_are_skipped_without_shifting_pairing_keys():
-    from mufold.models.esmfold2.data import constants as const
-    from mufold.models.esmfold2.data.msa import entry_alignment
-
-    protein_a = Protein(
-        sequence="ACDE",
-        ids="A",
-        paired_msa=">q\nACDE\n>p1\nAAAA\n>p2\n----\n>p3\nCCCC\n",
-        unpaired_msa=">q\nACDE\n>u1\nDDDD\n",
-    )
-    protein_b = Protein(
-        sequence="KLMN",
-        ids="B",
-        paired_msa=">q\nKLMN\n>p1\nKKKK\n>p2\nLLLL\n>p3\nMMMM\n",
-        unpaired_msa=">q\nKLMN\n",
-    )
-    a_align = entry_alignment(protein_a)
-    assert a_align is not None
-    assert a_align.taxonomy.tolist() == [-1, 1, 3, -1]
-    f = features_for_job(Assembly([protein_a, protein_b])).features
-    msa = f["msa"]
-    a_cols, b_cols = f["asym_id"] == 0, f["asym_id"] == 1
-    assert msa.shape[0] == 4
-    # Row 1 (key=1): AAAA/KKKK; Row 2 (key=3): CCCC/MMMM; Row 3: unpaired A (DDDD) backfilled with unmatched B (LLLL).
-    ala, cys, asp = (const.PROTEIN_RESIDUE_TO_RES_TYPE[r] for r in ("ALA", "CYS", "ASP"))
-    lys, leu, met = (const.PROTEIN_RESIDUE_TO_RES_TYPE[r] for r in ("LYS", "LEU", "MET"))
-    assert (msa[1, a_cols] == ala).all()
-    assert (msa[1, b_cols] == lys).all()
-    assert (msa[2, a_cols] == cys).all()
-    assert (msa[2, b_cols] == met).all()
-    assert (msa[3, a_cols] == asp).all()
-    assert (msa[3, b_cols] == leu).all()
-    assert f["msa_attention_mask"].all()

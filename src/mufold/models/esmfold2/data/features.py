@@ -20,6 +20,8 @@ ATOM_PAD_MULTIPLE = 32
 
 
 def encode_atom_name(name: str) -> list[int]:
+    if len(name) > 4:
+        raise ValueError(f"atom name {name!r} is longer than 4 characters")
     return [ord(c) - 32 if c != " " else 0 for c in name.ljust(4)]
 
 
