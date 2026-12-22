@@ -2,12 +2,13 @@ import collections
 import copy
 from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 from mufold.job import Assembly, Protein
 from mufold.models.alphafold2.common import residue_constants
+from mufold.models.alphafold2.config import Config
 from mufold.models.alphafold2.data import msa_pairing
 from mufold.models.alphafold2.data.features import (
     Msa,
@@ -35,6 +36,7 @@ __all__ = [
     "chain_features",
     "chains_from_alignments",
     "chains_from_job",
+    "check_copies",
     "convert_monomer_features",
     "crop_chains",
     "int_id_to_str_id",
@@ -43,6 +45,7 @@ __all__ = [
     "pair_and_merge",
     "process_final",
     "process_unmerged_features",
+    "take_residues",
     "validate_job",
 ]
 
@@ -117,6 +120,17 @@ class ChainInput:
     paired_msa: str | Msa | None = None
     templates: Mapping[str, np.ndarray] | None = field(default=None, compare=False)
     cyclic: bool = False
+
+
+def check_copies(chains: Sequence[Any]) -> None:
+    first: dict[tuple[str, bool], tuple[int, Any]] = {}
+    for number, chain in enumerate(chains, start=1):
+        original, expected = first.setdefault((chain.sequence, chain.cyclic), (number, chain))
+        if chain != expected:
+            raise ValueError(
+                f"chains {original} and {number} share a sequence but not their MSAs; AlphaFold2 merges the MSAs of "
+                "identical chains row by row, so give every copy the same ones"
+            )
 
 
 def _as_msa(msa: str | Msa) -> Msa:
@@ -227,7 +241,8 @@ def validate_job(
     job: Assembly,
     *,
     multimer: bool,
-    model_name: str = "monomer",
+    model_name: str,
+    config: Config,
     colabfold_ptm: bool = False,
 ) -> None:
     """Validate `job` against AlphaFold2 capabilities and preset constraints before any network/MSA work."""
@@ -235,8 +250,11 @@ def validate_job(
     total_chains = sum(entry.copy_count for entry in job.components)
     if not multimer and total_chains != 1:
         raise ValueError(f"{model_name} is a monomer model; fold complexes with a multimer preset")
-    if colabfold_ptm and any(isinstance(entry, Protein) and entry.templates for entry in job.components):
-        raise NotImplementedError("ColabFold ptm templates are not supported")
+    if not multimer and any(isinstance(entry, Protein) and entry.templates for entry in job.components):
+        if colabfold_ptm:
+            raise NotImplementedError("ColabFold ptm templates are not supported")
+        if not config.data.common.use_templates:
+            raise ValueError(f"{model_name} does not take templates; use model_1 or model_2")
 
 
 def chains_from_job(job: Assembly) -> tuple[list[ChainInput], Pairing]:
@@ -329,22 +347,20 @@ def add_assembly_features(
 ) -> dict[str, FeatureDict]:
     seq_to_entity_id: dict[tuple[str, bool], int] = {}
     grouped_chains = collections.defaultdict(list)
-    for chain_features in all_chain_features.values():
+    for asym_id, chain_features in enumerate(all_chain_features.values(), start=1):
         key = (str(chain_features["sequence"]), bool(np.any(chain_features.get("cyclic_period", 0))))
         if key not in seq_to_entity_id:
             seq_to_entity_id[key] = len(seq_to_entity_id) + 1
-        grouped_chains[seq_to_entity_id[key]].append(chain_features)
+        grouped_chains[seq_to_entity_id[key]].append((asym_id, chain_features))
 
     new_all_chain_features = {}
-    chain_id = 1
     for entity_id, group_chain_features in grouped_chains.items():
-        for sym_id, chain_features in enumerate(group_chain_features, start=1):
+        for sym_id, (asym_id, chain_features) in enumerate(group_chain_features, start=1):
             new_all_chain_features[f"{int_id_to_str_id(entity_id)}_{sym_id}"] = chain_features
             seq_length = chain_features["seq_length"]
-            chain_features["asym_id"] = chain_id * np.ones(seq_length)
+            chain_features["asym_id"] = asym_id * np.ones(seq_length)
             chain_features["sym_id"] = sym_id * np.ones(seq_length)
             chain_features["entity_id"] = entity_id * np.ones(seq_length)
-            chain_id += 1
     return new_all_chain_features
 
 
@@ -452,6 +468,14 @@ def _crop_single_chain(
     return chain
 
 
+def take_residues(np_example: FeatureDict, rows: np.ndarray) -> FeatureDict:
+    by_column = (*msa_pairing.MSA_FEATURES, *msa_pairing.TEMPLATE_FEATURES, "bert_mask")
+    return {
+        k: v[rows] if k in msa_pairing.SEQ_FEATURES else v[:, rows] if k in by_column else v
+        for k, v in np_example.items()
+    }
+
+
 def process_final(np_example: FeatureDict) -> FeatureDict:
     """Remap the MSA to AlphaFold's residue order, add masks, keep the model's features."""
     np_example["msa"] = np.take(residue_constants.MAP_HHBLITS_AATYPE_TO_OUR_AATYPE, np_example["msa"], axis=0).astype(
@@ -460,7 +484,9 @@ def process_final(np_example: FeatureDict) -> FeatureDict:
     seq_mask = (np_example["entity_id"] > 0).astype(np.float32)
     np_example["seq_mask"] = seq_mask
     np_example["msa_mask"] = np.ones_like(np_example["msa"], dtype=np.float32) * seq_mask[None]
-    return {k: v for k, v in np_example.items() if k in REQUIRED_FEATURES}
+    np_example = {k: v for k, v in np_example.items() if k in REQUIRED_FEATURES}
+    # Merging moved the copies of a chain next to each other.
+    return take_residues(np_example, np.argsort(np_example["asym_id"], kind="stable"))
 
 
 def process_unmerged_features(all_chain_features: MutableMapping[str, FeatureDict]) -> None:
@@ -498,12 +524,13 @@ def build_features(
         raise ValueError("at least one chain is required")
     if len(chains) > PDB_MAX_CHAINS:
         raise ValueError(f"Cannot process more chains than the PDB format supports. Got {len(chains)} chains.")
+    check_copies(chains)
     any_cyclic = any(c.cyclic for c in chains)
     is_homomer_or_monomer = len({(c.sequence, c.cyclic) for c in chains}) == 1
     all_chain_features: dict[str, FeatureDict] = {}
-    sequence_features: dict[tuple[str, bool], FeatureDict] = {}
+    sequence_features: dict[tuple[str, bool, int], FeatureDict] = {}
     for chain_id, chain in zip(PDB_CHAIN_IDS, chains, strict=False):
-        cache_key = (chain.sequence, chain.cyclic)
+        cache_key = (chain.sequence, chain.cyclic, id(chain.templates))
         if cache_key in sequence_features:
             all_chain_features[chain_id] = copy.deepcopy(sequence_features[cache_key])
             continue

@@ -20,7 +20,7 @@ from mufold.models.alphafold2.colabfold import features as cf_features
 from mufold.models.alphafold2.colabfold import scores as cf_scores
 from mufold.models.alphafold2.config import Config, is_multimer
 from mufold.models.alphafold2.data.features import parse_a3m
-from mufold.models.alphafold2.data.multimer import ChainInput, chains_from_job, validate_job
+from mufold.models.alphafold2.data.multimer import ChainInput, chains_from_job, check_copies, validate_job
 from mufold.models.alphafold2.model.alphafold import AlphaFold, AlphaFoldIteration, AlphaFoldMultimer
 from mufold.models.alphafold2.model.attention import with_softmax
 from mufold.models.alphafold2.model.common import create_extra_msa_feature
@@ -36,6 +36,7 @@ from mufold.nn.precision import Precision, autocast, bf16_pair_carry, compute_dt
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import XLA_CUDA_COMPILER_OPTIONS
 from mufold.progress import stage_scope
+from mufold.requests import expand_chain_ids
 from mufold.weights import checkpoint_path
 
 if TYPE_CHECKING:
@@ -338,14 +339,15 @@ def _chains(
     else:
         single_sequence = True
     per_chain = list(templates) if templates is not None else [None] * len(sequences)
-    first_templates = {}
-    for seq, t in zip(sequences, per_chain, strict=True):
-        first_templates.setdefault(seq, t)
-    chains = [cf_features.ColabFoldChain(seq, unpaired[seq], paired[seq], first_templates[seq]) for seq in sequences]
+    chains = [
+        cf_features.ColabFoldChain(seq, unpaired[seq], paired[seq], t)
+        for seq, t in zip(sequences, per_chain, strict=True)
+    ]
     return chains, single_sequence
 
 
 def _align_job_paired_msas(job_chains: Sequence[ChainInput]) -> list[str | None]:
+    check_copies(job_chains)
     unique: dict[tuple[str, bool], ChainInput] = {}
     for chain in job_chains:
         unique.setdefault((chain.sequence, chain.cyclic), chain)
@@ -435,7 +437,7 @@ def predict(
     """Accepts protein chains. Monomer MSAs may be separate A3Ms. Multimer MSAs use the combined A3M with chain lengths
     and copy counts in its header.
     """
-    from mufold.models.alphafold2.inference import Prediction, _build_confidence
+    from mufold.models.alphafold2.inference import Prediction, _build_confidence, _chain_ids
 
     if isinstance(model, Pending):
         pending = model
@@ -447,12 +449,20 @@ def predict(
     if isinstance(sequences, Assembly):
         if msas is not None or templates is not None:
             raise TypeError("pass MSAs and templates on Protein entries when folding an Assembly")
-        validate_job(sequences, multimer=model.multimer, model_name=model.name, colabfold_ptm=not model.multimer)
+        validate_job(
+            sequences,
+            multimer=model.multimer,
+            model_name=model.name,
+            config=model.config,
+            colabfold_ptm=not model.multimer,
+        )
         source_job = fetch_job_msas(sequences) if fetch_msas else sequences
         job_chains, _ = chains_from_job(source_job)
         seqs = [c.sequence for c in job_chains]
+        chain_ids = _chain_ids(source_job)
     else:
         seqs = [sequences] if isinstance(sequences, str) else list(sequences)
+        (chain_ids,) = expand_chain_ids([(None, len(seqs))])
     options = dict(model.options)
     if recycling_steps is not None:
         options["num_recycle"] = resolve_recycling_steps(recycling_steps, default=options["num_recycle"])
@@ -550,6 +560,7 @@ def predict(
     scores = cf_scores.scores_json(
         {**result, "structure_module": dict(result["structure_module"])},
         asym_id=np.asarray(asym_id),
+        chain_ids=chain_ids,
         seq_len=seq_len,
         is_complex=is_complex,
         recycles=recycles,
@@ -576,6 +587,7 @@ def predict(
     return Prediction(
         model=model.name,
         sequences=seqs,
+        chain_ids=chain_ids,
         features=features,
         result=result,
         confidence=_build_confidence(raw_confidence, features, result, colabfold_scores=scores),

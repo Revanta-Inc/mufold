@@ -14,7 +14,7 @@ import tensorferry.jax as tfj
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
-from mufold.atom_array import AtomArray, get_residue_starts
+from mufold.atom_array import AtomArray
 from mufold.cif import cif_file
 from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution
@@ -57,6 +57,7 @@ from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.prepared import PreparedJob
 from mufold.progress import run_stage
+from mufold.requests import expand_chain_ids
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -197,6 +198,10 @@ def _af2_atom_array(sequences: Sequence[str], chain_ids: Sequence[str]) -> tuple
     return atoms, np.asarray(owners, np.int64)
 
 
+def _chain_ids(job: Assembly) -> tuple[str, ...]:
+    return tuple(cid for group in resolved_chain_ids(job) for cid in group)
+
+
 def features_for_job(
     job: Assembly,
     *,
@@ -215,15 +220,15 @@ def features_for_job(
         if multimer is not None and multimer != inferred_multimer:
             raise ValueError(f"multimer={multimer} disagrees with model_name={model_name!r}")
         multimer = inferred_multimer
-    chain_id_groups = resolved_chain_ids(job)
-    flat_chain_ids = tuple(cid for group in chain_id_groups for cid in group)
+    chain_ids = _chain_ids(job)
     if multimer is None:
-        multimer = len(flat_chain_ids) > 1
-    default_name = "model_1_multimer_v3" if multimer else "model_1_ptm"
-    validate_job(job, multimer=multimer, model_name=model_name or default_name)
+        multimer = len(chain_ids) > 1
+    model_name = model_name or ("model_1_multimer_v3" if multimer else "model_1_ptm")
+    cfg = config if config is not None else model_config(model_name)
+    validate_job(job, multimer=multimer, model_name=model_name, config=cfg)
     job_chains, detected_pairing = chains_from_job(job)
     seqs = tuple(c.sequence for c in job_chains)
-    atoms, atom_to_token = _af2_atom_array(seqs, flat_chain_ids)
+    atoms, atom_to_token = _af2_atom_array(seqs, chain_ids)
     if multimer:
         batch = build_features(job_chains, pairing=pairing or detected_pairing)
         msa_depth = int(batch["msa"].shape[0])
@@ -236,7 +241,6 @@ def features_for_job(
             **raw_features.make_msa_features(msa_list),
             **(dict(chain.templates) if chain.templates is not None else empty_template_features(len(chain.sequence))),
         }
-        cfg = config if config is not None else model_config(model_name or "model_1_ptm")
         if recycling_steps is not None:
             steps = resolve_recycling_steps(recycling_steps, default=cfg.model.num_recycle)
             cfg = cfg.replace({"model.num_recycle": steps, "data.common.num_recycle": steps})
@@ -252,7 +256,7 @@ def features_for_job(
         features=meta_features,
         atom_array=atoms,
         sequences=seqs,
-        chain_ids=flat_chain_ids,
+        chain_ids=chain_ids,
         multimer=multimer,
         msa_depth=msa_depth,
     )
@@ -324,6 +328,7 @@ def _build_confidence(
 class Prediction(RankedPrediction):
     model: str
     sequences: list[str]
+    chain_ids: tuple[str, ...]
     features: FeatureDict
     result: dict[str, Any]
     confidence: ConfidenceOutputs | None
@@ -356,7 +361,7 @@ class Prediction(RankedPrediction):
             if self.confidence is None
             else np.asarray(self.confidence.plddt_token[0], np.float32) * np.float32(100.0)
         )
-        return prediction_atoms(self.features, self.result, b_factors=b_factors)
+        return prediction_atoms(self.features, self.result, self.chain_ids, b_factors=b_factors)
 
     @property
     def metadata(self) -> dict[str, Any]:
@@ -373,10 +378,10 @@ class Prediction(RankedPrediction):
             raise ValueError(f"{self.model} has no aligned-error head")
         chains = self.features.get("asym_id", np.ones(len(self.features["aatype"])))
         out = {}
-        for index, chain in enumerate(np.unique(chains)):
+        for name, chain in zip(self.chain_ids, np.unique(chains), strict=True):
             rows = np.flatnonzero(chains == chain)
             block = pae["logits"][np.ix_(rows, rows)]
-            out[_chain_letter(index)] = float(predicted_tm_score(block, pae["breaks"]))
+            out[name] = float(predicted_tm_score(block, pae["breaks"]))
         return out
 
     def summary(self) -> dict[str, Any]:
@@ -401,16 +406,8 @@ class Prediction(RankedPrediction):
 
     def samples(self) -> list[Sample]:
         atoms = self.atoms()
-        f = self.features
-        chains = np.asarray(f.get("asym_id", np.ones(len(f["aatype"])))).astype(int) - 1
-        numbers = np.asarray(f["residue_index"]) + 1
-        # The atoms come grouped by residue; a group's chain ID and number name its residue in the features.
-        residue_of = {(_chain_letter(c), int(r)): i for i, (c, r) in enumerate(zip(chains, numbers, strict=True))}
-        starts = get_residue_starts(atoms, add_exclusive_stop=True)
-        residues = np.asarray(
-            [residue_of[str(atoms.chain_id[s]), int(atoms.res_id[s])] for s in starts[:-1]], dtype=int
-        )
-        tokens = np.unique(residues)
+        placed = np.asarray(self.result["structure_module"]["final_atom_mask"]) >= 0.5
+        tokens, atom_token = np.unique(np.nonzero(placed)[0], return_inverse=True)
         c = self.confidence
         pae = None if c is None or c.pae is None else np.asarray(c.pae[0])
         plddt_token = None if c is None else np.asarray(c.plddt_token[0], np.float32)[tokens]
@@ -427,7 +424,7 @@ class Prediction(RankedPrediction):
                 index=0,
                 atoms=atoms,
                 coords=atoms.coord,
-                atom_token=np.repeat(np.searchsorted(tokens, residues), np.diff(starts)),
+                atom_token=atom_token,
                 token_mol_type=["protein"] * len(tokens),
                 plddt_token=plddt_token,
                 pae=None if pae is None else pae[np.ix_(tokens, tokens)],
@@ -438,15 +435,6 @@ class Prediction(RankedPrediction):
                 chain_ptm=summary.get("chains_ptm"),
             )
         ]
-
-
-def _chain_letter(index: int) -> str:
-    """0 -> A, 25 -> Z, 26 -> AA: the chain names :mod:`mufold.models.alphafold2.output` writes."""
-    out, num = [], index
-    while num >= 0:
-        out.append(chr(num % 26 + ord("A")))
-        num = num // 26 - 1
-    return "".join(out)
 
 
 def _config_with_recycling_steps(model: Model, recycling_steps: int | None) -> tuple[Config, int]:
@@ -476,6 +464,7 @@ def _monomer_msas(sequence: str, msas: Sequence[str] | ChainAlignments | None, f
 def _predict_monomer(
     model: Model | Pending[Model],
     sequence: str,
+    chain_ids: tuple[str, ...],
     *,
     seed: int,
     msas: Sequence[str] | ChainAlignments | None,
@@ -495,6 +484,9 @@ def _predict_monomer(
 ) -> Prediction:
     shape = model.shape if isinstance(model, Pending) else model
     cfg, steps = _config_with_recycling_steps(shape, recycling_steps)
+    has_templates = templates is not None or np.any((prepared_batch or {}).get("template_mask", 0))
+    if has_templates and not cfg.data.common.use_templates:
+        raise ValueError(f"{shape.name} does not take templates; use model_1 or model_2")
     if prepared_batch is not None:
         batch = {k: v for k, v in prepared_batch.items() if k not in ("atom_to_token", "atom_mask")}
         depth = int(msa_depth if msa_depth is not None else batch["msa_feat"].shape[1])
@@ -547,6 +539,7 @@ def _predict_monomer(
     return Prediction(
         model=loaded.name,
         sequences=[sequence],
+        chain_ids=chain_ids,
         features=features,
         result=out,
         confidence=_build_confidence(raw_confidence, features, out),
@@ -560,6 +553,7 @@ def _predict_monomer(
 def _predict_multimer(
     model: Model | Pending[Model],
     sequences: list[str],
+    chain_ids: tuple[str, ...],
     *,
     seed: int,
     msas: Mapping[str, ChainAlignments] | Sequence[ChainInput] | None,
@@ -620,6 +614,7 @@ def _predict_multimer(
     return Prediction(
         model=loaded.name,
         sequences=sequences,
+        chain_ids=chain_ids,
         features=features,
         result=out,
         confidence=_build_confidence(raw_confidence, features, out),
@@ -686,6 +681,7 @@ def predict(
             return _predict_multimer(
                 model,
                 list(prepared.sequences),
+                prepared.chain_ids,
                 seed=seed,
                 msas=None,
                 fetch_msas=False,
@@ -703,6 +699,7 @@ def predict(
         return _predict_monomer(
             model,
             prepared.sequences[0],
+            prepared.chain_ids,
             seed=seed,
             msas=None,
             fetch_msas=False,
@@ -738,7 +735,7 @@ def predict(
     if isinstance(sequences, Assembly):
         if msas is not None or templates is not None:
             raise TypeError("pass MSAs and templates on Protein entries when folding an Assembly")
-        validate_job(sequences, multimer=shape.multimer, model_name=shape.name)
+        validate_job(sequences, multimer=shape.multimer, model_name=shape.name, config=shape.config)
         job = fetch_job_msas(sequences) if fetch_msas else sequences
         if soft_inputs is not None:
             job, rounded, probs_by_pos = materialize_soft_job(job, soft_inputs)
@@ -760,6 +757,7 @@ def predict(
             return _predict_multimer(
                 model,
                 [c.sequence for c in job_chains],
+                _chain_ids(job),
                 seed=seed,
                 msas=job_chains,
                 fetch_msas=False,
@@ -774,6 +772,7 @@ def predict(
         return _predict_monomer(
             model,
             chain.sequence,
+            _chain_ids(job),
             seed=seed,
             msas=[m for m in chain.unpaired_msas if isinstance(m, str)],
             fetch_msas=False,
@@ -789,6 +788,7 @@ def predict(
     if soft_inputs is not None:
         raise TypeError("soft_inputs requires a mufold.Assembly or JobFeatures")
     seqs = [sequences] if isinstance(sequences, str) else list(sequences)
+    (chain_ids,) = expand_chain_ids([(None, len(seqs))])
     if shape.multimer:
         if isinstance(msas, ChainAlignments) or (isinstance(msas, Sequence) and msas and isinstance(msas[0], str)):
             raise TypeError("a multimer takes fetch_alignments() output or ChainInputs as `msas`")
@@ -797,6 +797,7 @@ def predict(
         return _predict_multimer(
             model,
             seqs,
+            chain_ids,
             seed=seed,
             msas=msas,  # ty: ignore[invalid-argument-type]
             fetch_msas=fetch_msas,
@@ -815,6 +816,7 @@ def predict(
     return _predict_monomer(
         model,
         seqs[0],
+        chain_ids,
         seed=seed,
         msas=msas,  # ty: ignore[invalid-argument-type]
         fetch_msas=fetch_msas,
