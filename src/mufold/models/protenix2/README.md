@@ -53,8 +53,8 @@ Defaults: `recycling_steps=9` (10 passes), `sampling_steps=200`, `num_samples=5`
 
 ### Pair-state steering
 
-Call `protenix2.steered_predict(model, job, objective=...)` to steer predicted
-distances before sampling ([docs/steering.md](../../../../docs/steering.md)).
+Call `protenix2.steered_predict(model, job, objective=...)` to optimize the pair
+representation against an objective on the predicted distances before sampling.
 
 ### Sequence design
 
