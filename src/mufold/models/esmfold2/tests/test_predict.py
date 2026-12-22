@@ -48,6 +48,13 @@ def test_experimental_and_release_pde_contract(kind, job):
     assert (result.confidence.pde is None) == (kind == "experimental")
     assert len(result.summaries) == 3
     assert sorted(result.ranking.tolist()) == [0, 1, 2]
+    for sample, summary, table in zip(
+        result.samples(), result.summaries, result.confidence.chain_pair_iptm, strict=True
+    ):
+        scored_on_a, scored_on_b = summary.pair_chains_iptm[0, 1], summary.pair_chains_iptm[1, 0]
+        assert scored_on_a != scored_on_b
+        assert (table[0, 1], table[1, 0]) == (scored_on_b, scored_on_a)
+        assert sample.chain_pair_iptm == {"A": {"B": scored_on_b}, "B": {"A": scored_on_a}}
 
 
 def test_a_model_without_esmc_and_without_hidden_states_is_refused(job):

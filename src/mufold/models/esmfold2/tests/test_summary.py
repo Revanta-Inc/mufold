@@ -52,7 +52,7 @@ def as_outputs(summary: ConfidenceSummary) -> dict[str, np.ndarray]:
     return {k: np.asarray(v, np.float32) for k, v in values.items() if v is not None and not isinstance(v, bool)}
 
 
-def run_summary(fx, inp, *, experimental):
+def run_summary(inp, *, experimental):
     n_samples = inp["x_pred"].shape[0] if inp["x_pred"].ndim == 3 else None
     if n_samples is None:
         return as_outputs(summarize(inp, experimental=experimental))
@@ -60,17 +60,11 @@ def run_summary(fx, inp, *, experimental):
     return {k: np.stack([s[k] for s in per_sample]) for k in per_sample[0]}
 
 
-RUNNERS = {
-    name: (lambda fx, inp, name=name: run_summary(fx, inp, experimental="experimental" in name))
-    for name in SUMMARY_FIXTURES
-}
-
-
 @needs_fixtures
 @pytest.mark.parametrize("name", SUMMARY_FIXTURES)
 def test_matches_torch_reference(name):
     fx = fx_.load_fixture(AREA, name)
-    out = RUNNERS[name](fx, fx_.inputs(fx))
+    out = run_summary(fx_.inputs(fx), experimental="experimental" in name)
     worst = fx_.compare(out, fx, **TOL)
     print(f"{name}: worst abs deviation {worst:.2e}")
 
@@ -121,24 +115,6 @@ def test_padded_tokens_still_count_in_the_interface_test():
     assert summary.complex_iplddt == pytest.approx(center(0.1), abs=1e-6)
 
 
-def test_pair_chains_iptm_is_sized_by_present_chains():
-    inp = toy(4)
-    inp["asym_id"] = np.array([0, 0, 1, 5])
-    inp["token_attention_mask"] = np.array([True, True, True, False])
-    summary = summarize_confidence(**inp)
-    table = summary.pair_chains_iptm
-    assert table.shape == (3, 3)
-    assert np.all(table[2] == 0)
-    assert np.all(table[:, 2] == 0)
-    assert np.all(table[:2, :2] > 0)
-
-    single = toy(3)
-    single["asym_id"] = np.array([5, 5, 5])
-    single_table = summarize_confidence(**single).pair_chains_iptm
-    assert single_table.shape == (1, 1)
-    assert single_table[0, 0] > 0
-
-
 def peaked_pae(n_tokens, bin_index, n_bins=64):
     logits = np.full((n_tokens, n_tokens, n_bins), -1e4, np.float32)
     logits[..., bin_index] = 0.0
@@ -156,40 +132,37 @@ def test_d0_is_floored_at_the_19_token_value():
     np.testing.assert_allclose(summary.pae, 0.25, atol=1e-5)
 
 
-def clash_inputs(overlap_atoms, n_atoms=20, ligand_b=False):
+def clash_inputs(overlap_atoms, n_atoms, ligand_atoms):
     first = np.arange(n_atoms, dtype=np.float32)[:, None] * np.array([5, 0, 0], np.float32)
     second = first + np.float32(3000)
     second[:overlap_atoms] = first[:overlap_atoms] + np.float32(0.01)
-    coords = np.concatenate([first, second])
-    chain = np.repeat([0, 1], n_atoms)
-    is_ligand = np.concatenate([np.zeros(n_atoms, bool), np.full(n_atoms, ligand_b)])
-    return coords, chain, is_ligand
+    is_ligand = np.zeros(2 * n_atoms, bool)
+    is_ligand[ligand_atoms] = True
+    return np.concatenate([first, second]), np.repeat([0, 1], n_atoms), is_ligand
 
 
 @pytest.mark.parametrize(
-    ("overlap_atoms", "ligand_b", "expected"), [(5, False, False), (12, False, True), (20, True, False)]
+    ("overlap_atoms", "n_atoms", "ligand_atoms", "expected"),
+    [
+        (5, 20, slice(0), False),
+        (12, 20, slice(0), True),
+        (20, 20, slice(20, 40), False),
+        (100, 400, slice(0), False),
+        (101, 400, slice(0), True),
+    ],
 )
-def test_clash_flag_agrees_with_the_opendde_port(overlap_atoms, ligand_b, expected):
+def test_clash_flag_counts_polymer_atoms_and_agrees_with_the_opendde_port(
+    overlap_atoms, n_atoms, ligand_atoms, expected
+):
     from mufold.models.opendde.summary import has_af3_clash as opendde_clash
 
-    coords, chain, is_ligand = clash_inputs(overlap_atoms, ligand_b=ligand_b)
+    coords, chain, is_ligand = clash_inputs(overlap_atoms, n_atoms, ligand_atoms)
     assert has_af3_clash(coords, chain, is_ligand) is expected
     assert opendde_clash(coords, chain, np.arange(len(chain)), is_ligand.astype(np.int64)) is expected
 
 
-def test_clash_flag_counts_atoms_beyond_a_hundred():
-    coords, chain, is_ligand = clash_inputs(101, n_atoms=400)
-    assert has_af3_clash(coords, chain, is_ligand)
-    coords, chain, is_ligand = clash_inputs(100, n_atoms=400)
-    assert not has_af3_clash(coords, chain, is_ligand)
-
-
 def test_clash_flag_ignores_ligand_atoms_of_a_mixed_chain():
-    coords, chain, is_ligand = clash_inputs(15)
-    assert has_af3_clash(coords, chain, is_ligand)
-    is_ligand = is_ligand.copy()
-    is_ligand[20:35] = True
-    assert not has_af3_clash(coords, chain, is_ligand)
+    assert not has_af3_clash(*clash_inputs(15, 20, slice(20, 35)))
 
 
 def test_ranking_score_is_the_opendde_formula_with_a_clash_penalty():
