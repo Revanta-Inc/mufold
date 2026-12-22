@@ -186,9 +186,11 @@ def seed_dir(out_dir: Path, target_id: str, seed: int) -> Path:
 
 
 def is_seed_complete(out_dir: Path, target_id: str, seed: int, num_samples: int) -> bool:
-    sdir = seed_dir(out_dir, target_id, seed)
-    req = (sdir / "confidence.json", *(sdir / f"sample_{i}.cif" for i in range(num_samples)))
-    return all(p.is_file() and p.stat().st_size > 0 for p in req)
+    conf = seed_dir(out_dir, target_id, seed) / "confidence.json"
+    if not conf.is_file() or conf.stat().st_size == 0:
+        return False
+    files = [conf.with_name(s["file"]) for s in json.loads(conf.read_text(encoding="utf-8"))["samples"]]
+    return len(files) == num_samples and all(p.is_file() and p.stat().st_size > 0 for p in files)
 
 
 def write_seed_outputs(
@@ -234,7 +236,7 @@ def write_seed_outputs(
     payload = {
         "schema_version": 1,
         "target_id": target_id,
-        "model": f"upstream_{model_slug(model)}",
+        "model": model.strip().lower(),
         "precision": precision,
         "seed": seed,
         "num_samples": len(entries),

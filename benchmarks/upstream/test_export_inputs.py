@@ -202,8 +202,9 @@ def test_seed_output_normalization_ranking_and_resume(tmp_path: Path) -> None:
         ],
     )
     assert is_seed_complete(out_dir, "1ubq", 42, 3)
+    assert not is_seed_complete(out_dir, "1ubq", 42, 2)
     conf = json.loads(conf_path.read_text())
-    assert conf["wall_s"] == 12.346
+    assert (conf["model"], conf["wall_s"]) == ("boltz2", 12.346)
     assert [s["source_index"] for s in conf["samples"]] == [1, 2, 0]
     assert [s["mean_plddt"] for s in conf["samples"]] == [0.96, 0.88, 0.825]
     assert (out_dir / "1ubq/seed_42/sample_0.cif").read_text() == "data_sample_1\n"
