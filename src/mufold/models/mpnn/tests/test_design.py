@@ -56,14 +56,17 @@ def test_structure_bias_adds_to_fixed_bias_and_tracks_each_output(uniform_mpnn):
     np.testing.assert_array_equal(recovery.bias, alanine)
 
 
-def test_zero_structure_bias_preserves_original_recovery(uniform_mpnn):
-    output = output_for_recovery()
-    original = design.InverseFoldingSequenceRecovery(uniform_mpnn, temp=0.3, num_samples=4, jacobi_iterations=2)
-    zero = eqx.tree_at(
-        lambda loss: loss.structure_bias, original, lambda output: jnp.zeros((2, 20)), is_leaf=lambda x: x is None
+def test_decoding_order_is_independent_of_the_sampling_noise(monkeypatch):
+    def decode(params, encoded, sequence, mask, priority):
+        return jnp.zeros_like(sequence).at[1, jnp.where(priority[0] > 0.5, 1, 0)].set(100)
+
+    monkeypatch.setattr(design, "_encode", lambda *args: ())
+    monkeypatch.setattr(design, "decode_parallel", decode)
+    recovery = design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=1, num_samples=2000, jacobi_iterations=1
     )
-    key = jax.random.key(1)
-    np.testing.assert_array_equal(original.recovery_target(output, key=key), zero.recovery_target(output, key=key))
+    drawn, late = np.asarray(recovery.recovery_sequences(output_for_recovery(), key=jax.random.key(0))).T
+    assert abs((drawn[late == 1] == 0).mean() - (drawn[late == 0] == 0).mean()) < 0.04
 
 
 def test_biased_recovery_reuses_sequence_gradient_and_stops_geometry(uniform_mpnn):

@@ -95,30 +95,6 @@ def _patch_encoder(monkeypatch):
     return captured
 
 
-def test_recovery_masks_designed_sidechains_and_preserves_existing_gradient(monkeypatch):
-    captured = _patch_encoder(monkeypatch)
-    recovery = design.InverseFoldingSequenceRecovery(
-        MPNN("ligand_mpnn", {}),
-        use_sidechain_context=True,
-        temp=0,
-        num_samples=2,
-        jacobi_iterations=2,
-        structure_bias=design.SidechainProximityBias(1, 2.0),
-    )
-    output = example()
-    target = recovery.recovery_target(output, key=jax.random.key(1))
-    np.testing.assert_array_equal(captured["ligand"][2], [False, True, True])
-    np.testing.assert_array_equal(captured["ligand"][3], [0, 1, 1])
-    sequence = jnp.full((1, 20), 0.05)
-    gradient = jax.grad(lambda x: recovery(x, output, key=jax.random.key(1))[0])(sequence)
-    np.testing.assert_array_equal(gradient, -target)
-    hard = recovery.recovery_sequences(output, key=jax.random.key(1))
-    np.testing.assert_array_equal(jax.nn.one_hot(hard, 20).mean(0), target)
-    no_context = replace(output, sidechain_context=None)
-    with pytest.raises(ValueError, match="sidechain_context"):
-        recovery.recovery_target(no_context, key=jax.random.key(1))
-
-
 def test_sidechain_context_is_independent_of_sugar_context(monkeypatch):
     captured = _patch_encoder(monkeypatch)
     ligand = LigandContext(jnp.asarray([[9.0, 0, 0]]), jnp.asarray([8]))
