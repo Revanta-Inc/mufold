@@ -454,14 +454,6 @@ def build_atom_array_and_components(
         entity_mol_type = entity_mol_type[kept]
         cyclic_period = cyclic_period[kept]
 
-    # ``mse_to_met`` (AlphaFold3 SI 2.1): selenomethionine is read as methionine.
-    mse = atoms.res_name == "MSE"
-    selenium = mse & (atoms.atom_name == "SE")
-    atoms.atom_name = np.where(selenium, "SD", atoms.atom_name)
-    atoms.element = np.where(selenium, "S", atoms.element)
-    atoms.res_name = np.where(mse, "MET", atoms.res_name)
-    is_hetero = is_hetero & ~mse
-
     array = AtomArray(len(atoms))
     array.coord = np.zeros((len(atoms), 3), np.float32)
     array.chain_id = chain_id
@@ -485,7 +477,7 @@ def build_atom_array_and_components(
         array.set_annotation(name, values)
     pairs = np.unique(np.sort(atoms.bonds, axis=-1), axis=0).astype(np.int64).reshape(-1, 2)
     array.bonds = BondList(len(atoms), np.column_stack([pairs, np.ones(len(pairs), np.int64)]))
-    return _annotate(array, conformer_namespace, custom, smiles_codes), components
+    return _annotate(struc.mse_to_met(array), conformer_namespace, custom, smiles_codes), components
 
 
 def build_atom_array(job: Assembly, *, conformer_namespace: str = "protenix2") -> AtomArray:

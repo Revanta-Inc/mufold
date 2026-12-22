@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mufold import AtomArray
+from mufold.atom_array import mse_to_met
 from mufold.models.protenix2.data.constants import (
     ATOM37_ORDER,
     DENSE_ATOM_TO_ATOM37,
@@ -33,11 +34,8 @@ _ATOM37 = 37
 _DENSE_ATOMS = 24
 _MIN_TEMPLATE_LENGTH = 4  # chains of at most this many tokens take no templates
 _EPSILON = 1e-6
-_TEMPLATE_RESTYPE: dict[str, int] = {
-    **{three: MSA_PROTEIN_TO_ID[one] for one, three in PROTEIN_ONE_TO_CCD.items()},
-    "MSE": MSA_PROTEIN_TO_ID["M"],
-}
-_SD, _CD, _NH1, _NH2 = (ATOM37_ORDER[name] for name in ("SD", "CD", "NH1", "NH2"))
+_TEMPLATE_RESTYPE = {three: MSA_PROTEIN_TO_ID[one] for one, three in PROTEIN_ONE_TO_CCD.items()}
+_CD, _NH1, _NH2 = (ATOM37_ORDER[name] for name in ("CD", "NH1", "NH2"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,12 +73,11 @@ class EncodedTemplate:
         aatype = np.full(n_res, GAP, np.int32)
         positions = np.zeros((n_res, _ATOM37, 3), np.float32)
         mask = np.zeros((n_res, _ATOM37), np.float32)
-        for i, residue in place_residues(atoms, chain_id, n_res, residue_map=residue_map):
+        for i, residue in place_residues(mse_to_met(atoms), chain_id, n_res, residue_map=residue_map):
             name = str(residue.res_name[0])
             aatype[i] = _TEMPLATE_RESTYPE.get(name, UNKNOWN_PROTEIN)
             for atom, coord in zip(residue.atom_name.tolist(), residue.coord, strict=True):
-                slot = _SD if name == "MSE" and atom == "SE" else ATOM37_ORDER.get(atom)
-                if slot is not None:
+                if (slot := ATOM37_ORDER.get(atom)) is not None:
                     positions[i, slot], mask[i, slot] = coord, 1.0
             if name == "ARG" and mask[i, [_CD, _NH1, _NH2]].all():
                 cd, nh1, nh2 = positions[i, [_CD, _NH1, _NH2]]
