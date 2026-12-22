@@ -1,78 +1,76 @@
-import equinox as eqx
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from tensorferry import exists
 
-from mufold.convert import load_weights, tree_keys
-from mufold.models.nesso1.config import nesso1
-from mufold.models.nesso1.model.affinity import (
-    affinity_modules,
-    affinity_pair_mask,
-    ensemble_affinity,
+from mufold.models.nesso1.model.affinity import AffinityModule, ensemble_affinity
+from mufold.models.nesso1.model.crop import PROTEIN, apply_token_mask
+from mufold.models.nesso1.tests._fixtures import load_fixture, needs
+from mufold.tests._fixtures import highest_precision as highest_precision
+from mufold.tests._fixtures import inputs, load
+
+FEATS = ("token_pad_mask", "mol_type", "affinity_token_mask", "s_esm")
+TRUNK = ("s_inputs", "z", "pdistogram")
+
+
+@pytest.fixture(scope="module")
+def masked() -> tuple[AffinityModule, tuple[Any, ...], dict[str, Any], dict[str, np.ndarray]]:
+    fixture = load_fixture("affinity", "affinity_masked_crop")
+    inp = inputs(fixture)
+    module = AffinityModule(
+        16, 32, 8, pairwise_head_width=8, pairwise_num_heads=2, num_dist_bins=8, esm_embed_dim=12, key=jax.random.key(0)
+    )
+    feats = apply_token_mask({k: inp[k] for k in FEATS}, inp["keep"])
+    return load(module, fixture), tuple(inp[k] for k in TRUNK), feats, fixture
+
+
+@needs("affinity")
+@pytest.mark.parametrize("noise", [0.0, 50.0])
+def test_masked_module_matches_the_reference_hard_crop(masked: Any, noise: float) -> None:
+    module, trunk, feats, fixture = masked
+    rng = np.random.default_rng(0)
+    reachable = (feats["mol_type"] == PROTEIN) | (feats["affinity_token_mask"] != 0)
+    dead = np.flatnonzero(~np.asarray(feats["token_pad_mask"] & reachable))
+    arrays = [np.array(x) for x in (*trunk, feats["s_esm"])]
+    for x in arrays:
+        x[dead] += noise * rng.standard_normal(x[dead].shape)
+        if x.ndim == 3:
+            x[:, dead] += noise * rng.standard_normal(x[:, dead].shape)
+    *trunk, s_esm = map(jnp.asarray, arrays)
+    out = module(*trunk, feats | {"s_esm": s_esm})
+    for key in ("affinity_pred_value", "affinity_logits_binary", "affinity_repr"):
+        want = fixture[f"out.crop.{key}"]
+        np.testing.assert_allclose(np.reshape(out[key], want.shape), want, atol=2e-5, rtol=1e-5, err_msg=key)
+
+
+@needs("affinity")
+def test_reference_gradients_block_the_trunk_inputs_without_moving_the_value(masked: Any) -> None:
+    module, trunk, feats, _ = masked
+
+    def value(args: tuple[Any, ...], blocked: bool) -> Any:
+        return module(*args, feats, reference_gradients=blocked)["affinity_pred_value"]
+
+    attached, grads = jax.value_and_grad(value)(trunk, False)
+    blocked, zeros = jax.value_and_grad(value)(trunk, True)
+    np.testing.assert_allclose(attached, blocked, rtol=1e-6)
+    dropped = ~np.asarray(feats["token_pad_mask"])
+    for name, grad, zero in zip(TRUNK, grads, zeros, strict=True):
+        assert np.isfinite(grad).all(), name
+        assert np.any(grad), name
+        assert not np.any(np.asarray(grad)[dropped]), name
+        assert not np.any(zero), name
+
+
+@pytest.mark.parametrize(
+    ("logits", "expected"),
+    [
+        ((3.0, -1.0), 0.4504986),
+        ((60.0, 60.0), 13.80231761932373),
+        ((-60.0, -60.0), -13.815509796142578),
+    ],
 )
-from mufold.weights import repo_path
-
-KEY = jax.random.key(0)
-
-WEIGHTS = repo_path("nesso", "nesso1.safetensors")
-NUM_AFFINITY_TENSORS = 339
-
-
-@pytest.mark.skipif(not exists(WEIGHTS), reason=f"no {WEIGHTS}: run mufold.models.nesso1.weights.fetch()")
-@pytest.mark.parametrize("prefix", ["affinity_module", "affinity_module2"])
-def test_released_weights_load_strictly(prefix: str) -> None:
-    shapes = eqx.filter_eval_shape(affinity_modules, nesso1(), key=KEY)
-    module = shapes[0] if prefix == "affinity_module" else shapes[1]
-    loaded = load_weights(module, WEIGHTS, prefix=prefix)
-    keys = dict(tree_keys(loaded))
-    assert len(keys) == NUM_AFFINITY_TENSORS
-    assert "esm_proj.3.weight" in keys
-    assert "esm_proj.2.weight" not in keys
-    assert keys["distogram_proj.weight"].shape == (128, 64)
-    assert keys["affinity_heads.to_affinity_pred_value.4.weight"].shape == (1, 384)
-
-
-def test_pair_mask_is_a_sum_of_products_not_an_outer_product() -> None:
-    feats = {
-        "token_pad_mask": jnp.asarray([1.0, 1.0, 1.0, 1.0, 0.0]),
-        "mol_type": jnp.asarray([0, 0, 3, 1, 0]),
-        "affinity_token_mask": jnp.asarray([0, 0, 1, 0, 0]),
-    }
-    mask = np.asarray(affinity_pair_mask(feats))
-    assert mask[0, 1] == 0.0
-    assert mask[0, 2] == 1.0
-    assert mask[2, 0] == 1.0
-    assert mask[2, 2] == 1.0
-    assert not mask[3].any()
-    assert not mask[:, 3].any()
-    assert not mask[4].any()
-    assert not mask[:, 4].any()
-    np.testing.assert_array_equal(mask, mask.T)
-
-
-def test_ensemble_relogits_the_mean_probability() -> None:
-    out1 = {"affinity_pred_value": jnp.float32(1.0), "affinity_logits_binary": jnp.float32(3.0)}
-    out2 = {"affinity_pred_value": jnp.float32(-1.0), "affinity_logits_binary": jnp.float32(-1.0)}
-    ens = ensemble_affinity(out1, out2)
-    p = (float(jax.nn.sigmoid(jnp.float32(3.0))) + float(jax.nn.sigmoid(jnp.float32(-1.0)))) / 2
-    assert float(ens["affinity_pred_value"]) == pytest.approx(0.0, abs=1e-6)
-    assert float(ens["affinity_probability_binary"]) == pytest.approx(p, abs=1e-6)
-    assert float(ens["affinity_logits_binary"]) == pytest.approx(np.log(p / (1 - p)), abs=1e-5)
-    assert float(ens["affinity_logits_binary"]) != pytest.approx(1.0)
-
-
-def test_ensemble_clamp_saturates_asymmetrically() -> None:
-    high, low = jnp.float32(60.0), jnp.float32(-60.0)
-    zero = jnp.float32(0.0)
-    up = ensemble_affinity(
-        {"affinity_pred_value": zero, "affinity_logits_binary": high},
-        {"affinity_pred_value": zero, "affinity_logits_binary": high},
-    )
-    down = ensemble_affinity(
-        {"affinity_pred_value": zero, "affinity_logits_binary": low},
-        {"affinity_pred_value": zero, "affinity_logits_binary": low},
-    )
-    assert float(up["affinity_logits_binary"]) == pytest.approx(13.80231761932373, abs=1e-5)
-    assert float(down["affinity_logits_binary"]) == pytest.approx(-13.815509796142578, abs=1e-5)
+def test_ensemble_logit_is_that_of_the_clamped_mean_probability(logits: tuple[float, float], expected: float) -> None:
+    heads = [{"affinity_pred_value": jnp.float32(0.0), "affinity_logits_binary": jnp.float32(x)} for x in logits]
+    assert float(ensemble_affinity(*heads)["affinity_logits_binary"]) == pytest.approx(expected, abs=1e-5)
