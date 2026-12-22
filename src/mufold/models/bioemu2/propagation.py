@@ -22,7 +22,7 @@ from mufold.models.bioemu2.physicality import (
     check_allatom_physicality,
 )
 from mufold.models.bioemu2.potentials import Potential
-from mufold.models.bioemu2.predict import EmbeddedSystem, _inputs, _model_bundle, _sample_executable, embed
+from mufold.models.bioemu2.predict import EmbeddedSystem, _inputs, _lag, _model_bundle, _sample_executable, embed
 from mufold.models.bioemu2.sampler import SamplerConfig, sampler_from_preset
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
@@ -36,15 +36,6 @@ logger = logging.getLogger(__name__)
 def _positive_integer(value: Any, name: str) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
-
-
-def _lag(lag_time_ns: float) -> float:
-    if not np.isfinite(lag_time_ns) or lag_time_ns <= 0:
-        raise ValueError("lag_time_ns must be finite and positive")
-    ps = float(lag_time_ns) * 1000
-    if not float(np.finfo(np.float32).tiny) <= ps <= float(np.finfo(np.float32).max):
-        raise ValueError("lag_time_ns cannot be represented as a positive float32 picosecond lag")
-    return ps
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +292,8 @@ def simulate_trajectory(
     recycling_steps: int | None = None,
     kernel: TriangleKernel = "auto",
     precision: Precision | None = None,
+    pad_to: PadTo | None = None,
+    soft_inputs: SoftInputs | None = None,
     sampler: SamplerConfig | str = "edm",
     **options: Any,
 ) -> list[Trajectory]:
@@ -311,7 +304,14 @@ def simulate_trajectory(
     if settings.resampling:
         raise ValueError("multi-step trajectory simulation does not support samplers with resampling enabled")
     embeddings = embed(
-        model, job, recycling_steps=recycling_steps, kernel=kernel, precision=precision, mode="equilibrium"
+        model,
+        job,
+        recycling_steps=recycling_steps,
+        kernel=kernel,
+        precision=precision,
+        mode="equilibrium",
+        pad_to=pad_to,
+        soft_inputs=soft_inputs,
     )
     return simulate_trajectory_with_embeddings(
         model,
