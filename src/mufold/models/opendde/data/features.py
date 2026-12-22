@@ -233,9 +233,8 @@ def _structural_features(
         if len(forward):
             following[index] = parent[forward[0]]
 
-    polymer = np.where(get("is_protein")[centers] == 1, 1, 0)
-    polymer = np.where(get("is_dna")[centers] == 1, 2, polymer)
-    polymer = np.where(get("is_rna")[centers] == 1, 3, polymer)
+    mol_type = get("mol_type")[centers]
+    polymer = np.select([mol_type == "protein", mol_type == "dna", mol_type == "rna"], [1, 2, 3])
 
     return {
         "parent_residue_idx": parent,

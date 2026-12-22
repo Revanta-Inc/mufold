@@ -87,7 +87,10 @@ DNA_ONE_TO_CCD: dict[str, str] = {
     "G": "DG",
     "C": "DC",
     "T": "DT",
+    "X": "DN",
+    "I": "DI",
     "N": "DN",
+    "U": "DU",
 }
 
 RNA_ONE_TO_CCD: dict[str, str] = {
@@ -95,6 +98,8 @@ RNA_ONE_TO_CCD: dict[str, str] = {
     "G": "G",
     "C": "C",
     "U": "U",
+    "X": "N",
+    "I": "I",
     "N": "N",
 }
 

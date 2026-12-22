@@ -132,7 +132,8 @@ class OpenDDEDesignFeatures(eqx.Module):
         if np.any(token_is_ligand[rows]):
             raise ValueError("the mutable chain must be standard protein residues")
         fixed = np.setdiff1d(np.arange(n), rows)
-        if np.any((identity[fixed] >= 20) & ~token_is_ligand[fixed]):
+        modified = np.isin(np.arange(n), owner[f["modified_res_mask"].astype(bool)])
+        if np.any(((identity >= 20) | modified)[fixed] & ~token_is_ligand[fixed]):
             raise ValueError("fixed residues must be canonical amino acids or ligand atoms")
         if np.any(f["token_bonds"][rows]):
             raise ValueError("covalent bonds must not touch the mutable chain")
