@@ -10,63 +10,51 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.models.alphafold2.config import Config, model_config
+from mufold.models.alphafold2.model import r3
+from mufold.models.alphafold2.model.geometry import Rigid3Array, Vec3Array
 from mufold.models.alphafold2.nn import load_params
 from mufold.models.alphafold2.tests.fixture_params import checksum, noise
 
-FIXTURES = Path(__file__).parent / "fixtures" / "modules"
-
-RUNNERS: dict[str, Callable[..., Any]] = {}
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @dataclass(frozen=True)
 class Fixture:
     name: str
     params: dict[str, np.ndarray]
-    inputs: dict[str, jax.Array]
+    inputs: dict[str, np.ndarray]
     outputs: dict[str, np.ndarray]
-    scope: str
-    preset: str | None
-    extra: dict[str, Any]
-    rng_seed: int | None
+    meta: dict[str, Any]
 
     @property
-    def config(self) -> Config:
-        assert self.preset is not None, f"{self.name} was captured without a preset"
-        return model_config(self.preset)
-
-    @property
-    def output(self) -> np.ndarray:
-        return self.outputs[""]
+    def jnp_inputs(self) -> dict[str, jax.Array]:
+        return {k: jnp.asarray(v) for k, v in self.inputs.items()}
 
 
-def load_fixture(name: str) -> Fixture:
-    path = FIXTURES / f"{name}.npz"
+def fixture_path(area: str, name: str) -> Path:
+    path = FIXTURES / area / f"{name}.npz"
     if not path.exists():
         pytest.skip(f"{path.name} not captured")
-    with np.load(path) as data:
-        params, inputs, outputs = {}, {}, {}
+    return path
+
+
+def read_npz(area: str, name: str) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, Any]]:
+    """The arrays grouped by the part of their key before the colon, and the JSON metadata."""
+    groups: dict[str, dict[str, np.ndarray]] = {}
+    with np.load(fixture_path(area, name)) as data:
         for key in data.files:
             kind, _, rest = key.partition(":")
-            if kind == "param":
-                params[rest] = data[key]
-            elif kind == "input":
-                inputs[rest] = jnp.asarray(data[key])
-            elif kind == "output":
-                outputs[rest] = data[key]
-        meta = json.loads(str(data["meta"]))
-        if "param_spec" in data.files:
-            params.update(_regenerate(json.loads(str(data["param_spec"])), name))
-    return Fixture(
-        name,
-        params,
-        inputs,
-        outputs,
-        meta["scope"],
-        meta["preset"],
-        meta["extra"],
-        meta["rng_seed"],
-    )
+            groups.setdefault(kind, {})[rest] = data[key]
+    meta = groups.pop("meta", None)
+    return groups, {} if meta is None else json.loads(str(meta[""]))
+
+
+def load_fixture(area: str, name: str) -> Fixture:
+    groups, meta = read_npz(area, name)
+    params = groups.get("param", {})
+    if "param_spec" in groups:
+        params.update(_regenerate(json.loads(str(groups["param_spec"][""])), name))
+    return Fixture(name, params, groups.get("input", {}), groups.get("output", {}), meta)
 
 
 def _regenerate(spec: dict[str, Any], fixture: str) -> dict[str, np.ndarray]:
@@ -84,21 +72,36 @@ def _regenerate(spec: dict[str, Any], fixture: str) -> dict[str, np.ndarray]:
 
 def build[M: eqx.Module](make: Callable[[jax.Array], M], fixture: Fixture) -> M:
     shaped = eqx.filter_eval_shape(make, jax.random.key(0))
-    return load_params(shaped, fixture.params, scope=fixture.scope)
+    return load_params(shaped, fixture.params, scope=fixture.meta["scope"])
 
 
-def parity(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    def register(fn: Callable[..., Any]) -> Callable[..., Any]:
-        if name in RUNNERS:
-            raise ValueError(f"two runners for fixture {name!r}")
-        RUNNERS[name] = fn
-        return fn
+def flatten(tree: Any, prefix: str = "") -> dict[str, np.ndarray]:
+    if isinstance(tree, r3.Vecs):
+        tree = (tree.x, tree.y, tree.z)
+    elif isinstance(tree, r3.Rots):
+        tree = (tree.xx, tree.xy, tree.xz, tree.yx, tree.yy, tree.yz, tree.zx, tree.zy, tree.zz)
+    elif isinstance(tree, r3.Rigids):
+        tree = (tree.rot, tree.trans)
+    elif isinstance(tree, Vec3Array | Rigid3Array):
+        tree = tree.to_array()
+    if isinstance(tree, list | tuple):
+        tree = dict(enumerate(tree))
+    if not isinstance(tree, dict):
+        return {prefix: np.asarray(tree)}
+    out: dict[str, np.ndarray] = {}
+    for k, v in tree.items():
+        out.update(flatten(v, f"{prefix}/{k}" if prefix else str(k)))
+    return out
 
-    return register
 
-
-def assert_close(actual: Any, expected: Any, *, atol: float, rtol: float, what: str = "") -> None:
-    actual = np.asarray(actual, dtype=np.float64)
-    expected = np.asarray(expected, dtype=np.float64)
-    assert actual.shape == expected.shape, f"{what}: shape {actual.shape} != {expected.shape}"
-    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, err_msg=what)
+def compare(actual: Any, expected: dict[str, np.ndarray], *, atol: float, rtol: float) -> None:
+    flat = flatten(actual)
+    assert set(flat) == set(expected)
+    for key, want in expected.items():
+        got = flat[key]
+        assert got.shape == want.shape, key
+        assert got.dtype.kind == want.dtype.kind, key
+        if want.dtype.kind == "f":
+            np.testing.assert_allclose(got.astype(np.float64), want, atol=atol, rtol=rtol, err_msg=key)
+        else:
+            np.testing.assert_array_equal(got, want, err_msg=key)

@@ -1,8 +1,5 @@
 import dataclasses
-from collections.abc import Mapping
 from typing import Literal
-
-import numpy as np
 
 from mufold.models.alphafold2.config import Config, is_multimer
 from mufold.models.alphafold2.config import model_config as deepmind_config
@@ -11,7 +8,6 @@ __all__ = [
     "DEFAULT_MSA",
     "MsaLimits",
     "compiled_model",
-    "fuse_params",
     "model_config",
     "model_type",
     "msa_limits",
@@ -24,12 +20,6 @@ DEFAULT_MSA: dict[str, tuple[int, int]] = {
     "alphafold2_ptm": (512, 5120),
     "alphafold2_multimer_v3": (508, 2048),
 }
-_TRIMUL_SCOPES = (
-    "evoformer_iteration",
-    "extra_msa_stack",
-    "template_embedding/single_template_embedding/template_embedding_iteration",
-    "template_embedding/single_template_embedding/template_pair_stack/__layer_stack_no_state",
-)
 
 
 def model_type(name: str) -> ModelType:
@@ -129,22 +119,3 @@ def msa_limits(
         max_seq = min(rows, max_seq)
         max_extra_seq = max(min(rows - max_seq, max_extra_seq), 1)
     return MsaLimits(max_seq, max_extra_seq, pad_seq)
-
-
-def fuse_params(flat: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """`utils.flat_params_to_haiku(fuse=True)` on flat Haiku names."""
-    out = dict(flat)
-    for scope in _TRIMUL_SCOPES:
-        for which in ("incoming", "outgoing"):
-            prefix = f"alphafold/alphafold_iteration/evoformer/{scope}/triangle_multiplication_{which}"
-            if f"{prefix}/center_layer_norm//scale" not in out:
-                continue
-            for part in ("gate", "projection"):
-                for param in ("bias", "weights"):
-                    left = out.pop(f"{prefix}/left_{part}//{param}")
-                    right = out.pop(f"{prefix}/right_{part}//{param}")
-                    out[f"{prefix}/{part}//{param}"] = np.concatenate([left, right], axis=-1)
-            for param in ("scale", "offset"):
-                out[f"{prefix}/center_norm//{param}"] = out.pop(f"{prefix}/center_layer_norm//{param}")
-                out[f"{prefix}/left_norm_input//{param}"] = out.pop(f"{prefix}/layer_norm_input//{param}")
-    return out
