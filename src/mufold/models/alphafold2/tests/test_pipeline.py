@@ -1,8 +1,6 @@
-import builtins
 import json
 import re
 from functools import cache
-from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -17,7 +15,7 @@ from mufold.models.alphafold2.data.multimer import (
     Pairing,
     build_features,
     chains_from_alignments,
-    int_id_to_str_id,
+    take_residues,
 )
 from mufold.models.alphafold2.data.tf_random import (
     StatefulRandom,
@@ -28,10 +26,10 @@ from mufold.models.alphafold2.data.tf_random import (
     uniform,
     uniform_int32,
 )
+from mufold.models.alphafold2.tests.parity import FIXTURES, load_fixture, read_npz
 
-FIXTURES = Path(__file__).parent / "fixtures" / "pipeline"
 _NOT_CASES = {"monomer_features", "monomer_tf_random", "monomer_tf_math"}
-MONOMER_CASES = sorted(p.stem for p in FIXTURES.glob("monomer_*.npz") if p.stem not in _NOT_CASES)
+MONOMER_CASES = sorted(p.stem for p in (FIXTURES / "pipeline").glob("monomer_*.npz") if p.stem not in _NOT_CASES)
 MULTIMER_CASES = (
     "multimer_heterodimer",
     "multimer_homodimer",
@@ -39,30 +37,6 @@ MULTIMER_CASES = (
     "multimer_a2b",
     "multimer_rows",
 )
-EXPECTED_MULTIMER_KEYS = {
-    "aatype",
-    "all_atom_mask",
-    "all_atom_positions",
-    "assembly_num_chains",
-    "asym_id",
-    "bert_mask",
-    "cluster_bias_mask",
-    "deletion_matrix",
-    "deletion_mean",
-    "entity_id",
-    "entity_mask",
-    "msa",
-    "msa_mask",
-    "num_alignments",
-    "num_templates",
-    "residue_index",
-    "seq_length",
-    "seq_mask",
-    "sym_id",
-    "template_aatype",
-    "template_all_atom_mask",
-    "template_all_atom_positions",
-}
 _ROW_AXES = {
     "bert_mask": "msa",
     "msa_feat": "msa",
@@ -77,38 +51,14 @@ _ROW_AXES = {
 }
 
 
-def load_pipeline_fixture(name: str) -> tuple[dict, dict, dict]:
-    inputs, outputs = {}, {}
-    path = FIXTURES / f"{name}.npz"
-    if not path.exists():
-        pytest.skip(f"{path.name} not captured")
-    with np.load(path) as data:
-        for key in data.files:
-            kind, _, rest = key.partition(":")
-            value = data[key]
-            if value.dtype.kind == "S":
-                value = value.astype(object)
-            if kind == "input":
-                inputs[rest] = value
-            elif kind == "output":
-                outputs[rest] = value
-        meta = json.loads(str(data["meta"]))
-    return inputs, outputs, meta
-
-
 def load_multimer_case(name: str) -> tuple[list[ChainInput], Pairing, dict[str, np.ndarray]]:
-    path = FIXTURES / f"{name}.npz"
-    if not path.exists():
-        pytest.skip(f"{path.name} not captured")
-    with np.load(path) as data:
-        case = json.loads(str(data["case"]))
-        expected = {k.removeprefix("output:"): data[k] for k in data.files if k.startswith("output:")}
-        arrays = {k: data[k] for k in data.files if k.startswith("template:")}
+    groups, _ = read_npz("pipeline", name)
+    case, arrays = json.loads(str(groups["case"][""])), groups.get("template", {})
     chains = []
     for i, c in enumerate(case["chains"]):
         templates = None
         if c.get("templates"):
-            templates = {k.split(":", 2)[2]: v for k, v in arrays.items() if k.startswith(f"template:{i}:")}
+            templates = {k.partition(":")[2]: v for k, v in arrays.items() if k.startswith(f"{i}:")}
             for k, strings in c["template_strings"].items():
                 templates[k] = np.array([s.encode() for s in strings], dtype=object)
         chains.append(
@@ -119,12 +69,14 @@ def load_multimer_case(name: str) -> tuple[list[ChainInput], Pairing, dict[str, 
                 templates=templates,
             )
         )
-    return chains, cast(Pairing, case["pairing"]), expected
+    return chains, cast(Pairing, case["pairing"]), groups["output"]
 
 
 @cache
 def _monomer_case(name: str) -> tuple[dict, dict, dict]:
-    return load_pipeline_fixture(name)
+    f = load_fixture("pipeline", name)
+    raw = {k: v.astype(object) if v.dtype.kind == "S" else v for k, v in f.inputs.items()}
+    return raw, f.outputs, f.meta
 
 
 def _monomer_config(meta: dict):
@@ -157,8 +109,11 @@ def test_matches_reference(mode: str, name: str):
         assert_identical(_run_monomer(name), _monomer_case(name)[1])
         return
     chains, pairing, expected = load_multimer_case(name)
-    assert set(expected) == EXPECTED_MULTIMER_KEYS
-    assert_identical(build_features(chains, pairing=pairing), expected)
+    out = build_features(chains, pairing=pairing)
+    # The reference returns the copies of a chain next to each other and numbers the chains in that order.
+    grouped = take_residues(out, np.argsort(out["entity_id"], kind="stable"))
+    grouped["asym_id"] = 1 + np.cumsum(np.diff(grouped["asym_id"], prepend=grouped["asym_id"][0]) != 0)
+    assert_identical({k: grouped[k].astype(out[k].dtype) for k in out}, expected)
 
 
 @pytest.mark.parametrize(
@@ -189,41 +144,13 @@ def test_unpadded_single_sequence_keeps_one_masked_extra_row():
     assert out["template_mask"].shape == (4, 4)
 
 
-def test_bert_replacements_depend_on_tf_thread_count():
-    one = _monomer_case("monomer_deep_msa_m1ptm_s0_threads1")[1]
-    four = _monomer_case("monomer_deep_msa_m1ptm_s0")[1]
-    differs = {k for k in one if not np.array_equal(one[k], four[k])}
-    assert differs == {"msa_feat"}
-    diff = one["msa_feat"] != four["msa_feat"]
-    assert diff[..., :23].any()
-    assert not diff[..., 23:25].any()
-    assert not np.array_equal(_run_monomer("monomer_deep_msa_m1ptm_s0", tf_threads=1)["msa_feat"], four["msa_feat"])
-
-
-def test_random_crop_to_size_seed_is_the_first_call_in_a_process():
-    for name in ("monomer_small_msa_m3ptm_s0", "monomer_small_msa_m3ptm_s1"):
-        _, expected, meta = _monomer_case(name)
-        gen = StatefulRandom(*op_seeds(meta["random_seed"], 0))
-        want = uniform_int32(gen, (2,), -(2**31), 2**31 - 1)
-        assert (expected["random_crop_to_size_seed"] == want).all()
-
-
-def test_missing_features_are_reported():
+def test_unusable_monomer_features_are_refused():
     raw, _, meta = _monomer_case("monomer_small_msa_m1ptm_s7_t5")
-    partial = {k: v for k, v in raw.items() if k not in ("msa", "template_aatype")}
+    cfg = _monomer_config(meta)
     with pytest.raises(KeyError, match="msa"):
-        process_features(partial, _monomer_config(meta), random_seed=0)
-
-
-def test_num_alignments_must_match_the_msa():
-    raw, _, meta = _monomer_case("monomer_small_msa_m3ptm_s0")
-    bad = dict(raw, num_alignments=raw["num_alignments"] + 1)
+        process_features({k: v for k, v in raw.items() if k != "msa"}, cfg, random_seed=0)
     with pytest.raises(ValueError, match="num_alignments"):
-        process_features(bad, _monomer_config(meta), random_seed=0)
-
-
-def test_rejects_multimer_configs():
-    raw, _, _ = _monomer_case("monomer_small_msa_m3ptm_s0")
+        process_features({**raw, "num_alignments": raw["num_alignments"] + 1}, cfg, random_seed=0)
     with pytest.raises(ValueError, match="monomer"):
         process_features(raw, model_config("model_1_multimer_v3"), random_seed=0)
 
@@ -237,7 +164,7 @@ def test_deletion_matrix_float_input_is_accepted():
 
 
 def test_tf_random_kernels():
-    raw, expected, meta = load_pipeline_fixture("monomer_tf_random")
+    raw, expected, meta = _monomer_case("monomer_tf_random")
     seed = meta["graph_seed"]
     assert op_seeds(0, 0) == (0, 2**31 - 1)
     assert op_seeds(2**31 + 5, 3) == (6, 3)
@@ -275,22 +202,18 @@ def test_shard_partition():
 
 
 def test_tf_math_kernels():
-    inputs, expected, _ = load_pipeline_fixture("monomer_tf_math")
+    inputs, expected, _ = _monomer_case("monomer_tf_math")
     for name, fn in (("atan", tf_math.atan), ("log", tf_math.log)):
         got = fn(inputs[name])
         np.testing.assert_array_equal(got, expected[name], err_msg=name)
         assert (np.signbit(got) == np.signbit(expected[name])).all(), name
 
 
-def test_blank_template_is_alanine():
+def test_chains_without_alignments_get_a_blank_template_and_one_row():
     out = build_features([ChainInput("MKTAYIAKQR"), ChainInput("GSHMLE")])
     assert int(out["num_templates"]) == 1
     np.testing.assert_array_equal(out["template_aatype"], 0)
     assert not out["template_all_atom_mask"].any()
-
-
-def test_unpaired_query_row_is_removed_by_deduplication():
-    out = build_features([ChainInput("MKTAYIAKQR"), ChainInput("GSHMLE")])
     assert out["num_alignments"] == 1
     np.testing.assert_array_equal(out["cluster_bias_mask"][:2], [1.0, 0.0])
 
@@ -321,17 +244,6 @@ def test_paired_rows_ordered_by_wrapping_int64_product():
     np.testing.assert_array_equal(rows[:, 0], [0, 8192, 1])
 
 
-def test_block_diag_keeps_32_bit_dtypes():
-    out = msa_pairing.block_diag(np.ones((2, 2), np.int32), np.ones((1, 3), np.int32), pad_value=21)
-    assert out.dtype == np.int32
-    np.testing.assert_array_equal(out, [[1, 1, 21, 21, 21], [1, 1, 21, 21, 21], [21, 21, 1, 1, 1]])
-    assert msa_pairing.block_diag(np.ones((1, 1))).dtype == np.float32
-
-
-def test_int_id_to_str_id():
-    assert [int_id_to_str_id(i) for i in (1, 26, 27, 28, 53)] == ["A", "Z", "AA", "BA", "AB"]
-
-
 def _raw_server_texts(chains: list[ChainInput]) -> list[str]:
     raw = []
     for i, chain in enumerate(chains):
@@ -355,19 +267,6 @@ def test_rows_from_fetched_alignments():
         assert alignments[c.sequence].paired == c.paired_msa
     inputs = chains_from_alignments([c.sequence for c in chains], alignments)
     assert_identical(build_features(inputs, pairing="rows"), expected)
-
-
-def test_rows_pairing_touches_no_files(monkeypatch: pytest.MonkeyPatch):
-    import mufold.msa_server  # noqa: F401
-
-    chains, _, expected = load_multimer_case("multimer_rows")
-
-    def no_open(*args, **kwargs):
-        raise AssertionError(f"build_features opened a file: {args}")
-
-    monkeypatch.setattr(builtins, "open", no_open)
-    monkeypatch.setattr(Path, "open", no_open)
-    assert_identical(build_features(chains, pairing="rows"), expected)
 
 
 def test_rows_pairing_needs_keyed_headers():

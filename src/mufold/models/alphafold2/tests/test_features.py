@@ -7,12 +7,13 @@ from mufold.models.alphafold2.data.features import (
     parse_a3m,
     species_id,
 )
-from mufold.models.alphafold2.tests.test_pipeline import load_pipeline_fixture
+from mufold.models.alphafold2.tests.parity import load_fixture
 
 
 @pytest.fixture(scope="module")
 def fixture():
-    return load_pipeline_fixture("monomer_features")
+    f = load_fixture("pipeline", "monomer_features")
+    return f.inputs, f.outputs
 
 
 def _assert_same(actual: dict, expected: dict) -> None:
@@ -20,7 +21,7 @@ def _assert_same(actual: dict, expected: dict) -> None:
     for k, want in expected.items():
         got = np.asarray(actual[k])
         assert got.shape == want.shape, k
-        if want.dtype == object:
+        if want.dtype.kind == "S":
             assert got.dtype == object, k
             assert [bytes(v) for v in got.reshape(-1)] == list(want.reshape(-1)), k
         else:
@@ -30,7 +31,7 @@ def _assert_same(actual: dict, expected: dict) -> None:
 
 @pytest.mark.parametrize("name", ["uniref", "bfd", "single"])
 def test_parse_a3m(fixture, name):
-    inputs, expected, _ = fixture
+    inputs, expected = fixture
     msa = parse_a3m(str(inputs[f"a3m/{name}"]))
     prefix = f"parse_a3m/{name}"
     assert list(msa.sequences) == expected[f"{prefix}/sequences"].tolist()
@@ -41,14 +42,14 @@ def test_parse_a3m(fixture, name):
 
 
 def test_make_sequence_features(fixture):
-    inputs, expected, _ = fixture
+    inputs, expected = fixture
     query = str(inputs["query"])
     want = {k.removeprefix("sequence/"): v for k, v in expected.items() if k.startswith("sequence/")}
     _assert_same(make_sequence_features(query, "query desc", len(query)), want)
 
 
 def test_make_msa_features(fixture):
-    inputs, expected, _ = fixture
+    inputs, expected = fixture
     msas = [parse_a3m(str(inputs[f"a3m/{name}"])) for name in ("uniref", "bfd")]
     want = {k.removeprefix("msa/"): v for k, v in expected.items() if k.startswith("msa/")}
     got = make_msa_features(msas)
@@ -58,7 +59,7 @@ def test_make_msa_features(fixture):
 
 
 def test_make_msa_features_without_deduplication(fixture):
-    inputs, _, _ = fixture
+    inputs, _ = fixture
     msas = [parse_a3m(str(inputs[f"a3m/{name}"])) for name in ("uniref", "bfd")]
     got = make_msa_features(msas, deduplicate=False)
     assert got["msa"].shape[0] == sum(len(m) for m in msas)

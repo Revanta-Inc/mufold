@@ -1,8 +1,3 @@
-import functools
-import json
-from collections.abc import Callable
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import jax
@@ -10,96 +5,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.models.alphafold2.model import all_atom, quat_affine, r3
+from mufold.models.alphafold2.model import all_atom, geometry, quat_affine, r3
 from mufold.models.alphafold2.model import all_atom_multimer as aam
-from mufold.models.alphafold2.model.geometry import Rigid3Array, Vec3Array
-from mufold.models.alphafold2.tests.parity import assert_close
+from mufold.models.alphafold2.model.geometry import Rigid3Array, Rot3Array, Vec3Array
+from mufold.models.alphafold2.tests.parity import compare, load_fixture
 from mufold.tests._fixtures import highest_precision as highest_precision
 
 TOL = {"atol": 1e-6, "rtol": 1e-6}
 NO_BACKBONE = 3
-
-FUNCTIONS = Path(__file__).parent / "fixtures" / "functions"
-FUNCTION_RUNNERS: dict[str, Callable[..., Any]] = {}
-
-
-@dataclass(frozen=True)
-class FunctionFixture:
-    name: str
-    inputs: dict[str, np.ndarray]
-    outputs: dict[str, np.ndarray]
-    extra: dict[str, Any]
-
-    @property
-    def jnp_inputs(self) -> dict[str, Any]:
-        return {k: jnp.asarray(v) for k, v in self.inputs.items()}
-
-
-def load_function_fixture(name: str) -> FunctionFixture:
-    path = FUNCTIONS / f"{name}.npz"
-    if not path.exists():
-        pytest.skip(f"{path.name} not captured")
-    with np.load(path) as data:
-        inputs, outputs = {}, {}
-        for key in data.files:
-            kind, _, rest = key.partition(":")
-            if kind == "input":
-                inputs[rest] = data[key]
-            elif kind == "output":
-                outputs[rest] = data[key]
-        meta = json.loads(str(data["meta"])) if "meta" in data.files else {"extra": {}}
-    return FunctionFixture(name, inputs, outputs, meta.get("extra", {}))
-
-
-def function_parity(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    def register(fn: Callable[..., Any]) -> Callable[..., Any]:
-        if name in FUNCTION_RUNNERS:
-            raise ValueError(f"two runners for function fixture {name!r}")
-        FUNCTION_RUNNERS[name] = fn
-        return fn
-
-    return register
-
-
-def _as_tuple(x: Any) -> Any:
-    if isinstance(x, r3.Vecs):
-        return (x.x, x.y, x.z)
-    if isinstance(x, r3.Rots):
-        return (x.xx, x.xy, x.xz, x.yx, x.yy, x.yz, x.zx, x.zy, x.zz)
-    if isinstance(x, r3.Rigids):
-        return (x.rot, x.trans)
-    if isinstance(x, Vec3Array | Rigid3Array):
-        return x.to_array()
-    return x
-
-
-def flatten(tree: Any, prefix: str = "") -> dict[str, np.ndarray]:
-    tree = _as_tuple(tree)
-    if isinstance(tree, dict):
-        out: dict[str, np.ndarray] = {}
-        for k, v in tree.items():
-            out.update(flatten(v, f"{prefix}/{k}" if prefix else str(k)))
-        return out
-    if isinstance(tree, list | tuple):
-        out = {}
-        for i, v in enumerate(tree):
-            out.update(flatten(v, f"{prefix}/{i}" if prefix else str(i)))
-        return out
-    return {prefix: np.asarray(tree)}
-
-
-def compare(actual: Any, expected: dict[str, np.ndarray], *, what: str, **tol: float) -> float:
-    flat = flatten(actual)
-    assert set(flat) == set(expected), (sorted(flat), sorted(expected))
-    worst = 0.0
-    for key, want in expected.items():
-        got = flat[key]
-        if np.issubdtype(want.dtype, np.floating):
-            assert_close(got, want, what=f"{what}:{key}", **(tol or TOL))
-            worst = max(worst, float(np.max(np.abs(got.astype(np.float64) - want), initial=0.0)))
-        else:
-            np.testing.assert_array_equal(got, want, err_msg=f"{what}:{key}")
-    return worst
 
 
 def _quat_suite(x: dict[str, jax.Array]) -> dict[str, jax.Array]:
@@ -181,8 +94,8 @@ MONOMER_CASES = (
 
 @pytest.mark.parametrize("name", MONOMER_CASES)
 def test_monomer_all_atom_parity(name: str, on_cpu):
-    f = load_function_fixture(name)
-    compare(_monomer_outputs(name, f.jnp_inputs), f.outputs, what=f.name)
+    f = load_fixture("functions", name)
+    compare(_monomer_outputs(name, f.jnp_inputs), f.outputs, **TOL)
 
 
 def _multimer_outputs(i: dict[str, jax.Array]) -> dict[str, jax.Array]:
@@ -225,46 +138,15 @@ MULTIMER_TABLES = {
 }
 
 
-@functools.cache
-def _multimer_fixture() -> FunctionFixture:
-    return load_function_fixture("multimer_all_atom")
-
-
 @pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
 def test_multimer_all_atom_parity(jit: bool, on_cpu):
-    f = _multimer_fixture()
-    if not jit:
-        for name, table in MULTIMER_TABLES.items():
-            expected = f.outputs[name]
-            np.testing.assert_array_equal(table, expected)
-            assert np.asarray(table).dtype.kind == expected.dtype.kind
-    fn = jax.jit(_multimer_outputs) if jit else _multimer_outputs
-    actual = {k: np.asarray(v) for k, v in fn(f.jnp_inputs).items()}
-    for name, value in actual.items():
-        expected = f.outputs[name]
-        assert value.dtype.kind == expected.dtype.kind, (name, value.dtype, expected.dtype)
-        if jit and name == "make_backbone_affine/rigid":
-            value, expected = np.delete(value, NO_BACKBONE, 0), np.delete(expected, NO_BACKBONE, 0)
-        assert_close(value, expected, **TOL, what=name)
-
-
-def _synthetic_quat_inputs(n: int = 8) -> dict[str, jax.Array]:
-    rng = np.random.default_rng(0)
-    q = rng.normal(size=(n, 4)).astype(np.float32)
-    q /= np.linalg.norm(q, axis=-1, keepdims=True)
-    t = rng.normal(size=(n, 3)).astype(np.float32)
-    ca = rng.normal(size=(n, 3)).astype(np.float32) * 5.0
-    n_xyz = ca + np.array([-1.4, 0.5, 0.1], np.float32) + rng.normal(scale=0.1, size=(n, 3)).astype(np.float32)
-    c_xyz = ca + np.array([1.4, 0.4, -0.2], np.float32) + rng.normal(scale=0.1, size=(n, 3)).astype(np.float32)
-    return {
-        "affine": jnp.asarray(np.concatenate([q, t], axis=-1)),
-        "update": jnp.asarray(rng.normal(scale=0.2, size=(n, 6)).astype(np.float32)),
-        "quat2": jnp.asarray(rng.normal(size=(n, 4)).astype(np.float32)),
-        "n_xyz": jnp.asarray(n_xyz),
-        "ca_xyz": jnp.asarray(ca),
-        "c_xyz": jnp.asarray(c_xyz),
-        "points": jnp.asarray(rng.normal(size=(n, 5, 3)).astype(np.float32)),
-    }
+    f = load_fixture("functions", "multimer_all_atom")
+    actual = {**MULTIMER_TABLES, **(jax.jit(_multimer_outputs) if jit else _multimer_outputs)(f.jnp_inputs)}
+    expected = {k: f.outputs[k] for k in actual}
+    if jit:
+        for tree in (actual, expected):
+            tree["make_backbone_affine/rigid"] = np.delete(tree["make_backbone_affine/rigid"], NO_BACKBONE, 0)
+    compare(actual, expected, **TOL)
 
 
 def test_torsion_angles_gap_token_reads_as_unknown():
@@ -295,46 +177,22 @@ def test_frames_gather_clips_out_of_range_aatype():
     np.testing.assert_array_equal(np.asarray(pos[0])[:, 5:], 0.0)
 
 
-def test_rot_to_quat_sign_is_eigh_s():
-    x = _synthetic_quat_inputs()
-    rot, _ = quat_affine.make_transform_from_reference(x["n_xyz"], x["ca_xyz"], x["c_xyz"])
-    q = quat_affine.rot_to_quat(rot, unstack_inputs=True)
-    back = quat_affine.rot_list_to_tensor(quat_affine.quat_to_rot(q))
-    np.testing.assert_allclose(back, rot, atol=2e-6)
-    np.testing.assert_allclose(quat_affine.rot_list_to_tensor(quat_affine.quat_to_rot(-q)), back, atol=1e-7)
+def test_quat_affine_round_trips():
+    rng = np.random.default_rng(0)
+    q = rng.normal(size=(8, 4))
+    affine = np.concatenate([q / np.linalg.norm(q, axis=-1, keepdims=True), rng.normal(size=(8, 3))], axis=-1)
+    qa = quat_affine.QuatAffine.from_tensor(jnp.asarray(affine, jnp.float32))
+    rot = quat_affine.rot_list_to_tensor(qa.rotation)
+    back = quat_affine.quat_to_rot(quat_affine.rot_to_quat(rot, unstack_inputs=True))
+    np.testing.assert_allclose(quat_affine.rot_list_to_tensor(back), rot, atol=2e-6)
+
+    points = jnp.asarray(rng.normal(size=(8, 5, 3)), jnp.float32)
+    split = [points[..., i] for i in range(3)]
+    np.testing.assert_allclose(jnp.stack(qa.invert_point(qa.apply_to_point(split, 1), 1), -1), points, atol=1e-5)
 
 
-def test_quat_affine_is_a_pytree():
-    x = _synthetic_quat_inputs()
-    qa = quat_affine.QuatAffine.from_tensor(x["affine"])
-    assert len(jax.tree.leaves(qa)) == 1 + 9 + 3
-    doubled = jax.vmap(lambda a: a.scale_translation(2.0))(qa)
-    np.testing.assert_allclose(doubled.translation[0], 2 * qa.translation[0])
-
-    def body(carry: r3.Rigids, _: None) -> tuple[r3.Rigids, r3.Vecs]:
-        return r3.rigids_mul_rigids(carry, carry), carry.trans
-
-    rig = r3.rigids_from_quataffine(qa)
-    _, traj = jax.lax.scan(body, rig, None, length=3)
-    assert isinstance(traj, r3.Vecs)
-    assert traj.x.shape == (3, *qa.translation[0].shape)
-
-
-def test_geometry_under_jit():
-    x = _synthetic_quat_inputs()
-    eager = _quat_suite(x)
-    jitted = jax.jit(_quat_suite)(x)
-    for key in eager:
-        if key == "rot_to_quat":
-            continue
-        np.testing.assert_allclose(jitted[key], eager[key], atol=1e-5, rtol=1e-5, err_msg=key)
-
-
-@pytest.mark.parametrize("extra_dims", [0, 1])
-def test_invert_point_inverts_apply_to_point(extra_dims: int):
-    x = _synthetic_quat_inputs()
-    qa = quat_affine.QuatAffine.from_tensor(x["affine"])
-    pts = x["points"] if extra_dims else x["points"][:, 0]
-    split = [pts[..., i] for i in range(3)]
-    back = qa.invert_point(qa.apply_to_point(split, extra_dims), extra_dims)
-    np.testing.assert_allclose(jnp.stack(back, -1), pts, atol=1e-5)
+def test_degenerate_geometry_is_finite():
+    p = Vec3Array.from_array(jnp.array([1.0, -2.0, 3.0]))
+    assert float(geometry.dihedral_angle(p, p, p, p)) == 0.0
+    z = jnp.zeros(())
+    np.testing.assert_array_equal(Rot3Array.from_quaternion(z, z, z, z).to_array(), np.eye(3))

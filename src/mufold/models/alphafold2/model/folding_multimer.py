@@ -349,8 +349,6 @@ def generate_monomer_rigids(
     module: "StructureModule",
     representations: Mapping[str, Array],
     batch: Mapping[str, Array],
-    *,
-    unroll: bool = False,
 ) -> dict[str, Any]:
     sequence_mask = batch["seq_mask"][:, None]
     act = module.single_layer_norm(representations["single"])
@@ -376,16 +374,7 @@ def generate_monomer_rigids(
         )
         return (activations["act"], activations["rigid"]), output
 
-    if unroll:
-        outputs = []
-        carry = (act, rigid)
-        for _ in range(module.num_layer):
-            carry, out = step(carry, None)
-            outputs.append(out)
-        output = jax.tree.map(lambda *x: jnp.stack(x), *outputs)
-        act = carry[0]
-    else:
-        (act, _), output = jax.lax.scan(step, (act, rigid), None, length=module.num_layer)
+    (act, _), output = jax.lax.scan(step, (act, rigid), None, length=module.num_layer)
     output["act"] = act
     return output
 
@@ -419,10 +408,8 @@ class StructureModule(eqx.Module):
         self,
         representations: Mapping[str, Array],
         batch: Mapping[str, Array],
-        *,
-        unroll: bool = False,
     ) -> dict[str, Any]:
-        output = generate_monomer_rigids(self, representations, batch, unroll=unroll)
+        output = generate_monomer_rigids(self, representations, batch)
 
         ret: dict[str, Any] = {}
         ret["traj"] = output["rigid"].scale_translation(self.position_scale).to_array()
