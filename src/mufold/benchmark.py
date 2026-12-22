@@ -1,15 +1,8 @@
 import argparse
-import itertools
-import json
-import os
 import statistics
-import subprocess
-import sys
-import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import Any
 
 EVENTS = {
@@ -47,22 +40,11 @@ def design_bench_parser(
     recycling_steps: int = 0,
     sampling_steps: int = 1,
     sampling_steps_help: str | None = None,
-    sweep_kernels: Sequence[str] | None = None,
-    sweep_variants: Sequence[str] | None = None,
-    sweep_default_variants: str | None = None,
-    sweep_help: str = "every kernel and objective, cold then warm",
-    triton_cache_dir: bool = False,
 ) -> argparse.ArgumentParser:
     """Common CLI options shared by model design-gradient benchmark scripts."""
     parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    if sweep_kernels is not None:
-        parser.add_argument("--sweep", action="store_true", help=sweep_help)
     parser.add_argument("--kernel", choices=tuple(kernels), default="xla", help=kernel_help)
-    if sweep_kernels is not None:
-        parser.add_argument("--kernels", default=",".join(sweep_kernels), help="--sweep: comma-separated kernels")
     parser.add_argument("--objective", choices=tuple(objectives), default=objectives[0])
-    if sweep_kernels is not None:
-        parser.add_argument("--objectives", default=",".join(objectives), help="--sweep: comma-separated objectives")
     if precision:
         if precision_default == "auto":
             from mufold.nn.precision import default_precision
@@ -71,11 +53,6 @@ def design_bench_parser(
         else:
             resolved_precision = precision_default
         parser.add_argument("--precision", choices=("fp32", "bf16"), default=resolved_precision, help=precision_help)
-    if sweep_variants is not None:
-        default_variants = ",".join(sweep_variants) if sweep_default_variants is None else sweep_default_variants
-        parser.add_argument(
-            "--variants", default=default_variants, help="--sweep: comma-separated of " + ",".join(sweep_variants)
-        )
     parser.add_argument("--tiny", action="store_true", help=tiny_help)
     parser.add_argument("--target-length", type=int, default=150)
     parser.add_argument("--binder-length", type=int, default=100)
@@ -87,8 +64,6 @@ def design_bench_parser(
     parser.add_argument("--no-remat", action="store_true")
     parser.add_argument("--runs", type=int, default=5, help="steady-state calls to time")
     parser.add_argument("--cache-dir", default=None, help="JAX compilation cache directory (this process)")
-    if triton_cache_dir:
-        parser.add_argument("--triton-cache-dir", default=None)
     parser.add_argument("--seed", type=int, default=0)
     return parser
 
@@ -187,21 +162,16 @@ def run_design_bench(
     *,
     fields: Sequence[str] = DEFAULT_REPORT_FIELDS,
     extra: Callable[[Any], Mapping[str, Any]] | None = None,
-    profile_dir: str | None = None,
 ) -> dict[str, Any]:
     """Time `build(args)` and prefix the report with selected `args` fields and `extra(loss)`."""
-    loss, report = time_design_step(
-        lambda: build(args), runs=args.runs, cache_dir=args.cache_dir, profile_dir=profile_dir
-    )
+    loss, report = time_design_step(lambda: build(args), runs=args.runs, cache_dir=args.cache_dir)
     header: dict[str, Any] = {name: getattr(args, name) for name in fields}
     if extra is not None:
         header |= dict(extra(loss))
     return header | report
 
 
-def time_design_step(
-    build: Callable[[], tuple], *, runs: int, cache_dir: str | None = None, profile_dir: str | None = None
-) -> tuple[Any, dict]:
+def time_design_step(build: Callable[[], tuple], *, runs: int, cache_dir: str | None = None) -> tuple[Any, dict]:
     """`build()`'s `(loss, x, keys)`: the loss and a report of `batch_value_and_grad` on them."""
     import jax
     import numpy as np
@@ -237,9 +207,6 @@ def time_design_step(
         jax.monitoring.unregister_event_duration_listener(listen)
     times = [step()[0] for _ in range(runs)]
     steady_s = statistics.median(times) if times else 0.0
-    if profile_dir:
-        with jax.profiler.trace(profile_dir, create_perfetto_trace=True):
-            step()
 
     device = jax.local_devices()[0]
     grad = np.asarray(grad)
@@ -258,129 +225,3 @@ def time_design_step(
         "grad_norm": [float(v) for v in np.sqrt(np.sum(centered**2, axis=(-2, -1)))],
         "finite": bool(np.isfinite(np.asarray(values)).all() and np.isfinite(grad).all()),
     }
-
-
-def _child(module: str, argv: Sequence[str], cache: Path, labels: dict[str, str]) -> dict[str, Any]:
-    started = time.perf_counter()
-    done = subprocess.run(
-        [sys.executable, "-m", module, *argv],
-        env=os.environ | {"TRITON_CACHE_DIR": str(cache / "triton")},
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    wall = time.perf_counter() - started
-    lines = [line for line in done.stdout.splitlines() if line.startswith("{")]
-    if done.returncode or not lines:
-        error = " | ".join((done.stderr or done.stdout).strip().splitlines()[-6:]) or "no result"
-        print(f"FAILED {'/'.join(labels.values())}: {error}", flush=True)
-        return labels | {"error": error}
-    result = json.loads(lines[-1]) | labels | {"process_s": round(wall, 1)}
-    print(json.dumps(result), flush=True)
-    return result
-
-
-def _report(results: list[dict[str, Any]], baseline: str) -> None:
-    reports = {(r["objective"], r["kernel"], r["variant"], r["phase"]): r for r in results}
-    columns = [
-        "objective",
-        "kernel",
-        "variant",
-        "cold first call",
-        "cold compile",
-        "warm first call",
-        "warm compile",
-        "steady step",
-        "peak GB",
-    ]
-    rows = ["| " + " | ".join(columns) + " |", "|" + " --- |" * len(columns)]
-    comparisons = []
-    for (objective, kernel, variant, phase), cold in reports.items():
-        if phase != "cold":
-            continue
-        warm = reports.get((objective, kernel, variant, "warm"))
-        failed = next(
-            (r["error"] if r is not None else "no result" for r in (cold, warm) if r is None or "error" in r), None
-        )
-        if failed is not None:
-            rows.append(f"| {objective} | {kernel} | {variant} | failed: {failed[:80]} |")
-        else:
-            assert warm is not None
-            rows.append(
-                f"| {objective} | {kernel} | {variant} | {cold['first_call_s']:.1f} s | {cold['compile_s']:.1f} s | "
-                f"{warm['first_call_s']:.1f} s | {warm['compile_s']:.1f} s | {warm['steady_s'] * 1e3:.0f} ms | "
-                f"{cold['peak_gb']:.1f} |"
-            )
-        base = reports.get((objective, "xla", baseline, "cold"))
-        if (kernel, variant) == ("xla", baseline) or base is None or "loss" not in base or "loss" not in cold:
-            continue
-        differences = [
-            max(abs(x - y) / max(abs(y), 1e-9) for x, y in zip(cold[key], base[key], strict=True))
-            for key in ("loss", "grad_norm")
-        ]
-        comparisons.append(
-            f"{objective}/{kernel}/{variant} vs xla/{baseline}: loss rel diff {differences[0]:.1e}, "
-            f"grad-norm rel diff {differences[1]:.1e}"
-        )
-    print("\n" + "\n".join(rows))
-    for line in comparisons:
-        print(line)
-    print("\nJSON:", json.dumps(results))
-
-
-def common_sweep_args(args: argparse.Namespace) -> list[str]:
-    """Forward the shared `design_bench_parser` options into a `--sweep` subprocess."""
-    out = [
-        "--target-length",
-        str(args.target_length),
-        "--binder-length",
-        str(args.binder_length),
-        "--designs",
-        str(args.designs),
-        "--recycling-steps",
-        str(args.recycling_steps),
-        "--sampling-steps",
-        str(args.sampling_steps),
-        "--runs",
-        str(args.runs),
-        "--seed",
-        str(args.seed),
-    ]
-    if getattr(args, "microbatch", None) is not None:
-        out += ["--microbatch", str(args.microbatch)]
-    if args.no_remat:
-        out.append("--no-remat")
-    if args.tiny:
-        out.append("--tiny")
-    return out
-
-
-def sweep(
-    module: str,
-    args: argparse.Namespace,
-    *,
-    forwarded: Sequence[str],
-    variants: Mapping[str, Sequence[str]],
-    baseline: str,
-) -> None:
-    kernels = [k for k in args.kernels.split(",") if k]
-    objectives = [o for o in args.objectives.split(",") if o]
-    selected = {v: variants[v] for v in args.variants.split(",") if v}
-    results = []
-    with tempfile.TemporaryDirectory(prefix=module.replace(".", "-") + "-") as root:
-        for objective, kernel, variant in itertools.product(objectives, kernels, selected):
-            cache = Path(root) / f"{objective}-{kernel}-{variant}"
-            argv = [
-                *forwarded,
-                "--kernel",
-                kernel,
-                "--objective",
-                objective,
-                "--cache-dir",
-                str(cache / "jax"),
-                *selected[variant],
-            ]
-            for phase in ("cold", "warm"):
-                labels = {"kernel": kernel, "objective": objective, "variant": variant, "phase": phase}
-                results.append(_child(module, argv, cache, labels))
-    _report(results, baseline)
