@@ -109,6 +109,25 @@ def test_each_condition_is_centered_padded_chunked_and_aligned(
     np.testing.assert_array_equal(starting.coord, initial)
 
 
+def test_precision_also_applies_to_the_propagation_sampler(model, starting, rotating_sampler, monkeypatch):
+    precisions = []
+    original = propagation._sample_executable
+
+    def record(model, features, trunk, key, options):
+        precisions.append(options["sampler_precision"])
+        return original(model, features, trunk, key, options)
+
+    monkeypatch.setattr(propagation, "_sample_executable", record)
+    monkeypatch.setattr(
+        importlib.import_module("mufold.models.bioemu2.predict"), "default_precision", lambda **_: "bf16"
+    )
+    options = {"x0": starting, "lag_time_ns": 1, "recycling_steps": 0, "sampling_steps": 2, "precision": "fp32"}
+    job = Assembly([Protein("GW", ids="A")])
+    propagation.propagate(model, job, **options)
+    propagation.simulate_trajectory(model, job, num_trajectory_steps=1, **options)
+    assert precisions == ["fp32", "fp32"]
+
+
 def test_rollout_embeds_once_and_uses_each_previous_frame(
     model, prepared, starting, rotating_sampler, monkeypatch, caplog
 ):
