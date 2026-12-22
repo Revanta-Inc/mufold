@@ -3,15 +3,15 @@
 Fixtures are captured locally into ``tests/fixtures/`` (gitignored); tests skip cleanly when absent.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.convert.load import is_parameter, state_dict_key
+from mufold.convert import load_weights
 from mufold.job import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
 from mufold.models.esmc.config import EsmcConfig
 from mufold.models.esmc.model import EsmcModel
@@ -24,18 +24,15 @@ from mufold.models.simplefold2.confidence.metrics import (
     compute_ranking_score,
     probs_to_expected_error,
 )
-from mufold.models.simplefold2.config import (
-    ConfidenceHeadConfig,
-    E1Config,
-    RoPEConfig,
-)
+from mufold.models.simplefold2.config import E1Config
 from mufold.models.simplefold2.data.featurize import aggregate_chirality_to_tokens, features_for_job
 from mufold.models.simplefold2.inference import prepare
 from mufold.models.simplefold2.model.e1 import E1Model, E1Tokenizer
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
 from mufold.models.simplefold2.model.plm import _esmc_81_layers
 from mufold.models.simplefold2.model.sampler import SamplerConfig, karras_sigmas, sample_with_noise
-from mufold.models.simplefold2.tests._tiny import tiny_model_config
+from mufold.models.simplefold2.tests._tiny import tiny_confidence_head_config, tiny_model_config
+from mufold.tests._fixtures import highest_precision as highest_precision
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -47,25 +44,8 @@ def _load_fixture(name: str) -> dict[str, np.ndarray]:
     return dict(np.load(path))
 
 
-def _load_weights_from_npz(module, data: dict[str, np.ndarray], *, prefix: str = "w:"):
-    weights = {k[len(prefix) :]: v for k, v in data.items() if k.startswith(prefix)}
-    params, static = eqx.partition(module, is_parameter)
-    used: set[str] = set()
-
-    def _fill(path, leaf):
-        if leaf is None:
-            return None
-        key = state_dict_key(path)
-        assert key in weights, f"missing weight key {key!r}"
-        used.add(key)
-        arr = weights[key]
-        assert tuple(arr.shape) == tuple(leaf.shape), f"shape mismatch for {key}: {arr.shape} vs {leaf.shape}"
-        return jnp.asarray(arr, dtype=leaf.dtype)
-
-    loaded_params = jax.tree_util.tree_map_with_path(_fill, params)
-    extra = set(weights) - used
-    assert not extra, f"unused fixture weight keys: {sorted(extra)[:10]}"
-    return eqx.combine(loaded_params, static)
+def _load(module, data: dict[str, np.ndarray]):
+    return load_weights(module, {k.removeprefix("w:"): v for k, v in data.items() if k.startswith("w:")})
 
 
 def _assert_close(got, ref, *, atol: float, rtol: float = 1e-4) -> None:
@@ -81,7 +61,7 @@ def test_flow_transformer_and_sampler_parity():
     """Full denoiser (no self-cond + with self-cond, stacked vs unstacked) and 4-step EDM flow sampler."""
     d = _load_fixture("flow_transformer")
     cfg = tiny_model_config(multiple_of=256, bond_dim=16)
-    model = _load_weights_from_npz(BioMoleculeFlowTransformer(cfg, key=jax.random.key(0)), d)
+    model = _load(BioMoleculeFlowTransformer(cfg, key=jax.random.key(0)), d)
     feats = {k[2:]: jnp.asarray(v) for k, v in d.items() if k.startswith("f:")}
     esm_layers = (jnp.asarray(d["esm_0"]), jnp.asarray(d["esm_1"]))
     noised_pos = jnp.asarray(d["noised_pos"])
@@ -97,12 +77,10 @@ def test_flow_transformer_and_sampler_parity():
     _assert_close(out_sc["flow_latent"], d["out_sc_flow"], atol=1e-4)
     _assert_close(out_sc["predict_velocity"], d["out_sc_vel"], atol=1e-4)
 
-    # Stacked (lax.scan) model matches unstacked model.
     stacked = prepare(model)
     out_stacked = stacked(noised_pos, t, feats, esm_layers=esm_layers)
     _assert_close(out_stacked["predict_velocity"], d["out_nosc_vel"], atol=1e-4)
 
-    # 4-step sampler parity with identical noise tensors.
     ds = _load_fixture("sampler")
     np.testing.assert_allclose(np.asarray(karras_sigmas(4)), ds["sigmas"], atol=1e-5, rtol=1e-5)
     enc_lat, res_feat = stacked.encode(feats, esm_layers=esm_layers)
@@ -121,17 +99,8 @@ def test_flow_transformer_and_sampler_parity():
 @pytest.mark.parity
 def test_confidence_head_and_metrics_parity():
     d = _load_fixture("confidence_head")
-    cfg = ConfidenceHeadConfig(
-        hidden_size=32,
-        pair_rank=16,
-        depth=2,
-        num_heads=2,
-        mlp_ratio=2.0,
-        multiple_of=256,
-        rope=RoPEConfig(embed_dim=32, num_heads=2, num_axes=4, base=(2000.0, 10.0, 10.0, 10.0)),
-        max_atoms_per_token=8,
-    )
-    head = _load_weights_from_npz(ConfidenceHead(cfg, key=jax.random.key(0)), d)
+    cfg = replace(tiny_confidence_head_config(multiple_of=256), max_atoms_per_token=8)
+    head = _load(ConfidenceHead(cfg, key=jax.random.key(0)), d)
     out = head(
         jnp.asarray(d["s_trunk"]),
         jnp.asarray(d["flow_latent"]),
@@ -207,7 +176,7 @@ def test_e1_tokenizer_and_model_parity():
         max_num_sequences=16,
         global_attention_every_n_layers=3,
     )
-    model = _load_weights_from_npz(E1Model(cfg, key=jax.random.key(0)), d)
+    model = _load(E1Model(cfg, key=jax.random.key(0)), d)
     for candidate in (model, model.prestacked()):
         out = candidate(
             jnp.asarray(d["input_ids"]),
@@ -216,7 +185,6 @@ def test_e1_tokenizer_and_model_parity():
             jnp.asarray(d["sequence_ids"]),
             precision="fp32",
         )
-        # Mask out padded token positions where sequence_ids == -1 (unused by SimpleFold2).
         valid = d["sequence_ids"] >= 0
         _assert_close(np.asarray(out)[:, valid], d["hidden_states"][:, valid], atol=1e-4)
 
@@ -228,7 +196,6 @@ def test_esmc_81_layer_alignment_parity():
     cfg = EsmcConfig(hidden_size=64, num_attention_heads=4, num_hidden_layers=4)
     esmc = EsmcModel(cfg, key=jax.random.key(0))
 
-    # Map upstream esm nn.Sequential keys to mufold.models.esmc's fused attribute names.
     remap = {
         ".attn.layernorm_qkv.0.weight": ".attn.layernorm_qkv.layer_norm_weight",
         ".attn.layernorm_qkv.0.bias": ".attn.layernorm_qkv.layer_norm_bias",
@@ -240,16 +207,12 @@ def test_esmc_81_layer_alignment_parity():
     }
     remapped: dict[str, np.ndarray] = {}
     for k, v in d.items():
-        if not k.startswith("w:"):
-            continue
-        nk = k[2:]
-        if nk.startswith("sequence_head."):
-            continue
-        for old, new in remap.items():
-            nk = nk.replace(old, new)
-        remapped[f"w:{nk}"] = v
+        if k.startswith("w:") and not k.startswith("w:sequence_head."):
+            for old, new in remap.items():
+                k = k.replace(old, new)
+            remapped[k] = v
 
-    esmc = _load_weights_from_npz(esmc, remapped)
+    esmc = _load(esmc, remapped)
     for candidate in (esmc, esmc.prestacked()):
         layers = _esmc_81_layers(candidate, ["MKTAY", "ACDEFGH"], precision="fp32")
         valid = d["input_ids"] != 1

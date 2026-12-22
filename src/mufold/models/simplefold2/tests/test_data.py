@@ -1,11 +1,14 @@
 import numpy as np
 import pytest
 
+from mufold import Template
 from mufold.job import DNA, RNA, Assembly, Bond, Ligand, Protein
+from mufold.models.simplefold2.data import structure as sf_structure
 from mufold.models.simplefold2.data.constants import AF3_TOKEN_TO_IDX
 from mufold.models.simplefold2.data.featurize import features_for_job, pad_features
 from mufold.models.simplefold2.data.msa import parse_a3m_text, sample_msa_inputs
 from mufold.padding import PadTo
+from mufold.tests.test_templates import chain as template_chain
 
 
 def test_glycoprotein_covalent_bond_displaces_leaving_atoms():
@@ -22,16 +25,13 @@ def test_glycoprotein_covalent_bond_displaces_leaving_atoms():
     prepared = features_for_job(job)
     aa = prepared.atom_array
     g_atoms = aa[aa.chain_id == "G"]
-    # Both NAG residues drop their leaving O1 oxygen when C1 forms a covalent bond.
     assert "O1" not in g_atoms.atom_name.tolist()
     assert len(g_atoms) == 28
-    # ASN-3 covalently bonded to NAG is atomized and shares G's asym_id.
     f = prepared.features
     asn_tokens = np.flatnonzero((f["entity_id"] == 0) & (f["residue_index"] == 2))
     assert len(asn_tokens) == 8
     assert bool(f["is_atomized"][asn_tokens].all())
     assert np.all(f["asym_id"][asn_tokens] == f["asym_id"][-1])
-    # Non-trivial GraphLaplacian eigenvectors for the bonded glycan entity.
     assert np.abs(f["token_bonds_laplacian"][-28:]).max() > 0.1
 
 
@@ -102,10 +102,6 @@ def test_pad_features_preserves_real_count_and_masks():
 
 
 def test_input_capabilities_reject_unsupported_inputs_and_allow_fetched_paired_msa(monkeypatch):
-    from mufold import Template
-    from mufold.models.simplefold2.data import structure as sf_structure
-    from mufold.tests.test_templates import chain as template_chain
-
     for job, msg in (
         (
             Assembly([Protein("GA", ids="A", templates=[Template(template_chain([1, 2], ["GLY", "ALA"]), "A")])]),
