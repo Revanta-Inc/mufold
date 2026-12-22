@@ -59,3 +59,4 @@ packed = pack_side_chains(atoms, sequence, key=jax.random.key(0), model=packer)
 
 `MPNNInput` accepts per-position amino-acid `bias`, pairwise `pair_bias`, and
 `symmetry_group` / `symmetry_weight` for tied multi-chain or symmetric design.
+Residues with the same non-negative group id receive the same amino acid.
