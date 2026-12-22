@@ -8,7 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, Int
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
@@ -28,8 +28,8 @@ from mufold.nn.precision import (
     autocast,
     default_precision,
     precision_dtype,
+    precision_jit,
     resolve_precision,
-    with_precision,
 )
 from mufold.nn.stages import (
     CompilationRecord,
@@ -342,7 +342,31 @@ def predict(
     )
 
 
-@with_precision
+def _sequence_affinity(
+    probabilities: Float[Array, "l 20"],
+    network: Nesso1,
+    esm: Any,
+    feats: dict[str, Array],
+    rows: Int[Array, " l"],
+    *,
+    size: int | None,
+    kernel: TriangleKernel,
+    reference_gradients: bool,
+) -> Float[Array, ""]:
+    embedding = embed_soft_sequence(esm, probabilities, remat=True)[0][1:-1]
+    res_type = res_type_probabilities(probabilities)
+    feats = feats | {
+        "s_esm": feats["s_esm"].at[rows].set(embedding),
+        "res_type": feats["res_type"].astype(res_type.dtype).at[rows].set(res_type),
+    }
+    out = network(feats, crop_size=size, kernel=kernel, reference_gradients=reference_gradients, remat=True)
+    return out["affinity_pred_value"].reshape(())
+
+
+_affinity = precision_jit(_sequence_affinity)
+_affinity_and_gradient = precision_jit(jax.value_and_grad(_sequence_affinity))
+
+
 def affinity_of_sequence(
     probabilities: Float[Array, "l 20"],
     model: Model | Pending[Model],
@@ -356,7 +380,7 @@ def affinity_of_sequence(
     precision: Precision | None = None,
 ) -> Float[Array, ""]:
     """Probabilities follow the shared 20-residue alphabet. Sequence gradients flow through both input embeddings while
-    atom geometry stays fixed.
+    atom geometry stays fixed. Supports reverse mode only.
     """
     resolved = resolve_model(model)
     check_weight_precision(resolved.network, resolve_precision(precision, default=default_precision(non_mlx="fp32")))
@@ -364,22 +388,24 @@ def affinity_of_sequence(
         raise TypeError("affinity_binder cannot be passed alongside prebuilt feats")
     built = feats if feats is not None else featurize(resolved, job, affinity_binder=affinity_binder)
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
+    args = (resolved.network, resolved.esm, arrays, _protein_token_rows(built, chain))
+    options: dict[str, Any] = {
+        "size": crop_size(resolved.network.config, built),
+        "kernel": kernel,
+        "reference_gradients": reference_gradients,
+        "precision": precision,
+    }
 
-    # ESM-2 sees the relaxed sequence directly; its embedding is the trunk's
-    # `s_esm`. Strip BOS/EOS, as the featurizer does for the hard path.
-    embedding = embed_soft_sequence(resolved.esm, probabilities)[0][1:-1]
-    residue_rows = _protein_token_rows(built, chain)
-    arrays["s_esm"] = arrays["s_esm"].at[residue_rows].set(embedding)
+    # Differentiates inside the compiled call, so `jax.grad` runs on the active backend.
+    @jax.custom_vjp
+    def affinity(p: Array) -> Array:
+        return _affinity(p, *args, **options)
 
-    # ...and `res_type`, the one-hot the input embedder projects. This is
-    # Nesso's own vocabulary, NOT ESM-2's -- both are 33 wide, which makes a
-    # mix-up silent, so the simplex is scattered with `res_type_probabilities`.
-    relaxed = res_type_probabilities(probabilities)
-    arrays["res_type"] = arrays["res_type"].astype(relaxed.dtype).at[residue_rows, :].set(relaxed)
-
-    size = crop_size(resolved.network.config, built)
-    out = resolved.network(arrays, crop_size=size, kernel=kernel, reference_gradients=reference_gradients)
-    return out["affinity_pred_value"].reshape(())
+    affinity.defvjp(
+        lambda p: _affinity_and_gradient(p, *args, **options),
+        lambda gradient, cotangent: (cotangent * gradient,),
+    )
+    return affinity(probabilities)
 
 
 def res_type_probabilities(probabilities: Float[Array, "l 20"], *, alphabet: str = AMINO_ACIDS) -> Float[Array, "l 33"]:
