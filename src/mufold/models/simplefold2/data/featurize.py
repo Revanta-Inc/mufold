@@ -7,6 +7,7 @@ import numpy as np
 import scipy.linalg
 
 from mufold.atom_array import AtomArray
+from mufold.ccd import Component
 from mufold.job import Assembly, Protein
 from mufold.models.simplefold2.confidence.metrics import build_ref_conformer_frames
 from mufold.models.simplefold2.data.ccd import CCDEntry, one_letter_for_ccd
@@ -177,16 +178,25 @@ def _rep_atom_and_frame(
     return rep, frame
 
 
-def _chain_one_letter_sequence(chain: ChainSpec, entries: Mapping[str, CCDEntry]) -> str:
-    is_pep = chain.mol_type == "protein"
+def _ligand_token_type(component: Component) -> str:
+    return "protein" if component.comp_type.upper() == "PEPTIDE-LIKE" else component.mol_type()
+
+
+def _chain_sequence(chain: ChainSpec, entries: Mapping[str, CCDEntry]) -> tuple[str, np.ndarray]:
+    """One letter per polymer-type residue, and which residues of the chain have one."""
+    is_ligand = chain.mol_type == "ligand"
+    kinds = [entries[code].component.mol_type() if is_ligand else chain.mol_type for code in chain.residues]
+    has_letter = np.array([kind != "ligand" for kind in kinds])
+    is_pep = 2 * kinds.count("protein") > has_letter.sum()
     any_sym, symbols = ("X", _PEPTIDE_SYMBOLS) if is_pep else ("N", _NUCLEIC_SYMBOLS)
     subs = {"U": "C", "O": "K"} if is_pep else {"U": "T"}
     out = []
-    for code in chain.residues:
-        olc = entries[code].component.one_letter_code or one_letter_for_ccd(code)
-        c = subs.get(olc.upper(), olc.upper()) if olc else ""
-        out.append(c if len(c) == 1 and c in symbols else any_sym)
-    return "".join(out)
+    for code, kind in zip(chain.residues, kinds, strict=True):
+        if kind != "ligand":
+            olc = (entries[code].component.one_letter_code or one_letter_for_ccd(code) or "").upper()
+            c = subs.get(olc, olc)
+            out.append(c if c in symbols and (kind == "protein") == is_pep else any_sym)
+    return "".join(out), has_letter
 
 
 def _build_tokens(bundle: StructureBundle) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -228,7 +238,12 @@ def features_for_job(
     atom_to_token, atom_to_tokatom, token_starts, token_stops = _build_tokens(bundle)
     n_tokens = len(token_starts)
 
-    token_mol_type = bundle.atom_mol_type[token_starts]
+    token_mol_type = np.array(
+        [
+            _ligand_token_type(bundle.entries[str(code)].component) if kind == "ligand" else kind
+            for code, kind in zip(aa.res_name[token_starts], bundle.atom_mol_type[token_starts], strict=True)
+        ]
+    )
     is_protein, is_dna, is_rna, is_ligand = (token_mol_type == t for t in ("protein", "dna", "rna", "ligand"))
     is_atomized = bundle.is_atomized[token_starts]
     entity_id = bundle.atom_entity_id[token_starts].astype(np.int32)
@@ -237,13 +252,7 @@ def features_for_job(
     residue_index = bundle.within_chain_res_idx[token_starts].astype(np.int32)
 
     restype_idx = np.array(
-        [
-            UNK_TOKEN_IDX
-            if bool(is_ligand[t])
-            else AF3_TOKEN_TO_IDX.get(str(aa.res_name[token_starts[t]]), UNK_TOKEN_IDX)
-            for t in range(n_tokens)
-        ],
-        dtype=np.int64,
+        [AF3_TOKEN_TO_IDX.get(str(code), UNK_TOKEN_IDX) for code in aa.res_name[token_starts]], dtype=np.int64
     )
     restype = np.eye(len(AF3_TOKENS), dtype=np.float32)[restype_idx]
 
@@ -290,14 +299,13 @@ def features_for_job(
     full_seqs, seq_gather_idxs, seq_scatter_idxs, chain_msas = {}, {}, {}, {}
     token_chains = aa.chain_id[token_starts]
     for chain in bundle.chains:
-        if chain.mol_type == "ligand":
+        seq, has_letter = _chain_sequence(chain, bundle.entries)
+        if not seq:
             continue
-        seq = _chain_one_letter_sequence(chain, bundle.entries)
-        full_seqs[chain.chain_id] = seq
         tok_pos = np.flatnonzero(token_chains == chain.chain_id)
-        gather = residue_index[tok_pos].astype(np.int64)
-        valid = (gather >= 0) & (gather < len(seq))
-        seq_gather_idxs[chain.chain_id], seq_scatter_idxs[chain.chain_id] = gather[valid], tok_pos[valid]
+        tok_pos = tok_pos[has_letter[residue_index[tok_pos]]]
+        full_seqs[chain.chain_id], seq_scatter_idxs[chain.chain_id] = seq, tok_pos
+        seq_gather_idxs[chain.chain_id] = (np.cumsum(has_letter) - 1)[residue_index[tok_pos]]
         entry_obj = job.components[chain.entry_index]
         if (
             isinstance(entry_obj, Protein)
