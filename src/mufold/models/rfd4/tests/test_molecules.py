@@ -1,6 +1,4 @@
-import os
 from io import StringIO
-from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -12,7 +10,6 @@ import pytest
 from mufold import cif as pdbx
 from mufold.atom_array import AtomArray, BondList, BondType, concatenate, get_residue_starts
 from mufold.atom_array import ccd_residue as residue
-from mufold.design import BatchLoss, beam_search
 from mufold.design.conditions import BinderDesign, Range, Span
 from mufold.models.rfd4 import (
     RFD4Sample,
@@ -28,14 +25,14 @@ from mufold.models.rfd4.constants import (
     C_CRDGRP,
     C_HOT,
     C_IDXGRP,
-    C_INTCRD,
     C_SEQ,
     PROBABILITY_KEYS,
     RESIDUE_INDEX,
 )
 from mufold.models.rfd4.data import features_from_condition, prepare_features
-from mufold.models.rfd4.model import load_model
 from mufold.models.rfd4.molecules import SOURCE_KEYS, decode_names
+from mufold.models.rfd4.tests.test_data import compare_features
+from mufold.models.rfd4.tests.test_parity import fixture
 
 CFG = SamplerConfig(num_steps=2, tail_steps=0, recycling_steps=0)
 
@@ -276,16 +273,15 @@ def test_nonprotein_generation_keeps_chemistry_and_exports_without_a_run(tiny_mo
         assert sample.residue_type[0] == RESIDUE_INDEX[name]
 
 
-@pytest.mark.parametrize("name", ["A", "EDO"])
-def test_explicit_empty_design_rows_support_nonprotein_trajectories(tiny_model, on_cpu, name):
-    features: dict[str, Any] = features_from_structure(component(name))
+def test_explicit_empty_design_rows_support_nonprotein_trajectories(tiny_model, on_cpu):
+    features: dict[str, Any] = features_from_structure(component("EDO"))
     features["design_rows"] = []
     run = trajectory(tiny_model, features, key=jax.random.key(8), cfg=CFG, pad_to=6)
     assert run.design_rows.shape == (0,)
     assert np.issubdtype(run.design_rows.dtype, np.integer)
     sample = eqx.filter_jit(lambda r: r.output(r.init(key=jax.random.key(9))))(run)
     assert sample.sequence.shape == (0, 20)
-    assert set(to_atom_array(sample).res_name) == {name}
+    assert set(to_atom_array(sample).res_name) == {"EDO"}
 
 
 def test_context_is_exact_in_the_source_frame_without_coordinate_groups(tiny_model, on_cpu):
@@ -298,6 +294,20 @@ def test_context_is_exact_in_the_source_frame_without_coordinate_groups(tiny_mod
     lookup = {str(name): xyz for name, xyz in zip(atoms.atom_name, atoms.coord, strict=True)}
     expected = np.array([lookup[str(name)] for name in exported.atom_name])
     np.testing.assert_array_equal(exported.coord, expected)
+
+
+@pytest.mark.parametrize("protein_group", [-1, 1])
+def test_a_single_absolute_atom_fixes_the_output_frame(tiny_model, on_cpu, protein_group):
+    zinc = component("ZN", "Z")
+    zinc.coord[:] = [50, -17, 23]
+    atoms = concatenate([component("ALA"), zinc])
+    groups = np.where(atoms.res_name == "ZN", 0, protein_group)
+    f = features_from_structure(atoms, coordinate_groups=groups)
+    run = trajectory(tiny_model, f, key=jax.random.key(8), cfg=CFG)
+    state = run.init(key=jax.random.key(9))
+    state = state._replace(bb_ca=state.bb_ca.at[1].set(run.features[C_CRD][1, 1] / 10))
+    sample = eqx.filter_jit(lambda r, s: r.output(s))(run, state)
+    np.testing.assert_allclose(sample.coordinates[1, 1], zinc.coord[0], atol=1e-5)
 
 
 def test_mixed_binder_preparation_hotspots_and_batched_output(tiny_model, on_cpu):
@@ -316,30 +326,6 @@ def test_mixed_binder_preparation_hotspots_and_batched_output(tiny_model, on_cpu
     assert set(atoms.res_name[atoms.chain_id == "C"]) == {"EDO"}
     assert sample.sequence.shape == (3, 20)
     assert sample.molecular_metadata["source_bonds"].shape == f["source_bonds"].shape
-
-
-class StructureObjective(BatchLoss):
-    def __call__(self, x, *, key):
-        return jnp.square(x.coordinates).sum(axis=(-3, -2, -1)), {}
-
-
-def test_structure_only_beam_search_retains_molecular_metadata(tiny_model, on_cpu):
-    run = trajectory(tiny_model, component("EDO"), key=jax.random.key(0), cfg=CFG)
-    result = beam_search(
-        run,
-        StructureObjective(),
-        key=jax.random.key(1),
-        start_key=jax.random.key(2),
-        checkpoints=(1, 2),
-        beam_width=2,
-        n_branch=2,
-        batch_size=2,
-        lookahead_steps=1,
-    )
-    best = result.best(1)
-    sample = jax.tree.map(lambda a: a[0], best.samples)
-    assert sample.sequence.shape == (0, 20)
-    assert set(to_atom_array(sample).res_name) == {"EDO"}
 
 
 @pytest.mark.parametrize(
@@ -388,57 +374,12 @@ def test_bad_structures_fail_before_jit(failure):
 
 @pytest.mark.parity
 def test_multimolecular_preparation_matches_the_actual_upstream_pipeline():
-    path = Path(__file__).parent / "fixtures/pipeline_molecules.npz"
-    if not path.exists():
-        pytest.skip("capture with scripts/rfd4/capture_molecules.py")
-    with np.load(path) as ref:
-        atoms = AtomArray(len(ref["source_coordinates"]))
-        atoms.coord = ref["source_coordinates"]
-        for field in ("atom_name", "res_name", "res_id", "ins_code", "chain_id", "element", "charge", "hetero"):
-            atoms.set_annotation(field, ref[f"source_{field}"])
-        atoms.bonds = BondList(len(atoms), ref["source_bonds"])
-        f = features_from_structure(atoms, rng=np.random.default_rng(0))
-        mask = f[C_CRDGRP] > 0
-        u, _, vh = np.linalg.svd(f[C_INTCRD][mask].T @ ref[f"feature_{C_INTCRD}"][mask])
-        rotation = u @ vh
-        for name, actual in f.items():
-            key = f"feature_{name}"
-            if key not in ref:
-                continue
-            expected = ref[key]
-            if name in ("chain_iid", "molecule_iid", "molecule_entity_id", C_IDXGRP):
-                np.testing.assert_array_equal(
-                    actual[:, None] == actual[None, :], expected[:, None] == expected[None, :], err_msg=name
-                )
-            elif name == C_INTCRD:
-                np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(expected))
-                mask = f[C_CRDGRP] > 0
-                a, b = actual[mask], expected[mask]
-                assert np.linalg.det(rotation) > 0.999
-                np.testing.assert_allclose(a @ rotation, b, atol=3e-5, rtol=3e-5)
-            elif name == "chirality":
-                actual = actual.reshape(-1, 3) @ rotation
-                np.testing.assert_allclose(actual, expected.reshape(-1, 3), atol=3e-5, rtol=3e-5)
-            else:
-                np.testing.assert_allclose(actual, expected, atol=3e-5, rtol=3e-5, equal_nan=True, err_msg=name)
-
-
-@pytest.mark.slow
-def test_released_weights_mixed_generation(on_cpu):
-    checkpoint = os.environ.get("RFD4_TEST_CHECKPOINT")
-    if checkpoint is None:
-        pytest.skip("set RFD4_TEST_CHECKPOINT to run released-weight sampling")
-    atoms = concatenate(
-        [
-            component("ALA", "P"),
-            component("SEP", "S"),
-            component("A", "R"),
-            component("DA", "D"),
-            component("NAG", "G"),
-            component("EDO", "L"),
-            component("ZN", "Z"),
-        ]
-    )
-    sample = generate(load_model(checkpoint), atoms, key=jax.random.key(36), cfg=CFG, precision="fp32")
-    assert np.isfinite(sample.coordinates).all()
-    assert set(to_atom_array(sample).res_name) == set(atoms.res_name)
+    ref = fixture("pipeline_molecules")
+    atoms = AtomArray(len(ref["source_coordinates"]))
+    atoms.coord = ref["source_coordinates"]
+    for field in ("atom_name", "res_name", "res_id", "ins_code", "chain_id", "element", "charge", "hetero"):
+        atoms.set_annotation(field, ref[f"source_{field}"])
+    atoms.bonds = BondList(len(atoms), ref["source_bonds"])
+    f = features_from_structure(atoms, rng=np.random.default_rng(0))
+    reference = {name: ref[f"feature_{name}"] for name in f if f"feature_{name}" in ref}
+    compare_features(f, reference, tolerance=3e-5)

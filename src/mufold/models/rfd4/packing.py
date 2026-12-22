@@ -195,14 +195,11 @@ def pack_side_chains(
         pad_to=pad_to,
         rng=np.random.default_rng(seed),
     )
-    valid = features["atom37_mask"]
-    translation = (features["reference_coordinates"][valid] - features["coords"][valid]).mean(axis=0)
     config = replace(SamplerConfig() if cfg is None else cfg, inverse_folding=True)
     samples: list[PackingResult | ValueError] = []
     for sample_key in jax.random.split(key, num_samples):
         sample = generate(model, features, key=sample_key, cfg=config, precision=precision, staged=staged)
         decoded = to_atom_array(sample)
-        decoded.coord += translation
         try:
             samples.append(_assemble(atoms, decoded, selected, backbone_mode))
         except ValueError as error:

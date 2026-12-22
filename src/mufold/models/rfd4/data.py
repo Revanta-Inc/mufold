@@ -272,31 +272,39 @@ def features_from_backbone(
     return result
 
 
-def prepare_inverse_folding(
-    features: dict[str, np.ndarray],
-) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
+def _resolved(features: dict[str, np.ndarray]) -> np.ndarray:
+    return features["padding_mask"][:, None] & features["atom37_mask"] & np.isfinite(features["coords"]).all(-1)
+
+
+def input_offset(features: dict[str, np.ndarray]) -> np.ndarray:
+    resolved = _resolved(features)
+    if not resolved.any():
+        return np.zeros(3, np.float32)
+    return (features["reference_coordinates"] - features["coords"])[resolved].mean(0)
+
+
+def _center_on_absolute(features: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    resolved = _resolved(features)
+    absolute = resolved & (features[C_CRDGRP] == 0)
+    origin = features["coords"][absolute if absolute.any() else resolved].mean(0)
+    coords = np.where(resolved[..., None], features["coords"] - origin, 0)
+    return {
+        **features,
+        "coords": coords,
+        "coords_nm": coords / 10,
+        C_CRD: features[C_CRD] - origin,
+        C_CENTROID: features[C_CENTROID] - origin,
+    }, origin
+
+
+def prepare_inverse_folding(features: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], np.ndarray]:
     emit = features["padding_mask"] & ~features["is_in_context_conditioning"]
     valid = features["atom37_mask"][:, 1] & np.isfinite(features["coords"][:, 1]).all(-1)
     if np.any(emit & ~valid):
         raise ValueError("native inverse folding requires a resolved finite CA/reference atom for every emitted token")
     if not np.any(emit & features["supports_local_latent"]):
         raise ValueError("native inverse folding requires at least one emitted latent token")
-    ca = np.nan_to_num(features["coords"][:, 1]).copy()
-    resolved = features["padding_mask"][:, None] & features["atom37_mask"] & np.isfinite(features["coords"]).all(-1)
-    conditioned = resolved & (features[C_CRDGRP] == 0)
-    origin = features["coords"][conditioned if conditioned.any() else resolved].mean(0)
-    coords = np.where(resolved[..., None], features["coords"] - origin, 0)
-    return (
-        {
-            **features,
-            "coords": coords,
-            "coords_nm": coords / 10,
-            C_CRD: features[C_CRD] - origin,
-            C_CENTROID: features[C_CENTROID] - origin,
-        },
-        ca,
-        origin,
-    )
+    return _center_on_absolute(features)
 
 
 def features_from_partial_structure(
@@ -337,7 +345,7 @@ def features_from_partial_structure(
 def prepare_partial_diffusion(features: dict[str, np.ndarray]) -> tuple[dict[str, np.ndarray], np.ndarray]:
     present = features["padding_mask"]
     emit = present & ~features["is_in_context_conditioning"]
-    valid = present[:, None] & features["atom37_mask"] & np.isfinite(features["coords"]).all(-1)
+    valid = _resolved(features)
     if np.any(emit & ~valid[:, 1]):
         raise ValueError("partial diffusion requires a resolved finite CA/reference atom for every emitted token")
     latent = emit & features["supports_local_latent"]
@@ -347,21 +355,7 @@ def prepare_partial_diffusion(features: dict[str, np.ndarray]) -> tuple[dict[str
         raise ValueError("partial diffusion requires at least one emitted token")
     if np.any(present[:, None] & features["atom37_mask"] & ~valid):
         raise ValueError("partial diffusion requires finite coordinates for every supplied atom")
-    absolute = valid & (features[C_CRDGRP] == 0)
-    origin = features["coords"][absolute if absolute.any() else valid].mean(0)
-    # Structure builders may have already centered their source coordinates.
-    shift = (features["reference_coordinates"] - features["coords"])[valid].mean(0) + origin
-    coords = np.where(valid[..., None], features["coords"] - origin, 0)
-    return (
-        {
-            **features,
-            "coords": coords,
-            "coords_nm": coords / 10,
-            C_CRD: features[C_CRD] - origin,
-            C_CENTROID: features[C_CENTROID] - origin,
-        },
-        shift,
-    )
+    return _center_on_absolute(features)
 
 
 def features_from_condition(

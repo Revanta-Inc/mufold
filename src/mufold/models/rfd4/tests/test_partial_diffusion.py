@@ -1,5 +1,4 @@
 from dataclasses import replace
-from pathlib import Path
 
 import equinox as eqx
 import jax
@@ -26,6 +25,7 @@ from mufold.models.rfd4.diffusion import ca_noise, forward_marginal
 from mufold.models.rfd4.search import _sampler_schedule
 from mufold.models.rfd4.tests.test_data import protein
 from mufold.models.rfd4.tests.test_molecules import custom_ligand
+from mufold.models.rfd4.tests.test_parity import fixture
 from mufold.models.rfd4.tests.test_search import advance, output
 
 BASE = SamplerConfig(num_steps=4, tail_steps=0, recycling_steps=0)
@@ -33,19 +33,11 @@ CFG = replace(BASE, partial_trajectory_fraction_steps=0.5)
 KEY = jax.random.key(47)
 
 
-def reference():
-    path = Path(__file__).parent / "fixtures/partial.npz"
-    if not path.exists():
-        pytest.skip(f"missing parity fixture {path}")
-    with np.load(path) as data:
-        return dict(data)
-
-
 @pytest.mark.parity
 @pytest.mark.parametrize("tail", [0, 10])
 @pytest.mark.parametrize("remaining", [1, 2, 20, 21, 30, 60])
 def test_partial_schedule_and_recycles_retain_the_reference_tail(tail, remaining, on_cpu):
-    data = reference()
+    data = fixture("partial")
     full = SamplerConfig(tail_steps=tail)
     cfg = replace(full, partial_trajectory_fraction_steps=remaining / 60)
     times, gt, depths = _sampler_schedule(cfg)
@@ -60,7 +52,7 @@ def test_partial_schedule_and_recycles_retain_the_reference_tail(tail, remaining
 
 @pytest.mark.parity
 def test_corruption_matches_reference_with_context_padding_and_molecule_offsets(on_cpu):
-    data = reference()
+    data = fixture("partial")
     f = {
         "padding_mask": jnp.asarray(data["present"]),
         "is_in_context_conditioning": jnp.asarray(data["context"]),
@@ -216,7 +208,6 @@ def test_partial_search_lookahead_guidance_and_native_sequence_pools(tiny_model,
     backend = RFD4SequenceSampler(tiny_model, run)
     assert backend.trajectory.cfg.partial_trajectory_fraction_steps is None
     assert backend.trajectory.num_steps == BASE.num_steps
-    assert backend.trajectory.partial_center is None
 
 
 @pytest.mark.parametrize("options", [{"design_rows": []}, {"fixed_mask": np.array([True])}])
