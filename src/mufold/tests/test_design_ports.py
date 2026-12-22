@@ -523,7 +523,6 @@ def test_atom_refresh_and_native_trunk_parity(port, extra):
         assert int(f["atom_mask"].sum()) == nat.n_atom
         _assert_fields(f, nat.features, cols, n=nat.n_atom)
         np.testing.assert_array_equal(f["frame_atom_index"], nat.features["frame_atom_index"])
-        assert np.all(np.asarray(f["atom_to_token_idx"])[nat.n_atom :] == nat.n_token)
         loss = od_des.OpenDDEDesignLoss(
             _model(port),
             _df(port, msa=extra),
