@@ -95,6 +95,8 @@ class BioEmu2DesignLoss(StructureDesignLoss):
         self.model, self.features, self.output_loss, self.kernel = resolved, features, output_loss, kernel
         mode = np.asarray(features.features["method_feature"])
         self.sampler = SamplerConfig(step_scale=1.5 if np.all(mode == 7) else 1.0) if sampler is None else sampler
+        if self.sampler.algorithm != "edm":
+            raise ValueError(f"BioEmu2 design supports only the edm sampler, not {self.sampler.algorithm}")
         rows = design_target_rows(len(features.full_sequence), features.binder_rows, target_rows)
         self.target_rows = jnp.asarray(rows)
         if (distogram_bins is None) != (distogram_boundaries is None):
