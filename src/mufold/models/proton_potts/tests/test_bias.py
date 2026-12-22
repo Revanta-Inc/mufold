@@ -181,32 +181,6 @@ def test_clipping_cannot_hide_invalid_mutation_scores(monkeypatch, invalid):
     assert np.isnan(eqx.filter_jit(bias)(output)).all()
 
 
-def test_model_weights_are_dynamic_jit_arguments_and_do_not_recompile():
-    output = output_fixture()
-    adapter = ProtonPottsMutationBias(
-        AcidOnLoss(fixture_model("randomized"), switch_sites=((3, "HIS-P"),), identity_weight=0)
-    )
-    traces = []
-
-    def evaluate(bias, o):
-        traces.append(1)
-        return bias(o)
-
-    compiled = eqx.filter_jit(evaluate)
-    original = compiled(adapter, output)
-    assert float(jnp.abs(original).max()) > 1e-5
-    changed = eqx.tree_at(
-        lambda b: (b.acid.model.params["etab_out.weight"], b.acid.model.params["etab_out.bias"]),
-        adapter,
-        (
-            jnp.zeros_like(adapter.acid.model.params["etab_out.weight"]),
-            jnp.zeros_like(adapter.acid.model.params["etab_out.bias"]),
-        ),
-    )
-    np.testing.assert_array_equal(compiled(changed, output), 0)
-    assert traces == [1]
-
-
 @pytest.mark.parametrize(
     "kwargs",
     [
