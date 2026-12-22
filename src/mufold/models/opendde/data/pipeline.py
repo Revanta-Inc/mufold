@@ -12,7 +12,6 @@ from mufold.models.opendde.data.msa import ChainMsa, assemble_msa, token_columns
 from mufold.models.opendde.data.structure import (
     CAPABILITIES,
     Chain,
-    apply_covalent_bonds,
     build_atom_array,
     chains_for_job,
     resolve_components,
@@ -28,6 +27,7 @@ class JobFeatures(PreparedJob):
     _atom_token_key = "atom_to_token_idx"
     _atom_mask_key = "atom_mask"
     _token_mask_key = "token_mask"
+    _mol_type_key = "entity_mol_type"
 
     @property
     def n_structural_token(self) -> int:
@@ -115,11 +115,7 @@ def features_for_job(
         for chain in chains
         if isinstance(entity := job.components[chain.entity_id], Ligand) and entity.smiles is not None
     }
-    atom_array = apply_covalent_bonds(
-        build_atom_array(chains, components=components),
-        job.named_bonds(smiles_atom_names),
-        components=components,
-    )
+    atom_array = build_atom_array(chains, components=components, covalent_bonds=job.named_bonds(smiles_atom_names))
     if sanitize_unknown:
         atom_array = sanitize_unknown_residue_atoms(atom_array)
     features = build_features(atom_array, n_queries=n_queries, n_keys=n_keys, rng=rng)

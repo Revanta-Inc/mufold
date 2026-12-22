@@ -7,6 +7,7 @@ import numpy as np
 from mufold import atom_array as struc
 from mufold.atom_array import AtomArray, BondList, BondType
 from mufold.ccd import Component as CustomComponent
+from mufold.ccd_store import shared_store
 from mufold.job import Assembly, Ligand, MolType, resolved_chain_ids
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups
 from mufold.models.opendde.data.constants import (
@@ -22,7 +23,6 @@ __all__ = [
     "CAPABILITIES",
     "Chain",
     "MolType",
-    "apply_covalent_bonds",
     "build_atom_array",
     "chains_for_job",
     "residues_for_sequence",
@@ -36,6 +36,10 @@ _SEQUENCE_TABLES: dict[str, dict[str, str]] = {
     "dna": DNA_ONE_TO_CCD,
     "rna": RNA_ONE_TO_CCD,
 }
+_SEQUENCE_CODES = {
+    code: (mol_type, letter) for mol_type, table in _SEQUENCE_TABLES.items() for letter, code in table.items()
+}
+_UNKNOWN_RESIDUE = {"protein": "UNK", "dna": "DN", "rna": "N", "ligand": "UNK"}
 # How consecutive residues of a polymer are joined: the atom on residue i that
 # bonds forward, and the atom on residue i+1 that bonds back. Forming the bond
 # displaces the leaving group hanging off each -- the carboxyl OXT of a residue
@@ -70,8 +74,10 @@ def residues_for_sequence(sequence: str, mol_type: MolType) -> tuple[str, ...]:
         table = _SEQUENCE_TABLES[mol_type]
     except KeyError:
         raise ValueError(f"{mol_type!r} has no one-letter sequence alphabet") from None
-    unknown = {"protein": "UNK", "dna": "DN", "rna": "N"}[mol_type]
-    return tuple(table.get(letter.upper(), unknown) for letter in sequence)
+    unknown = sorted(set(sequence) - set(table))
+    if unknown:
+        raise ValueError(f"{mol_type} sequence has unsupported letters {''.join(unknown)!r}")
+    return tuple(table[letter] for letter in sequence)
 
 
 def _lookup_component(
@@ -84,6 +90,18 @@ def _lookup_component(
     if custom is not None:
         return Component(code, **custom.to_store_entry(keep_hydrogens=keep_hydrogens))
     return get_component(code, keep_hydrogens=keep_hydrogens)
+
+
+def _residue_identity(code: str, components: Mapping[str, CustomComponent] | None = None) -> tuple[str, str]:
+    """A polymer residue's own molecule type, and the standard residue that `restype` one-hots."""
+    custom = components.get(code) if components is not None else None
+    if custom is None and code in _SEQUENCE_CODES:
+        mol_type, letter = _SEQUENCE_CODES[code]
+    else:
+        component = shared_store().component(code) if custom is None else custom
+        mol_type, letter = component.mol_type(), component.one_letter_code
+    parent = _SEQUENCE_TABLES.get(mol_type, {}).get(letter or "")
+    return mol_type, parent if parent in STD_RESIDUES else _UNKNOWN_RESIDUE[mol_type]
 
 
 def _residue_component(
@@ -120,6 +138,7 @@ def build_atom_array(
     chains: Sequence[Chain],
     *,
     components: Mapping[str, CustomComponent] | None = None,
+    covalent_bonds: Sequence[NamedBond] = (),
 ) -> AtomArray:
     if not chains:
         raise ValueError("no chains to build")
@@ -134,6 +153,8 @@ def build_atom_array(
             "res_id",
             "chain_id",
             "mol_type",
+            "entity_mol_type",
+            "cano_seq_resname",
             "ref_pos",
             "ref_charge",
             "ref_mask",
@@ -162,6 +183,9 @@ def build_atom_array(
                 is_last=residue_index == n_residues and not chain.cyclic,
                 components=components,
             )
+            mol_type, canonical = (
+                ("ligand", "UNK") if chain.mol_type == "ligand" else _residue_identity(code, components)
+            )
             names = component.atom_name
             elements, coords = component.element, component.coord
             charges, mask = component.charge, component.mask
@@ -173,7 +197,9 @@ def build_atom_array(
             columns["res_name"].append(np.full(n, code))
             columns["res_id"].append(np.full(n, residue_index))
             columns["chain_id"].append(np.full(n, chain.chain_id))
-            columns["mol_type"].append(np.full(n, chain.mol_type))
+            columns["mol_type"].append(np.full(n, mol_type))
+            columns["entity_mol_type"].append(np.full(n, chain.mol_type))
+            columns["cano_seq_resname"].append(np.full(n, canonical))
             columns["ref_pos"].append(coords)
             columns["ref_charge"].append(charges)
             columns["ref_mask"].append(mask)
@@ -224,7 +250,8 @@ def build_atom_array(
     else:
         atom_array.bonds = BondList(n_atoms)
 
-    return _annotate(atom_array)
+    atom_array = _apply_covalent_bonds(atom_array, covalent_bonds, components=components)
+    return _annotate(struc.mse_to_met(atom_array))
 
 
 def _smiles_codes(job: Assembly) -> dict[int, str]:
@@ -271,7 +298,7 @@ def chains_for_job(job: Assembly) -> list[Chain]:
     return chains
 
 
-def apply_covalent_bonds(
+def _apply_covalent_bonds(
     atom_array: AtomArray,
     bonds: Sequence[NamedBond],
     *,
@@ -344,6 +371,7 @@ def _annotate(atom_array: AtomArray) -> AtomArray:
     res_name = atom_array.get_annotation("res_name")
     atom_name = atom_array.get_annotation("atom_name")
     mol_type = atom_array.get_annotation("mol_type")
+    entity_mol_type = atom_array.get_annotation("entity_mol_type")
 
     standard = np.isin(res_name, list(STD_RESIDUES)) & (mol_type != "ligand")
     is_protein_res = np.char.str_len(res_name.astype(str)) == _PROTEIN_NAME_LENGTH
@@ -381,17 +409,9 @@ def _annotate(atom_array: AtomArray) -> AtomArray:
         ("is_rna", "rna"),
         ("is_ligand", "ligand"),
     ):
-        atom_array.set_annotation(name, (mol_type == kind).astype(np.int64))
+        atom_array.set_annotation(name, (entity_mol_type == kind).astype(np.int64))
 
-    # A polymer residue the CCD knows but the standard set does not.
     atom_array.set_annotation("modified_res_mask", ((mol_type != "ligand") & ~standard).astype(np.int64))
-
-    # Canonical residue name per atom: what `restype` one-hots. Every standard
-    # polymer residue keeps its own name -- nucleotides included, which have no
-    # one-letter amino-acid code. Ligands and modified residues become the
-    # unknown amino acid.
-    canonical = np.where(standard, res_name, "UNK")
-    atom_array.set_annotation("cano_seq_resname", canonical)
 
     # Position of each atom within its residue's canonical atom order; the
     # confidence head indexes a per-position projection by this.
