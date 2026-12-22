@@ -93,7 +93,7 @@ def from_atom_array(
             raise ValueError(f"designed_mask must have shape ({n},)")
         free &= np.asarray(designed_mask, bool)
     return ProtonInput(
-        MPNNInput(xyz, mask, encode(labels), residue_idx, chain, np.ones(n, bool), free),
+        MPNNInput(xyz, mask, encode(labels), residue_idx, chain, mask.all(-1), free),
         chains,
         tuple(int(x) for x in atoms.res_id[first]),
         tuple(str(x) for x in atoms.ins_code[first]),

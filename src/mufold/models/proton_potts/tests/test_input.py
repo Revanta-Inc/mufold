@@ -19,12 +19,12 @@ def test_feature_pipeline_matches_upstream_fields():
         (inp.features.sequence, f["S"]),
         (inp.features.residue_idx, f["R_idx"]),
         (inp.features.chain, f["chain_labels"]),
-        (inp.features.residue_mask, f["residue_mask"]),
     ):
         np.testing.assert_array_equal(actual, expected)
     assert inp.insertion_codes[:2] == ("", "A")
     assert inp.residue_ids[:2] == (10, 10)
     np.testing.assert_array_equal(inp.features.designed_mask, [True, True, True, False, False, False])
+    np.testing.assert_array_equal(inp.features.residue_mask, [True, False, True, True, True, True])
 
 
 def test_only_polymer_residues_are_rows_and_numbering_gaps_are_not_indexed():
