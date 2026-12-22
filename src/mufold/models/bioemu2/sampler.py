@@ -75,6 +75,8 @@ class SamplerConfig:
                 raise ValueError("FKC requires unit step_scale and noise_scale")
         elif self.ess_threshold is not None:
             raise ValueError("ess_threshold is only supported by FKC")
+        if self.algorithm == "edm_fk" and self.resampling_interval is None:
+            raise ValueError("edm_fk needs resampling_interval; use edm_gd for guidance without resampling")
         if self.algorithm in ("edm", "edm_gd") and self.resampling_interval is not None:
             raise ValueError("resampling_interval requires edm_fk or edm_fkc")
 

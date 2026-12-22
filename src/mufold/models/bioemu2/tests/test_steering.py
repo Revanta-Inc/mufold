@@ -136,6 +136,7 @@ def test_grouped_weights_and_systematic_offspring_never_cross_groups():
         {"resampling_group_size": 1},
         {"num_gd_steps": None},
         {"num_gd_steps": True},
+        {"algorithm": "edm_fk"},
         {"algorithm": "edm_fkc"},
         {"algorithm": "edm_fkc", "ess_threshold": np.nan},
         {"algorithm": "edm_fkc", "ess_threshold": 0.9, "reheat": "gamma"},
