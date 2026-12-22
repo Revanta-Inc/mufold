@@ -77,6 +77,8 @@ The affinity pass defaults to `recycling_steps=5`, `sampling_steps=200`,
   `templates=[BoltzTemplate(...)]` from `mufold.models.boltz2.data`.
 - **Method**: pass `method=` (default `"x-ray diffraction"`; e.g. `"md"`,
   `"electron microscopy"`, `"solution nmr"`, `"afdb"`).
+- **MSA deletions**: every row's deletion counts are used, as in Boltz 2.0 and
+  2.1. Boltz 2.2+ keeps only the query's; pass `zero_deletions=True` to match it.
 - **Potentials & steering**: set `use_potentials=True` for diffusion potentials /
   FK steering, or call `boltz2.steered_predict(model, job, objective=...)` for
   distogram pair-state steering ([docs/steering.md](../../../../docs/steering.md)).

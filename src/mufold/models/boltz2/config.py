@@ -48,8 +48,6 @@ class PairformerConfig:
     num_heads: int = 16
     pairwise_head_width: int = 32
     pairwise_num_heads: int = 4
-    # PairformerArgsV2: AttentionPairBiasV2 with a pre-norm on s.
-    v2: bool = True
 
 
 @dataclass(frozen=True)
@@ -124,8 +122,6 @@ class Boltz2Config:
     bond_type_feature: bool = True
     conditioning_cutoff_min: float = 4.0
     conditioning_cutoff_max: float = 20.0
-    min_dist: float = 2.0
-    max_dist: float = 22.0
 
 
 @dataclass(frozen=True)
@@ -138,8 +134,6 @@ class DiffusionConfig:
     sigma_min: float = 0.0001
     sigma_max: float = 160.0
     sigma_data: float = 16.0
-    coordinate_augmentation: bool = True
-    alignment_reverse_diff: bool = True
 
 
 @dataclass(frozen=True)

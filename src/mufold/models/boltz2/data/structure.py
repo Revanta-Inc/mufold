@@ -7,6 +7,7 @@ import numpy as np
 from mufold.ccd import Component
 from mufold.job import DNA, RNA, Assembly, Bond, Entry, Ligand, Protein, resolved_chain_ids
 from mufold.models.boltz2.data import const
+from mufold.models.boltz2.data.affinity import affinity_mw
 from mufold.models.boltz2.data.constraints import (
     CONSTRAINT_DTYPES,
     Affinity,
@@ -354,12 +355,6 @@ def standardize(smiles: str) -> tuple[str, list[int | None]]:
     return smiles, [index.get(atom.GetIntProp("origin")) for atom in source.GetAtoms()]
 
 
-def _mol_weight(mol: Any) -> float:
-    from rdkit.Chem import Descriptors
-
-    return float(Descriptors.MolWt(mol))  # ty: ignore[missing-attribute]
-
-
 def _check_affinity_size(num_atoms: int) -> None:
     if num_atoms > 128:
         raise ValueError(
@@ -543,7 +538,7 @@ def build_target(
             parts = first.ccd_parts
             if is_affinity and len(parts) > 1:
                 raise ValueError("Cannot compute affinity for multi residue ligands!")
-            residues, affinity_mw = [], None
+            residues, mw = [], None
             for res_idx, part in enumerate(parts):
                 comp = part if isinstance(part, Component) else custom.get(part)
                 if comp is not None:
@@ -552,7 +547,7 @@ def build_target(
                         raise ValueError(f"CCD component {comp.code!r} has atoms without coordinates")
                     mol_no_h = _remove_hs(ref_mol)
                     if is_affinity:
-                        affinity_mw = _mol_weight(ref_mol)
+                        mw = affinity_mw(ref_mol)
                         _check_affinity_size(CalcNumHeavyAtoms(ref_mol))
                     extra_mols[comp.code] = CCDMol.from_rdkit(comp.code, mol_no_h, keep_binary=False)
                     residues.append(parse_ccd_residue(comp.code, ref_mol, res_idx))
@@ -563,7 +558,7 @@ def build_target(
                     raise ValueError(f"CCD component {part} not found!")
                 ref_mol = active_store[part].rdkit()
                 if is_affinity:
-                    affinity_mw = _mol_weight(ref_mol)
+                    mw = affinity_mw(ref_mol)
                     _check_affinity_size(ref_mol.GetNumAtoms())
                 residues.append(parse_ccd_residue(part, ref_mol, res_idx))
             parsed = _Chain(
@@ -573,7 +568,7 @@ def build_target(
                 0,
                 None,
                 is_affinity,
-                affinity_mw,
+                mw,
             )
         else:
             smiles, moved = standardize(first.smiles) if is_affinity else (first.smiles, None)
@@ -581,7 +576,7 @@ def build_target(
             mol_no_h = _remove_hs(mol)
             if is_affinity:
                 _check_affinity_size(CalcNumHeavyAtoms(mol))
-            affinity_mw = _mol_weight(mol) if is_affinity else None
+            mw = affinity_mw(mol) if is_affinity else None
             name = auto_ligand_code((*extra_mols, *used_codes), prefix="LIG", start=ligand_id)
             if len(name) > 5:
                 name = auto_ligand_code((*extra_mols, *used_codes), prefix="L", start=1)
@@ -602,7 +597,7 @@ def build_target(
                 0,
                 None,
                 is_affinity,
-                affinity_mw,
+                mw,
             )
 
         for chain_id in ids:
