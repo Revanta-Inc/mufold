@@ -84,7 +84,7 @@ Both `with` blocks return the `Pending` handle so compilation still overlaps wit
 ### Pair-state steering
 
 Call `esmfold2.steered_predict(model, job, objective=...)` to steer predicted
-distances before sampling ([docs/steering.md](../../../../docs/steering.md)).
+distances before sampling.
 
 ### Sequence design
 
