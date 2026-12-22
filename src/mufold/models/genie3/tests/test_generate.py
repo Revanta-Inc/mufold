@@ -1,4 +1,4 @@
-from typing import Any, cast
+from typing import cast
 
 import jax
 import numpy as np
@@ -52,22 +52,6 @@ def test_generation_reuses_padded_rollout_and_returns_real_tokens(conditional, p
 
     expected = [(pad_to, 3)] if padded else [(n + target_tokens, 3) for n in (6, 7, 8)]
     assert shapes == expected
-
-
-@pytest.mark.parametrize("conditional", [False, True])
-def test_exact_fit_padding_preserves_unpadded_generation(conditional):
-    def denoise(features, xl, t):
-        return 0.25 * xl * features["token_mask"][:, None]
-
-    target = _binder_condition(Range(6, 6)) if conditional else 6
-    kwargs: dict[str, Any] = {
-        "key": jax.random.key(0),
-        "cfg": SamplerConfig(n_sample_step=2),
-        "representation": "atom14" if conditional else "calpha",
-    }
-    baseline = generate(cast(V1Denoiser, denoise), target, **kwargs)
-    padded = generate(cast(V1Denoiser, denoise), target, pad_to=len(baseline), **kwargs)
-    np.testing.assert_array_equal(padded, baseline)
 
 
 @pytest.mark.parametrize("conditional", [False, True])

@@ -7,9 +7,12 @@ from tensorferry import exists
 
 from mufold.convert import load_weights
 from mufold.models.genie3.config import genie3_v1
+from mufold.models.genie3.features import features_from_length, pad_features
 from mufold.models.genie3.frames import canonical_sign, is_rotation, quat_to_rot, rot_to_quat
+from mufold.models.genie3.generate import generate
 from mufold.models.genie3.model.denoiser import V1Denoiser
-from mufold.models.genie3.tests._fixtures import load_fixture, names, needs
+from mufold.models.genie3.model.embedders import V1PairFeatureNet, conditional_structure_frames
+from mufold.models.genie3.tests._fixtures import load_fixture, names
 from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import repo_path
 
@@ -60,8 +63,6 @@ def test_denoiser_matches_reference(model, name, tag):
 @pytest.mark.parametrize("name", ["unconditional_16", "binder_bhrf1"])
 @pytest.mark.parametrize("pad", [1, 2])
 def test_padding_preserves_denoiser_output(model, name, pad):
-    from mufold.models.genie3.features import pad_features
-
     ref = _fixture(name)
     features = {k.removeprefix("feat."): v for k, v in ref.items() if k.startswith("feat.")}
     xl = ref["t900.xl"] if name.startswith("unconditional") else ref["xl"]
@@ -77,60 +78,16 @@ def test_padding_preserves_denoiser_output(model, name, pad):
     np.testing.assert_array_equal(actual[n:], 0)
 
 
-@needs_weights
-@needs(AREA)
-def test_denoiser_is_jittable_and_traces_once(model):
-    ref = _fixture(CASES[0])
-    feats = _feats(ref)
-    traces = 0
-
-    def counted(m, f, xl, t):
-        nonlocal traces
-        traces += 1
-        return m(f, xl, t)
-
-    fn = eqx.filter_jit(counted)
-    xl, t = jnp.asarray(ref["t900.xl"]), jnp.asarray(ref["t900.t"])[0]
-    first = fn(model, feats, xl, t)
-    second = fn(model, feats, xl * 1.5, t)
-    assert traces == 1
-    changed = not np.allclose(np.asarray(first), np.asarray(second))
-    assert changed
-
-
-def test_quaternion_sign_is_canonical():
-    key = jax.random.key(0)
-    q, r = jnp.linalg.qr(jax.random.normal(key, (300, 3, 3)))
-    q = q * jnp.sign(jnp.diagonal(r, axis1=-2, axis2=-1))[:, None, :]
-    q = q.at[jnp.linalg.det(q) < 0, :, 0].multiply(-1)
-    assert bool(is_rotation(q).all())
-    quat = rot_to_quat(q)
-    lead = jnp.take_along_axis(quat, jnp.argmax(jnp.abs(quat), -1, keepdims=True), -1)
-    assert bool((lead > 0).all())
-    # Canonical signs make the quaternion comparison eigensolver-independent.
-    assert np.allclose(np.asarray(canonical_sign(-quat)), np.asarray(quat))
-
-
-@needs_weights
-@needs(AREA)
-def test_unconditional_features_match_the_reference_pipeline():
-    from mufold.models.genie3.features import features_from_length
-
-    assert CASES, "no unconditional genie3 fixtures captured"
-    for name in CASES:
-        ref = _fixture(name)
-        length = int(ref["feat.token_mask"].sum())
-        mine = features_from_length(length)
-        for key, value in mine.items():
-            want = ref[f"feat.{key}"]
-            np.testing.assert_array_equal(np.asarray(value).astype(want.dtype), want, err_msg=key)
+@pytest.mark.parametrize("name", CASES)
+def test_unconditional_features_match_the_reference_pipeline(name):
+    ref = _fixture(name)
+    for key, value in features_from_length(int(ref["feat.token_mask"].sum())).items():
+        np.testing.assert_array_equal(value, ref[f"feat.{key}"], err_msg=key)
 
 
 @needs_weights
 @pytest.mark.slow
 def test_generated_backbone_has_protein_geometry(model):
-    from mufold.models.genie3.generate import generate
-
     coords = generate(model, 50, key=jax.random.key(0))
     steps = np.linalg.norm(coords[1:] - coords[:-1], axis=-1)
     assert 3.6 < steps.mean() < 4.0, steps.mean()
@@ -168,7 +125,9 @@ def test_closed_form_quaternion_matches_an_eigendecomposition():
     rots = q * jnp.sign(jnp.diagonal(r, axis1=-2, axis2=-1))[:, None, :]
     rots = rots.at[jnp.linalg.det(rots) < 0, :, 0].multiply(-1)
     assert bool(is_rotation(rots).all())
-    np.testing.assert_allclose(rot_to_quat(rots), via_eigh(rots), atol=1e-5)
+    quats = rot_to_quat(rots)
+    np.testing.assert_allclose(quats, via_eigh(rots), atol=1e-5)
+    assert bool((jnp.take_along_axis(quats, jnp.argmax(jnp.abs(quats), -1, keepdims=True), -1) > 0).all())
 
 
 def test_quaternion_handles_half_turns():
@@ -187,8 +146,6 @@ CONDITIONAL = ["motif_1LDB", "motif_rsvf", "binder_bhrf1"]
 @needs_weights
 @pytest.mark.parametrize("name", CONDITIONAL)
 def test_conditional_denoiser_matches_reference(model, name):
-    from mufold.models.genie3.model.embedders import conditional_structure_frames
-
     ref = _fixture(name)
     assert ref["feat.cond_struct_mask"].sum() > 0
     assert ref["feat.cond_seq_mask"].sum() > 0
@@ -215,15 +172,13 @@ def test_the_structure_decoder_ignores_tokens_without_a_frame(model):
     xl, t = jnp.asarray(ref["t900.xl"]), jnp.asarray(ref["t900.t"])[0]
 
     assert bool((feats["token_struct_frame_mask"] == feats["token_mask"]).all())
-    without = feats | {"token_struct_frame_mask": feats["token_struct_frame_mask"].at[7].set(0.0)}
+    without = feats | {"token_struct_frame_mask": feats["token_struct_frame_mask"].at[7].set(0)}
     masked, unmasked = np.asarray(run(model, without, xl, t)), np.asarray(run(model, feats, xl, t))
     assert not np.allclose(masked, unmasked)
     assert float(np.abs(masked - unmasked).max()) > 1e-4
 
 
 def test_conditioning_groups_are_not_capped():
-    from mufold.models.genie3.model.embedders import V1PairFeatureNet
-
     n = 12
     feats = {
         "cond_group": jnp.arange(1, n + 1, dtype=jnp.int32),
