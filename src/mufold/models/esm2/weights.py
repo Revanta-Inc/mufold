@@ -13,7 +13,7 @@ from mufold.weights import checkpoint_path, fetch_files
 from mufold.weights import path as weights_path
 
 from .config import Esm2Config, esm2_t6_8m, esm2_t12_35m, esm2_t33_650m
-from .model import Esm2ForMaskedLM, build
+from .model import UNUSED_KEYS, Esm2ForMaskedLM, build
 
 __all__ = [
     "CHECKPOINTS",
@@ -26,16 +26,6 @@ __all__ = [
 ]
 
 DEFAULT_NAME = "esm2_t33_650M_UR50D"
-
-# Checkpoint keys omitted from the encoder.
-UNUSED_KEYS = frozenset(
-    {
-        "esm.embeddings.position_embeddings.weight",
-        "esm.embeddings.position_ids",
-        "esm.contact_head.regression.weight",
-        "esm.contact_head.regression.bias",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
