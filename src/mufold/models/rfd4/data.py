@@ -5,7 +5,7 @@ from typing import Any
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from mufold.atom_array import AtomArray, get_residue_starts
+from mufold.atom_array import AtomArray, get_residue_starts, mse_to_met
 from mufold.design.conditions import BinderDesign, Condition, MotifScaffolding, Place, sample_layout
 from mufold.models.rfd4.annotations import ATOM_CONDITION_LIMITS, atom_condition_values, import_atom_conditions
 from mufold.models.rfd4.bonds import add_protein_bonds, assign_entities, separate_entities
@@ -242,6 +242,7 @@ def features_from_backbone(
     fixed_mask: np.ndarray | None = None,
     pad_to: int | None = None,
 ) -> dict[str, np.ndarray]:
+    backbone = mse_to_met(backbone)
     residues = _residues(backbone)
     n = len(residues)
     rows = np.arange(n, dtype=np.int32) if design_rows is None else np.asarray(design_rows)
@@ -316,7 +317,7 @@ def features_from_partial_structure(
 ) -> dict[str, np.ndarray]:
     from mufold.models.rfd4.molecules import features_from_structure
 
-    f = features_from_structure(atoms, coordinate_groups=-1, design_rows=design_rows)
+    f = features_from_structure(mse_to_met(atoms), coordinate_groups=-1, design_rows=design_rows)
     rows = f.pop("design_rows")
     n = len(f["padding_mask"])
     if not len(rows):
@@ -374,7 +375,7 @@ def features_from_condition(
         design_length = int(rng.integers(condition.binder_length.minimum, condition.binder_length.maximum + 1))
         if design_length < 1:
             raise ValueError("binder length must be positive")
-        atoms = condition.target
+        atoms = mse_to_met(condition.target)
         if condition.target_chain is not None:
             atoms = atoms[atoms.chain_id == condition.target_chain]
         if np.any(~np.isin(atoms.res_name, RESIDUES[1:22])) or (
@@ -400,14 +401,14 @@ def features_from_condition(
             placed.append((design_length + i, residue, 1, True, hot))
     elif isinstance(condition, MotifScaffolding):
         n = 0
+        structures = [mse_to_met(motif.structure) for motif in condition.motifs]
         motif_sources: dict[int, tuple[list[np.ndarray], list[np.ndarray]]] = {}
         for item in sample_layout(condition, rng):
             if isinstance(item, int):
                 n += item
             elif isinstance(item, Place):
-                motif = condition.motifs[item.motif]
-                span = motif.spans[item.span]
-                structure = motif.structure
+                span = condition.motifs[item.motif].spans[item.span]
+                structure = structures[item.motif]
                 indices = np.flatnonzero(
                     (structure.chain_id == span.chain)
                     & (structure.res_id >= span.start)
@@ -424,7 +425,7 @@ def features_from_condition(
                     placed.append((n, residue, item.motif + 1, False, False))
                     n += 1
         for motif_index, (parts, rows) in motif_sources.items():
-            sources.append((condition.motifs[motif_index].structure[np.concatenate(parts)], np.concatenate(rows)))
+            sources.append((structures[motif_index][np.concatenate(parts)], np.concatenate(rows)))
         design_length = n
         chains, residue_index = np.zeros(n, np.int32), np.arange(1, n + 1, dtype=np.int32)
     else:
