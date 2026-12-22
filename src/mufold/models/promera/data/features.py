@@ -97,6 +97,8 @@ def _conformer(residue: Residue, rng: np.random.RandomState) -> np.ndarray:
 
 
 def _name_chars(name: str) -> list[int]:
+    if len(name) > 4:
+        raise ValueError(f"atom name {name!r} is longer than 4 characters")
     return [ord(c) - 32 for c in name] + [0] * (4 - len(name))
 
 
