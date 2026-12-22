@@ -709,6 +709,11 @@ def _token_spec(
         # Non-polymer chains are indexed by atom name, in their first residue.
         _, _, atom_idx = _lookup(atom_idx_map, (chain_name, 0, residue_index_or_atom_name))
         return (chain_to_idx[chain_name], atom_idx)
+    length = len(chains[chain_name].residues)
+    if residue_index_or_atom_name not in range(1, length + 1):
+        raise ValueError(
+            f"no residue {residue_index_or_atom_name!r} in chain {chain_name}, whose residues are 1 to {length}"
+        )
     return chain_to_idx[chain_name], int(residue_index_or_atom_name) - 1
 
 
