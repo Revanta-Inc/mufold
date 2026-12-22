@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, Unpack
 
 import jax
@@ -233,17 +234,11 @@ def _resolve_job(
 
 
 def _attach_distance_constraint(job: JobFeatures, distance_constraint: DistanceConstraintLike) -> JobFeatures:
-    tensor = resolve_distance_constraint(
-        distance_constraint,
-        job.atom_array,
-        job.features["atom_to_token_idx"],
-        job.n_token,
-    )
-    return JobFeatures(
-        features={**job.features, "distance_constraint": tensor},
-        atom_array=job.atom_array,
-        components=job.components,
-    )
+    tensor = resolve_distance_constraint(distance_constraint, job.atom_array, job.compact_atom_token, job.n_token)
+    padded = np.zeros((job.n_allocated_token, job.n_allocated_token, tensor.shape[-1]), tensor.dtype)
+    real = np.flatnonzero(job.token_mask)
+    padded[np.ix_(real, real)] = tensor
+    return replace(job, features={**job.features, "distance_constraint": padded})
 
 
 def _apply_soft_inputs(
