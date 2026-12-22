@@ -105,18 +105,19 @@ def msa_features(chains: tuple[tuple[Protein, str, int, int], ...], *, max_rows:
         raise ValueError("paired alignments must be supplied for every protein chain")
     unpaired = [_rows(p.unpaired_msa, p.sequence, max_rows) for p in proteins]
     if paired:
-        paired_rows = [[s for s in _rows(p.paired_msa, p.sequence, 8193)[1:] if s.replace("-", "")] for p in proteins]
-        depth = min(max_rows - 1, min(map(len, paired_rows)))
+        paired_rows = zip(*(_rows(p.paired_msa, p.sequence, 8193)[1:] for p in proteins), strict=False)
+        partners = [rows for rows in paired_rows if any(row.strip("-") for row in rows)][: max_rows - 1]
+        depth = len(partners)
         combined = [
-            [p.sequence, *pairs[:depth], *rows[1 : max_rows - depth]]
-            for p, pairs, rows in zip(proteins, paired_rows, unpaired, strict=True)
+            [p.sequence, *(partner[i] for partner in partners), *rows[1 : max_rows - depth]]
+            for i, (p, rows) in enumerate(zip(proteins, unpaired, strict=True))
         ]
         alignments = [_encode_rows(rows, len(p.sequence)) for p, rows in zip(proteins, combined, strict=True)]
         n_rows = min(max_rows, max(len(a) for a, _ in alignments))
         paired_flags = np.arange(n_rows) <= depth
     else:
         alignments = [_encode_rows(rows, len(p.sequence)) for p, rows in zip(proteins, unpaired, strict=True)]
-        n_rows = min(max_rows, min(len(a) for a, _ in alignments))
+        n_rows = min((len(rows) for rows in unpaired if len(rows) > 1), default=1)
         homomeric = not heteromeric and len(proteins) > 1
         paired_flags = np.ones(n_rows, bool) if homomeric else np.arange(n_rows) == 0
     n = sum(len(p.sequence) for p in proteins)
