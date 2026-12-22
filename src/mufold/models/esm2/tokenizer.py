@@ -53,7 +53,7 @@ VOCAB = (
 
 _TOKEN_TO_ID = {token: i for i, token in enumerate(VOCAB)}
 _SPECIAL = tuple(t for t in VOCAB if t.startswith("<") and t.endswith(">"))
-_PATTERN = re.compile("|".join(re.escape(t) for t in _SPECIAL) + r"|[\s\S]")
+_PATTERN = re.compile("|".join(re.escape(t) for t in _SPECIAL) + r"|\S")
 
 
 class Esm2Tokenizer:
