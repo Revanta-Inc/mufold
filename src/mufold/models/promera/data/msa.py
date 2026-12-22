@@ -52,6 +52,7 @@ type Records = tuple[list[str], list[str]]
 
 
 _SPECIES_KEY_BASE = 10**12
+_ROW_KEY_BASE = 2 * 10**12
 
 
 def chain_msa(
@@ -80,7 +81,7 @@ def chain_msa(
             if row_idx == 0 or not sequence or set(sequence) <= {"-"}:
                 tax = -1
             elif not keyed:
-                tax = -(row_idx + 2)
+                tax = -(_ROW_KEY_BASE + row_idx)
             else:
                 pk = pairing_key(description)
                 if pk is None:
