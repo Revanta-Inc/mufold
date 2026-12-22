@@ -41,7 +41,7 @@ __all__ = [
     "pae_bin_centers",
 ]
 
-DESIGN_DEFAULTS = EvaluationOptions(recycling_steps=0, sampling_steps=1, num_samples=1)
+DESIGN_DEFAULTS = EvaluationOptions(recycling_steps=0, sampling_steps=16, num_samples=1)
 
 
 def distogram_bin_centers(n_bins: int = 64) -> np.ndarray:

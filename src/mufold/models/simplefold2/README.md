@@ -18,7 +18,7 @@ Ported:
 - Protein language models: `E1Model` (`Profluent-Bio/E1-600m`) with pure-NumPy tokenizer and scanned
   layers, plus `mufold.models.esmc` (`biohub/ESMC-6B`) with exact 81-layer alignment and full-sequence
   / joined-sequence budgeting.
-- Pure-Python/NumPy/Biotite/RDKit featurizer (`features_for_job`) supporting proteins, DNA, RNA,
+- Pure-Python/NumPy/RDKit featurizer (`features_for_job`) supporting proteins, DNA, RNA,
   modified residues, CCD ligands, SMILES ligands (with InChIKey CCD matching and stereochemistry-preserving
   3D embedding), covalent bonds (with leaving-group displacement and covalent-modification reassignment),
   R/S chirality features, token-bond graph Laplacian eigenvectors, and unpaired MSAs.
@@ -75,6 +75,10 @@ loss = SimpleFold2DesignLoss(
     output_loss=BinderTargetContact(contact_distance=20.0) + PLDDTLoss(),
 )
 ```
+
+Defaults: `sampling_steps=16`, `num_samples=1`. Every objective runs the sampler, because the distogram
+comes from the confidence head, which reads coordinates. Below 12 steps the sampler has not yet formed
+a chain, so losses score noise.
 
 ## Checkpoints
 
