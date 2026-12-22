@@ -349,6 +349,15 @@ def _apply_soft_features(
     return feats | {"res_type": res_type, "msa": msa, "profile": profile}
 
 
+def _lag(lag_time_ns: float) -> float:
+    if not np.isfinite(lag_time_ns) or lag_time_ns <= 0:
+        raise ValueError("lag_time_ns must be finite and positive")
+    ps = float(lag_time_ns) * 1000
+    if not float(np.finfo(np.float32).tiny) <= ps <= float(np.finfo(np.float32).max):
+        raise ValueError("lag_time_ns cannot be represented as a positive float32 picosecond lag")
+    return ps
+
+
 def _inputs(
     model: BioEmu2,
     job: Assembly | JobFeatures,
@@ -435,11 +444,7 @@ def _inputs(
     if starting_coordinates is not None:
         if mode != "equilibrium" or not model.config.use_dynamics_conditioning:
             raise ValueError("propagation needs equilibrium mode and a dynamics-conditioned checkpoint")
-        if lag_time_ns is None or not np.isfinite(lag_time_ns) or lag_time_ns <= 0:
-            raise ValueError("lag_time_ns must be finite and positive")
-        lag_ps = float(lag_time_ns) * 1000
-        if not float(np.finfo(np.float32).tiny) <= lag_ps <= float(np.finfo(np.float32).max):
-            raise ValueError("lag_time_ns cannot be represented as a positive float32 picosecond lag")
+        assert lag_time_ns is not None
         coords = np.asarray(starting_coordinates, np.float32)
         if coords.shape != (unpadded.n_atom, 3) or not np.isfinite(coords).all():
             raise ValueError("starting_coordinates must contain every real atom in prepared order")
@@ -450,7 +455,7 @@ def _inputs(
         feats.update(
             coords_cond=jnp.asarray(cond),
             coords=jnp.asarray(native_coords),
-            dt=jnp.asarray(lag_ps, jnp.float32),
+            dt=jnp.asarray(_lag(lag_time_ns), jnp.float32),
             is_dynamics_conditioned=jnp.asarray(True),
         )
     resolved_key = random_key(key)
