@@ -26,17 +26,21 @@ from mufold.models.proton_potts import (
     ProtonLabeler,
     ProtonPottsMPNN,
     energy,
-    from_atom_array,
+    from_cif,
     mutation_deltas,
 )
 
 pending = ProtonPottsMPNN.from_checkpoint_async()
-inp = from_atom_array(atoms, design_chains=("A",), labeler=ProtonLabeler())
+inp = from_cif("complex.cif", design_chains=("A",), labeler=ProtonLabeler.from_checkpoint())
 
 context = pending.result().encode(inp)
 total_e = energy(context, inp.features.sequence)
 deltas = mutation_deltas(context, inp.features.sequence)  # [L, 30]
 ```
+
+Rows are protein residues. Selenomethionine is read as methionine; other modified residues, waters and ligands are left
+out, as in the original pipeline. Residues without a complete N/CA/C/O backbone keep a row but have no energy and are
+never redesigned.
 
 ## Usage
 
@@ -48,7 +52,7 @@ Run acid-switch redesign across target pH states with `PottsMPNNPHEngine`:
 from mufold.models.proton_potts import PHDesignCriteria, PottsMPNNPHEngine
 
 engine = PottsMPNNPHEngine()
-designs = engine.run_ph_redesign(inp, binder_chain="A", criteria=PHDesignCriteria())
+designs = engine.run_ph_redesign(inp, binder_chain="A", criteria_list=[PHDesignCriteria()])
 ```
 
 ### Differentiable acid-switch loss
