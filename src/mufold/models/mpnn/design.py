@@ -195,9 +195,10 @@ class InverseFoldingSequenceRecovery(OutputLoss):
         full_sequence = jnp.concatenate((full_sequence, 1 - full_sequence.sum(-1, keepdims=True)), axis=-1)
 
         def recover(sample_key: jax.Array) -> jax.Array:
-            priority = jax.random.uniform(sample_key, (full_sequence.shape[0],)).at[rows].add(2.0)
-            gumbel = jax.random.gumbel(sample_key, (rows.size, 20))
-            initial = jax.random.randint(sample_key, (rows.size,), 0, 20)
+            order_key, gumbel_key, initial_key = jax.random.split(sample_key, 3)
+            priority = jax.random.uniform(order_key, (full_sequence.shape[0],)).at[rows].add(2.0)
+            gumbel = jax.random.gumbel(gumbel_key, (rows.size, 20))
+            initial = jax.random.randint(initial_key, (rows.size,), 0, 20)
 
             def step(sequence: jax.Array, _: None) -> tuple[jax.Array, None]:
                 seq = full_sequence.at[rows].set(jax.nn.one_hot(sequence, 21))
