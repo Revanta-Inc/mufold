@@ -1,58 +1,22 @@
 import re
 from collections.abc import Sequence
+from functools import partial
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array
 
-from mufold.alphabet import AMINO_ACIDS as AMINO_ACIDS
+from mufold.models.esm2.tokenizer import AMINO_ACIDS as AMINO_ACIDS
+from mufold.models.esm2.tokenizer import VOCAB
+from mufold.models.esm2.tokenizer import amino_acid_probabilities as esm2_probabilities
 
-SEQUENCE_VOCAB = (
-    "<cls>",
-    "<pad>",
-    "<eos>",
-    "<unk>",
-    "L",
-    "A",
-    "G",
-    "V",
-    "S",
-    "E",
-    "R",
-    "T",
-    "I",
-    "D",
-    "P",
-    "K",
-    "Q",
-    "N",
-    "F",
-    "Y",
-    "M",
-    "H",
-    "W",
-    "C",
-    "X",
-    "B",
-    "U",
-    "Z",
-    "O",
-    ".",
-    "-",
-    "|",
-    "<mask>",
-)
+SEQUENCE_VOCAB = (*VOCAB[:31], "|", "<mask>")
 _TOKEN_TO_ID = {token: i for i, token in enumerate(SEQUENCE_VOCAB)}
 _PATTERN = re.compile(r"<cls>|<pad>|<eos>|<unk>|<mask>|[\s\S]")
 
 
-def amino_acid_probabilities(probabilities: Array, *, alphabet: str = AMINO_ACIDS) -> Array:
-    if probabilities.shape[-1] != len(alphabet) or len(set(alphabet)) != len(alphabet):
-        raise ValueError("Last dimension must match the unique letters in alphabet")
-    ids = jnp.asarray([_TOKEN_TO_ID[letter] for letter in alphabet])
-    return jnp.zeros((*probabilities.shape[:-1], 64), probabilities.dtype).at[..., ids].set(probabilities)
+amino_acid_probabilities = partial(esm2_probabilities, width=64)
 
 
 class EsmcTokenizer:

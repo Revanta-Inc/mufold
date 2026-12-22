@@ -103,10 +103,10 @@ def one_hot(input_ids: Int[Array, " l"]) -> Float[Array, "l 33"]:
 
 
 def amino_acid_probabilities(
-    probabilities: Float[Array, "l k"], *, alphabet: str = AMINO_ACIDS
-) -> Float[Array, "l 33"]:
+    probabilities: Float[Array, "... k"], *, alphabet: str = AMINO_ACIDS, width: int = len(VOCAB)
+) -> Float[Array, "... {width}"]:
     if probabilities.shape[-1] != len(alphabet) or len(set(alphabet)) != len(alphabet):
         raise ValueError("The last axis must match the unique letters in alphabet")
     ids = jnp.asarray([_TOKEN_TO_ID[letter] for letter in alphabet])
-    zeros = jnp.zeros((*probabilities.shape[:-1], len(VOCAB)), probabilities.dtype)
+    zeros = jnp.zeros((*probabilities.shape[:-1], width), probabilities.dtype)
     return zeros.at[..., ids].set(probabilities)
