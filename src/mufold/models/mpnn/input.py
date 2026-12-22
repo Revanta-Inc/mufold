@@ -43,9 +43,7 @@ WATERS = ("HOH", "DOD", "WAT")
 @dataclass(frozen=True)
 class DesignSettings:
     design_chains: tuple[str, ...]
-    num_sequences: int = 8
     temperature: float = 0.1
-    seed: int = 0
 
 
 def mse_to_met(atoms: AtomArray) -> AtomArray:
