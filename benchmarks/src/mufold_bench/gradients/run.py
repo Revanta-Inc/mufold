@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import gc
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mufold_bench import _store as store
-from mufold_bench._store import TableSpec
+from mufold_bench._store import TableSpec, finished_runs
 from mufold_bench.accuracy.manifest import DEFAULT_MANIFEST_PATH, default_cache_dir
 from mufold_bench.gradients import _adapters as ad
 from mufold_bench.gradients._adapters import DesignTask, ModelBundle
@@ -44,76 +45,35 @@ def parse_tiers(spec: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def load_completed_keys(out_dir: Path) -> set[tuple[str, int, str, int]]:
-    """Read completed ``(model, tier, target_id, seed)`` keys from Parquet files in ``out_dir``."""
-    completed: set[tuple[str, int, str, int]] = set()
-    if not out_dir.is_dir():
-        return completed
-    for tier, table in TIER_TABLES.items():
-        fpath = out_dir / table.filename
-        if not fpath.is_file() or (df := store.read_table(fpath, table=table)).is_empty():
-            continue
-        ok = df.filter(df["status"].is_in(["pass", "fail", "skip", "skipped"])).select(["model", "target_id", "seed"])
-        for r in ok.unique().to_dicts():
-            completed.add((str(r["model"] or ""), tier, str(r["target_id"] or ""), int(r["seed"] or 0)))
-    return completed
-
-
 def gradient_record_to_rows(rec: Mapping[str, Any]) -> tuple[TableSpec, list[dict[str, Any]]]:
     """Flatten one gradient verification record into rows for its tier table."""
-    tier = int(rec["tier"])
+    table = TIER_TABLES[int(rec["tier"])]
+    row_cols = table.key_cols[len(table.run_cols) :]
     common = {
         **store.meta_defaults(rec),
         "model": str(rec["model"]).strip().lower(),
-        "target_id": str(rec.get("target_id") or "1brs").strip().lower(),
-        "binder_length": rec.get("binder_length") or 12,
-        "seed": rec.get("seed") or 42,
+        "target_id": str(rec["target_id"]).strip().lower(),
+        "binder_length": rec["binder_length"],
+        "seed": rec["seed"],
     }
-    if tier in (1, 3):
-        table, container, col = (
-            (store.GRADIENTS_FD_TABLE, "paths", "path")
-            if tier == 1
-            else (store.GRADIENTS_DESCENT_TABLE, "modes", "mode")
-        )
-        items = rec.get(container) or {}
-        if not items and rec.get("status") == "error":
-            return table, [{**common, col: "all", "status": "error", "passed": False, "error": rec.get("error") or ""}]
-        return table, [
-            {**common, **v, col: k, "status": v.get("status", "error"), "passed": bool(v.get("passed", False))}
-            for k, v in items.items()
-        ]
-    if tier != 2:
-        raise ValueError(f"unsupported gradient tier {tier!r}")
-    paths = rec.get("paths") or {}
-    if not paths and rec.get("status") == "error":
-        err = {"path": "all", "comparison": "all", "status": "error", "passed": False, "error": rec.get("error") or ""}
-        return store.GRADIENTS_PARITY_TABLE, [{**common, **err}]
-    rows: list[dict[str, Any]] = []
-    for pname, p in paths.items():
-        comps = p.get("comparisons") or {}
-        if not comps:
-            rows.append(
-                {
-                    **common,
-                    "path": pname,
-                    "comparison": "skip" if p.get("status") == "skip" else "error",
-                    "status": p.get("status", "skip"),
-                    "passed": bool(p.get("passed", p.get("status") == "skip")),
-                    "error": p.get("error") or p.get("reason"),
-                }
-            )
-        for cname, c in comps.items():
-            rows.append(
-                {
-                    **common,
-                    **c,
-                    "path": pname,
-                    "comparison": cname,
-                    "status": c.get("status", "error"),
-                    "passed": bool(c.get("passed", False)),
-                }
-            )
-    return store.GRADIENTS_PARITY_TABLE, rows
+
+    def row(item: Mapping[str, Any], *names: str) -> dict[str, Any]:
+        result = {
+            "status": item["status"],
+            "passed": item["passed"],
+            "error": item.get("error") or item.get("skip_reason"),
+        }
+        return {**item, **common, **dict(zip(row_cols, names, strict=True)), **result}
+
+    if rec["status"] == "error":
+        return table, [row(rec, *["all"] * len(row_cols))]
+    if table is not store.GRADIENTS_PARITY_TABLE:
+        return table, [row(item, name) for name, item in rec["modes" if "mode" in row_cols else "paths"].items()]
+    return table, [
+        row(item, path, comparison)
+        for path, p in rec["paths"].items()
+        for comparison, item in (p.get("comparisons") or {"skip": p}).items()
+    ]
 
 
 def run_suite(
@@ -137,7 +97,9 @@ def run_suite(
         raise ValueError("--weights override can only be used with a single model")
     info = store.collect_runtime_info() if env_info is None else dict(env_info)
     out_dir.mkdir(parents=True, exist_ok=True)
-    completed = load_completed_keys(out_dir) if resume else set()
+    finished = {
+        t: finished_runs(out_dir / TIER_TABLES[t].filename, TIER_TABLES[t]) if resume else Counter() for t in tiers
+    }
     if not resume:
         for tier in tiers:
             (out_dir / TIER_TABLES[tier].filename).unlink(missing_ok=True)
@@ -148,6 +110,8 @@ def run_suite(
     )
     written: list[dict[str, Any]] = []
 
+    arm = {**info, "target_id": task.target_id, "binder_length": task.binder_length, "seed": seed}
+
     def _emit(model_name: str, tier: int, payload: dict[str, Any]) -> None:
         rec = {
             "schema_version": SCHEMA_VERSION,
@@ -155,10 +119,7 @@ def run_suite(
             "model": model_name,
             "tier": tier,
             "tier_name": TIER_NAMES[tier],
-            "target_id": task.target_id,
-            "binder_length": task.binder_length,
-            "seed": seed,
-            **info,
+            **arm,
             **payload,
         }
         table, rows = gradient_record_to_rows(rec)
@@ -169,7 +130,7 @@ def run_suite(
         print(f"  Tier {tier} ({rec['tier_name']}): {st} in {rec.get('wall_s', 0.0):.1f}s{err}", flush=True)
 
     for model_name in models:
-        pending = [t for t in tiers if (model_name, t, task.target_id, seed) not in completed]
+        pending = [t for t in tiers if TIER_TABLES[t].run_key({**arm, "model": model_name}) not in finished[t]]
         if not pending:
             print(f"=== Skipping {model_name} (target={task.target_id}, seed={seed}): complete ===", flush=True)
             continue
@@ -202,8 +163,6 @@ def run_suite(
                         "wall_s": round(time.perf_counter() - t0, 3),
                         "error": f"{type(exc).__name__}: {exc}",
                     }
-                else:
-                    completed.add((model_name, tier, task.target_id, seed))
                 _emit(model_name, tier, payload)
         del bundle
         gc.collect()

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mufold_bench._report import emit_markdown, filter_df, fmt_float, fmt_sci, md_table, source_label
+from mufold_bench._report import Coverage, emit_markdown, filter_df, fmt_float, fmt_sci, md_table, source_label
 
-_GROUP_KEYS = ["model", "target_id", "binder_length", "seed"]
+_RUN_KEYS = ("device", "hpf_backend", "target_id", "binder_length", "seed")
 _BADGES = {"pass": "PASS", "skipped": "SKIP", "skip": "SKIP", "error": "**ERROR**"}
 _TABLES = {
     "summary": ("## Model x Tier Summary", "Model|Tier 1 (FD)|Tier 2 (Parity)|Tier 3 (Descent)|Overall"),
@@ -33,18 +33,14 @@ _TABLES = {
 class GradientReport:
     markdown: str
     failures: tuple[str, ...]
-    n_records: int
-
-    @property
-    def passed(self) -> bool:
-        return self.n_records > 0 and not self.failures
+    passed: bool
 
 
 def _reconstruct_table(df: Any | None, tier: int, name: str, col: str, container: str) -> list[dict[str, Any]]:
     if df is None or df.is_empty():
         return []
     out: list[dict[str, Any]] = []
-    for _, grp in df.group_by(_GROUP_KEYS, maintain_order=True):
+    for _, grp in df.group_by("model", *_RUN_KEYS, maintain_order=True):
         rows = grp.to_dicts()
         base = {**rows[0], "tier": tier, "tier_name": name}
         if any(r[col] == "all" and r["status"] == "error" for r in rows):
@@ -55,7 +51,7 @@ def _reconstruct_table(df: Any | None, tier: int, name: str, col: str, container
             for r in rows:
                 pname = str(r["path"])
                 if r["comparison"] in ("skip", "error") and r["status"] in ("skip", "skipped"):
-                    items[pname] = {"status": "skipped", "passed": True, "skip_reason": r["error"] or ""}
+                    items[pname] = {"status": "skipped", "passed": True, "error": r["error"]}
                 else:
                     entry = items.setdefault(pname, {"status": "pass", "passed": True, "comparisons": {}})
                     entry["comparisons"][str(r["comparison"])] = r
@@ -69,7 +65,9 @@ def _reconstruct_table(df: Any | None, tier: int, name: str, col: str, container
     return out
 
 
-def load_records(source: str | Path, *, device: str | None = None) -> list[dict[str, Any]]:
+def load_records(
+    source: str | Path, *, tiers: Collection[int] = (1, 2, 3), device: str | None = None
+) -> list[dict[str, Any]]:
     """Load gradient records from a Parquet directory or an ``r2:releases/<ver>`` prefix."""
     from mufold_bench._store import GRADIENTS_DESCENT_TABLE, GRADIENTS_FD_TABLE, GRADIENTS_PARITY_TABLE, read_table
 
@@ -80,11 +78,10 @@ def load_records(source: str | Path, *, device: str | None = None) -> list[dict[
         (GRADIENTS_DESCENT_TABLE, 3, "descent", "mode", "modes"),
     )
     for table, tier, name, col, container in specs:
+        if tier not in tiers:
+            continue
         if raw.startswith(("http://", "https://", "r2:")):
-            try:
-                df = read_table(f"{raw.rstrip('/')}/{table.filename}", table=table)
-            except Exception:
-                continue
+            df = read_table(f"{raw.rstrip('/')}/{table.filename}", table=table)
         else:
             p = Path(raw)
             fpath = p if p.is_file() and p.name == table.filename else p / table.filename
@@ -99,22 +96,30 @@ def _badge(status: str | None) -> str:
     return _BADGES.get((status or "unknown").lower(), "**FAIL**")
 
 
-def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = None) -> GradientReport:
-    """Render all 3 tiers into Markdown tables with overall gate summary."""
-    by_key = {(str(r.get("model", "")), int(r.get("tier", 0))): r for r in records}
-    models = list(dict.fromkeys(m for m, _ in by_key))
-    meta = records[-1] if records else {}
+def render_report(
+    records: Sequence[Mapping[str, Any]], *, models: Sequence[str], tiers: Sequence[int], label: str | None = None
+) -> GradientReport:
+    """Render the selected tiers into Markdown tables. Every run needs a result for each model and tier."""
+    records = [r for r in records if r["model"] in models]
+    runs = list({tuple(r[c] for c in _RUN_KEYS): r for r in records}.values())
+    differing = [c for c in _RUN_KEYS if len({r[c] for r in runs}) > 1]
+
+    def _name(run: Mapping[str, Any], model: str) -> str:
+        return " ".join((model, *(f"{c}={run[c]}" for c in differing)))
+
+    by_key = {(_name(r, r["model"]), r["tier"]): r for r in records}
+    coverage = Coverage.of(((_name(run, m), t) for run in runs or [{}] for m in models for t in tiers), by_key.keys())
 
     def _row(prefix: list[str], item: Mapping[str, Any], n_dash: int, vals: list[str]) -> list[str]:
         if item.get("status") == "skipped":
-            return [*prefix, *["-"] * n_dash, f"SKIP ({item.get('skip_reason', '')})"]
+            return [*prefix, *["-"] * n_dash, f"SKIP ({item.get('error') or ''})"]
         return [*prefix, *vals]
 
     summary, t1, t2, t3, failures = [], [], [], [], []
-    for m in models:
+    for m in dict.fromkeys(name for name, _ in by_key):
         recs = [by_key.get((m, t)) for t in (1, 2, 3)]
         sts = [str(r.get("status", "unknown")).lower() for r in recs if r is not None]
-        overall = "PASS" if sts and all(s in ("pass", "skipped") for s in sts) else "**FAIL**"
+        overall = "PASS" if len(sts) == len(tiers) and all(s in ("pass", "skipped") for s in sts) else "**FAIL**"
         summary.append([f"`{m}`", *("-" if r is None else _badge(str(r.get("status"))) for r in recs), overall])
 
         for tier, rec in enumerate(recs, start=1):
@@ -198,16 +203,13 @@ def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = N
                     )
                 )
 
-    passed = bool(by_key) and not failures
+    passed = coverage.complete and all(r["status"] in ("pass", "skipped") for r in records)
     lines = [
         f"# Gradient Verification Report (`{label}`)" if label else "# Gradient Verification Report",
         "",
         f"- **Overall gate status**: **{'PASS' if passed else 'FAIL'}**",
-        f"- **Records**: {len(by_key)} `(model, tier)` results across {len(models)} model(s)",
-        f"- **Target**: `{meta.get('target_id', '-')}` "
-        f"(binder_length={meta.get('binder_length', '-')}, seed={meta.get('seed', '-')})",
-        f"- **Runtime**: device=`{meta.get('device', '-')}`, jax=`{meta.get('jax_backend', '-')}`, "
-        f"hpf=`{meta.get('hpf_backend', '-')}`, git=`{meta.get('git_sha', '-')}`",
+        f"- **Coverage**: {coverage}",
+        *(f"- **Run**: {', '.join(f'{c}=`{r[c]}`' for c in (*_RUN_KEYS, 'jax_backend', 'git_sha'))}" for r in runs),
     ]
     for key, rows in (("summary", summary), ("t1", t1), ("t2", t2), ("t3", t3)):
         if rows:
@@ -215,21 +217,32 @@ def render_report(records: Sequence[Mapping[str, Any]], *, label: str | None = N
             lines.extend(["", heading, "", *md_table(cols_spec.split("|"), rows)])
     if failures:
         lines.extend(["", "## Gate Failures", *(f"- {f}" for f in failures)])
-    return GradientReport(markdown="\n".join(lines) + "\n", failures=tuple(failures), n_records=len(by_key))
+    return GradientReport("\n".join(lines) + "\n", tuple(failures), passed)
 
 
 def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
     p = parser or argparse.ArgumentParser(description="Render 3-tier gradient verification Parquet tables to Markdown.")
     p.add_argument("--source", required=True, help="Directory of gradients_*.parquet or r2:releases/<ver>.")
     p.add_argument("--device", default=None, help="Optional device filter.")
+    p.add_argument("--models", default="all", help="Models the run must cover, as passed to `mufold bench gradients`.")
+    p.add_argument("--tiers", default="1,2,3", help="Tiers the run must cover.")
     p.add_argument("--out", type=Path, default=None, help="Optional output Markdown report path.")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from mufold_bench.gradients._adapters import resolve_model_names
+    from mufold_bench.gradients.run import parse_tiers
+
     args = build_parser().parse_args(argv)
+    tiers = parse_tiers(args.tiers)
     label = source_label(args.source, use_name=True, default="gradients")
-    report = render_report(load_records(args.source, device=args.device), label=label)
+    report = render_report(
+        load_records(args.source, tiers=tiers, device=args.device),
+        models=resolve_model_names(args.models),
+        tiers=tiers,
+        label=label,
+    )
     emit_markdown(report.markdown, args.out)
     return 0 if report.passed else 1
 
