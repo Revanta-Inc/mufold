@@ -324,9 +324,8 @@ def _apply_soft_features(
     rows, probs = resolve_soft_rows(built, probs_by_pos)
     channels = encode_soft_channels(probs, soft_inputs, _AA_COLUMNS, NUM_TOKENS)
     msa_arr = jnp.asarray(features["msa"], dtype=jnp.int32)
-    n_real_msa = max(int(built.features["msa"].shape[0]), 1)
-    # Promera's per-chain profile averages over every non-<pad> (token != 0) row of that chain, including <gap> (1).
-    denom = jnp.sum(msa_arr[:n_real_msa, rows] != 0, axis=0)
+    # Pairing drops rows from `msa`, but the profile averages over the chain's whole alignment.
+    denom = np.asarray([built.host["msa_depth"][chain_id] for chain_id, _ in probs_by_pos])
     restype_probs, msa_probs, profile = inject_soft_sequence(
         features["restype"], msa_arr, features["profile"], rows, channels, denom=denom
     )
