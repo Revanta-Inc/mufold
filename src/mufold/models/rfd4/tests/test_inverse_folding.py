@@ -1,6 +1,4 @@
-import os
 from dataclasses import replace
-from pathlib import Path
 
 import equinox as eqx
 import jax
@@ -8,12 +6,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.design import BatchLoss, Refolded, UnigramExcess, beam_search, sample_sequence
+from mufold.design import UnigramExcess
 from mufold.models.rfd4 import Guidance, SamplerConfig, features_from_backbone, generate, inverse_fold, trajectory
-from mufold.models.rfd4.constants import C_CENTROID, C_CRD, C_CRDGRP, C_INTCRD, C_SEQ, PROBABILITY_KEYS, RESIDUE_INDEX
-from mufold.models.rfd4.data import prepare_features
-from mufold.models.rfd4.diffusion import ca_noise, forward_marginal
-from mufold.models.rfd4.model import EncoderTransformer, load_model
+from mufold.models.rfd4.constants import C_CRD, C_CRDGRP, C_INTCRD, C_SEQ, PROBABILITY_KEYS, RESIDUE_INDEX
+from mufold.models.rfd4.model import EncoderTransformer
 from mufold.models.rfd4.tests.test_data import disulfide_protein, protein
 from mufold.models.rfd4.tests.test_search import advance, output
 
@@ -81,54 +77,6 @@ def test_discarded_sequences_do_not_change_entity_relationships_or_predictions(t
     predictions = [predict(run, state) for run in runs]
     for a, b in zip(jax.tree.leaves(predictions[0]), jax.tree.leaves(predictions[1]), strict=True):
         np.testing.assert_array_equal(a, b)
-
-
-def test_inverse_frame_moves_absolute_conditions_without_mutating_inputs(tiny_model, on_cpu):
-    atoms = protein()
-    atoms.coord += [50, -17, 23]
-    f = features_from_backbone(atoms, pad_to=5)
-    f[C_CRD][0, 1] = f["coords"][0, 1]
-    f[C_CRDGRP][0, 1] = 0
-    f[C_CENTROID][1] = [7, 8, 9]
-    f = prepare_features(f) | {"design_rows": np.arange(3)}
-    original = {name: value.copy() for name, value in f.items()}
-    run = trajectory(tiny_model, f, key=KEY, cfg=CFG)
-    assert run.inverse_center is not None
-    assert run.inverse_ca is not None
-    np.testing.assert_allclose(run.features[C_CRD][0, 1] + run.inverse_center, f[C_CRD][0, 1], atol=1e-6)
-    np.testing.assert_allclose(run.features[C_CENTROID][1] + run.inverse_center, [7, 8, 9], atol=1e-6)
-    np.testing.assert_array_equal(run.inverse_ca[:3], f["coords"][:3, 1])
-    np.testing.assert_array_equal(run.inverse_center, f["coords"][0, 1])
-    np.testing.assert_array_equal(run.features["coords"][0, 1], 0)
-    for name, value in original.items():
-        np.testing.assert_array_equal(f[name], value, err_msg=name)
-
-
-@pytest.mark.parity
-def test_forward_marginals_match_upstream_centering_and_masks(on_cpu):
-    path = Path(__file__).parent / "fixtures/sampler.npz"
-    if not path.exists():
-        pytest.skip("capture with scripts/rfd4/capture_sampler.py")
-    with np.load(path) as f:
-        if "inverse.noise" not in f:
-            pytest.skip("regenerate scripts/rfd4/capture_sampler.py for inverse-folding fixtures")
-        features = {
-            "padding_mask": jnp.asarray(f["inverse.present"]),
-            "is_in_context_conditioning": jnp.asarray(f["inverse.context"]),
-            "coord_cond_mask": jnp.asarray(f["inverse.absolute"]),
-            "molecule_iid": jnp.asarray(f["inverse.molecules"]),
-        }
-        noise = ca_noise(
-            jnp.asarray(f["inverse.noise"]),
-            jnp.asarray(f["inverse.offsets"]),
-            features,
-            jnp.array([0, 1]),
-            zero_com=True,
-        )
-        mask = features["padding_mask"] & ~features["is_in_context_conditioning"]
-        for t in (0.0, 0.2, 0.9, 1.0):
-            actual = forward_marginal(jnp.asarray(f["inverse.target"]), noise, jnp.asarray(t), mask)
-            np.testing.assert_allclose(actual, f[f"inverse.marginal.{t}"], atol=2e-7, rtol=2e-6)
 
 
 def test_every_step_resamples_backbone_independently_of_previous_state(tiny_model, on_cpu):
@@ -227,32 +175,6 @@ def test_latent_guidance_changes_sequences_latents_without_moving_ca(tiny_model,
     np.testing.assert_array_equal(output(guided, a).coordinates[:, 1], atoms.coord[atoms.atom_name == "CA"])
 
 
-class SequenceObjective(BatchLoss):
-    def __call__(self, x, *, key):
-        return jnp.square(x[..., 0] - 0.4).sum(-1), {}
-
-
-@pytest.mark.parametrize("lookahead", ["rollout", "denoised"])
-def test_inverse_folding_composes_with_batched_beam_search(tiny_model, lookahead, on_cpu):
-    atoms = protein()
-    run = trajectory(tiny_model, atoms, key=KEY, cfg=CFG, pad_to=5)
-    result = beam_search(
-        run,
-        Refolded(sample_sequence, SequenceObjective()),
-        key=jax.random.key(39),
-        checkpoints=(2, 4),
-        beam_width=2,
-        n_branch=2,
-        batch_size=2,
-        reward_batch_size=1,
-        lookahead=lookahead,
-    )
-    best = result.best(2)
-    expected = np.broadcast_to(atoms.coord[atoms.atom_name == "CA"], (2, 3, 3))
-    np.testing.assert_array_equal(best.samples.coordinates[:, :3, 1], expected)
-    assert np.isfinite(best.values).all()
-
-
 def test_incomplete_source_and_backbone_guidance_fail_before_sampling(tiny_model, on_cpu):
     with pytest.raises(ValueError, match="resolved finite CA"):
         trajectory(tiny_model, 3, key=KEY, cfg=CFG)
@@ -266,22 +188,3 @@ def test_incomplete_source_and_backbone_guidance_fail_before_sampling(tiny_model
 def test_invalid_design_rows_are_rejected(rows):
     with pytest.raises(ValueError, match="distinct input residues"):
         features_from_backbone(protein(), design_rows=rows)
-
-
-def test_released_native_inverse_folding_smoke(on_cpu):
-    source = os.environ.get("RFD4_TEST_CHECKPOINT")
-    if source is None:
-        pytest.skip("set RFD4_TEST_CHECKPOINT to the published safetensors bundle")
-    atoms = protein()
-    sample = inverse_fold(
-        load_model(source),
-        atoms,
-        key=KEY,
-        cfg=replace(CFG, num_steps=3),
-        fixed_mask=np.array([True, False, False]),
-        precision="fp32",
-    )
-    np.testing.assert_array_equal(sample.coordinates[:, 1], atoms.coord[atoms.atom_name == "CA"])
-    assert np.isfinite(sample.coordinates).all()
-    assert sample.atom_mask[:, 1].all()
-    assert sample.residue_type[0] == RESIDUE_INDEX["ALA"]

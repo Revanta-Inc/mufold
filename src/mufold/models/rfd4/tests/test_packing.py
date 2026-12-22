@@ -2,13 +2,23 @@ import os
 
 import equinox as eqx
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from mufold.atom_array import AtomArray, BondType, concatenate, connect_via_residue_names
 from mufold.atom_array import ccd_one_letter_code as one_letter_code
+from mufold.models.rfd4 import (
+    PackingError,
+    PackingResult,
+    SamplerConfig,
+    features_from_structure,
+    load_model,
+    pack_side_chains,
+    packing,
+)
 from mufold.models.rfd4.constants import C_CRDGRP, C_SEQ, RESIDUE_INDEX, RESIDUES
+from mufold.models.rfd4.molecules import residue_chemistry
+from mufold.models.rfd4.packing_geometry import packing_geometry_findings
 from mufold.models.rfd4.tests.test_molecules import component, edges, identity, source_sample
 
 
@@ -31,20 +41,33 @@ def packing_input(complex=True):
     return atoms
 
 
-@pytest.mark.parametrize("complex", [False, True])
-def test_fixed_identity_context_and_terminal_atoms(monkeypatch, complex):
-    from mufold.models.rfd4 import pack_side_chains, packing
+@pytest.fixture
+def decode_as(monkeypatch):
+    """Replaces generation with the input structure, edited by a callback taking the call index and the sample."""
 
+    def install(edit=lambda i, sample: sample):
+        calls = []
+
+        def generate(model, features, *, key, **kwargs):
+            calls.append((features, np.asarray(jax.random.key_data(key))))
+            return edit(len(calls) - 1, source_sample(features))
+
+        monkeypatch.setattr(packing, "generate", generate)
+        return calls
+
+    return install
+
+
+def shift(sample, slot, x):
+    return eqx.tree_at(lambda s: s.coordinates, sample, sample.coordinates.at[0, slot, 0].add(x))
+
+
+@pytest.mark.parametrize("complex", [False, True])
+def test_fixed_identity_context_and_terminal_atoms(decode_as, complex):
     atoms = packing_input(complex)
     atoms.coord += [103, -35, 29]
     before = atoms.copy()
-    seen = []
-
-    def generate(model, features, *, key, **kwargs):
-        seen.append((features, np.asarray(jax.random.key_data(key))))
-        return eqx.tree_at(lambda s: s.coordinates, source_sample(features), jnp.asarray(features["coords"]))
-
-    monkeypatch.setattr(packing, "generate", generate)
+    seen = decode_as()
     results = pack_side_chains(None, atoms, repack_mask=atoms.chain_id == "B", key=jax.random.key(42), num_samples=2)
     assert len(results) == 2
     assert len(seen) == 2
@@ -76,20 +99,13 @@ def test_fixed_identity_context_and_terminal_atoms(monkeypatch, complex):
     np.testing.assert_array_equal(atoms.bonds.as_array(), before.bonds.as_array())
 
 
-def test_missing_input_side_chain_atoms_are_generated(monkeypatch):
-    from mufold.models.rfd4 import pack_side_chains, packing
-    from mufold.models.rfd4.molecules import features_from_structure
-
+def test_missing_input_side_chain_atoms_are_generated(decode_as):
     full = packing_input(True)
     selection = full.chain_id == "B"
     groups = np.where(~selection | np.isin(full.atom_name, ("N", "CA", "C", "O")), 0, -1)
     complete = features_from_structure(full, coordinate_groups=groups, context_mask=~selection)
     atoms = full[~(selection & (full.atom_name == "CB"))]
-
-    def generate(model, features, *, key, **kwargs):
-        return eqx.tree_at(lambda s: s.coordinates, source_sample(complete), jnp.asarray(complete["coords"]))
-
-    monkeypatch.setattr(packing, "generate", generate)
+    decode_as(lambda i, sample: source_sample(complete))
     packed = pack_side_chains(None, atoms, repack_mask=atoms.chain_id == "B", key=jax.random.key(0))[0].atoms
     cb = (packed.chain_id == "B") & (packed.atom_name == "CB")
     np.testing.assert_allclose(packed.coord[cb], full.coord[selection & (full.atom_name == "CB")], atol=1e-4)
@@ -98,8 +114,6 @@ def test_missing_input_side_chain_atoms_are_generated(monkeypatch):
 
 
 def test_geometry_findings_report_strain_and_clashes():
-    from mufold.models.rfd4.packing_geometry import packing_geometry_findings
-
     atoms = packing_input(False)
     changed = atoms.atom_name == "CB"
     assert packing_geometry_findings(atoms, changed) == []
@@ -128,17 +142,9 @@ def test_geometry_findings_report_strain_and_clashes():
 
 
 @pytest.mark.parametrize("mode", ["exact", "conditioned"])
-def test_backbone_mode_reports_pre_restoration_displacement(monkeypatch, mode):
-    from mufold.models.rfd4 import pack_side_chains, packing
-
+def test_backbone_mode_reports_pre_restoration_displacement(decode_as, mode):
     atoms = packing_input(False)
-
-    def generate(model, features, *, key, **kwargs):
-        coords = np.array(features["coords"])
-        coords[0, 0, 0] += 0.05
-        return eqx.tree_at(lambda s: s.coordinates, source_sample(features), jnp.asarray(coords))
-
-    monkeypatch.setattr(packing, "generate", generate)
+    decode_as(lambda i, sample: shift(sample, 0, 0.05))
     result = pack_side_chains(
         None, atoms, repack_mask=np.ones(len(atoms), bool), key=jax.random.key(7), backbone_mode=mode
     )[0]
@@ -152,9 +158,23 @@ def test_backbone_mode_reports_pre_restoration_displacement(monkeypatch, mode):
     assert result.backbone_rmsd == pytest.approx(0.025, abs=1e-5)
 
 
-def test_invalid_selection_and_decoded_missing_atom_fail(monkeypatch):
-    from mufold.models.rfd4 import pack_side_chains, packing
+def test_decoded_backbone_is_measured_in_the_input_frame(tiny_model, on_cpu):
+    atoms = component("GLY", "A", 5)
+    atoms.coord += [103, -35, 29]
+    (result,) = pack_side_chains(
+        tiny_model,
+        atoms,
+        repack_mask=np.ones(len(atoms), bool),
+        key=jax.random.key(3),
+        backbone_mode="conditioned",
+        cfg=SamplerConfig(num_steps=2, tail_steps=0, recycling_steps=0),
+        precision="fp32",
+    )
+    ca = atoms.atom_name == "CA"
+    np.testing.assert_array_equal(result.atoms.coord[result.atoms.atom_name == "CA"], atoms.coord[ca])
 
+
+def test_invalid_selection_fails():
     atoms = packing_input(True)
     selection = atoms.chain_id == "B"
     partial = selection.copy()
@@ -174,30 +194,10 @@ def test_invalid_selection_and_decoded_missing_atom_fail(monkeypatch):
     with pytest.raises(ValueError, match="BondList"):
         pack_side_chains(None, unbonded, repack_mask=selection, key=jax.random.key(0))
 
-    def generate(model, features, *, key, **kwargs):
-        sample = source_sample(features)
-        sample = eqx.tree_at(lambda s: s.coordinates, sample, jnp.asarray(features["coords"]))
-        return eqx.tree_at(lambda s: s.atom_mask, sample, sample.atom_mask.at[0, 3].set(False))
 
-    monkeypatch.setattr(packing, "generate", generate)
-    with pytest.raises(ValueError, match="lacks expected heavy atoms"):
-        pack_side_chains(None, atoms, repack_mask=selection, key=jax.random.key(0))
-
-
-def test_geometry_findings_are_returned_with_each_sample(monkeypatch):
-    from mufold.models.rfd4 import pack_side_chains, packing
-
+def test_geometry_findings_are_returned_with_each_sample(decode_as):
     atoms = packing_input(False)
-    calls = []
-
-    def generate(model, features, *, key, **kwargs):
-        coords = np.array(features["coords"])
-        if calls:
-            coords[0, 3] += [8, 0, 0]
-        calls.append(key)
-        return eqx.tree_at(lambda s: s.coordinates, source_sample(features), jnp.asarray(coords))
-
-    monkeypatch.setattr(packing, "generate", generate)
+    decode_as(lambda i, sample: shift(sample, 3, 8 * i))
     first, second = pack_side_chains(
         None, atoms, repack_mask=np.ones(len(atoms), bool), key=jax.random.key(1), num_samples=2
     )
@@ -212,20 +212,9 @@ def test_geometry_findings_are_returned_with_each_sample(monkeypatch):
     )
 
 
-def test_unassembled_sample_keeps_other_samples(monkeypatch):
-    from mufold.models.rfd4 import PackingError, PackingResult, pack_side_chains, packing
-
+def test_unassembled_sample_keeps_other_samples(decode_as):
     atoms = packing_input(False)
-    calls = []
-
-    def generate(model, features, *, key, **kwargs):
-        sample = eqx.tree_at(lambda s: s.coordinates, source_sample(features), jnp.asarray(features["coords"]))
-        if calls:
-            sample = eqx.tree_at(lambda s: s.atom_mask, sample, sample.atom_mask.at[0, 3].set(False))
-        calls.append(key)
-        return sample
-
-    monkeypatch.setattr(packing, "generate", generate)
+    calls = decode_as(lambda i, s: eqx.tree_at(lambda s: s.atom_mask, s, s.atom_mask.at[0, 3].set(i == 0)))
     with pytest.raises(PackingError, match=r"1 of 2 samples.*lacks expected heavy atoms") as error:
         pack_side_chains(None, atoms, repack_mask=np.ones(len(atoms), bool), key=jax.random.key(1), num_samples=2)
     assert len(calls) == 2
@@ -265,9 +254,6 @@ def helix(sequence):
 
 
 def test_released_weights_pack_ideal_helix(on_cpu):
-    from mufold.models.rfd4 import load_model, pack_side_chains
-    from mufold.models.rfd4.molecules import residue_chemistry
-
     source = os.environ.get("RFD4_TEST_CHECKPOINT")
     if source is None:
         pytest.skip("set RFD4_TEST_CHECKPOINT to the published safetensors bundle")

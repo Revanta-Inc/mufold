@@ -32,6 +32,7 @@ from mufold.models.rfd4.data import (
     features_from_backbone,
     features_from_condition,
     features_from_partial_structure,
+    input_offset,
     prepare_features,
     prepare_inverse_folding,
     prepare_partial_diffusion,
@@ -136,11 +137,6 @@ class RFD4SequenceSampler(eqx.Module):
         resolved = resolve_model(model)
         _validate_sampler(resolved, cfg, guidance)
         features = dict(trajectory.features)
-        origin = trajectory.inverse_center if trajectory.inverse_center is not None else trajectory.partial_center
-        if origin is not None:
-            # Seeded parents already store centered absolute conditions.
-            features[C_CRD] = features[C_CRD] + origin
-            features[C_CENTROID] = features[C_CENTROID] + origin
         # Free chains must not inherit relationships inferred from the sequence
         # being discarded, including on partially fixed chains.
         rows = np.asarray(trajectory.design_rows)
@@ -158,9 +154,6 @@ class RFD4SequenceSampler(eqx.Module):
             depths=depths,
             cfg=cfg,
             guidance=guidance,
-            inverse_ca=None,
-            inverse_center=None,
-            partial_center=None,
             spatial=None if trajectory.spatial is None else trajectory.spatial.without_corruption(),
         )
 
@@ -205,12 +198,12 @@ def _inverse_backbone(run: "RFD4Trajectory", sample: RFD4Sample) -> "RFD4Traject
         "reference_coordinates": jnp.where(valid[..., None], coords, 0),
         "residue_type": sample.residue_type,
         C_SEQ: sequence,
-        C_CRD: f[C_CRD] - origin,
-        C_CENTROID: f[C_CENTROID] - origin,
+        C_CRD: f[C_CRD] + (run.center - origin),
+        C_CENTROID: f[C_CENTROID] + (run.center - origin),
     }
     for name, residue in zip(PROBABILITY_KEYS, PROBABILITY_RESIDUES, strict=True):
         features[name] = jnp.where(sequence != 0, (sequence == RESIDUE_INDEX[residue]).astype(jnp.float32), f[name])
-    return replace(run, features=features, inverse_ca=coords[:, 1], inverse_center=origin)
+    return replace(run, features=features, center=origin)
 
 
 def _validate_sampler(model: RFD4, cfg: SamplerConfig, guidance: Guidance | None) -> None:
@@ -237,11 +230,9 @@ class RFD4Trajectory(eqx.Module):
     target_rows: Array
     group_masks: Array
     molecule_ids: Array
+    center: Array
     cfg: SamplerConfig = eqx.field(static=True)
     guidance: Guidance | None = None
-    inverse_ca: Array | None = None
-    inverse_center: Array | None = None
-    partial_center: Array | None = None
     spatial: ResolvedSampling | None = None
 
     @property
@@ -458,24 +449,13 @@ class RFD4Trajectory(eqx.Module):
         decoded = self._decode(state)
         coords, mask, residue = decoded["coordinates"], decoded["atom_mask"], decoded["residue_type"]
         context = self.features["is_in_context_conditioning"] & self.features["padding_mask"]
-        # Fixed context establishes the sampling frame even without an explicit
-        # coordinate group. Centering is a translation, never a context rotation.
-        context_atoms = context[:, None] & self.features["atom37_mask"]
-        shift = jnp.sum(
-            jnp.where(context_atoms[..., None], self.features["reference_coordinates"] - self.features["coords"], 0),
-            axis=(0, 1),
-        ) / jnp.maximum(context_atoms.sum(), 1)
-        if self.partial_center is not None:
-            shift = self.partial_center
+        reference_coordinates = self.features["reference_coordinates"]
+        coords = coords + self.center
         if self.cfg.inverse_folding:
-            assert self.inverse_ca is not None
-            assert self.inverse_center is not None
-            coords = coords + self.inverse_center
-            # Restore exact input anchors, avoiding the angstrom/nanometer round trip.
-            coords = coords.at[:, 1].set(jnp.where(mask[:, 1, None], self.inverse_ca, coords[:, 1]))
+            coords = coords.at[:, 1].set(reference_coordinates[:, 1])
         rmsd = jnp.zeros((0,), jnp.float32)
         if self.group_masks.shape[0]:
-            reference = self.features["reference_coordinates"].reshape(-1, 3)
+            reference = reference_coordinates.reshape(-1, 3)
             flat = coords.reshape(-1, 3)
 
             def aligned(group: Array) -> tuple[Array, Array]:
@@ -490,11 +470,11 @@ class RFD4Trajectory(eqx.Module):
 
             placed, rmsd = jax.vmap(aligned)(self.group_masks)
             if not self.cfg.inverse_folding:
-                coords = jnp.where(context.any(), coords + shift, placed[0].reshape(coords.shape))
-        elif not self.cfg.inverse_folding:
-            coords = coords + shift
-        if not self.cfg.inverse_folding:
-            coords = jnp.where(context[:, None, None], self.features["reference_coordinates"], coords)
+                absolute = self.features[C_CRDGRP] == 0
+                # Fixed context and absolute atoms too few to superpose define the frame by translation alone.
+                translated = context.any() | (absolute.any() & ~(absolute & self.group_masks[0]).any())
+                coords = jnp.where(translated, coords, placed[0].reshape(coords.shape))
+        coords = jnp.where(context[:, None, None], reference_coordinates, coords)
         coords = jnp.where(mask[..., None], coords, 0)
         design = residue[self.design_rows]
         shared = jnp.asarray(PROTEIN_TO_SHARED)[jnp.clip(design - 1, 0, 19)]
@@ -573,14 +553,11 @@ def trajectory(
         raise ValueError("design_rows must select distinct real protein tokens")
     resolved = resolve_model(model)
     _validate_sampler(resolved, cfg, guidance)
-    inverse_ca = inverse_center = None
-    if cfg.inverse_folding:
-        features, ca, origin = prepare_inverse_folding(features)
-        inverse_ca, inverse_center = jnp.asarray(ca), jnp.asarray(origin)
-    partial_center = None
-    if seeded:
-        features, origin = prepare_partial_diffusion(features)
-        partial_center = jnp.asarray(origin)
+    center = input_offset(features)
+    if cfg.inverse_folding or seeded:
+        prepare = prepare_inverse_folding if cfg.inverse_folding else prepare_partial_diffusion
+        features, origin = prepare(features)
+        center = center + origin
     times, gt, depths = _sampler_schedule(cfg)
     controls = None if spatial is None else resolve_sampling(spatial, features, cfg, np.asarray(times))
     groups = features[C_CRDGRP]
@@ -602,10 +579,8 @@ def trajectory(
         jnp.asarray(targets, jnp.int32),
         jnp.asarray(masks),
         jnp.asarray(molecules),
+        jnp.asarray(center),
         cfg,
         guidance,
-        inverse_ca,
-        inverse_center,
-        partial_center,
         controls,
     )

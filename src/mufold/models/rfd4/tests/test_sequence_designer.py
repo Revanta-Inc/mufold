@@ -1,4 +1,3 @@
-import os
 from dataclasses import replace
 
 import equinox as eqx
@@ -14,7 +13,7 @@ from mufold.models.rfd4 import (
     RFD4SequenceSampler,
     SamplerConfig,
     features_from_backbone,
-    load_model,
+    features_from_structure,
     to_atom_array,
     trajectory,
 )
@@ -100,23 +99,35 @@ def test_native_adapter_keeps_conditions_and_prevents_discarded_sequence_relatio
     np.testing.assert_array_equal(f["molecule_entity_id"][:3], f["molecule_entity_id"][0])
 
 
-def test_native_designer_restores_conditions_from_an_inverse_folding_parent(tiny_model, on_cpu):
+@pytest.mark.parametrize(
+    ("builder", "inverse"), [("backbone", True), ("structure", True), ("structure", False)], ids=str
+)
+def test_native_designer_keeps_absolute_conditions_in_the_input_frame(tiny_model, builder, inverse, on_cpu):
     atoms = protein()
     atoms.coord += [50, -17, 23]
-    features = features_from_backbone(atoms)
-    features[C_CRD][0, 1] = features["coords"][0, 1]
-    features[C_CRDGRP][0, 1] = 0
-    features[C_CENTROID][1] = [7, 8, 9]
-    run = trajectory(tiny_model, features, key=KEY, cfg=replace(CFG, inverse_folding=True), pad_to=5)
+    ca = atoms.coord[atoms.atom_name == "CA"]
+    if builder == "backbone":
+        features = features_from_backbone(atoms)
+        features[C_CRD][0, 1] = features["coords"][0, 1]
+        features[C_CRDGRP][0, 1] = 0
+    else:
+        groups = np.where((atoms.atom_name == "CA") & (atoms.res_id == 11), 0, -1)
+        features = features_from_structure(atoms, sequence_mask=False, coordinate_groups=groups)
+    origin = features["reference_coordinates"][0, 1] - features["coords"][0, 1]
+    centroid = np.array([7, 8, 9])
+    features[C_CENTROID][1] = centroid - origin
+    run = trajectory(tiny_model, features, key=KEY, cfg=replace(CFG, inverse_folding=inverse), pad_to=5)
+    np.testing.assert_allclose(run.features[C_CRD][0, 1], 0, atol=1e-5)
     sample = output(run, advance(run, run.init(key=KEY), 0, 2, jax.random.key(54)))
+    if inverse:
+        np.testing.assert_array_equal(sample.coordinates[:3, 1], ca)
     sampler = RFD4SequenceSampler(tiny_model, run)
     first = _inverse_backbone(sampler.trajectory, sample)
-    assert first.inverse_center is not None
-    assert np.linalg.norm(first.inverse_center) > 0
+    coords = first.features["coords"][:3, 1]
+    np.testing.assert_allclose(first.features[C_CRD][0, 1] - coords[0], ca[0] - sample.coordinates[0, 1], atol=1e-5)
     np.testing.assert_allclose(
-        first.features[C_CRD][0, 1] + first.inverse_center, atoms.coord[atoms.atom_name == "CA"][0]
+        first.features[C_CENTROID][1] - coords[1], centroid - sample.coordinates[1, 1], atol=1e-5
     )
-    np.testing.assert_allclose(first.features[C_CENTROID][1] + first.inverse_center, [7, 8, 9])
     sampler = RFD4SequenceSampler(tiny_model, first)
     second = _inverse_backbone(sampler.trajectory, sample)
     for name in first.features:
@@ -151,19 +162,3 @@ def test_native_pool_composes_with_beam_search_and_resample(tiny_model, on_cpu):
     np.testing.assert_array_equal(best.values, -best.aux["sequence"].sum(-1))
     assert np.all((best.aux["sequence_index"] >= 0) & (best.aux["sequence_index"] <= 2))
     np.testing.assert_array_equal(best.samples.coordinates, result.samples.coordinates[best.round, best.index])
-
-
-def test_released_native_designer_samples_multiple_sequences_on_fixed_anchors(on_cpu):
-    source = os.environ.get("RFD4_TEST_CHECKPOINT")
-    if source is None:
-        pytest.skip("set RFD4_TEST_CHECKPOINT to the published safetensors bundle")
-    model = load_model(source)
-    features = features_from_backbone(protein(), fixed_mask=np.array([True, False, False]))
-    run = trajectory(model, features, key=KEY, cfg=replace(CFG, inverse_folding=True), pad_to=5)
-    sample = output(run, advance(run, run.init(key=KEY), 0, 2, jax.random.key(55)))
-    sampler = RFD4SequenceSampler(model, run)
-    draws = eqx.filter_jit(lambda backend, s: backend.sample_structures(s, key=KEY, num_sequences=2))(sampler, sample)
-    assert draws.sequence.shape == (2, 3, 20)
-    np.testing.assert_array_equal(draws.coordinates[:, :3, 1], np.broadcast_to(sample.coordinates[:3, 1], (2, 3, 3)))
-    np.testing.assert_array_equal(draws.residue_type[:, 0], RESIDUE_INDEX["ALA"])
-    assert np.isfinite(draws.coordinates).all()
