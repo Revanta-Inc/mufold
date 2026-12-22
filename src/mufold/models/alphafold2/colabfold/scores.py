@@ -1,5 +1,4 @@
 import copy
-import string
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -18,8 +17,6 @@ __all__ = [
     "rank_models",
     "scores_json",
 ]
-
-PDB_CHAIN_IDS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 # --------------------------------------------------------------------------
 # In-graph confidence (alphafold-colabfold common/confidence.py, use_jnp=True)
@@ -235,7 +232,7 @@ def _per_chain_ptm(result: Mapping[str, Any], start: int, end: int) -> float:
 
 
 def get_chain_and_interface_metrics(
-    result: Mapping[str, Any], asym_id: np.ndarray, use_probs_extra: bool = True
+    result: Mapping[str, Any], asym_id: np.ndarray, chain_ids: Sequence[str], use_probs_extra: bool = True
 ) -> dict[str, Any]:
     if asym_id.ndim > 1:
         asym_id = asym_id[0]
@@ -243,15 +240,12 @@ def get_chain_and_interface_metrics(
     output: dict[str, Any] = {"pairwise_actifptm": {}, "pairwise_iptm": {}, "per_chain_ptm": {}}
     chains = _chain_indices(asym_id)
     weights_no_probs = np.zeros((full_length, full_length), dtype=float)
-    labels = list(string.ascii_uppercase)
     cmap = _contact_map(result, 8)
     results = {"predicted_aligned_error": copy.deepcopy(result["pae_matrix_with_logits"])}
     for i, (i0, i1) in enumerate(chains):
-        label_i = labels[i % len(labels)]
         for j, (j0, j1) in enumerate(chains):
-            label_j = labels[j % len(labels)]
             if i < j:
-                key = f"{label_i}-{label_j}"
+                key = f"{chain_ids[i]}-{chain_ids[j]}"
                 if not use_probs_extra:
                     residuewise, seq_mask = _actifptm_contacts(results, asym_id, cmap, i0, i1, j0, j1)
                     weights_no_probs += seq_mask[None, :] * seq_mask[:, None]
@@ -260,7 +254,7 @@ def get_chain_and_interface_metrics(
                 output["pairwise_actifptm"][key] = round(float(residuewise.max()), 3)
                 iptm = _pairwise_iptm(results, asym_id, i0, i1, j0, j1)
                 output["pairwise_iptm"][key] = round(float(iptm.max()), 3)
-        output["per_chain_ptm"][label_i] = _per_chain_ptm(results, i0, i1)
+        output["per_chain_ptm"][chain_ids[i]] = _per_chain_ptm(results, i0, i1)
     if not use_probs_extra:
         weights_no_probs *= asym_id[:, None] != asym_id[None, :]
         pae = {
@@ -295,6 +289,7 @@ def get_interface_scores(
     asym_id: np.ndarray,
     atom_positions: np.ndarray,
     atom_mask: np.ndarray,
+    chain_ids: Sequence[str],
     pae_cutoff: float = 15.0,
 ) -> dict[str, dict[str, float]]:
     """IpSAE, pDockQ and pDockQ2 per ordered chain pair."""
@@ -313,7 +308,7 @@ def get_interface_scores(
     unplaced = atom_mask[:, ca_idx] <= 0.5
     distances[unplaced, :] = np.inf
     distances[:, unplaced] = np.inf
-    label = {chain: PDB_CHAIN_IDS[int(chain)] for chain in unique_chains}
+    label = dict(zip(unique_chains, chain_ids, strict=True))
     ipsae, pdockq, pdockq2 = {}, {}, {}
     for chain_1 in unique_chains:
         for chain_2 in unique_chains:
@@ -352,6 +347,7 @@ def scores_json(
     result: dict[str, Any],
     *,
     asym_id: np.ndarray,
+    chain_ids: Sequence[str],
     seq_len: int,
     is_complex: bool,
     recycles: int,
@@ -363,7 +359,7 @@ def scores_json(
     if not is_complex:
         calc_extra_ptm = False
     if calc_extra_ptm and "predicted_aligned_error" in result:
-        extra = get_chain_and_interface_metrics(result, asym_id, use_probs_extra)
+        extra = get_chain_and_interface_metrics(result, asym_id, chain_ids, use_probs_extra)
         result["actifptm"] = extra["actifptm"]
     result.pop("pae_matrix_with_logits", None)
     if recycles == 0:
@@ -392,6 +388,7 @@ def scores_json(
                     asym_id=chains[:seq_len],
                     atom_positions=structure["final_atom_positions"][:seq_len],
                     atom_mask=structure["final_atom_mask"][:seq_len],
+                    chain_ids=chain_ids,
                 )
             )
     return scores

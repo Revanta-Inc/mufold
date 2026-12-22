@@ -62,7 +62,8 @@ Defaults: monomer `recycling_steps=3` (4 passes); multimer `recycling_steps=20`
 
 ### Templates and fixed shapes
 
-- Attach `Template` objects to `Protein.templates` (supported on monomer and
-  multimer models, except ColabFold pTM monomer).
+- Attach `Template` objects to `Protein.templates`. Multimer models and monomer
+  models 1 and 2 take them; monomer models 3 to 5 and ColabFold pTM do not.
+- Copies of a chain share one MSA but may have different templates.
 - Pass `pad_to=PadTo(...)` on `profile="deepmind"` models to reuse compiled
   shapes across varying lengths.

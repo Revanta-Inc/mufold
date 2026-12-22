@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -8,18 +9,10 @@ from mufold.models.alphafold2.common import residue_constants
 __all__ = ["prediction_atoms"]
 
 
-def _chain_name(index: int) -> str:
-    """``protein._int_id_to_str_id(index + 1)``: 0 -> A, 25 -> Z, 26 -> AA, 27 -> BA."""
-    num, out = index, []
-    while num >= 0:
-        out.append(chr(num % 26 + ord("A")))
-        num = num // 26 - 1
-    return "".join(out)
-
-
 def prediction_atoms(
     features: dict[str, Any],
     result: dict[str, Any],
+    chain_ids: Sequence[str],
     *,
     b_factors: np.ndarray | None = None,
 ) -> AtomArray:
@@ -36,7 +29,7 @@ def prediction_atoms(
     atoms = AtomArray(len(res))
     atoms.coord = positions[res, atom].astype(np.float32)
     columns = {
-        "chain_id": np.asarray([_chain_name(c) for c in chain[res]]),
+        "chain_id": np.asarray(chain_ids)[chain[res]],
         "res_id": np.asarray(features["residue_index"])[res] + 1,
         "res_name": np.asarray(residue_constants.resnames)[aatype[res]],
         "atom_name": np.asarray(residue_constants.atom_types)[atom],

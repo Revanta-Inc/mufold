@@ -14,6 +14,7 @@ from mufold.models.alphafold2.data.multimer import (
     PDB_CHAIN_IDS,
     _is_homomer_or_monomer,
     add_assembly_features,
+    check_copies,
     convert_monomer_features,
     crop_chains,
     pad_msa,
@@ -89,23 +90,20 @@ def monomer_features(
 
 
 def process_multimer_features(chains: Sequence[ColabFoldChain], *, min_num_seq: int = 512) -> FeatureDict:
-    unique: dict[tuple[str, bool], ColabFoldChain] = {}
-    for chain in chains:
-        unique.setdefault((chain.sequence, chain.cyclic), chain)
-    per_sequence: dict[tuple[str, bool], FeatureDict] = {}
-    for index, (key, chain) in enumerate(unique.items()):
-        sequence = chain.sequence
-        unpaired = chain.unpaired if chain.unpaired is not None else _query_a3m(sequence, index)
-        features = _monomer_raw(sequence, unpaired, chain.templates)
-        paired = chain.paired if chain.paired is not None else _query_a3m(sequence, index)
-        all_seq = make_msa_features([parse_a3m(paired)], deduplicate=False)
-        features.update({f"{k}_all_seq": v for k, v in all_seq.items()})
-        per_sequence[key] = features
-
+    check_copies(chains)
     any_cyclic = any(c.cyclic for c in chains)
+    per_sequence: dict[tuple[str, bool, int], FeatureDict] = {}
     all_chain_features: dict[str, FeatureDict] = {}
     for i, chain in enumerate(chains):
-        converted = convert_monomer_features(per_sequence[(chain.sequence, chain.cyclic)], PDB_CHAIN_IDS[i])
+        key = (chain.sequence, chain.cyclic, id(chain.templates))
+        if key not in per_sequence:
+            query = _query_a3m(chain.sequence, len(per_sequence))
+            all_seq = make_msa_features([parse_a3m(chain.paired or query)], deduplicate=False)
+            per_sequence[key] = {
+                **_monomer_raw(chain.sequence, chain.unpaired or query, chain.templates),
+                **{f"{k}_all_seq": v for k, v in all_seq.items()},
+            }
+        converted = convert_monomer_features(per_sequence[key], PDB_CHAIN_IDS[i])
         if any_cyclic:
             period = len(chain.sequence) if chain.cyclic else 0
             converted["cyclic_period"] = np.full(len(chain.sequence), period, dtype=np.int32)
