@@ -6,13 +6,12 @@ from tensorferry import exists
 from mufold.convert import load_weights
 from mufold.models.protenix2.config import protenix_v2
 from mufold.models.protenix2.model.protenix import Protenix
-from mufold.models.protenix2.tests._fixtures import load_fixture, needs
+from mufold.models.protenix2.tests._fixtures import FIXTURES
 from mufold.models.protenix2.tests.test_model import check, run
+from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import path as weights_path
 
 TOLERANCE = 1e-4
-
-pytestmark = pytest.mark.usefixtures("on_cpu")
 
 
 @pytest.fixture(scope="module")
@@ -24,9 +23,9 @@ def released() -> Protenix:
     return load_weights(shape, path)
 
 
-@needs("real")
+@FIXTURES.needs("real")
 @pytest.mark.parametrize("name", ["dimer_ligand", "protein_dna"])
 def test_released_model_matches_the_reference(released: Protenix, name: str) -> None:
-    fx = load_fixture("real", name)
+    fx = FIXTURES.load_fixture("real", name)
     n_cycle = int(fx["draw.msa_rows"].shape[0])
     check(run(released, fx, n_cycle), fx, TOLERANCE)

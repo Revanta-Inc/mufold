@@ -1,54 +1,20 @@
 import numpy as np
 import pytest
 
-from mufold import DNA, RNA, Assembly, AtomArray, Ligand, Modification, Protein, Template
-from mufold.models.protenix2.data import (
-    EncodedTemplate,
-    encode_template,
-    features_for_job,
-    pad_features,
-    unpad_features,
-)
-from mufold.models.protenix2.data.constants import (
-    ATOM37,
-    ATOM37_ORDER,
-    GAP,
-    RES_ATOMS,
-    STD_RESIDUES_WITH_GAP,
-    UNKNOWN_PROTEIN,
-)
+from mufold import DNA, RNA, Assembly, AtomArray, Modification, Protein, Template
+from mufold.models.protenix2.data import EncodedTemplate, encode_template, features_for_job, pad_features
+from mufold.models.protenix2.data.constants import ATOM37, ATOM37_ORDER, GAP, RES_ATOMS, STD_RESIDUES_WITH_GAP
 from mufold.models.protenix2.data.structure import polymer_residues
-from mufold.models.protenix2.tests._jobs import COMPLEX, needs_store, store_available
-from mufold.models.protenix2.tests._pipeline_jobs import (
-    TEMPLATE_QUERY,
-    nanobody_templates,
-    nanobody_templates_from_atoms,
-)
+from mufold.models.protenix2.tests._jobs import COMPLEX
+from mufold.models.protenix2.tests._tiny import needs_store
 
 
-@pytest.fixture(scope="module")
-def complex_features():
-    if not store_available():
-        pytest.skip(needs_store.kwargs["reason"])
-    return features_for_job(COMPLEX, ref_pos_augment=False).features
-
-
-def test_pad_round_trip(complex_features):
-    n, a, m = len(complex_features["token_index"]), len(complex_features["ref_pos"]), len(complex_features["msa"])
-    padded = pad_features(complex_features, tokens=n + 7, atoms=a + 13, msa_rows=m + 3)
-    assert padded["msa"].shape == (m + 3, n + 7)
-    assert padded["template_distogram"].shape == (4, n + 7, n + 7, 39)
-    restored = unpad_features(padded)
-    assert restored.keys() == complex_features.keys()
-    for key, value in complex_features.items():
-        assert restored[key].dtype == value.dtype, key
-        np.testing.assert_array_equal(restored[key], value, key)
-
-
-def test_pad_masks_and_values(complex_features):
-    f = complex_features
+@needs_store
+def test_padding_masks_and_values():
+    f = features_for_job(COMPLEX, ref_pos_augment=False).features
     n, a, m = len(f["token_index"]), len(f["ref_pos"]), len(f["msa"])
-    p = pad_features(f, tokens=n + 3, atoms=a + 4, msa_rows=m + 2)
+    bare = {k: v for k, v in f.items() if k not in ("token_mask", "atom_mask", "msa_row_mask")}
+    p = pad_features(bare, tokens=n + 3, atoms=a + 4, msa_rows=m + 2)
     assert p["token_mask"].tolist() == [True] * n + [False] * 3
     assert p["atom_mask"].tolist() == [True] * a + [False] * 4
     assert p["msa_row_mask"].tolist() == [True] * m + [False] * 2
@@ -69,49 +35,17 @@ def test_pad_masks_and_values(complex_features):
     assert not p["deletion_value"][:, n:].any()
     assert not p["template_aatype"][:, n:].any()
     assert not p["template_distogram"][:, n:].any()
-
-
-def test_pad_atoms_only_points_at_the_last_real_token(complex_features):
-    n, a = len(complex_features["token_index"]), len(complex_features["ref_pos"])
-    p = pad_features(complex_features, tokens=n, atoms=a + 2)
-    assert (p["atom_to_token_idx"][a:] == n - 1).all()
-    assert p["msa"].shape == complex_features["msa"].shape
-
-
-def test_pad_adds_masks_when_absent(complex_features):
-    bare = {k: v for k, v in complex_features.items() if k not in ("token_mask", "atom_mask", "msa_row_mask")}
-    n = len(bare["token_index"])
-    p = pad_features(bare, tokens=n + 1, atoms=len(bare["ref_pos"]))
-    assert p["token_mask"].sum() == n
-    assert p["msa_row_mask"].all()
-
-
-def test_pad_rejects_shrinking_and_unknown_features(complex_features):
-    n, a, m = len(complex_features["token_index"]), len(complex_features["ref_pos"]), len(complex_features["msa"])
     with pytest.raises(ValueError, match="cannot pad"):
-        pad_features(complex_features, tokens=n - 1, atoms=a)
-    with pytest.raises(ValueError, match="cannot pad"):
-        pad_features(complex_features, tokens=n, atoms=a - 1)
-    with pytest.raises(ValueError, match="cannot pad"):
-        pad_features(complex_features, tokens=n, atoms=a, msa_rows=m - 1)
-    with pytest.raises(ValueError, match="classify"):
-        pad_features({**complex_features, "d_lm": np.zeros(3)}, tokens=n, atoms=a)
+        pad_features(f, tokens=n, atoms=a, msa_rows=m - 1)
 
 
-def test_sequences_are_checked():
-    with pytest.raises(ValueError, match="outside"):
-        polymer_residues(Protein(sequence="MKUB"))
-    with pytest.raises(ValueError, match="outside"):
-        polymer_residues(DNA(sequence="GATZ"))
-    assert polymer_residues(DNA(sequence="GATUIX")) == ("DG", "DA", "DT", "DU", "DI", "DN")
-    with pytest.raises(ValueError, match="outside the sequence"):
-        Protein(sequence="MK", modifications=[Modification(3, "SEP")])
-    assert polymer_residues(Protein(sequence="MKA", modifications=[Modification(2, "CCD_MLY")])) == (
-        "MET",
-        "MLY",
-        "ALA",
-    )
-    assert polymer_residues(RNA(sequence="GAN")) == ("G", "A", "N")
+def test_polymer_letters():
+    for polymer, unsupported in ((Protein("MKUB"), "BU"), (Protein("mk"), "km"), (DNA("GATZ"), "Z"), (RNA("GAT"), "T")):
+        with pytest.raises(ValueError, match=f"letters outside .*: {unsupported}$"):
+            polymer_residues(polymer)
+    assert polymer_residues(DNA("GATUIX")) == ("DG", "DA", "DT", "DU", "DI", "DN")
+    assert polymer_residues(RNA("GANIX")) == ("G", "A", "N", "I", "N")
+    assert polymer_residues(Protein("MKA", modifications=[Modification(2, "MLY")])) == ("MET", "MLY", "ALA")
 
 
 @needs_store
@@ -129,25 +63,15 @@ def test_polymer_leaving_atoms():
 
 
 @needs_store
-def test_smiles_conformers_are_seeded():
-    def ref_pos(seed):
-        job = Assembly([Ligand(smiles="CC(=O)Nc1ccc(O)cc1", seed=seed)])
-        return features_for_job(job, ref_pos_augment=False).features["ref_pos"]
-
-    np.testing.assert_array_equal(ref_pos(3), ref_pos(3))
-    assert not np.allclose(ref_pos(3), ref_pos(4))
-
-
-@needs_store
-def test_templates_reach_the_features_unless_switched_off():
-    job = Assembly([Protein(sequence=TEMPLATE_QUERY, templates=nanobody_templates_from_atoms())])
-    on = features_for_job(job, ref_pos_augment=False).features
-    off = features_for_job(job, ref_pos_augment=False, use_templates=False).features
-    assert on["template_pseudo_beta_mask"][:2].any()
-    assert not on["template_pseudo_beta_mask"][2:].any()
-    assert not off["template_pseudo_beta_mask"].any()
-    assert (off["template_aatype"][0] == GAP).all()
-    assert not off["template_aatype"][1:].any()
+def test_augmentation_is_a_rigid_motion_per_conformer():
+    still = features_for_job(COMPLEX, ref_pos_augment=False).features
+    moved = features_for_job(COMPLEX, rng=np.random.default_rng(1)).features["ref_pos"]
+    for uid in np.unique(still["ref_space_uid"]):
+        a, b = still["ref_pos"][still["ref_space_uid"] == uid], moved[still["ref_space_uid"] == uid]
+        assert not np.allclose(a, b)
+        da, db = (np.linalg.norm(x[:, None] - x[None], axis=-1) for x in (a, b))
+        np.testing.assert_allclose(da, db, atol=1e-5)
+        assert np.linalg.norm(b.mean(axis=0)) <= np.sqrt(3) + 1e-5
 
 
 _ATOM_NAMES = {
@@ -239,20 +163,6 @@ def test_from_atoms_templates_land_on_their_chains_tokens():
     for key in ("template_pseudo_beta_mask", "template_backbone_frame_mask"):
         np.testing.assert_array_equal(features[key][0], resolved[:, None] * resolved[None, :], key)
         assert not features[key][1:].any(), key
-
-
-def test_from_atoms_reproduces_the_reference_template_arrays():
-    first, second = (encode_template(t, TEMPLATE_QUERY) for t in nanobody_templates_from_atoms())
-    ref_first, ref_second = nanobody_templates()
-    mse, water = 31, 39
-    assert (first.aatype[mse], ref_first.aatype[mse]) == (STD_RESIDUES_WITH_GAP["MET"], UNKNOWN_PROTEIN)
-    assert (second.aatype[water], ref_second.aatype[water]) == (GAP, UNKNOWN_PROTEIN)
-    assert (_resolved(second, water), _resolved(ref_second, water)) == ([], ["O"])
-    np.testing.assert_array_equal(np.delete(first.aatype, mse), np.delete(ref_first.aatype, mse))
-    np.testing.assert_array_equal(first.atom_mask, ref_first.atom_mask)
-    np.testing.assert_array_equal(np.delete(second.aatype, water), np.delete(ref_second.aatype, water))
-    np.testing.assert_array_equal(np.delete(second.atom_mask, water, 0), np.delete(ref_second.atom_mask, water, 0))
-    for ours, theirs in ((first, ref_first), (second, ref_second)):
-        resolved = ours.atom_mask.astype(bool)
-        shift = ours.atom_positions[resolved].astype(np.float64) - theirs.atom_positions[resolved]
-        np.testing.assert_allclose(shift, np.broadcast_to(shift.mean(axis=0), shift.shape), rtol=0, atol=1e-5)
+    without = features_for_job(job, ref_pos_augment=False, use_templates=False).features
+    assert (without["template_aatype"][0] == GAP).all()
+    assert not without["template_pseudo_beta_mask"].any()

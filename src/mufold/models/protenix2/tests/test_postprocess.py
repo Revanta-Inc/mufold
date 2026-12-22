@@ -3,7 +3,7 @@ import pytest
 
 from mufold.atom_array import AtomArray, BondList
 from mufold.models.protenix2.postprocess import fix_cterminal_carboxyl_oxygens
-from mufold.models.protenix2.tests._fixtures import load_fixture, needs
+from mufold.models.protenix2.tests._fixtures import FIXTURES
 
 JOBS = ["complex", "termini"]
 
@@ -19,10 +19,10 @@ def _atom_array(fx: dict[str, np.ndarray]) -> AtomArray:
     return atoms
 
 
-@needs("summary")
+@FIXTURES.needs("summary")
 @pytest.mark.parametrize("case", JOBS)
 def test_oxt_repair_matches_reference(case):
-    fx = load_fixture("summary", case)
+    fx = FIXTURES.load_fixture("summary", case)
     fixed = fix_cterminal_carboxyl_oxygens(fx["in.coords"], _atom_array(fx))
     assert fixed.dtype == fx["in.coords"].dtype
     np.testing.assert_allclose(fixed, fx["oxt.coords"], atol=1e-6)

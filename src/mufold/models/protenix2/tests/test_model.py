@@ -6,39 +6,20 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.models.protenix2.config import ModelConfig, StageConfig
 from mufold.models.protenix2.inputs import model_inputs
 from mufold.models.protenix2.model.protenix import Protenix, TrunkDraws
-from mufold.models.protenix2.tests._fixtures import load, load_fixture, needs
+from mufold.models.protenix2.tests._fixtures import FIXTURES
+from mufold.models.protenix2.tests._tiny import TINY as TWO_CYCLES
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.sampling import SamplerDraws
+from mufold.tests._fixtures import highest_precision as highest_precision
+from mufold.tests._fixtures import load
 
-AREA = "model"
 KERNELS = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 
-pytestmark = [needs(AREA), pytest.mark.usefixtures("on_cpu")]
+pytestmark = FIXTURES.needs("model")
 
-TINY = ModelConfig(
-    name="tiny",
-    c_s=64,
-    c_z=64,
-    c_s_inputs=48 + 65,
-    c_atom=32,
-    c_atompair=8,
-    c_token=48,
-    n_blocks=2,
-    n_heads=4,
-    n_cycle=3,
-    c_m=16,
-    msa_n_blocks=2,
-    template_c=64,
-    template_n_blocks=1,
-    diffusion_c_token=64,
-    atom_encoder=StageConfig(1, 2),
-    diffusion_transformer=StageConfig(2, 4),
-    atom_decoder=StageConfig(1, 2),
-    confidence_n_blocks=1,
-)
+TINY = TWO_CYCLES.evolve(n_cycle=3)
 TOLERANCE = 2e-4
 
 
@@ -100,6 +81,6 @@ def check(got: dict[str, Any], fx: dict[str, np.ndarray], tolerance: float) -> d
 
 @pytest.mark.parametrize("name", ["tiny", "tiny_dropout"])
 def test_tiny_model_matches_the_reference(name: str) -> None:
-    fx = load_fixture(AREA, name)
+    fx = FIXTURES.load_fixture("model", name)
     model = load(Protenix(TINY, key=jax.random.key(0)), fx)
     check(run(model, fx, TINY.n_cycle), fx, TOLERANCE)
