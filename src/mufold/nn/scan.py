@@ -4,7 +4,6 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 from highpairformer import jax as hpf_jax
 
 from mufold.nn.precision import compute_dtype
@@ -20,6 +19,10 @@ __all__ = [
     "scan_steps",
     "stack_blocks",
 ]
+
+
+def _is_array(leaf: Any) -> bool:
+    return eqx.is_array(leaf) or hpf_jax.is_stage_array(leaf)
 
 
 def cast_stacked_bf16[B: eqx.Module](stacked: B, *attrs: str) -> B:
@@ -56,10 +59,7 @@ class Stacked(eqx.Module):
     def transform(self, fn: Callable[[Any], Any]) -> "Stacked":
         """Apply a structural/dtype transform to the combined block view, preserving `checkpoint_indices`."""
         combined = fn(eqx.combine(self.params, self.static))
-        params, static = eqx.partition(
-            combined,
-            lambda leaf: eqx.is_array(leaf) or isinstance(leaf, jax.ShapeDtypeStruct) or hpf_jax.is_stage_array(leaf),
-        )
+        params, static = eqx.partition(combined, lambda leaf: isinstance(leaf, jax.ShapeDtypeStruct) or _is_array(leaf))
         return Stacked(params, static, self.checkpoint_indices)
 
 
@@ -73,10 +73,7 @@ class Grouped(eqx.Module):
 
 
 def _block_shape(block: eqx.Module) -> Any:
-    return jax.tree.map(
-        lambda x: x.shape if isinstance(x, jax.ShapeDtypeStruct) else x,
-        eqx.filter_eval_shape(lambda b: b, block),
-    )
+    return jax.tree.map(lambda x: x.shape if isinstance(x, jax.ShapeDtypeStruct) or _is_array(x) else x, block)
 
 
 def group_blocks(blocks: Sequence[eqx.Module] | Stacked | Grouped) -> Stacked | Grouped:
@@ -110,7 +107,7 @@ def stack_blocks[B](blocks: Sequence[B] | Stacked, what: str) -> tuple[B, B]:
     """A stacked parameter view of identical blocks, and their shared static part (a `Stacked`'s own)."""
     if isinstance(blocks, Stacked):
         return blocks.params, blocks.static
-    arrays, static = zip(*(eqx.partition(block, eqx.is_array) for block in blocks), strict=True)
+    arrays, static = zip(*(eqx.partition(block, _is_array) for block in blocks), strict=True)
     if any(not eqx.tree_equal(static[0], other) for other in static[1:]):
         raise ValueError(f"{what} scan requires blocks with identical static configuration")
     # tree.map/stack also enforce identical array structures, shapes and dtypes
@@ -119,10 +116,7 @@ def stack_blocks[B](blocks: Sequence[B] | Stacked, what: str) -> tuple[B, B]:
     for block in arrays[1:]:
         if any(a.dtype != b.dtype for a, b in zip(first, jax.tree.leaves(block), strict=True)):
             raise ValueError(f"{what} scan requires matching parameter dtypes across blocks")
-    # Host (numpy) blocks stack on the host: no per-shape device kernels to
-    # compile, and the result is transferred once by the caller.
-    xp = np if all(isinstance(leaf, np.ndarray) for leaf in first) else jnp
-    return jax.tree.map(lambda *leaves: xp.stack(leaves), *arrays), static[0]
+    return jax.tree.map(lambda *leaves: hpf_jax.concat_arrays([leaf[None] for leaf in leaves]), *arrays), static[0]
 
 
 def scan_steps[C](
