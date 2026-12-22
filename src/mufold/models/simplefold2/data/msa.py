@@ -44,7 +44,7 @@ def sample_and_filter_msa(
     if msa.shape[0] <= 1 or n_msa <= 0:
         return msa[:0]
     seq_len = msa.shape[1]
-    align_view = msa[1:]
+    align_view = msa[1:][(msa[1:] != b"-").any(axis=1)]
     pick = np.sort(rng.choice(align_view.shape[0], min(n_msa, align_view.shape[0]), replace=False))
     candidates = align_view[pick]
     lengths = seq_len - (candidates.view(np.uint8) == ord("-")).sum(axis=-1)
