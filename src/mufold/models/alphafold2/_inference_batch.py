@@ -1,7 +1,7 @@
-import copy
+import functools
+from collections.abc import Callable
 from typing import Any
 
-import equinox as eqx
 import jax
 import numpy as np
 
@@ -9,7 +9,7 @@ from mufold.models.alphafold2.confidence import get_confidence_metrics
 from mufold.models.alphafold2.model.alphafold import AlphaFold, AlphaFoldMultimer
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import with_precision
-from mufold.nn.stages import partition_params, stage_compiler_options
+from mufold.nn.stages import stage_compiler_options
 from mufold.padding import PadTo
 from mufold.progress import step_callbacks_enabled
 from mufold.soft import SoftInputs, encode_soft_channels
@@ -17,11 +17,6 @@ from mufold.soft import SoftInputs, encode_soft_channels
 _AF2_AA_COLUMNS = tuple(range(20))
 
 type FeatureDict = dict[str, np.ndarray]
-
-
-def compiler_options() -> dict[str, Any] | None:
-    """XLA options for the network's executable on CUDA (None elsewhere)."""
-    return stage_compiler_options(1)[0]
 
 
 def _pad_monomer_batch(batch: FeatureDict, pad_to: PadTo) -> FeatureDict:
@@ -228,41 +223,33 @@ def _apply_multimer_soft(batch: FeatureDict, rows: np.ndarray, probs: np.ndarray
     return out
 
 
-# (id(network), kind, kernel, num_recycle, callbacks) -> (network, params, jitted); holding the network
-# keeps the id valid. jax.jit caches one executable per input shape.
-_EXECUTABLES: dict[tuple[int, str, str, int, bool], tuple[Any, Any, Any]] = {}
+def _forward(
+    network: AlphaFold | AlphaFoldMultimer,
+    batch: dict,
+    rng: Any,
+    kernel: TriangleKernel,
+    num_recycle: int,
+    callbacks: bool,
+) -> dict:
+    del callbacks  # specializes the compiled call: tracing reads it from the progress context
+    if isinstance(network, AlphaFoldMultimer):
+        result = network(batch, rng, kernel=kernel, num_recycle=num_recycle)
+    else:
+        result = network(batch, kernel=kernel, num_recycle=num_recycle)
+    confidence = get_confidence_metrics(result, multimer_mode=isinstance(network, AlphaFoldMultimer))
+    return {**result, "confidence": confidence}
 
 
-def _executable(network: Any, kind: str, kernel: TriangleKernel, *, num_recycle: int | None = None) -> tuple[Any, Any]:
-    steps = int(network.num_recycle) if num_recycle is None else int(num_recycle)
-    key = (id(network), kind, kernel, steps, step_callbacks_enabled())
-    entry = _EXECUTABLES.get(key)
-    if entry is None or entry[0] is not network:
-        target = network
-        if steps != int(network.num_recycle):
-            target = copy.copy(network)
-            object.__setattr__(target, "num_recycle", steps)
-        params, static = partition_params(target)
-        multimer = kind == "multimer"
-
-        def run(params: Any, batch: dict, rng: jax.Array) -> dict:
-            net = eqx.combine(params, static)
-            result = net(batch, rng, kernel=kernel) if multimer else net(batch, kernel=kernel)
-            confidence = get_confidence_metrics(result, multimer_mode=multimer)
-            return {**result, "confidence": confidence}
-
-        entry = (network, params, with_precision(run, jit=True, compiler_options=compiler_options()))
-        _EXECUTABLES[key] = entry
-    return entry[1], entry[2]
+@functools.cache
+def _compiled_forward() -> Callable[..., dict]:
+    return with_precision(_forward, jit=True, compiler_options=stage_compiler_options(1)[0])
 
 
-def _run_monomer(network: AlphaFold, batch: dict, kernel: TriangleKernel, *, num_recycle: int | None = None) -> dict:
-    params, run = _executable(network, "monomer", kernel, num_recycle=num_recycle)
-    return run(params, batch, jax.random.PRNGKey(0))  # the monomer draws no randomness
+def _run_monomer(network: AlphaFold, batch: dict, kernel: TriangleKernel, *, num_recycle: int) -> dict:
+    return _compiled_forward()(network, batch, None, kernel, num_recycle, step_callbacks_enabled())
 
 
 def _run_multimer(
-    network: AlphaFoldMultimer, batch: dict, rng: jax.Array, kernel: TriangleKernel, *, num_recycle: int | None = None
+    network: AlphaFoldMultimer, batch: dict, rng: jax.Array, kernel: TriangleKernel, *, num_recycle: int
 ) -> dict:
-    params, run = _executable(network, "multimer", kernel, num_recycle=num_recycle)
-    return run(params, batch, rng)
+    return _compiled_forward()(network, batch, rng, kernel, num_recycle, step_callbacks_enabled())
