@@ -13,7 +13,6 @@ from mufold.nn.alphafold3.constants import STD_RESIDUES_WITH_GAP as STD_RESIDUES
 
 __all__ = [
     "CCD_TO_ONE_LETTER",
-    "DNA_ONE_TO_CCD",
     "ELEMENTS",
     "ELEMENT_INDEX",
     "GAP_RESTYPE",
@@ -31,7 +30,6 @@ __all__ = [
     "RESTYPE_INDEX",
     "RESTYPE_PSEUDOBETA_INDEX",
     "RES_ATOM_ORDER",
-    "RNA_ONE_TO_CCD",
     "STD_RESIDUES",
     "UNKNOWN_RESTYPE",
 ]
@@ -81,27 +79,6 @@ NUCLEIC_BACKBONE_ATOMS: frozenset[str] = frozenset(
 PURINE_RESIDUES: frozenset[str] = frozenset({"A", "DA", "DG", "G"})
 
 PYRIMIDINE_RESIDUES: frozenset[str] = frozenset({"C", "DC", "DT", "U"})
-
-DNA_ONE_TO_CCD: dict[str, str] = {
-    "A": "DA",
-    "G": "DG",
-    "C": "DC",
-    "T": "DT",
-    "X": "DN",
-    "I": "DI",
-    "N": "DN",
-    "U": "DU",
-}
-
-RNA_ONE_TO_CCD: dict[str, str] = {
-    "A": "A",
-    "G": "G",
-    "C": "C",
-    "U": "U",
-    "X": "N",
-    "I": "I",
-    "N": "N",
-}
 
 CCD_TO_ONE_LETTER: dict[str, str] = {
     "ALA": "A",

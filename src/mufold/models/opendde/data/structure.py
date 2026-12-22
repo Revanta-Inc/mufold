@@ -11,12 +11,11 @@ from mufold.ccd_store import shared_store
 from mufold.job import Assembly, Ligand, MolType, resolved_chain_ids
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups
 from mufold.models.opendde.data.constants import (
-    DNA_ONE_TO_CCD,
     PROTEIN_ONE_TO_CCD,
     RES_ATOM_ORDER,
-    RNA_ONE_TO_CCD,
     STD_RESIDUES,
 )
+from mufold.nn.alphafold3.constants import DNA_ONE_TO_CCD, RNA_ONE_TO_CCD
 from mufold.requests import InputCapabilities, NamedBond, auto_ligand_code, collect_components, used_component_codes
 
 __all__ = [
