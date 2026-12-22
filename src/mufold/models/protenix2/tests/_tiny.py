@@ -33,10 +33,22 @@ TINY = ModelConfig(
     confidence_n_blocks=1,
 )
 
-needs_store = pytest.mark.skipif(
-    not exists(weights_path(*CONFORMER_STORE)),
-    reason="no conformer store under $MUFOLD_WEIGHTS/protenix2/: run mufold.models.protenix2.convert.conformers",
-)
+
+def store_exists(family: str) -> bool:
+    try:
+        return exists(weights_path(family, CONFORMER_STORE[1]))
+    except Exception:
+        return False
+
+
+OWN_CONFORMERS = store_exists("protenix2")
+
+
+def store_available() -> bool:
+    return OWN_CONFORMERS or store_exists("mol1")
+
+
+needs_store = pytest.mark.skipif(not store_available(), reason="no conformer store")
 
 
 @functools.cache

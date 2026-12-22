@@ -20,7 +20,9 @@ All-atom biomolecular co-folding and confidence scoring based on
 | Sequence design | Yes |
 
 Protenix-v2 requires an authorized private checkpoint (set `MUFOLD_WEIGHTS` to a
-private root or pass an explicit path to `load_model`).
+private root or pass an explicit path to `load_model`). Reference conformers come
+from `protenix2/conformers.npz` under the weights root or, when that is absent,
+from Mol-1's `mol1/conformers.npz`, whose coordinates differ.
 
 ## Quick start
 

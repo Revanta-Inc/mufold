@@ -27,6 +27,7 @@ from mufold.models.boltz2.tests import _tiny as boltz2_tiny
 from mufold.models.esmfold2.tests import _fixtures as esmfold2_fx
 from mufold.models.opendde.tests import _tiny as opendde_tiny
 from mufold.models.promera.tests import _tiny as promera_tiny
+from mufold.models.protenix2.tests import _tiny as protenix2_tiny
 from mufold.models.simplefold2.inference import prepare as sf2_prepare
 from mufold.models.simplefold2.tests import _tiny as sf2_tiny
 from mufold.output import write_prediction
@@ -57,7 +58,7 @@ def _available(name: str) -> bool:
 
     return {
         "boltz2": boltz2_tiny.store_available,
-        "protenix2": lambda: weight("protenix2", "conformers.npz"),
+        "protenix2": protenix2_tiny.store_available,
         "mol1": lambda: weight("mol1", "conformers.npz"),
         "opendde": opendde_tiny.store_available,
         "promera": promera_tiny.store_available,

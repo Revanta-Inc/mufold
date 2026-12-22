@@ -78,6 +78,7 @@ from mufold.models.protenix2 import design as px_des
 from mufold.models.protenix2 import design_features as px_df
 from mufold.models.protenix2 import inputs as px_in
 from mufold.models.protenix2.model import protenix as px_mod
+from mufold.models.protenix2.tests import _tiny as px_tiny
 from mufold.models.simplefold2 import design as sf_des
 from mufold.models.simplefold2 import design_features as sf_df
 from mufold.models.simplefold2 import inference as sf_inf
@@ -93,7 +94,6 @@ from mufold.tests._helpers import (
 )
 from mufold.weights import path as weights_path
 
-PX_CONFORMERS = "mol1"  # Protenix2's own store is not hosted.
 MSA_DC, MSA_PX, K0 = (
     ">query\nDC\n>h1\nAC\n>h2\nDA\n",
     ">q\nMKTAYIAKQ\n>a\nMKTAYLAKQ\n>b\nMRTAYIAK-\n",
@@ -175,15 +175,11 @@ def _ef_store_ok() -> bool:
 def _store_ok(port: str) -> bool:
     if port in ("boltz2", "bioemu2", "simplefold2"):
         return True
-    if port == "protenix2":
-        try:
-            return bool(exists(weights_path(PX_CONFORMERS, "conformers.npz")))
-        except Exception:
-            return False
     return bool(
         {
             "boltz2_store": bz_tiny.store_available,
             "opendde": od_tiny.store_available,
+            "protenix2": px_tiny.store_available,
             "promera": pm_tiny.store_available,
             "esmfold2": _ef_store_ok,
         }[port]()
@@ -231,7 +227,7 @@ def _model(port: str, variant: str = "default") -> Any:
 def _tmpl(port: str) -> Any:
     _require(port)
     return {
-        "protenix2": lambda: px_df.build_atom_templates(conformer_namespace=PX_CONFORMERS),
+        "protenix2": px_df.build_atom_templates,
         "opendde": od_df.build_atom_templates,
         "promera": pm_df.build_atom_templates,
         "esmfold2": lambda: ef_df.build_atom_templates(_ef_ccd()),
@@ -245,7 +241,6 @@ def _job(port: str, binder: str | None = None, **kw):
         return protenix2.features_for_job(
             Assembly((Protein("MKTAYIAKQ", unpaired_msa=msa), Protein(binder or "WWWG"), Ligand("ATP"))),
             ref_pos_augment=False,
-            conformer_namespace=PX_CONFORMERS,
         )
     if port == "opendde":
         return opendde.features_for_job(Assembly((Protein("DC", unpaired_msa=kw.get("msa")), Protein(binder or "WWW"))))
@@ -973,7 +968,6 @@ def test_unbound_target_rows_and_early_validation(port):
     elif port == "protenix2":
         base = protenix2.features_for_job(
             Assembly((Protein("MKTAYIAKQ"), Protein("WWWGKL", unpaired_msa=">q\nWWWGKL\n>h\nWWWAKL\n"))),
-            conformer_namespace=PX_CONFORMERS,
         )
         with pytest.raises(ValueError, match="query copies and gaps"):
             px_df.ProtenixDesignFeatures(

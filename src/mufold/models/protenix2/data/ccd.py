@@ -1,4 +1,5 @@
 import functools
+import warnings
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,12 +50,17 @@ class _Store:
 
 @functools.cache
 def conformer_store(path: Path | str | None = None, *, namespace: str = "protenix2") -> _Store:
-    """The converted store, cached for the process."""
-    from tensorferry import load_arrays
+    """The converted store, cached for the process. Mol-1's covers Protenix's components when Protenix's is absent."""
+    from tensorferry import exists, load_arrays
 
     from mufold.weights import path as weights_path
 
-    arrays = dict(load_arrays(path if path is not None else weights_path(namespace, CONFORMER_STORE[1])).result())
+    if path is None:
+        path = weights_path(namespace, CONFORMER_STORE[1])
+        if namespace == CONFORMER_STORE[0] and not exists(path):
+            path = weights_path("mol1", CONFORMER_STORE[1])
+            warnings.warn("no protenix2/conformers.npz: using Mol-1's, whose coordinates differ", stacklevel=2)
+    arrays = dict(load_arrays(path).result())
     metadata = {name: np.asarray(arrays.pop(name)) for name in _METADATA}
     return _Store(conformers=ConformerStore(**arrays), **metadata)
 
