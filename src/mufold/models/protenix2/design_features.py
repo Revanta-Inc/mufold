@@ -243,7 +243,7 @@ class ProtenixDesignFeatures(eqx.Module):
             f[name] = packed.at[dest].set(values.reshape(-1, *values.shape[2:]), mode="drop").astype(jnp.float32)
         f["atom_to_tokatom_idx"] = f["atom_to_tokatom_idx"].astype(jnp.int32)
         owner = jnp.broadcast_to(jnp.arange(n)[:, None], valid.shape).reshape(-1)
-        f["atom_to_token_idx"] = jnp.full((capacity,), n, jnp.int32).at[dest].set(owner, mode="drop")
+        f["atom_to_token_idx"] = jnp.full((capacity,), n - 1, jnp.int32).at[dest].set(owner, mode="drop")
         f["atom_mask"] = jnp.arange(capacity) < counts.sum()
         # Padding keeps id n, so it shares no residue's conformer.
         f["ref_space_uid"] = jnp.full((capacity,), n, jnp.int32).at[dest].set(self.uids.reshape(-1), mode="drop")
