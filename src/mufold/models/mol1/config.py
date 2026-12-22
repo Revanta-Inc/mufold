@@ -16,7 +16,6 @@ class ModelConfig(ProtenixConfig):
     n_pairmixer_blocks: int = 8
     n_cycle: int = 20
     mc_dropout_apply_rate: float = 0.0
-    mc_dropout_rate: float = 0.0
 
 
 def mol1_base() -> ModelConfig:
