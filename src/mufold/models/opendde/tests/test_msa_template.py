@@ -1,3 +1,6 @@
+import gzip
+
+import jax
 import numpy as np
 import pytest
 
@@ -18,32 +21,18 @@ from mufold.models.opendde.data.template import (
     template_pair_features,
     template_slots,
 )
-from mufold.msa import parse_fasta, read_a3m
+from mufold.msa import read_a3m
+from mufold.tests._helpers import randomize_tree
 
 A3M = ">query\nACDEFGHIK\n>exact repeat\nACDEFGHIK\n>with insertions\nAC-EFghGHIK\n>gapped ends\n--DEFGHI-\n"
 
 
-def test_parse_fasta_splits_records():
-    sequences, descriptions = parse_fasta(A3M)
-    assert len(sequences) == 4
-    assert descriptions[2] == "with insertions"
-    assert sequences[0] == "ACDEFGHIK"
-
-
-def test_parse_fasta_joins_wrapped_lines():
-    sequences, _ = parse_fasta(">a\nACD\nEFG\n>b\nHIK\n")
-    assert sequences == ["ACDEFG", "HIK"]
-
-
-def test_parse_fasta_tolerates_blank_lines_and_whitespace():
-    sequences, _ = parse_fasta("\n>a\n  ACD  \n\n>b\nEFG\n\n")
-    assert sequences == ["ACD", "EFG"]
-
-
-def test_read_a3m_from_disk(tmp_path):
-    path = tmp_path / "x.a3m"
-    path.write_text(A3M)
-    assert read_a3m(path)[0][0] == "ACDEFGHIK"
+@pytest.mark.parametrize("opener", [open, gzip.open])
+def test_read_a3m_joins_wrapped_lines_and_skips_blank_ones(tmp_path, opener):
+    path = tmp_path / ("x.a3m" if opener is open else "x.a3m.gz")
+    with opener(path, "wt") as handle:
+        handle.write("\n>a one\n  ACD  \nEFG\n\n>b\nHIK\n\n")
+    assert read_a3m(path) == (["ACDEFG", "HIK"], ["a one", "b"])
 
 
 def test_unknown_alphabet_is_rejected():
@@ -175,9 +164,6 @@ def test_given_templates_are_gap_padded_to_the_slot_count(one_template):
 
 
 def test_folded_template_slots_give_the_four_slot_trunk(one_template):
-    import equinox as eqx
-    import jax
-
     from mufold.models.opendde.inference import _template_block
     from mufold.nn.alphafold3.template import TemplateEmbedder, fold_template_slots
 
@@ -190,15 +176,7 @@ def test_folded_template_slots_give_the_four_slot_trunk(one_template):
     folded, multiplicity = fold_template_slots(slots)
     assert multiplicity.tolist() == [1.0, 3.0]
     embedder = TemplateEmbedder(key=jax.random.key(0), n_blocks=1, c=32, c_z=16, hidden_scale_up=True)
-    leaves, tree = jax.tree.flatten(embedder)
-    keys = jax.random.split(jax.random.key(1), len(leaves))
-    embedder = jax.tree.unflatten(
-        tree,
-        [
-            0.1 * jax.random.normal(k, x.shape) if eqx.is_inexact_array(x) else x
-            for x, k in zip(leaves, keys, strict=True)
-        ],
-    )
+    embedder = randomize_tree(embedder, jax.random.key(1), 0.1)
     z = jax.random.normal(jax.random.key(2), (n, n, 16))
     four = embedder(_template_block(slots), z, trimul_kernel="xla", triattn_kernel="xla")
     two = embedder(_template_block(folded), z, multiplicity=multiplicity, trimul_kernel="xla", triattn_kernel="xla")

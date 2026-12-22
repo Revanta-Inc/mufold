@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import replace
+from functools import partial
 
 import equinox as eqx
 import jax
@@ -10,29 +11,27 @@ import pytest
 
 from mufold import DNA, RNA, Assembly, Ligand, Protein, Template
 from mufold.atom_array import Atom, AtomArray, array
-from mufold.convert import load_weights, tree_keys
+from mufold.convert import load_weights
 from mufold.design import BinderTargetContact
 from mufold.models.opendde import (
-    CATALOG,
     DistanceConstraint,
-    ModelConfig,
     PadTo,
     PairDistanceConstraint,
     SiteDistanceConstraint,
     TokenSelector,
     features_for_job,
-    load_model,
     precompile,
     predict,
 )
-from mufold.models.opendde.config import StageConfig
-from mufold.models.opendde.data.ccd import get_component
 from mufold.models.opendde.data.constraints import ConstraintInputError, build_distance_constraint_tensor
 from mufold.models.opendde.data.design import sanitize_masked_external_features, sanitize_unknown_residue_atoms
+from mufold.models.opendde.data.features import pad_features
 from mufold.models.opendde.design import OpenDDEDesignLoss
 from mufold.models.opendde.design_features import OpenDDEDesignFeatures, build_atom_templates
 from mufold.models.opendde.inference import compilation_cache
-from mufold.models.opendde.model.opendde import ConstraintEmbedder, OpenDDE
+from mufold.models.opendde.model.opendde import ConstraintEmbedder
+from mufold.models.opendde.tests._fixtures import load_fixture
+from mufold.models.opendde.tests._tiny import needs_store, store_available, tiny_model
 from mufold.models.opendde.tfg import (
     EpitopeConstraint,
     EpitopeResidue,
@@ -50,58 +49,7 @@ from mufold.models.opendde.tfg import (
 from mufold.models.opendde.tfg.clash import clash_terms
 from mufold.models.opendde.tfg.potentials import user_distance_restraint_energy
 from mufold.models.opendde.tfg.rigid import GroupMinTerm
-
-FIXTURES = Path(__file__).parent / "fixtures" / "reference_v2"
-WEIGHTS_DIR = Path(__file__).resolve().parents[5] / "weights" / "opendde"
-
-
-def _fixture(name: str) -> dict[str, np.ndarray]:
-    path = FIXTURES / f"{name}.npz"
-    if not path.is_file():
-        pytest.skip(
-            f"missing {path.name}; capture with .venv-reference/bin/python scripts/opendde/capture_v2_reference.py"
-        )
-    with np.load(path) as data:
-        return {k: data[k] for k in data.files}
-
-
-def _store_available() -> bool:
-    try:
-        return get_component("ALA") is not None
-    except Exception:
-        return False
-
-
-def _tiny_v2_model(*, constraint_embedder: bool = True, seed: int = 11) -> OpenDDE:
-    cfg = ModelConfig(
-        name="tiny_v2" if constraint_embedder else "tiny_v1",
-        c_s=32,
-        c_z=32,
-        constraint_embedder=constraint_embedder,
-        c_s_inputs=73,
-        c_atom=8,
-        c_atompair=4,
-        c_token=8,
-        n_blocks=2,
-        n_heads=4,
-        n_cycle=2,
-        c_m=8,
-        msa_n_blocks=1,
-        template_c=32,
-        template_n_blocks=1,
-        refiner_n_blocks=1,
-        refiner_n_heads=4,
-        confidence_n_blocks=1,
-        diffusion_c_token=32,
-        c_z_pair_diffusion=16,
-        atom_encoder=StageConfig(1, 2),
-        diffusion_transformer=StageConfig(1, 4),
-        atom_decoder=StageConfig(1, 2),
-    )
-    shape = eqx.filter_eval_shape(OpenDDE, cfg, key=jax.random.key(0))
-    rng = np.random.default_rng(seed)
-    weights = {name: rng.normal(scale=0.1, size=leaf.shape).astype(np.float32) for name, leaf in tree_keys(shape)}
-    return load_weights(shape, weights)
+from mufold.tests._fixtures import highest_precision as highest_precision
 
 
 def _run_constraint_embedder(fx: dict[str, np.ndarray]) -> None:
@@ -276,7 +224,7 @@ def _run_tfg_epitope(fx: dict[str, np.ndarray]) -> None:
 
 
 def _run_v2_pipeline(fx: dict[str, np.ndarray]) -> None:
-    if not _store_available():
+    if not store_available():
         pytest.skip("no converted conformer store")
     job = Assembly((Protein("ACXXGH", ids="A"), RNA("AN", ids="B"), DNA("CN", ids="C")))
     dc = DistanceConstraint.from_dict(
@@ -384,7 +332,7 @@ RUNNERS = {
 
 @pytest.mark.parametrize("name", sorted(RUNNERS))
 def test_v2_reference_parity(name: str) -> None:
-    RUNNERS[name](_fixture(name))
+    RUNNERS[name](load_fixture("reference_v2", name))
 
 
 # --------------------------------------------------------------------------------------
@@ -404,7 +352,7 @@ def test_distance_constraint_validation_errors() -> None:
         build_distance_constraint_tensor(4, pair_constraints=[([1], [1], 1.0, 6.0)])
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 def test_distance_constraint_pad_to_invariance_and_v1_rejection() -> None:
     job = Assembly(
         (Protein("ACDEF", ids="A"), Protein("GHIK", ids="B")),
@@ -421,55 +369,45 @@ def test_distance_constraint_pad_to_invariance_and_v1_rejection() -> None:
         site=(SiteDistanceConstraint(TokenSelector(chain="B"), TokenSelector(chain="A", positions=[4, 5]), 7.5),),
     )
     # Chain selectors and 1-based entity selectors produce identical tensors.
-    dc_json = DistanceConstraint.from_dict(
-        {
-            "pair": [
-                {
-                    "left": [{"entity": 1, "positions": [2]}],
-                    "right": [{"entity": 2, "positions": [3]}],
-                    "min_distance": 3.0,
-                    "max_distance": 8.0,
-                }
-            ],
-            "site": [
-                {
-                    "source": [{"entity": 2}],
-                    "site": [{"entity": 1, "positions": [4, 5]}],
-                    "max_distance": 7.5,
-                }
-            ],
-        }
+    by_entity = {
+        "pair": [
+            {
+                "left": [{"entity": 1, "positions": [2]}],
+                "right": [{"entity": 2, "positions": [3]}],
+                "min_distance": 3.0,
+                "max_distance": 8.0,
+            }
+        ],
+        "site": [
+            {"source": [{"entity": 2}], "site": [{"entity": 1, "positions": [4, 5]}], "max_distance": 7.5},
+        ],
+    }
+    plain_job, constrained_job = features_for_job(job), features_for_job(job, distance_constraint=dc)
+    np.testing.assert_array_equal(
+        constrained_job.features["distance_constraint"],
+        features_for_job(job, distance_constraint=DistanceConstraint.from_dict(by_entity)).features[
+            "distance_constraint"
+        ],
     )
-    f_chain = features_for_job(job, distance_constraint=dc)
-    f_entity = features_for_job(job, distance_constraint=dc_json)
-    np.testing.assert_array_equal(f_chain.features["distance_constraint"], f_entity.features["distance_constraint"])
-    assert f_chain.has_distance_constraint
-
-    v1 = _tiny_v2_model(constraint_embedder=False)
+    assert constrained_job.has_distance_constraint
+    fold = partial(predict, key=0, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
     with pytest.raises(ValueError, match="constraint embedder"):
-        predict(v1, f_chain, key=0, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
+        fold(tiny_model(), constrained_job)
 
-    v2 = _tiny_v2_model(constraint_embedder=True)
-    plain = predict(v2, features_for_job(job), key=0, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
-    constrained = predict(v2, f_chain, key=0, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
-    padded = predict(
-        v2,
-        f_chain,
-        key=0,
-        recycling_steps=0,
-        sampling_steps=2,
-        num_samples=1,
-        kernel="xla",
-        pad_to=PadTo(tokens=16, atoms=128),
-    )
+    v2 = tiny_model(constraint_embedder=True)
+    plain, constrained = fold(v2, plain_job), fold(v2, constrained_job)
+    padded_job = replace(plain_job, features=pad_features(plain_job.features, tokens=16, atoms=128))
     assert np.abs(np.asarray(constrained.distogram_logits) - np.asarray(plain.distogram_logits)).max() > 1e-3
-    np.testing.assert_allclose(
-        np.asarray(padded.distogram_logits), np.asarray(constrained.distogram_logits), atol=1e-4, rtol=1e-4
-    )
-    np.testing.assert_allclose(np.asarray(padded.coords), np.asarray(constrained.coords), atol=1e-4, rtol=1e-4)
+    for padded in (
+        fold(v2, constrained_job, pad_to=PadTo(tokens=16, atoms=128)),
+        fold(v2, padded_job, distance_constraint=dc),
+    ):
+        for name in ("distogram_logits", "coords"):
+            got, want = np.asarray(getattr(padded, name)), np.asarray(getattr(constrained, name))
+            np.testing.assert_allclose(got, want, atol=1e-4, rtol=1e-4, err_msg=name)
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 def test_precompile_is_shape_only_and_reused_by_predict_with_distance_constraint() -> None:
     from mufold.models.opendde.inference import FoldOptions, _prepare
 
@@ -478,7 +416,7 @@ def test_precompile_is_shape_only_and_reused_by_predict_with_distance_constraint
         site=(SiteDistanceConstraint(TokenSelector(chain="B"), TokenSelector(chain="A", positions=[2, 3]), 8.0),)
     )
     prepared = features_for_job(job, distance_constraint=dc)
-    v2 = _tiny_v2_model(constraint_embedder=True)
+    v2 = tiny_model(constraint_embedder=True)
     opts: FoldOptions = {
         "recycling_steps": 0,
         "sampling_steps": 2,
@@ -499,7 +437,7 @@ def test_precompile_is_shape_only_and_reused_by_predict_with_distance_constraint
     assert np.all(np.isfinite(np.asarray(result.coords)))
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 def test_masked_backbone_design_pipeline_and_predict() -> None:
     tmpl_atoms = array(
         [
@@ -527,13 +465,13 @@ def test_masked_backbone_design_pipeline_and_predict() -> None:
     assert not prepared.features["template_pseudo_beta_mask"][:, [2, 3], :].any()
     assert not prepared.features["template_pseudo_beta_mask"][:, :, [2, 3]].any()
     # Runs cleanly through predict on v2
-    v2 = _tiny_v2_model(constraint_embedder=True)
+    v2 = tiny_model(constraint_embedder=True)
     result = predict(v2, prepared, key=0, recycling_steps=0, sampling_steps=2, num_samples=1, kernel="xla")
     assert result.coords.shape == (1, prepared.n_atom, 3)
     assert np.all(np.isfinite(np.asarray(result.coords)))
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 def test_design_loss_carries_v2_distance_constraint_and_gradients() -> None:
     spec = Assembly((Protein("DCAA", ids="T"), Protein("AGW", ids="B")))
     dc = DistanceConstraint(
@@ -543,7 +481,7 @@ def test_design_loss_carries_v2_distance_constraint_and_gradients() -> None:
     f_cond = OpenDDEDesignFeatures(
         features_for_job(spec, distance_constraint=dc), np.arange(4, 7), templates=build_atom_templates()
     )
-    v2 = _tiny_v2_model(constraint_embedder=True)
+    v2 = tiny_model(constraint_embedder=True)
     loss_plain = OpenDDEDesignLoss(
         v2, f_plain, output_loss=BinderTargetContact(), augment_geometry=False, trunk_precision="fp32", kernel="xla"
     )
@@ -560,7 +498,7 @@ def test_design_loss_carries_v2_distance_constraint_and_gradients() -> None:
     assert np.abs(np.asarray(grad_cond) - np.asarray(grad_plain)).max() > 1e-5
 
 
-@pytest.mark.skipif(not _store_available(), reason="no converted conformer store")
+@needs_store
 def test_tfg_constraint_builder_and_guided_rollout() -> None:
     spec = Assembly((Protein("ACDEFGH", ids="A"), Protein("IKLMNPQ", ids="H"), Protein("RSTVWYA", ids="L")))
     prepared = features_for_job(spec)
@@ -592,17 +530,3 @@ def test_tfg_constraint_builder_and_guided_rollout() -> None:
     )
     assert coords.shape == (1, prepared.n_atom, 3)
     assert np.all(np.isfinite(np.asarray(coords)))
-
-
-@pytest.mark.parametrize("name", ["opendde-v2", "opendde-v2-co"])
-def test_real_v2_checkpoint_loads_key_for_key(name: str) -> None:
-    index = WEIGHTS_DIR / CATALOG[name].file
-    if not index.is_file():
-        pytest.skip(f"missing converted checkpoint {index}")
-    model = load_model(index, config=CATALOG[name].config(), stacked=True).result()
-    assert model.constraint_embedder is not None
-    w = model.constraint_embedder.distance_z_embedder.weight
-    assert w.shape == (512, 5)
-    assert w.dtype == jnp.float32
-    assert bool(jnp.all(jnp.isfinite(w)))
-    assert float(jnp.abs(w).max()) > 0.0

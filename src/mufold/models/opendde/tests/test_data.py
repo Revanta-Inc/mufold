@@ -1,9 +1,7 @@
 import numpy as np
 import pytest
-from tensorferry import exists
 
 from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
-from mufold.ccd_store import default_store_path
 from mufold.models.opendde.data import chains_for_job, features_for_job
 from mufold.models.opendde.data.ccd import Component, get_component, leaving_groups
 from mufold.models.opendde.data.constants import N_ELEMENTS, N_RESTYPES, STD_RESIDUES
@@ -11,7 +9,7 @@ from mufold.models.opendde.data.encoding import encode_elements, encode_restypes
 from mufold.models.opendde.data.structure import Chain, build_atom_array, residues_for_sequence
 from mufold.models.opendde.data.tokens import tokenize_structural
 from mufold.models.opendde.data.windows import window_pair_features
-from mufold.models.opendde.tests._tiny import needs_store
+from mufold.models.opendde.tests._tiny import needs_ccd, needs_store
 
 
 def test_copies_become_separate_chains():
@@ -71,6 +69,12 @@ def test_conformer_lookup_drops_hydrogens():
     assert get_component("NOT_A_CODE") is None
 
 
+@needs_store
+def test_an_unknown_component_is_rejected_by_name():
+    with pytest.raises(ValueError, match="'NOPE1' is not in the conformer store"):
+        features_for_job(Assembly((Ligand("NOPE1"),)))
+
+
 def test_leaving_groups_follow_ccd_bond_order():
     component = Component(
         "X",
@@ -113,7 +117,7 @@ def _per_residue(prepared):
 
 
 @needs_store
-@pytest.mark.skipif(not exists(default_store_path()), reason="no shared CCD store")
+@needs_ccd
 @pytest.mark.parametrize(
     ("polymer", "codes", "restypes", "linked"),
     [

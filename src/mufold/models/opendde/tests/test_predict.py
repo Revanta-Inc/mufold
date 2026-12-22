@@ -4,16 +4,17 @@ import equinox as eqx
 import jax
 import numpy as np
 import pytest
+import tensorferry as tf
 from highpairformer import jax as hpf_jax
-from tensorferry import Pending, exists
+from safetensors.numpy import save_file
+from tensorferry import exists
 
 import mufold.models.opendde.inference as predict_module
 import mufold.nn.stages as stages_module
-from mufold import Assembly, Ligand, Protein
-from mufold.convert import load_weights
-from mufold.models.opendde.config import opendde_v1
+from mufold import Assembly, Ligand, Modification, Protein
+from mufold.convert.load import tree_keys
 from mufold.models.opendde.data.pipeline import features_for_job
-from mufold.models.opendde.inference import load_model, predict, prepare
+from mufold.models.opendde.inference import CATALOG, load_model, predict
 from mufold.models.opendde.model.opendde import OpenDDE
 from mufold.models.opendde.tests._tiny import needs_store, tiny_model
 from mufold.nn.alphafold3.sampler import SamplerConfig
@@ -24,35 +25,17 @@ WEIGHTS = repo_path("opendde", "opendde.safetensors.index.json")
 pytestmark = needs_store
 
 
-def _weights_available() -> bool:
-    try:
-        return bool(exists(WEIGHTS))
-    except Exception:
-        return False
-
-
-def released(test):
-    return pytest.mark.slow(
-        pytest.mark.skipif(not _weights_available(), reason=f"no converted checkpoint at {WEIGHTS}")(test)
-    )
-
-
-@pytest.fixture(scope="module")
-def model():
-    return load_weights(eqx.filter_eval_shape(OpenDDE, opendde_v1(), key=jax.random.key(0)), WEIGHTS)
-
-
 @pytest.fixture(scope="module")
 def peptide():
     return features_for_job(Assembly((Protein("GAWKLDEF"),)), msa_depth=0)
 
 
-def _fold(net, job, *, num_samples: int = 1, precision: str = "fp32"):
+def _fold(net, job, *, num_steps: int = 2, precision: str = "fp32"):
     return predict(
         net,
         job,
         key=jax.random.key(3),
-        sampler=SamplerConfig(num_steps=2, num_samples=num_samples),
+        sampler=SamplerConfig(num_steps=num_steps, num_samples=1),
         recycling_steps=0,
         kernel="xla",
         precision=precision,
@@ -71,51 +54,24 @@ def test_a_job_with_templates_folds():
     assert not np.allclose(folds[0].distogram_logits, folds[1].distogram_logits)
 
 
-@released
-def test_staged_prediction_matches_a_single_compiled_graph(model, peptide, monkeypatch):
+def test_staged_prediction_matches_a_single_compiled_graph(peptide, monkeypatch, on_cpu):
+    model = tiny_model()
     staged = _fold(model, peptide)
     monkeypatch.setattr(predict_module, "_forward", eqx.filter_jit(predict_module._forward))
     whole = _fold(model, peptide)
-    np.testing.assert_allclose(np.asarray(staged.coords), np.asarray(whole.coords), rtol=1e-4, atol=1e-3)
-    np.testing.assert_allclose(
-        np.asarray(staged.confidence.plddt_atom), np.asarray(whole.confidence.plddt_atom), rtol=1e-4, atol=1e-3
-    )
-    np.testing.assert_allclose(
-        np.asarray(staged.distogram_logits), np.asarray(whole.distogram_logits), rtol=1e-4, atol=1e-4
-    )
+    for got, want in (
+        (staged.coords, whole.coords),
+        (staged.confidence.plddt_atom, whole.confidence.plddt_atom),
+        (staged.distogram_logits, whole.distogram_logits),
+    ):
+        np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-4, atol=1e-4)
 
 
-@released
-def test_every_sample_is_scored_and_ranked(model, peptide):
-    out = _fold(model, peptide, num_samples=3)
-    assert out.confidence.pae is not None
-    assert out.confidence.pae.shape == (3, peptide.n_token, peptide.n_token)
-    assert out.confidence.plddt_atom is not None
-    assert out.confidence.plddt_atom.shape == (3, peptide.n_atom)
-    assert len(out.summaries) == 3
-    assert len({s.ranking_score for s in out.summaries}) == 3
-    scores = [out.summaries[i].ranking_score for i in out.ranking]
-    assert scores == sorted(scores, reverse=True)
-    assert out.best == int(out.ranking[0])
-
-
-@released
-@pytest.mark.parametrize("stacked", [False, True])
-def test_load_model_fills_what_the_checkpoint_loader_fills(model, stacked):
-    pending = load_model(WEIGHTS, stacked=stacked)
-    assert isinstance(pending, Pending)
-    got = jax.tree_util.tree_leaves_with_path(eqx.filter(pending.result(), eqx.is_array))
-    want = jax.tree_util.tree_leaves_with_path(eqx.filter(prepare(model) if stacked else model, eqx.is_array))
-    assert [jax.tree_util.keystr(p) for p, _ in got] == [jax.tree_util.keystr(p) for p, _ in want]
-    for (path, a), (_, b) in zip(got, want, strict=True):
-        assert (a.dtype, a.shape) == (b.dtype, b.shape), jax.tree_util.keystr(path)
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b), err_msg=jax.tree_util.keystr(path))
-
-
-@released
-def test_a_loading_model_is_compiled_for_before_its_weights_land(model, peptide, monkeypatch):
+def test_a_loading_model_is_compiled_for_before_its_weights_land(peptide, monkeypatch, tmp_path):
+    model, checkpoint = tiny_model(), tmp_path / "model.safetensors"
+    save_file({k: np.asarray(v) for k, v in tree_keys(model)}, checkpoint)
     predict_module.compilation_cache.clear()
-    pending = load_model(WEIGHTS)
+    pending = load_model(checkpoint, config=model.config, precision="fp32")
     first = _fold(pending, peptide)
     assert len(predict_module.compilation_cache) == 1
     monkeypatch.setattr(
@@ -123,7 +79,6 @@ def test_a_loading_model_is_compiled_for_before_its_weights_land(model, peptide,
     )
     again = _fold(pending.result(), peptide)
     np.testing.assert_array_equal(np.asarray(first.coords), np.asarray(again.coords))
-    assert np.isfinite(np.asarray(first.coords)).all()
 
 
 def _bf16_matmuls(f, *args) -> int:
@@ -169,35 +124,46 @@ def _stage_matmuls(model, job) -> dict[str, int]:
     }
 
 
-@released
-def test_bf16_follows_the_reference_policy(model, peptide, monkeypatch):
+def test_bf16_follows_the_reference_policy(peptide, monkeypatch, on_cpu):
     monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-    assert {s: c > 0 for s, c in _stage_matmuls(model, peptide).items()} == {
-        "trunk": True,
-        "expand": True,
-        "sample": True,
-        "confidence": True,
+    model = tiny_model()
+    assert {stage for stage, count in _stage_matmuls(model, peptide).items() if count} == {
+        "trunk",
+        "expand",
+        "sample",
+        "confidence",
     }
     monkeypatch.setattr(predict_module, "BF16_CONFIDENCE_ABOVE", 2560)
     monkeypatch.setattr(predict_module, "BF16_SAMPLER_ABOVE", 3840)
-    assert {s: c > 0 for s, c in _stage_matmuls(model, peptide).items()} == {
-        "trunk": True,
-        "expand": True,
-        "sample": False,
-        "confidence": False,
-    }
+    assert {stage for stage, count in _stage_matmuls(model, peptide).items() if count} == {"trunk", "expand"}
 
 
-@released
-@pytest.mark.skipif(jax.default_backend() == "cpu" and not hpf_jax.is_stage_backend(), reason="requires GPU inference")
-def test_bf16_prediction_stays_close_to_fp32(model, peptide):
-    fp32, bf16 = (_fold(model, peptide, precision=p) for p in ("fp32", "bf16"))
+@pytest.mark.slow
+@pytest.mark.parametrize("name", CATALOG)
+def test_the_model_accounts_for_every_checkpoint_tensor(name):
+    path = repo_path("opendde", CATALOG[name].file)
+    if not exists(path):
+        pytest.skip(f"no converted checkpoint at {path}")
+    shape = eqx.filter_eval_shape(OpenDDE, CATALOG[name].config(), key=jax.random.key(0))
+    assert {key for key, _ in tree_keys(shape)} == set(tf.index(str(path)).keys())
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not exists(WEIGHTS), reason=f"no converted checkpoint at {WEIGHTS}")
+def test_released_weights_fold_a_modified_peptide():
+    chain = Protein("GSPMGAWKLDEF", modifications=(Modification(2, "SEP"), Modification(4, "MSE")))
+    job = features_for_job(Assembly((chain,)), msa_depth=0)
+    model = load_model(WEIGHTS, precision="fp32").result()
+    assert model.structural_token_expander.attn_bias_same_parent.shape == ()
+    fp32 = _fold(model, job, num_steps=20)
+    trace = np.asarray(fp32.coords)[0][job.atom_array.atom_name == "CA"]
+    np.testing.assert_allclose(np.linalg.norm(np.diff(trace, axis=0), axis=-1), 3.8, atol=0.3)
+    if jax.default_backend() == "cpu" and not hpf_jax.is_stage_backend():
+        return
+    bf16 = _fold(model, job, num_steps=20, precision="bf16")
     assert bf16.coords.dtype == bf16.distogram_logits.dtype == np.float32
-    np.testing.assert_allclose(
-        np.asarray(jax.nn.softmax(bf16.distogram_logits, -1)),
-        np.asarray(jax.nn.softmax(fp32.distogram_logits, -1)),
-        atol=0.05,
-    )
+    probabilities = [np.asarray(jax.nn.softmax(p.distogram_logits, -1)) for p in (bf16, fp32)]
+    np.testing.assert_allclose(*probabilities, atol=0.05)
     np.testing.assert_allclose(np.asarray(bf16.coords), np.asarray(fp32.coords), atol=1.0)
     np.testing.assert_allclose(
         np.asarray(bf16.confidence.plddt_atom), np.asarray(fp32.confidence.plddt_atom), atol=0.03

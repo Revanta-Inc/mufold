@@ -10,18 +10,7 @@ from mufold.models.opendde.model.structural import (
     present_role_pairs,
 )
 from mufold.nn.precision import autocast
-
-
-def _randomize(module, key, scale=0.2):
-    leaves, treedef = jax.tree.flatten(module)
-    keys = jax.random.split(key, len(leaves))
-    return jax.tree.unflatten(
-        treedef,
-        [
-            jax.random.normal(k, leaf.shape, leaf.dtype) * scale if eqx.is_inexact_array(leaf) else leaf
-            for k, leaf in zip(keys, leaves, strict=True)
-        ],
-    )
+from mufold.tests._helpers import randomize_tree
 
 
 @pytest.fixture
@@ -75,7 +64,7 @@ def test_restricting_role_pairs_does_not_change_the_projection(two_residues):
 
 def test_fused_expander_chunked_matches_unchunked_with_remainder(two_residues):
     n_res, c_s, c_z, c_si = 2, 8, 6, 10
-    expander = _randomize(
+    expander = randomize_tree(
         StructuralTokenExpander(key=jax.random.key(0), c_s=c_s, c_z=c_z, c_s_inputs=c_si), jax.random.key(1)
     )
     batch = {
