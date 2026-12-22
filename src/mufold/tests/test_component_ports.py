@@ -9,6 +9,7 @@ from mufold.models.esmfold2.data import chains_for_job as esmfold2_chains
 from mufold.models.esmfold2.data import features_for_job as esmfold2_features
 from mufold.models.promera.data import features_for_job as promera_features
 from mufold.models.protenix2.data import features_for_job as protenix_features
+from mufold.models.protenix2.tests._tiny import needs_store as needs_protenix2_store
 from mufold.tests._helpers import ALL_ATOM_FEATURIZERS, CUSTOM_AA_CIF, featurize_all_atom_ports
 
 IBUPROFEN = "CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O"
@@ -73,7 +74,8 @@ def test_smiles_ligands_work_across_all_six_ports_and_are_seeded():
     [
         (ALL_ATOM_FEATURIZERS["boltz2"], "C12"),
         (lambda job: boltz2_features(job, seed=0, augment=False, affinity="L"), "C12"),
-        *((ALL_ATOM_FEATURIZERS[p], "C9") for p in ("protenix2", "mol1", "opendde", "promera", "esmfold2")),
+        pytest.param(ALL_ATOM_FEATURIZERS["protenix2"], "C9", marks=needs_protenix2_store),
+        *((ALL_ATOM_FEATURIZERS[p], "C9") for p in ("mol1", "opendde", "promera", "esmfold2")),
     ],
     ids=["boltz2", "boltz2-affinity", "protenix2", "mol1", "opendde", "promera", "esmfold2"],
 )

@@ -257,7 +257,6 @@ def test_alphafold2_triangle_attention_mlx_matches_xla(orientation: str, dtype: 
 @requires_mlx
 @pytest.mark.parametrize("variant", ["v1", "v2"])
 def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shape-only trace audit: verify OpenDDE v1/v2 MLX fused kernels, scan compilability, and OPM chunk scan."""
     from mufold.models.opendde.config import opendde_v1, opendde_v2
     from mufold.models.opendde.inference import _bind_stages, prepare
     from mufold.models.opendde.model.opendde import OpenDDE
@@ -326,10 +325,7 @@ def test_opendde_trunk_mlx_jaxpr_dispatch_and_compile_audit(variant: str, monkey
         at_least={"hpf_mlx_ln_": 3},
         predicate=lambda hs: any(h.startswith("hpf_mlx_biased_attn_") for h in hs),
     )
-    opm_scans = [(length, cost) for length, cost, _, _ in scans if length == 7]
-    assert len(opm_scans) >= 2
-    # In-place dynamic_update_slice into `add_to` intentionally stays uncompiled so MLX never doubles pair memory.
-    assert any(cost is None for _, cost in opm_scans)
+    assert sum(h.startswith("hpf_mlx_opm_") for _, _, handlers, _ in scans for h in handlers) == cfg.msa_n_blocks
 
     # Large-N bf16 pair carry fuses residual additions directly into trimul (*_res).
     monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "256")

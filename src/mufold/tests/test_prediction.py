@@ -72,7 +72,7 @@ def test_binary_export_can_omit_npz(tmp_path):
     record = json.loads(manifest.path.read_text())["samples"][0]
     assert record["confidence"] is None
     assert record["structure"] == files.structure.name == "sample_0.bcif"
-    assert pdbx.BinaryCIFFile.read(files.structure).block["atom_site"].row_count == s.n_atom
+    assert pdbx.BinaryCIFFile.read(files.structure).block["atom_site"]["id"].as_array(int).size == s.n_atom
     assert "ranking_score" not in json.loads(files.summary.read_text())
 
 

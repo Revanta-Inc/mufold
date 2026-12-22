@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from highpairformer import jax as hpf_jax
 from safetensors.numpy import save_file
 from tensorferry import Pending, exists
 
@@ -57,7 +58,7 @@ def _available(name: str) -> bool:
     return {
         "boltz2": boltz2_tiny.store_available,
         "protenix2": lambda: weight("protenix2", "conformers.npz"),
-        "mol1": lambda: weight("mol1", "conformers.npz") and weight("protenix2", "conformers.npz"),
+        "mol1": lambda: weight("mol1", "conformers.npz"),
         "opendde": opendde_tiny.store_available,
         "promera": promera_tiny.store_available,
         "esmfold2": ef_default_ccd,
@@ -75,6 +76,11 @@ def _bioemu2_checkpoint() -> Path:
     dest = Path(td.name) / "test.safetensors"
     save_file({k.removeprefix("weight."): v for k, v in np.load(src).items() if k.startswith("weight.")}, str(dest))
     return dest
+
+
+def _load_bioemu2() -> Pending[Any]:
+    config = bioemu2_config.tiny_config()
+    return bioemu2.load_model(_bioemu2_checkpoint(), config=config, precision="fp32", sampler_precision="fp32")
 
 
 @functools.cache
@@ -267,12 +273,10 @@ PORTS: tuple[Port, ...] = (
     Port(
         "bioemu2",
         bioemu2,
-        functools.cache(
-            lambda: bioemu2.load_model(_bioemu2_checkpoint(), config=bioemu2_config.tiny_config()).result()
-        ),
+        functools.cache(lambda: hpf_jax.to_jax(_load_bioemu2().result())),
         lambda j: bioemu2_data.features_for_job(j, window_size=4),
         smiles=None,
-        pending_model=lambda: bioemu2.load_model(_bioemu2_checkpoint(), config=bioemu2_config.tiny_config()),
+        pending_model=_load_bioemu2,
     ),
 )
 

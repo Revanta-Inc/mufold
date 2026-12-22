@@ -77,13 +77,13 @@ from mufold.models.promera.tests import _tiny as pm_tiny
 from mufold.models.protenix2 import design as px_des
 from mufold.models.protenix2 import design_features as px_df
 from mufold.models.protenix2 import inputs as px_in
-from mufold.models.protenix2.data import ccd as px_ccd
 from mufold.models.protenix2.model import protenix as px_mod
 from mufold.models.simplefold2 import design as sf_des
 from mufold.models.simplefold2 import design_features as sf_df
 from mufold.models.simplefold2 import inference as sf_inf
 from mufold.models.simplefold2.tests import _tiny as sf_tiny
 from mufold.soft import rounded
+from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.tests._helpers import (
     BackboneLoss,
     one_hot_sequence,
@@ -93,17 +93,12 @@ from mufold.tests._helpers import (
 )
 from mufold.weights import path as weights_path
 
+PX_CONFORMERS = "mol1"  # Protenix2's own store is not hosted.
 MSA_DC, MSA_PX, K0 = (
     ">query\nDC\n>h1\nAC\n>h2\nDA\n",
     ">q\nMKTAYIAKQ\n>a\nMKTAYLAKQ\n>b\nMRTAYIAK-\n",
     jax.random.key(0),
 )
-
-
-@pytest.fixture(autouse=True, scope="module")
-def highest_precision():
-    with jax.default_matmul_precision("highest"):
-        yield
 
 
 def _oh(s: str) -> jax.Array:
@@ -182,7 +177,7 @@ def _store_ok(port: str) -> bool:
         return True
     if port == "protenix2":
         try:
-            return bool(exists(weights_path(*px_ccd.CONFORMER_STORE)))
+            return bool(exists(weights_path(PX_CONFORMERS, "conformers.npz")))
         except Exception:
             return False
     return bool(
@@ -236,7 +231,7 @@ def _model(port: str, variant: str = "default") -> Any:
 def _tmpl(port: str) -> Any:
     _require(port)
     return {
-        "protenix2": px_df.build_atom_templates,
+        "protenix2": lambda: px_df.build_atom_templates(conformer_namespace=PX_CONFORMERS),
         "opendde": od_df.build_atom_templates,
         "promera": pm_df.build_atom_templates,
         "esmfold2": lambda: ef_df.build_atom_templates(_ef_ccd()),
@@ -248,7 +243,9 @@ def _job(port: str, binder: str | None = None, **kw):
     if port == "protenix2":
         msa = MSA_PX if kw.get("msa", True) else None
         return protenix2.features_for_job(
-            Assembly((Protein("MKTAYIAKQ", unpaired_msa=msa), Protein(binder or "WWWG"), Ligand("ATP"))), False
+            Assembly((Protein("MKTAYIAKQ", unpaired_msa=msa), Protein(binder or "WWWG"), Ligand("ATP"))),
+            ref_pos_augment=False,
+            conformer_namespace=PX_CONFORMERS,
         )
     if port == "opendde":
         return opendde.features_for_job(Assembly((Protein("DC", unpaired_msa=kw.get("msa")), Protein(binder or "WWW"))))
@@ -257,10 +254,8 @@ def _job(port: str, binder: str | None = None, **kw):
         b = promera.features_for_job(asm, rng=_CenteredRNG())  # ty: ignore[invalid-argument-type]
         return b.features, b.host
     if port == "bioemu2":
-        t, b = kw.get("target", "DC"), binder or "GW"
-        return b2_data.features_for_job(
-            b2_data.Assembly([b2_data.Protein(t, ids="T"), b2_data.Protein(b, ids="B")]), window_size=4
-        )
+        pair = Assembly((Protein(kw.get("target", "DC"), ids="T"), Protein(binder or "GW", ids="B")))
+        return b2_data.features_for_job(pair, window_size=4)
     pair = [Protein(binder or "WARCK", ids="B"), Protein("DCEN", ids="T")]
     pair = pair if kw.get("bf", False) else pair[::-1]
     lig = (Ligand("EDO" if port == "esmfold2" else "ATP", ids="L"),) if kw.get("lig", True) else ()
@@ -948,8 +943,7 @@ def test_stopped_recycles_and_checkpointing(port):
         for r in (False, True)
     }
     for s in (False, True):
-        for a, b in zip(res[s, False], res[s, True], strict=True):
-            np.testing.assert_allclose(a, b, rtol=1e-4, atol=2e-5)
+        jax.tree.map(functools.partial(np.testing.assert_allclose, rtol=1e-4, atol=2e-5), res[s, False], res[s, True])
     np.testing.assert_allclose(res[True, True][0][0], res[False, True][0][0], rtol=1e-6, atol=1e-6)
     assert not np.allclose(res[True, True][1], res[False, True][1], rtol=1e-3, atol=1e-6)
     _assert_grad(res[True, True][1])
@@ -978,7 +972,8 @@ def test_unbound_target_rows_and_early_validation(port):
                 bz_des.BoltzDesignLoss(m, f, r, output_loss=o)
     elif port == "protenix2":
         base = protenix2.features_for_job(
-            Assembly((Protein("MKTAYIAKQ"), Protein("WWWGKL", unpaired_msa=">q\nWWWGKL\n>h\nWWWAKL\n"))), False
+            Assembly((Protein("MKTAYIAKQ"), Protein("WWWGKL", unpaired_msa=">q\nWWWGKL\n>h\nWWWAKL\n"))),
+            conformer_namespace=PX_CONFORMERS,
         )
         with pytest.raises(ValueError, match="query copies and gaps"):
             px_df.ProtenixDesignFeatures(

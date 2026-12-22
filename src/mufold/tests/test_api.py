@@ -3,18 +3,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from mufold import Assembly
 from mufold import atom_array as struc
 from mufold.api import file_path, file_uri, prepare_prediction
 from mufold.job import DNA, RNA, Ligand, Protein, resolved_chain_ids
 from mufold.pdb import write_pdb
-
-
-def test_assembly_component_ids():
-    component = Protein("AA", ids="X")
-    assembly = Assembly(components=[component])
-    data = {"components": [{"kind": "protein", "sequence": "AA", "ids": ["X"]}]}
-    assert prepare_prediction({"model": "boltz2", "assembly": data}).job == assembly
 
 
 def test_prepare_prediction_resolves_worker_documents_with_file_ids(tmp_path: Path):

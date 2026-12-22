@@ -3,7 +3,6 @@ import io
 import numpy as np
 import pytest
 
-import mufold
 from mufold.atom_array import (
     Atom,
     AtomArray,
@@ -20,9 +19,7 @@ from mufold.models.alphafold2.data.templates import _align_semiglobal
 from mufold.pdb import read_pdb, write_pdb
 
 
-def test_top_level_export_and_edge_cases():
-    assert mufold.AtomArray is AtomArray
-
+def test_edge_cases():
     # filter_polymer breaks across non-polymers (HOH) and never marks HOH True.
     bridged = array(
         [
