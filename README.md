@@ -33,7 +33,7 @@ uv add "mufold[mlx]"
 
 Pick the extra for your machine (use `mufold[<extra>,cli]` for the CLI, or `mufold[<extra>]` for the library):
 
-- **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs folding, ESM-C, ensembles, steering, design, and `tmol` Metal stages on MLX (`bf16` default, `precision="fp32"` supported; stages compile lazily on first call). `mpnn`, `proton_potts`, and `esm2` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere. On 16 GB Macs, ESMFold2.1-Fast is tight because ESM-C 6B alone is ~11.8 GiB, so either start with Boltz-2 (~1.4 GB) or use the embed-then-unload pattern in the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md).
+- **Apple Silicon (`mlx`)**: `uv tool install "mufold[mlx,cli]"` — runs folding, ESM-C, ESM2, ensembles, steering, design, and `tmol` Metal stages on MLX (`bf16` default, `precision="fp32"` supported; stages compile lazily on first call). `mpnn` and `proton_potts` run on CPU JAX; set `HIGHPAIRFORMER_MLX=0` to force CPU JAX everywhere. On 16 GB Macs, ESMFold2.1-Fast is tight because ESM-C 6B alone is ~11.8 GiB, so either start with Boltz-2 (~1.4 GB) or use the embed-then-unload pattern in the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md).
 - **NVIDIA GPU, Linux `x86_64` (`cuda13`)**: `uv tool install "mufold[cuda13,cli]"` — bundles JAX with `highpairformer[cuda]` (cuEquivariance fused triangle kernels and Triton; requires CUDA 13 / PTX 9.x; ARM64 NVIDIA hosts fall back to XLA).
 - **CPU only**: `uv tool install "mufold[cli]"` (or `uv add mufold` for the library).
 
