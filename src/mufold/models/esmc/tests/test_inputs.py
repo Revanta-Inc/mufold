@@ -8,16 +8,18 @@ import pytest
 
 from mufold.models.esmc import (
     EsmcForSequenceClassification,
-    EsmcSequenceClassifierOutput,
     EsmcTokenizer,
     amino_acid_probabilities,
 )
 from mufold.models.esmc.layers import EsmcMultiHeadAttention
+from mufold.nn.precision import autocast
 
 from .test_parity import CONFIG, close, fixture, load, masked_lm, sae_layer
 
+pytestmark = pytest.mark.usefixtures("fp32_reference")
 
-def test_one_hot_sequences_and_inputs_embeds_reproduce_hard_tokens():
+
+def test_one_hot_sequences_and_inputs_embeds_reproduce_hard_tokens(on_cpu):
     model = masked_lm()
     ids = jnp.asarray(fixture("masked_lm")["in.input_ids"])
     mask = ids != 1
@@ -51,7 +53,7 @@ def test_mask_and_sequence_ids_are_combined_as_in_reference():
     close(combined, folded)
 
 
-def test_sdpa_all_masked_queries_are_zero_with_finite_zero_gradients():
+def test_sdpa_all_masked_queries_are_zero_with_finite_zero_gradients(on_cpu):
     module = load(EsmcMultiHeadAttention(32, 4, key=jax.random.key(0)), fixture("attention"))
     x = jnp.asarray(fixture("attention")["in.x"])
     mask = jnp.zeros((2, 1, 1, 7), bool)
@@ -101,6 +103,8 @@ def test_tokenizer_truncation_padding_and_empty_sequence():
     assert tokenizer.decode([0, 5, 23, 2], skip_special_tokens=True) == "A C"
     with pytest.raises(ValueError, match="padding"):
         tokenizer(["ACD", "A"], return_tensors="jax")
+    with pytest.raises(ValueError, match="padding must be"):
+        tokenizer(["ACD", "A"], padding="longets")
 
 
 @pytest.mark.parametrize(
@@ -118,26 +122,22 @@ def test_tokenizer_padding_strategies(padding, lengths):
     assert [len(row) for row in out["input_ids"]] == lengths
 
 
-def test_tokenizer_rejects_an_unknown_padding_strategy():
-    with pytest.raises(ValueError, match="padding must be"):
-        EsmcTokenizer()(["A", "AC"], padding="longets")
-
-
-@pytest.mark.parametrize("problem", ["regression", "multi_label_classification"])
-def test_classification_losses_and_explicit_dropout_key(problem):
+@pytest.mark.parametrize("problem", ["regression", "single_label_classification", "multi_label_classification"])
+def test_classification_losses_are_fp32_under_bf16_and_dropout_applies(problem):
     config = replace(CONFIG, num_labels=3, problem_type=problem, classifier_dropout=0.2)
     model = EsmcForSequenceClassification(config, key=jax.random.key(0))
-    ids = jnp.asarray(fixture("masked_lm")["in.input_ids"])
-    targets = jnp.asarray([[1.0, 0.0, 0.4], [0.0, 1.0, 0.2]])
-    out = model(ids, labels=targets)
-    assert isinstance(out, EsmcSequenceClassifierOutput)
+    ids = jnp.asarray([[0, 5, 6, 7, 8, 2], [0, 9, 10, 2, 1, 1]])
+    labels = jnp.asarray([1, 2]) if problem.startswith("single") else jnp.asarray([[1.0, 0.0, 0.4], [0.0, 1.0, 0.2]])
+    with autocast(jnp.bfloat16):
+        out = model(ids, labels=labels)
+        trained = model(ids, inference=False, key=jax.random.key(1))
+    assert out.logits.dtype == jnp.bfloat16
+    logits = np.asarray(out.logits, np.float32)
     if problem == "regression":
-        expected = jnp.mean((out.logits - targets) ** 2)
+        expected = np.mean((logits - labels) ** 2)
+    elif problem == "single_label_classification":
+        expected = np.mean(np.logaddexp.reduce(logits, axis=-1) - logits[np.arange(2), labels])
     else:
-        expected = jnp.mean(
-            jnp.maximum(out.logits, 0) - out.logits * targets + jnp.log1p(jnp.exp(-jnp.abs(out.logits)))
-        )
-    close(out.loss, expected)
-    trained = eqx.filter_jit(model)(ids, inference=False, key=jax.random.key(1))
-    assert isinstance(trained, EsmcSequenceClassifierOutput)
+        expected = np.mean(np.logaddexp(0, logits) - logits * labels)
+    np.testing.assert_allclose(out.loss, expected, rtol=1e-6)
     assert not np.allclose(trained.logits, out.logits)
