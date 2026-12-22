@@ -33,6 +33,23 @@ def test_glycoprotein_covalent_bond_displaces_leaving_atoms():
     assert np.abs(f["token_bonds_laplacian"][-28:]).max() > 0.1
 
 
+def test_identical_chains_share_an_entity():
+    split = features_for_job(
+        Assembly([Protein("ACD", ids="A"), Ligand("GOL", ids="C"), Protein("ACD", ids="B"), Ligand("GOL", ids="D")])
+    )
+    assert split.prot_seq.count(":") == 3
+    for name, expected in (("entity_id", [0, 1, 0, 1]), ("sym_id", [0, 0, 1, 1]), ("asym_id", [0, 1, 2, 3])):
+        np.testing.assert_array_equal(split.features[name], np.repeat(expected, [3, 6, 3, 6]), err_msg=name)
+
+    crosslinked = features_for_job(
+        Assembly(
+            [Protein("ACDC", ids="A"), Ligand("BME", ids="B")],
+            bonds=[Bond(("A", 2, "SG"), ("B", 1, "C1")), Bond(("A", 4, "SG"), ("B", 1, "C2"))],
+        )
+    ).features
+    np.testing.assert_array_equal(crosslinked["sym_id"][:14], crosslinked["asym_id"][:14])
+
+
 def test_msa_parsing_sampling_and_e1_tokenization():
     a3m = ">q\nMKTAY\n>h1\nM-TaaAY\n>h2\nMKSAY\n>h3\nMKTA-\n"
     arr = parse_a3m_text(a3m)
