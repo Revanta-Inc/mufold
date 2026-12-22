@@ -1,10 +1,13 @@
 import numpy as np
 import pytest
 
+from mufold import AtomArray
+from mufold.atom_array import concatenate
 from mufold.cif import cif_file
-from mufold.models.proton_potts import from_atom_array, from_cif
+from mufold.models.proton_potts import TOKENS, from_atom_array, from_cif
 from mufold.models.proton_potts.tests.fixture_input import atoms
 from mufold.models.proton_potts.tests.test_parity import DATA
+from mufold.tests._helpers import synthetic_backbone_atoms
 
 
 def test_feature_pipeline_matches_upstream_fields():
@@ -22,6 +25,23 @@ def test_feature_pipeline_matches_upstream_fields():
     assert inp.insertion_codes[:2] == ("", "A")
     assert inp.residue_ids[:2] == (10, 10)
     np.testing.assert_array_equal(inp.features.designed_mask, [True, True, True, False, False, False])
+
+
+def test_only_polymer_residues_are_rows_and_numbering_gaps_are_not_indexed():
+    protein = synthetic_backbone_atoms("AMGGK", chain_id="A")
+    protein.res_name = np.asarray(["ALA", "MSE", "UNK", "SEP", "LYS"])[protein.res_id - 1]
+    protein.res_id[protein.res_name == "LYS"] = 9
+    other = AtomArray(4)
+    other.coord[:] = 0
+    other.chain_id[:] = "A"
+    other.res_id[:] = [10, 11, 12, 13]
+    other.res_name[:] = ["HOH", "UNK", "CA", "GLU"]
+    other.atom_name[:] = ["O", "CA", "CA", "CA"]
+    other.hetero[:] = True
+    inp = from_atom_array(concatenate([protein, other]))
+    assert [TOKENS[i] for i in inp.features.sequence] == ["ALA", "MET", "UNK", "LYS"]
+    assert inp.residue_ids == (1, 2, 3, 9)
+    np.testing.assert_array_equal(inp.features.residue_idx, [0, 1, 2, 3])
 
 
 def test_cif_input_preserves_residue_order_and_explicit_states(tmp_path):

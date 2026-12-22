@@ -7,6 +7,7 @@ import tensorferry as tf
 from tensorferry.cache import CacheLike
 
 from mufold import AtomArray
+from mufold.models.proton_potts.alphabet import TITRATABLE
 from mufold.models.proton_potts.label_features import FeatureTable, titratable_features
 from mufold.models.proton_potts.label_weights import CATEGORIES, FILENAME, KINDS, N_FOLDS, OPERATING_POINTS
 from mufold.weights import checkpoint_path
@@ -124,7 +125,10 @@ class ProtonLabeler:
         return sorted(calls, key=lambda c: c[:3])
 
     def annotate(self, atoms: AtomArray) -> AtomArray:
-        """Copy of ``atoms`` with a per-atom ``protonation_label`` annotation, as ``from_atom_array`` reads."""
+        """Copy of ``atoms`` with a per-atom ``protonation_label`` annotation, as ``from_atom_array`` reads.
+
+        Residues whose titratable atoms are missing keep their plain name as the label.
+        """
         tokens = {c[:4]: c.token for c in self.label(atoms)}
         residues = zip(
             (str(c).strip() or "A" for c in atoms.chain_id), atoms.res_id, atoms.ins_code, atoms.res_name, strict=True
@@ -132,7 +136,10 @@ class ProtonLabeler:
         labeled = atoms.copy()
         labeled.set_annotation(
             "protonation_label",
-            np.array([tokens.get((c, int(r), str(i), str(n)), "") for c, r, i, n in residues], "U5"),
+            np.array(
+                [tokens.get((c, int(r), str(i), str(n)), n if n in TITRATABLE else "") for c, r, i, n in residues],
+                "U5",
+            ),
         )
         return labeled
 

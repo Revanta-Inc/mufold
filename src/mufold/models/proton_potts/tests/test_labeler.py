@@ -4,11 +4,12 @@ import numpy as np
 import pytest
 
 from mufold import AtomArray
-from mufold.models.proton_potts import from_atom_array
+from mufold.models.proton_potts import TOKENS, from_atom_array
 from mufold.models.proton_potts.convert_labeler import convert
 from mufold.models.proton_potts.label_features import FeatureTable
 from mufold.models.proton_potts.label_weights import CATEGORIES, OPERATING_POINTS
 from mufold.models.proton_potts.labeler import ProtonLabeler, TreeEnsemble, discretize, encode
+from mufold.tests._helpers import synthetic_backbone_atoms
 
 
 def stumps(splits, bias=0.0, logistic=False, columns=("f0", "f1"), n_categorical=0):
@@ -82,6 +83,18 @@ def test_encode_pins_categorical_codes_and_imputes_missing_numerics():
 )
 def test_discretization_rule(p, sd, metal, stem, expected):
     assert discretize(p, sd, metal, stem, *OPERATING_POINTS["his" if stem == "HIS" else "acid"]) == expected
+
+
+def test_labels_count_selenomethionine_and_keep_plain_names_without_side_chain_atoms():
+    atoms = synthetic_backbone_atoms("MHD", chain_id="A")
+    histidine = atoms.res_name == "HIS"
+    atoms.atom_name[histidine] = ["N", "CA", "C", "NE2", "ND1"]
+    atoms.res_name[atoms.res_name == "MET"] = "MSE"
+    crowded = stumps([(0, 12.0, 0.0, 1.0)], columns=("dens8",))
+    labeler = ProtonLabeler({"his": (crowded,)})
+    assert [call.token for call in labeler.label(atoms)] == ["HIS-P"]
+    inp = from_atom_array(atoms, labeler=labeler)
+    assert [TOKENS[i] for i in inp.features.sequence] == ["MET", "HIS-P", "ASP"]
 
 
 def test_conversion_checks_pickle_digests_before_unpickling(tmp_path):
