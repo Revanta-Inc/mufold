@@ -28,7 +28,7 @@ PROTEIN_RESTYPES = (
     "TYR",
     "VAL",
 )
-MODIFIED_RESTYPES = {"MSE": "MET", "SEC": "CYS", "PYL": "LYS"}
+MODIFIED_RESTYPES = {"SEC": "CYS", "PYL": "LYS"}
 
 # Backbone first (N, CA, C, O), then sidechain heavy atoms.
 _BACKBONE = ("N", "CA", "C", "O")

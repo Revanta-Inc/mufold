@@ -86,9 +86,27 @@ def test_water_is_not_a_target_residue(chain):
         np.testing.assert_array_equal(actual[key], value, err_msg=key)
 
 
-def _scaffold(structure: AtomArray, end: int, total_length: Range | None = None) -> MotifScaffolding:
+def _second_residue(name: str, atom: str, element: str) -> AtomArray:
+    atoms = BINDER.target.copy()
+    atoms.res_name[2:4], atoms.atom_name[3], atoms.element[3] = name, atom, element
+    return atoms
+
+
+@pytest.mark.parametrize("condition", [lambda atoms: replace(BINDER, target=atoms), lambda atoms: _scaffold(atoms, 3)])
+def test_selenomethionine_conditions_like_methionine(condition):
+    met, mse = (
+        features_from_condition(
+            condition(_second_residue(*residue)), representation="atom14", rng=np.random.default_rng(0)
+        )
+        for residue in (("MET", "SD", "S"), ("MSE", "SE", "SE"))
+    )
+    for key, value in met.items():
+        np.testing.assert_array_equal(mse[key], value, err_msg=key)
+
+
+def _scaffold(structure: AtomArray, end: int) -> MotifScaffolding:
     motif = Motif(structure, (Span("T", 1, end),))
-    return MotifScaffolding((motif,), (Gap(Range(0, 10)), Place(0)), total_length)
+    return MotifScaffolding((motif,), (Gap(Range(0, 10)), Place(0)))
 
 
 def _with_insertion() -> AtomArray:
@@ -101,7 +119,6 @@ def _with_insertion() -> AtomArray:
 @pytest.mark.parametrize(
     ("condition", "match"),
     [
-        (_scaffold(BINDER.target, 3, Range(2, 2)), "total_length is shorter than the motifs"),
         (_scaffold(_with_water("T"), 4), "no protein residue T4"),
         (_scaffold(_with_insertion(), 2), "T2 differ only by insertion code"),
         (replace(BINDER, target=_with_insertion(), interface=()), "T2 differ only by insertion code"),
