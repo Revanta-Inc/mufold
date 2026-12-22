@@ -12,6 +12,7 @@ from mufold.atom_array import (
     array,
     connect_via_residue_names,
     filter_polymer,
+    mse_to_met,
     to_rdkit_mol,
 )
 from mufold.cif import read_cif
@@ -62,6 +63,22 @@ def test_edge_cases():
 
     # Semi-global alignment returns empty alignment (score 0) when all non-empty alignments score < 0.
     assert _align_semiglobal("WWWWW", "DDDDD") == []
+
+
+def test_mse_to_met_changes_only_selenomethionine_and_not_the_input():
+    atoms = array(
+        [
+            Atom([0, 0, 0], res_id=1, res_name="MSE", atom_name="SE", element="SE", hetero=True),
+            Atom([3, 0, 0], res_id=2, res_name="SEP", atom_name="P", element="P", hetero=True),
+        ]
+    )
+    met = mse_to_met(atoms)
+    assert met.res_name.tolist() == ["MET", "SEP"]
+    assert met.atom_name.tolist() == ["SD", "P"]
+    assert met.element.tolist() == ["S", "P"]
+    assert met.hetero.tolist() == [False, True]
+    assert atoms.res_name[0] == "MSE"
+    assert atoms.hetero[0]
 
 
 def test_pdb_altloc_and_blank_element_inference():

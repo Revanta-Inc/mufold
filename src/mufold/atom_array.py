@@ -858,6 +858,7 @@ def mse_to_met(atoms: AtomArray) -> AtomArray:
     atoms = atoms.copy()
     selenium = mse & (atoms.atom_name == "SE")
     atoms.res_name[mse] = "MET"
+    atoms.hetero[mse] = False
     atoms.atom_name[selenium] = "SD"
     atoms.element[selenium] = "S"
     return atoms
