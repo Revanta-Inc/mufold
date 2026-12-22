@@ -282,8 +282,8 @@ class Prediction(RankedPrediction):
                     if field.name not in {"plddt", "plddt_per_atom", "pae", "pde"}
                 },
                 components=self.job.components,
-                chain_ptm=np.diag(summary.pair_chains_iptm),
-                chain_pair_iptm=summary.pair_chains_iptm.T,
+                chain_ptm=self.confidence.chain_ptm[i],
+                chain_pair_iptm=self.confidence.chain_pair_iptm[i],
                 token_chain_index=self.job.asym_id,
             )
             for i, summary in enumerate(self.summaries)
@@ -434,7 +434,7 @@ def _confidence_outputs(
 ) -> ConfidenceOutputs:
     real_tokens = np.asarray(job.token_mask, dtype=bool)
     real_atoms = np.asarray(job.atom_mask, dtype=bool)
-    chain_pair_iptm = np.stack([s.pair_chains_iptm for s in summaries])
+    chain_pair_iptm = np.stack([s.pair_chains_iptm.T for s in summaries])  # [aligned][scored]
     chain_ptm = np.diagonal(chain_pair_iptm, axis1=-2, axis2=-1).copy()
     plddt_logits = confidence.get("plddt_logits")
     resolved_logits = confidence.get("resolved_logits")
