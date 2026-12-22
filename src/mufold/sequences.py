@@ -140,6 +140,7 @@ def fetch_pdb(
 
     proteins: dict[str, str] = {}
     aliases: dict[str, tuple[str, str]] = {}
+    label_aliases: dict[str, tuple[str, str]] = {}
     for entity in entry.get("polymer_entities") or ():
         ids = entity.get("rcsb_polymer_entity_container_identifiers") or {}
         poly = entity.get("entity_poly") or {}
@@ -149,9 +150,10 @@ def fetch_pdb(
         labels = ids.get("asym_ids") or auths
         for i, auth in enumerate(auths):
             label = labels[i] if i < len(labels) else auth
-            aliases[label] = aliases[auth] = (auth, ptype)
+            aliases[auth] = label_aliases[label] = (auth, ptype)
             if ptype.lower().startswith("polypeptide"):
                 proteins[auth] = seq
+    aliases = label_aliases | aliases
 
     if chains is None:
         if not proteins:

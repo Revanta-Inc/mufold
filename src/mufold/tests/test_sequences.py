@@ -37,6 +37,18 @@ _PDB = {
             },
         ]
     },
+    "6MJJ": {
+        "polymer_entities": [
+            {
+                "rcsb_polymer_entity_container_identifiers": {"asym_ids": ["C"], "auth_asym_ids": ["A"]},
+                "entity_poly": {"type": "polypeptide(L)", "pdbx_seq_one_letter_code_can": "AAAA"},
+            },
+            {
+                "rcsb_polymer_entity_container_identifiers": {"asym_ids": ["A"], "auth_asym_ids": ["C"]},
+                "entity_poly": {"type": "polypeptide(L)", "pdbx_seq_one_letter_code_can": "GGGG"},
+            },
+        ]
+    },
     "8HNI": {
         "polymer_entities": [
             {
@@ -91,6 +103,7 @@ def test_uniprot_and_pdb_fetching():
     assert fetch_pdb("4HHB", chains="B,A", residues="1-5", client=client) == {"B": "VHLTP", "A": "VLSPA"}
     assert fetch_pdb("8HNI", client=client) == {"H": "MKTAYIAKQRQISFVKSHFSRQ"}
     assert fetch_pdb("8HNI", chains="A", client=client) == {"H": "MKTAYIAKQRQISFVKSHFSRQ"}
+    assert fetch_pdb("6MJJ", chains="A,C", client=client) == {"A": "AAAA", "C": "GGGG"}
 
     with pytest.raises(ValueError, match="not a protein"):
         fetch_pdb("8HNI", chains="D", client=client)
