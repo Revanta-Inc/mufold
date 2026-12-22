@@ -43,6 +43,7 @@ _NUCLEIC = ("dna", "rna")
 _PURINES = ("DA", "DG", "A", "G")
 _PYRIMIDINES = ("DC", "DT", "C", "U")
 _UNKNOWN_NUCLEOTIDES = ("DN", "N")
+_C_TERMINAL_CAPS = ("NME", "NH2")
 _MAX_SMILES_LIGANDS = 99
 
 
@@ -267,17 +268,17 @@ def _polymer(
     cyclic: bool = False,
 ) -> _Atoms:
     atoms = _Atoms.concat([_residue(code, i + 1, namespace, custom) for i, code in enumerate(codes)])
-    # ``ccd._connect_inter_residue``: C-N between protein residues, O3'-P between nucleotides.
     links = []
-    for i in range(len(codes) - 1):
-        here, there = _mol_type(codes[i], namespace, custom), _mol_type(codes[i + 1], namespace, custom)
-        if here == "protein" and there == "protein":
+    for i, (code, following) in enumerate(itertools.pairwise(codes), start=1):
+        here, there = _mol_type(code, namespace, custom), _mol_type(following, namespace, custom)
+        capped = (i == 1 and code == "ACE") or (i == len(codes) - 1 and following in _C_TERMINAL_CAPS)
+        if capped or here == there == "protein":
             names = ("C", "N")
         elif here in _NUCLEIC and there in _NUCLEIC:
             names = ("O3'", "P")
         else:
             continue
-        a, b = _first(atoms, i + 1, names[0]), _first(atoms, i + 2, names[1])
+        a, b = _first(atoms, i, names[0]), _first(atoms, i + 1, names[1])
         if a is not None and b is not None:
             links.append((a, b))
     if cyclic:
@@ -289,17 +290,7 @@ def _polymer(
                 f"or {names[1]!r} on residue 1"
             )
         links.append((a, b))
-    # ``_add_bonds_to_terminal_residues``: caps the CCD types as ligands.
-    caps = []
-    if codes[0] == "ACE":
-        a, b = _first(atoms, 1, "C"), _first(atoms, 2, "N")
-        if a is not None and b is not None:
-            caps.append((a, b))
-    if codes[-1] == "NME":
-        a, b = _first(atoms, len(codes) - 1, "C"), _first(atoms, len(codes), "N")
-        if a is not None and b is not None:
-            caps.append((a, b))
-    atoms.bonds = np.concatenate([atoms.bonds, np.array(links + caps, np.int64).reshape(-1, 2)])
+    atoms.bonds = np.concatenate([atoms.bonds, np.array(links, np.int64).reshape(-1, 2)])
 
     bond_count: dict[int, int] = {}
     for a, b in links:

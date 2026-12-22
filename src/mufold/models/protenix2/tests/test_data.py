@@ -63,6 +63,20 @@ def test_polymer_leaving_atoms():
 
 
 @needs_store
+@pytest.mark.parametrize("cap", ["NME", "NH2"])
+def test_terminal_caps_are_bonded_to_the_chain(cap):
+    job = features_for_job(Assembly([Protein("GMKAG", modifications=[Modification(1, "ACE"), Modification(5, cap)])]))
+    atoms = job.atom_array
+    token = {
+        (int(r), str(a)): int(t)
+        for r, a, t in zip(atoms.res_id, atoms.atom_name, job.features["atom_to_token_idx"], strict=True)
+    }
+    assert job.features["token_bonds"][token[1, "C"], token[2, "N"]] == 1
+    assert job.features["token_bonds"][token[4, "C"], token[5, "N"]] == 1
+    assert "OXT" not in atoms.atom_name
+
+
+@needs_store
 def test_augmentation_is_a_rigid_motion_per_conformer():
     still = features_for_job(COMPLEX, ref_pos_augment=False).features
     moved = features_for_job(COMPLEX, rng=np.random.default_rng(1)).features["ref_pos"]
