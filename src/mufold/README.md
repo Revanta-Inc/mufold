@@ -268,5 +268,5 @@ Model packages provide samplers and generator-specific input adapters:
   `mufold.models.genie3.search.MPNNAdapter(run)` supplies CA-only geometry. Both retain
   fixed motifs and target identities while selecting the reward's design rows.
 
-See the [RFD4](models/rfd4/README.md#binder-and-motif-search) and
+See the [RFD4](models/rfd4/README.md#trajectory-search) and
 [Genie3](models/genie3/README.md) search examples.
