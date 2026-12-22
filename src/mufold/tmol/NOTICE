@@ -61,11 +61,14 @@ JAX random stream. FastRelax follows tmol/relax/_fast_relax.py's MonomerRelax201
 ramp and best-repeat acceptance. Capture native stages with
 scripts/tmol/capture_fast_relax_reference.py.
 
+Disulfide geometry follows tmol/score/disulfide/potentials/potentials.hh with the
+parameters in tmol/database/default/scoring/disulfide.yaml.
+
 The JAX implementation replaces native scalar kernels and manual coordinate
 derivatives with pure energies and JAX autodiff, retaining analytic torsion
 derivatives at planar geometry. It covers beta2016's active terms for the
-supported canonical, uncrosslinked proteins and fixed-identity Cartesian
-FastRelax. Missing side-chain completion, constraints, kinematic relaxation,
-design, CUDA batch packing, crosslinks, and nonprotein chemistry remain outside
-the port. Unused chemistry-specific beta2016 terms are verified zero on all
-84 supported templates rather than silently approximated.
+supported canonical, uncrosslinked proteins and fixed-identity FastRelax.
+Missing side-chain completion, design, CUDA batch packing, crosslinked residue
+types, and nonprotein chemistry remain outside the port, and its restraints are
+not Tmol's constraints. Unused chemistry-specific beta2016 terms are verified
+zero on all 84 supported templates rather than silently approximated.

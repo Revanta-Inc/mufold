@@ -1,4 +1,4 @@
-"""Full-atom disulfide energy term (``dslf_fa13``, Rosetta/tmol 1.0.0 formulation)."""
+"""Full-atom disulfide energy term (``dslf_fa13``)."""
 
 from __future__ import annotations
 
@@ -18,34 +18,19 @@ from .nonbonded import database
 if TYPE_CHECKING:
     from .prepare import PreparedSystem
 
-# Canonical Rosetta dslf_fa13 full-atom geometry parameters (Leaver-Fay et al. / tmol 1.0.0):
-# SG-SG bond length (Angstroms)
-_D_MU = 2.022
-_D_SIGMA = 0.072
-# CB-SG-SG bond angle (radians, ~104.2 deg)
-_ANG_MU = 1.819
-_ANG_SIGMA = 0.088
-# CB-SG-SG-CB dihedral (chi_ss): bimodal near +/- 87 deg (+/- 1.52 rad)
-_SS_MUS = (-1.525, 1.515)
-_SS_KAPPAS = (12.5, 12.5)
-_SS_LOG_WEIGHTS = (-0.6931472, -0.6931472)
-# CA-CB-SG-SG dihedral (chi_2): trimodal near -60, +60, 180 deg
-_CS_MUS = (-1.0472, 1.0472, 3.1415927)
-_CS_KAPPAS = (6.0, 5.5, 5.0)
-_CS_LOG_WEIGHTS = (-0.75, -1.25, -1.42)
-# Shift so an ideal native disulfide scores ~ -1.25 REU (before weight scaling).
-_SCORE_SHIFT = 16.45
+# tmol/database/default/scoring/disulfide.yaml, homochiral rows
+_SHIFT, _TERM_WEIGHT = 2.0, 0.1
+_D_LOCATION, _D_SCALE, _D_SHAPE = 2.01, 0.08, 6.0
+_ANGLE_LOG_A, _ANGLE_KAPPA, _ANGLE_MU = -419.8120, 419.7, 1.8189
+# (log A, kappa, mu) per mixture component
+_SS_MIXTURE = ((-32.9599, 30.9053, -1.5026), (-23.3471, 20.9805, 1.6125))
+_CS_MIXTURE = ((-15.8644, 13.3778, -1.2601), (-16.9017, 13.6370, 1.3618), (-7.0219, 2.9327, -3.0115))
+_DENSITY_FLOOR = float(np.exp(-20.0))
 
 
-def _von_mises_nll(
-    phi: Array, mus: tuple[float, ...], kappas: tuple[float, ...], log_weights: tuple[float, ...]
-) -> Array:
-    dtype = phi.dtype
-    mu = jnp.asarray(mus, dtype)
-    kappa = jnp.asarray(kappas, dtype)
-    lw = jnp.asarray(log_weights, dtype)
-    logits = lw + kappa * jnp.cos(phi[..., None] - mu)
-    return -jax.scipy.special.logsumexp(logits, axis=-1)
+def _mixture_nll(phi: Array, mixture: tuple[tuple[float, float, float], ...]) -> Array:
+    log_a, kappa, mu = jnp.asarray(mixture, phi.dtype).T
+    return -jnp.log(_DENSITY_FLOOR + jnp.sum(jnp.exp(log_a + kappa * jnp.cos(phi[..., None] - mu)), axis=-1))
 
 
 class DisulfideScore(eqx.Module):
@@ -62,25 +47,14 @@ class DisulfideScore(eqx.Module):
         pts = coordinates[self.indices]  # [P, 6, 3]
         ca1, cb1, sg1, sg2, cb2, ca2 = (pts[:, k, :] for k in range(6))
 
-        # 1. SG-SG distance term
-        d_ss = _norm(sg1 - sg2)
-        e_dist = 0.5 * ((d_ss - _D_MU) / _D_SIGMA) ** 2
-
-        # 2. CB-SG-SG bond angles at both cysteines
-        ang1 = _angle(cb1 - sg1, sg2 - sg1)
-        ang2 = _angle(cb2 - sg2, sg1 - sg2)
-        e_ang = 0.5 * (((ang1 - _ANG_MU) / _ANG_SIGMA) ** 2 + ((ang2 - _ANG_MU) / _ANG_SIGMA) ** 2)
-
-        # 3. Dihedrals: CB1-SG1-SG2-CB2 (chi_ss) and CA-CB-SG-SG (chi_2, chi_2')
-        chi_ss = torsion(jnp.stack((cb1, sg1, sg2, cb2), axis=-2))
-        chi_cs1 = torsion(jnp.stack((ca1, cb1, sg1, sg2), axis=-2))
-        chi_cs2 = torsion(jnp.stack((ca2, cb2, sg2, sg1), axis=-2))
-        e_ss = _von_mises_nll(chi_ss, _SS_MUS, _SS_KAPPAS, _SS_LOG_WEIGHTS)
-        e_cs = _von_mises_nll(chi_cs1, _CS_MUS, _CS_KAPPAS, _CS_LOG_WEIGHTS) + _von_mises_nll(
-            chi_cs2, _CS_MUS, _CS_KAPPAS, _CS_LOG_WEIGHTS
-        )
-
-        return e_dist + e_ang + e_ss + e_cs + jnp.asarray(_SCORE_SHIFT, dtype)
+        z = (_norm(sg1 - sg2) - _D_LOCATION) / _D_SCALE
+        energy = 0.5 * z**2 - jnp.log(jax.scipy.special.erfc(-_D_SHAPE * z / 2**0.5) + _DENSITY_FLOOR)
+        for angle in (_angle(cb1 - sg1, sg2 - sg1), _angle(cb2 - sg2, sg1 - sg2)):
+            energy += -_ANGLE_LOG_A - _ANGLE_KAPPA * jnp.cos(angle - _ANGLE_MU)
+        energy += _mixture_nll(torsion(jnp.stack((cb1, sg1, sg2, cb2), axis=-2)), _SS_MIXTURE)
+        for quad in ((ca1, cb1, sg1, sg2), (ca2, cb2, sg2, sg1)):
+            energy += _mixture_nll(torsion(jnp.stack(quad, axis=-2)), _CS_MIXTURE)
+        return _TERM_WEIGHT * energy - _SHIFT
 
     def __call__(self, coordinates: Array) -> Array:
         return jnp.asarray(self.weight, coordinates.dtype) * jnp.sum(self.pair_energies(coordinates))
@@ -95,7 +69,7 @@ class DisulfideScore(eqx.Module):
         cutoff: float = 2.8,
         weight: float = 1.25,
     ) -> DisulfideScore:
-        """Build a DisulfideScore by auto-detecting CYS SG-SG pairs within ``cutoff`` or using ``pairs``."""
+        """Score the given residue-index ``pairs``, or pair each CYS with its closest unpaired SG within ``cutoff``."""
         if system.topology is None:
             raise ValueError("DisulfideScore.from_system requires system.topology")
         templates = database()["residues"]
@@ -119,15 +93,15 @@ class DisulfideScore(eqx.Module):
                     raise ValueError(f"disulfide pair ({r1}, {r2}) does not reference CYS residues with CA/CB/SG")
                 selected.append((r1, r2))
         else:
-            cys_res = sorted(cys_atoms)
-            for idx_a, r1 in enumerate(cys_res):
+            unpaired = sorted(cys_atoms)
+            while unpaired:
+                r1 = unpaired.pop(0)
                 sg1 = coords[cys_atoms[r1][2]]
-                for r2 in cys_res[idx_a + 1 :]:
-                    if abs(r2 - r1) < 2:
-                        continue
-                    sg2 = coords[cys_atoms[r2][2]]
-                    if float(np.linalg.norm(sg1 - sg2)) <= cutoff:
-                        selected.append((r1, r2))
+                near = [(float(np.linalg.norm(sg1 - coords[cys_atoms[r2][2]])), r2) for r2 in unpaired]
+                if near and min(near)[0] <= cutoff:
+                    r2 = min(near)[1]
+                    unpaired.remove(r2)
+                    selected.append((r1, r2))
 
         rows = [(*cys_atoms[r1], cys_atoms[r2][2], cys_atoms[r2][1], cys_atoms[r2][0]) for r1, r2 in selected]
         idx_arr = np.asarray(rows, np.int32).reshape(-1, 6)
