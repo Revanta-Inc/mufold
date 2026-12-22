@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mufold.models.nesso1.data import features_for_job
-    from mufold.models.nesso1.predict import (
+    from mufold.models.nesso1.inference import (
         Model,
         Prediction,
         affinity_of_sequence,
@@ -21,12 +21,12 @@ __all__ = [
 ]
 
 _EXPORTS = {
-    "Model": ("mufold.models.nesso1.predict", "Model"),
-    "Prediction": ("mufold.models.nesso1.predict", "Prediction"),
-    "affinity_of_sequence": ("mufold.models.nesso1.predict", "affinity_of_sequence"),
+    "Model": ("mufold.models.nesso1.inference", "Model"),
+    "Prediction": ("mufold.models.nesso1.inference", "Prediction"),
+    "affinity_of_sequence": ("mufold.models.nesso1.inference", "affinity_of_sequence"),
     "features_for_job": ("mufold.models.nesso1.data", "features_for_job"),
-    "load_model": ("mufold.models.nesso1.predict", "load_model"),
-    "predict": ("mufold.models.nesso1.predict", "predict"),
+    "load_model": ("mufold.models.nesso1.inference", "load_model"),
+    "predict": ("mufold.models.nesso1.inference", "predict"),
 }
 
 

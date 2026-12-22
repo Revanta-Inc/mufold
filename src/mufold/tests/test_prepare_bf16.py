@@ -116,8 +116,8 @@ def test_promera_rfd4_bioemu2_nesso1_prepare_bf16(on_cpu) -> None:
     from mufold.models.bioemu2.model import BioEmu2
     from mufold.models.bioemu2.predict import prepare as prepare_bioemu2
     from mufold.models.nesso1.config import nesso1
+    from mufold.models.nesso1.inference import prepare as prepare_nesso1
     from mufold.models.nesso1.model.nesso1 import Nesso1
-    from mufold.models.nesso1.predict import prepare as prepare_nesso1
     from mufold.models.promera.config import promera_2606
     from mufold.models.promera.inference import prepare as prepare_promera
     from mufold.models.promera.model import PromeraModel

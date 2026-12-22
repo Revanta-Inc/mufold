@@ -11,8 +11,8 @@ import pytest
 from mufold.convert import load_weights
 from mufold.models.nesso1.config import InferenceConfig, nesso1
 from mufold.models.nesso1.distogram import compute_expected_distance
+from mufold.models.nesso1.inference import Model, crop_size, predict
 from mufold.models.nesso1.model.nesso1 import Nesso1
-from mufold.models.nesso1.predict import Model, crop_size, predict
 from mufold.models.nesso1.tests._fixtures import fixture_path, needs
 from mufold.weights import repo_path
 
