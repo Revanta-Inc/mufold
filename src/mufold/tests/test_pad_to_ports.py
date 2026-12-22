@@ -31,6 +31,7 @@ from mufold.models.protenix2 import data as px_data
 from mufold.models.protenix2 import inference as px_inf
 from mufold.models.protenix2.inputs import representative_atoms as px_rep_atoms
 from mufold.models.protenix2.model.protenix import TrunkDraws as PxDraws
+from mufold.models.protenix2.tests._tiny import tiny_model as _px_model
 from mufold.nn.alphafold3.embedders import recycle_pair
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.precision import autocast
@@ -64,15 +65,6 @@ def _cached(key: str, build: Callable[[], Any], skip: str | None = None) -> Any:
     if not ok:
         pytest.skip(val)
     return val
-
-
-def _px_model():
-    def _load():
-        from mufold.models.protenix2.tests._tiny import tiny_model
-
-        return tiny_model()
-
-    return _cached("model:protenix2", _load, "no protenix2 conformer store")
 
 
 def _ef_model(kind: str = "experimental"):
@@ -147,6 +139,7 @@ PORT_MAP: dict[str, _Port] = {
         ("token_mask", "atom_mask", None, "msa_row_mask"),
         _px_model,
         Assembly((Protein("MKTAYIAK", unpaired_msa=A3M), Protein("GSHMEELL"), Ligand("ATP"))),
+        featurize=ALL_ATOM_FEATURIZERS["mol1"],  # Protenix2's own conformers are not hosted.
         tol=1e-5,
         unpad=px_data.unpad_features,
     ),
