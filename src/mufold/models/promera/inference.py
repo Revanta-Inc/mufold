@@ -597,7 +597,6 @@ def _predict(
         summarize_sample(
             pae=pae[i],
             plddt=plddt[i],
-            pae_logits=None if pae_logits is None else pae_logits[i],
             contact_logits=contact_logits[i],
             pred_dist=pred_dist[i],
             asym_id=asym_id,

@@ -1,7 +1,10 @@
 from dataclasses import dataclass, field
+from itertools import combinations
 
 import numpy as np
-from scipy.special import expit, softmax
+from scipy.special import expit
+
+from mufold.nn.alphafold3.confidence import compute_iptm, compute_ptm
 
 __all__ = ["ContactStats", "Summary", "compute_contact_stats", "compute_ipsae", "rank_samples", "summarize_sample"]
 
@@ -55,11 +58,6 @@ def rank_samples(summaries: "list[Summary] | tuple[Summary, ...]") -> np.ndarray
     return np.argsort(-np.asarray([s.ranking_score for s in summaries], np.float64), kind="stable")
 
 
-def tm_function(d: np.ndarray, n_res: int) -> np.ndarray:
-    d0 = 1.24 * (max(n_res, 19) - 15) ** (1 / 3) - 1.8
-    return 1 / (1 + (d / d0) ** 2)
-
-
 def _ipsae_d0(n: float) -> float:
     n = float(max(n, 0))
     d0 = 1.24 * (n - 15) ** (1 / 3) - 1.8 if n > 27 else 1.0
@@ -99,61 +97,30 @@ def compute_ipsae(
 def summarize_sample(
     pae: np.ndarray,
     plddt: np.ndarray,
-    pae_logits: np.ndarray | None,
     contact_logits: np.ndarray,
     pred_dist: np.ndarray,
     asym_id: np.ndarray,
     frame_mask: np.ndarray,
     msa_depth: dict[str, int] | None = None,
     *,
-    ptm_arr: np.ndarray | None = None,
-    pair_ptm_arr: np.ndarray | None = None,
+    ptm_arr: np.ndarray,
+    pair_ptm_arr: np.ndarray,
 ) -> Summary:
-    pae_value = np.arange(0.25, 32, 0.5)
     asym_id = np.asarray(asym_id)
     frame_mask = np.asarray(frame_mask, dtype=bool)
-    n_res = len(asym_id)
-    if ptm_arr is None:
-        if pae_logits is None:
-            raise ValueError("summarize_sample requires pae_logits or ptm_arr")
-        ptm_arr = (softmax(pae_logits, axis=-1) * tm_function(pae_value, n_res)).sum(-1)
-    unique_ids = np.unique(asym_id)
-    diff_chain = asym_id[:, None] != asym_id[None, :]
-    iptm = None
-    if len(unique_ids) > 1:
-        iptm_vec = (ptm_arr * diff_chain).sum(-1) / diff_chain.sum(-1)
-        iptm = float(iptm_vec[frame_mask].max())
-    chain_ptm: dict[str, float] = {}
-    chain_pair_iptm: dict[ChainPair, float] = {}
-    for i1 in unique_ids:
-        for i2 in unique_ids:
-            if i1 > i2:
-                continue
-            sel = (asym_id == i1) | (asym_id == i2)
-            sel_frames = frame_mask[sel]
-            if not sel_frames.any():
-                continue
-            sz = int(sel.sum())
-            if pair_ptm_arr is not None:
-                sub_ptm = pair_ptm_arr[sel][:, sel]
-            else:
-                if pae_logits is None:
-                    raise ValueError("summarize_sample requires pae_logits or pair_ptm_arr")
-                sub = pae_logits[sel][:, sel]
-                sub_ptm = (softmax(sub, axis=-1) * tm_function(pae_value, sz)).sum(-1)
-            if i1 == i2:
-                chain_ptm[str(i1)] = float(sub_ptm.mean(-1)[sel_frames].max())
-            else:
-                dc = diff_chain[sel][:, sel]
-                chain_pair_iptm[(str(i1), str(i2))] = float(((sub_ptm * dc).sum(-1) / dc.sum(-1))[sel_frames].max())
+    tm = (ptm_arr, pair_ptm_arr)
+    chains = {str(i): asym_id == i for i in np.unique(asym_id)}
+    pairs = {(a, b): chains[a] | chains[b] for a, b in combinations(chains, 2)}
     return Summary(
         plddt=float(plddt.mean()),
-        ptm=float(ptm_arr.mean(-1)[frame_mask].max()),
-        iptm=iptm,
-        chain_plddt={str(i): float(plddt[asym_id == i].mean()) for i in unique_ids},
-        chain_ptm=chain_ptm,
-        chain_pair_iptm=chain_pair_iptm,
-        chain_pair_ipsae=compute_ipsae(pae, asym_id, frame_mask) if len(unique_ids) > 1 else {},
+        ptm=compute_ptm(tm, frame_mask),
+        iptm=compute_iptm(tm, frame_mask, asym_id) if pairs else None,
+        chain_plddt={chain: float(plddt[sel].mean()) for chain, sel in chains.items()},
+        chain_ptm={chain: compute_ptm(tm, frame_mask, sel) for chain, sel in chains.items() if frame_mask[sel].any()},
+        chain_pair_iptm={
+            pair: compute_iptm(tm, frame_mask, asym_id, sel) for pair, sel in pairs.items() if frame_mask[sel].any()
+        },
+        chain_pair_ipsae=compute_ipsae(pae, asym_id, frame_mask),
         contacts=compute_contact_stats(contact_logits, pred_dist, asym_id),
         msa_depth=dict(msa_depth or {}),
     )
