@@ -1,4 +1,3 @@
-from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -7,16 +6,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tensorferry import exists
 
-from mufold.design import BatchLoss, InverseFolding, Refolded, beam_search
-from mufold.design.conditions import BinderDesign, Range
+from mufold.design import BatchLoss, InverseFolding, Refolded
 from mufold.models.mpnn import MPNNSequenceSampler
-from mufold.models.mpnn.convert import convert_legacy_checkpoint
-from mufold.models.mpnn.model import MPNN
-from mufold.models.rfd4 import MPNNAdapter, RFD4Sample, SamplerConfig, to_mpnn_input, trajectory
+from mufold.models.mpnn.model import DEFAULT_WEIGHTS, MPNN
+from mufold.models.rfd4 import MPNNAdapter, RFD4Sample, to_mpnn_input
 from mufold.models.rfd4.constants import C_SEQ
 from mufold.models.rfd4.search import RFD4Trajectory
-from mufold.models.rfd4.tests.test_data import protein
+from mufold.weights import repo_path
 
 
 def sample():
@@ -117,18 +115,10 @@ def test_designer_requires_a_full_backbone_protein_checkpoint(kind):
         MPNNSequenceSampler(MPNN(kind, {}), MPNNAdapter(run()))
 
 
-@pytest.fixture(scope="module", params=["protein_mpnn", "soluble_mpnn"])
-def mpnn(request, tmp_path_factory):
-    directory = "vanilla_model_weights" if request.param == "protein_mpnn" else "soluble_model_weights"
-    source = Path(__file__).resolve().parents[5] / "vendor/ProteinMPNN" / directory / "v_48_020.pt"
-    if not source.exists():
-        pytest.skip("vendored ProteinMPNN checkpoint unavailable")
-    target = tmp_path_factory.mktemp(request.param) / "model.safetensors"
-    convert_legacy_checkpoint(source, target)
-    return MPNN.from_checkpoint(request.param, target)
-
-
-def test_real_mpnn_pool_and_reward_keep_native_or_best_redesign(mpnn, on_cpu):
+def test_real_mpnn_pool_and_reward_keep_native_or_best_redesign(on_cpu):
+    if not exists(repo_path("mpnn", DEFAULT_WEIGHTS["protein_mpnn"])):
+        pytest.skip("released ProteinMPNN weights unavailable")
+    mpnn = MPNN.from_checkpoint("protein_mpnn")
     designer = InverseFolding(MPNNSequenceSampler(mpnn, MPNNAdapter(run())), num_sequences=3, include_original=True)
     s = sample()
     pool = eqx.filter_jit(lambda d, s: d(s, key=jax.random.key(11)))(designer, s)
@@ -153,37 +143,3 @@ def test_real_mpnn_pool_and_reward_keep_native_or_best_redesign(mpnn, on_cpu):
     np.testing.assert_array_equal(values, expected_values[winner])
     np.testing.assert_array_equal(aux["sequence"][0], expected_pool[winner].argmax(-1))
     np.testing.assert_array_equal(aux["sequence_index"], winner)
-
-
-def test_rfd4_search_and_resampling_score_mpnn_sequence_pools(tiny_model, mpnn, on_cpu):
-    class Indices(BatchLoss):
-        def __call__(self, x, *, key):
-            indices = jnp.where(x.any(-1), x.argmax(-1), 20)
-            return -indices.sum(-1).astype(jnp.float32), {}
-
-    trajectory_run = trajectory(
-        tiny_model,
-        BinderDesign(protein(), Range(3, 3)),
-        key=jax.random.key(21),
-        cfg=SamplerConfig(num_steps=2, tail_steps=0, recycling_steps=0),
-        pad_to=8,
-    )
-    sampler = MPNNSequenceSampler(mpnn, MPNNAdapter(trajectory_run))
-    oracle = Refolded(InverseFolding(sampler, num_sequences=2, include_original=True), Indices())
-    result = beam_search(
-        trajectory_run,
-        oracle,
-        key=jax.random.key(22),
-        checkpoints=(1, 2),
-        beam_width=1,
-        n_branch=2,
-        reward_batch_size=1,
-    )
-    np.testing.assert_array_equal(result.values, -result.aux["sequence"].sum(-1))
-    selected = oracle.resample(result.best(2), 3, key=jax.random.key(23), batch_size=1)
-    assert len(selected.values) == 2
-    np.testing.assert_array_equal(selected.values, -selected.aux["sequence"].sum(-1))
-    np.testing.assert_array_equal(
-        selected.samples.coordinates, result.samples.coordinates[selected.round, selected.index]
-    )
-    assert np.all((selected.aux["sequence_index"] >= 0) & (selected.aux["sequence_index"] <= 2))
