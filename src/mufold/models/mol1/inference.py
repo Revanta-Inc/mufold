@@ -39,6 +39,8 @@ __all__ = [
     "steered_predict",
 ]
 
+_DEFAULTS: FoldOptions = {"mc_dropout": False}
+
 
 def load_model(
     weights: str | Path | None = DEFAULT_WEIGHTS,
@@ -63,7 +65,7 @@ def predict(
     key: RandomKey = 0,
     **options: Unpack[FoldOptions],
 ) -> Prediction:
-    return _run_predict(model, job, key=key, options=options, featurize=features_for_job)
+    return _run_predict(model, job, key=key, options=_DEFAULTS | options, featurize=features_for_job)
 
 
 def steered_predict(
@@ -76,7 +78,7 @@ def steered_predict(
     **options: Unpack[FoldOptions],
 ) -> tuple[Prediction, SteeringReport]:
     return _run_steered_predict(
-        model, job, objective=objective, key=key, config=config, options=options, featurize=features_for_job
+        model, job, objective=objective, key=key, config=config, options=_DEFAULTS | options, featurize=features_for_job
     )
 
 
@@ -88,4 +90,4 @@ def precompile(
     **options: Unpack[FoldOptions],
 ) -> None:
     """Compile everything :func:`predict` will need for `job`, without running it."""
-    _run_precompile(model, job, key=key, options=options, featurize=features_for_job)
+    _run_precompile(model, job, key=key, options=_DEFAULTS | options, featurize=features_for_job)
