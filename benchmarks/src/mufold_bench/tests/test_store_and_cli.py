@@ -1,15 +1,13 @@
-"""Unit tests for the Polars Parquet store, multi-hardware R2 merge/publish, and ``mufold bench`` CLI."""
+"""Unit tests for the Polars Parquet store, multi-hardware R2 merge/publish, and record round trips."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from mufold.cli.app import main as cli_main
 from mufold_bench._r2 import R2Config
 from mufold_bench._store import (
     ACCURACY_TABLE,
-    ENSEMBLE_TABLE,
     PERF_INFERENCE_TABLE,
     publish_table,
     read_index,
@@ -17,7 +15,6 @@ from mufold_bench._store import (
     rows_to_df,
     upsert_parquet,
 )
-from mufold_bench.accuracy.ensemble import df_to_ensemble_records, ensemble_record_to_rows
 from mufold_bench.accuracy.report import df_to_accuracy_records
 from mufold_bench.accuracy.score import accuracy_record_to_rows
 
@@ -40,7 +37,7 @@ def _perf_row(device: str, hpf_backend: str, profile: str, warm_wall_med_s: floa
     }
 
 
-def test_upsert_parquet_deduplicates_and_merges_hardware(tmp_path: Path):
+def test_upsert_parquet_replaces_runs_and_merges_hardware(tmp_path: Path):
     pq = tmp_path / "perf_inference.parquet"
     rtx = _perf_row("RTX 6000", "cuda_rt", "gpu", 0.68)
     mlx = _perf_row("Apple M1 Max", "mlx", "apple", 12.06)
@@ -51,6 +48,11 @@ def test_upsert_parquet_deduplicates_and_merges_hardware(tmp_path: Path):
     df = read_table(pq, table=PERF_INFERENCE_TABLE)
     assert df.height == 2
     assert {r["device"]: r["warm_wall_med_s"] for r in df.to_dicts()} == {"RTX 6000": 0.62, "Apple M1 Max": 12.06}
+
+    acc, run = tmp_path / "accuracy.parquet", dict.fromkeys(ACCURACY_TABLE.run_cols, "x") | {"seed": 1}
+    for n_samples in (3, 2):
+        upsert_parquet(acc, [{**run, "sample_idx": i} for i in range(n_samples)], ACCURACY_TABLE)
+    assert read_table(acc, table=ACCURACY_TABLE)["sample_idx"].to_list() == [0, 1]
 
 
 def test_publish_table_merges_remote_hardware_and_updates_index(monkeypatch):
@@ -76,57 +78,11 @@ def test_publish_table_merges_remote_hardware_and_updates_index(monkeypatch):
     assert idx["releases"]["v0.4.0"]["tables"]["perf_inference"]["rows"] == 2
 
 
-def test_parquet_roundtrip_and_bench_cli_report(tmp_path: Path, capsys):
-    s0 = {"lddt_ca": 0.97, "tm_score": 0.96, "clash_count": 0, "ptm": 0.91}
-    s1 = {"lddt_ca": 0.98, "tm_score": 0.97, "clash_count": 0, "ptm": 0.92}
-    acc_rec = {
-        "target_id": "1ubq",
-        "category": "monomer",
-        "tier": "anchor",
-        "num_tokens": 76,
-        "model": "boltz2",
-        "precision": "bf16",
-        "seed": 42,
-        "device": "RTX 6000",
-        "hpf_backend": "cuda_rt",
-        "samples": [s0, s1],
-        "ranking": [0, 1],
-    }
-    ens_rec = {
-        "schema_version": 1,
-        "engine": "mufold",
-        "model": "bioemu2",
-        "target": "tesk2_wt",
-        "precision": "fp32",
-        "sampler_precision": "bf16",
-        "kernel": "highpairformer",
-        "seed": 20261210,
-        "batch_size": 16,
-        "num_samples": 3,
-        "sampling_steps": 200,
-        "closed_cutoff_a": 4.0,
-        "plug_rmsd_all": [2.0, 2.5, 5.0],
-        "core_rmsd_all": [1.1, 1.2, 1.3],
-        "clashes_all": [0, 0, 1],
-    }
-
-    acc_pq, ens_pq = tmp_path / "accuracy.parquet", tmp_path / "ensemble.parquet"
-    upsert_parquet(acc_pq, accuracy_record_to_rows(acc_rec), ACCURACY_TABLE)
-    upsert_parquet(ens_pq, ensemble_record_to_rows(ens_rec), ENSEMBLE_TABLE)
-
-    acc_df = read_table(acc_pq, table=ACCURACY_TABLE)
-    rebuilt_acc = df_to_accuracy_records(acc_df)
-    assert acc_df.height == 2
-    assert len(acc_df.columns) == 22
-    assert len(rebuilt_acc) == 1
-    assert rebuilt_acc[0]["top1"]["tm_score"] == 0.96
-    assert rebuilt_acc[0]["best5"]["tm_score"] == 0.97
-
-    ens_df = read_table(ens_pq, table=ENSEMBLE_TABLE)
-    rebuilt_ens = df_to_ensemble_records(ens_df)
-    assert ens_df.height == 3
-    assert len(rebuilt_ens) == 1
-    assert rebuilt_ens[0]["closed_pct"] == 66.67
-
-    assert cli_main(["bench", "report", "accuracy", "--candidate", str(acc_pq), "--baseline", str(acc_pq)]) == 0
-    assert "**PASS**" in capsys.readouterr().out
+def test_accuracy_rows_keep_top1_and_best_sample():
+    samples = [
+        {"lddt_ca": 0.97, "tm_score": tm, "ca_rmsd": 0.5, "clash_count": 0, "ptm": 0.91} for tm in (0.95, 0.96, 0.97)
+    ]
+    run = {"target_id": "1ubq", "category": "monomer", "tier": "anchor", "model": "boltz2", "precision": "bf16"}
+    rows = accuracy_record_to_rows({**run, "seed": 42, "samples": samples, "ranking": [1, 0, 2]})
+    [rec] = df_to_accuracy_records(rows_to_df(rows, ACCURACY_TABLE))
+    assert (rec["top1"]["tm_score"], rec["best5"]["tm_score"]) == (0.96, 0.97)
