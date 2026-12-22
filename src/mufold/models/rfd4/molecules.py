@@ -16,6 +16,7 @@ from mufold.atom_array import (
 )
 from mufold.ccd import ATOMIC_NUMBERS
 from mufold.models.rfd4.annotations import import_atom_conditions
+from mufold.models.rfd4.bonds import add_protein_bonds, assign_entities
 from mufold.models.rfd4.constants import (
     ATOM_NAMES,
     C_CRD,
@@ -291,20 +292,9 @@ def features_from_structure(
     f[C_INTCRD][rows[groups > 0], slots[groups > 0]] = atoms.coord[groups > 0]
     import_atom_conditions(f, atoms, rows, slots)
     _bond_features(f, atoms, rows, slots, infer_index_groups=index is None)
-    # Fully fixed copies can share entities. A masked chain gets a private
-    # entity even when covalently connected to a fixed chain/component.
-    entities: dict[tuple, int] = {}
-    for molecule in np.unique(f["molecule_iid"]):
-        selected = np.flatnonzero(f["molecule_iid"] == molecule)
-        signature = tuple(
-            (int(codes[r]), bytes(f["source_res_name"][r]), bytes(f["source_atom_name"][r])) for r in selected
-        )
-        entities.setdefault(signature, len(entities))
-        f["molecule_entity_id"][selected] = entities[signature]
-    next_entity = len(entities)
-    for chain in np.unique(f["chain_iid"][f[C_SEQ] == 0]):
-        f["molecule_entity_id"][f["chain_iid"] == chain] = next_entity
-        next_entity += 1
+    assign_entities(
+        f, [(int(codes[r]), bytes(f["source_res_name"][r]), bytes(f["source_atom_name"][r])) for r in range(n)]
+    )
     f["reference_coordinates"] = f["coords"].copy()
     origin = atoms.coord[groups == 0].mean(0) if np.any(groups == 0) else atoms.coord.mean(0)
     f["coords"][rows, slots] -= origin
@@ -339,7 +329,6 @@ def features_for_molecular_binder(
     rng: np.random.Generator,
     pad_to: int | None,
 ) -> dict[str, np.ndarray]:
-    from mufold.models.rfd4.bonds import add_protein_bonds
     from mufold.models.rfd4.data import _empty, prepare_features
 
     selected = set(zip(atoms.chain_id.tolist(), atoms.res_id.tolist(), strict=True))
