@@ -58,6 +58,13 @@ def test_refresh_matches_native_c_terminal_atoms_for_all_residues(templates, las
     np.testing.assert_array_equal(ref["frame_atom_index"], native.features["frame_atom_index"])
 
 
+def test_unused_atom_slots_index_a_token(templates):
+    features = OpenDDEDesignFeatures(_job(), np.arange(2, 5), templates=templates)(_oh("AGG"))
+    assert not features["atom_mask"].all()
+    assert features["atom_to_token_idx"].max() < len(features["residue_index"])
+    assert features["atom_to_structural_token_idx"].max() < len(features["structural_token_mask"])
+
+
 @pytest.mark.parametrize("scope", ["binder", "complex"])
 def test_fixed_binder_template_native_parity_and_gradients(model, templates, scope):
     t_atoms = synthetic_backbone_atoms(SCAFFOLD_TARGET, chain_id="T", include_o=False)

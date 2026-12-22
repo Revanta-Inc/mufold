@@ -318,17 +318,15 @@ class OpenDDEDesignFeatures(eqx.Module):
                 .set(values.reshape(-1, *values.shape[2:]), mode="drop")
             )
         owner = jnp.broadcast_to(jnp.arange(n)[:, None], valid.shape).reshape(-1)
-        f["atom_to_token_idx"] = jnp.full((capacity,), n, jnp.int32).at[dest].set(owner, mode="drop")
+        f["atom_to_token_idx"] = jnp.full((capacity,), n - 1, jnp.int32).at[dest].set(owner, mode="drop")
         f["atom_mask"] = jnp.arange(capacity) < counts.sum()
         # Padding stays at n so it does not share residue 0's conformer id.
         f["ref_space_uid"] = jnp.full((capacity,), n, jnp.int32).at[dest].set(self.uids.reshape(-1), mode="drop")
-        # Protein-only layout is still two slots per residue: struct_base[i] is
-        # 2*i. Clip the token index because `where` evaluates the sink branch
-        # and the padding token n is outside struct_base.
-        token = jnp.clip(f["atom_to_token_idx"], 0, n - 1)
         n_struct = len(self.struct_parent)
         f["atom_to_structural_token_idx"] = jnp.where(
-            f["atom_mask"], self.struct_base[token] + f["atom_is_sidechain"].astype(jnp.int32), n_struct
+            f["atom_mask"],
+            self.struct_base[f["atom_to_token_idx"]] + f["atom_is_sidechain"].astype(jnp.int32),
+            n_struct - 1,
         )
         # Fixed glycine sidechains are already masked. Binder sidechains follow
         # the rounded sequence. Glycine is index 7 in both alphabets.
