@@ -11,6 +11,8 @@ from typing import Any
 
 import numpy as np
 
+from mufold.convert.dump import _contiguous
+
 __all__ = ["TensorRef", "read_torch_zip"]
 
 _STORAGE_DTYPES = {
@@ -99,5 +101,5 @@ def read_torch_zip(
                 strides=tuple(s * itemsize for s in ref.stride),
                 writeable=False,
             )
-            out[name] = np.ascontiguousarray(view)
+            out[name] = _contiguous(view)
     return out

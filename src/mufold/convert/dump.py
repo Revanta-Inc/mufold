@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -69,7 +70,9 @@ def to_numpy_state_dict(
                 array = (array.float() if array.is_floating_point() else array).numpy()
         else:
             array = np.asarray(value)
-        out[name] = np.ascontiguousarray(array)
+            if not preserve_dtype and np.issubdtype(array.dtype, np.floating):
+                array = array.astype(np.float32, copy=False)
+        out[name] = _contiguous(array)
     return out
 
 
@@ -143,8 +146,9 @@ def plan_shards(
 
 
 def _clean_stale_shards(directory: Path, stem: str, keep: set[str]) -> None:
-    for old in directory.glob(f"{stem}-*-of-*.safetensors"):
-        if old.name not in keep:
+    shard = re.compile(re.escape(stem) + r"-\d{5}-of-\d{5}\.safetensors")
+    for old in directory.iterdir():
+        if shard.fullmatch(old.name) and old.name not in keep:
             old.unlink()
 
 
@@ -318,7 +322,7 @@ def convert_torch_to_safetensors(
         from mufold.convert.torchzip import read_torch_zip
 
         raw = read_torch_zip(source, select)
-        tensors = {k.removeprefix(strip_prefix): v for k, v in raw.items()} if strip_prefix else raw
+        tensors = to_numpy_state_dict(raw, strip_prefix=strip_prefix, preserve_dtype=preserve_dtype)
     elif reader == "torch":
         tensors = read_torch_checkpoint(source, select, strip_prefix=strip_prefix, preserve_dtype=preserve_dtype)
     else:
