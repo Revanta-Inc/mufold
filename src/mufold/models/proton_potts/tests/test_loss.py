@@ -98,7 +98,7 @@ def test_binder_switch_maps_only_its_parent_channel_and_reports_identity():
     np.testing.assert_allclose(metrics["acid_switch_identity_loss"], 0.95, atol=1e-6)
 
 
-def test_real_encoder_hard_binding_cycle_and_soft_gradient():
+def test_real_encoder_hard_binding_cycle_and_soft_gradient(fp32_reference):
     output = output_fixture()
     model = fixture_model("randomized")
     loss = AcidOnLoss(model, switch_sites=((3, "HIS-P"),), normalize=False)

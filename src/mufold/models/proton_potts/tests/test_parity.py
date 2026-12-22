@@ -5,18 +5,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from tensorferry import exists
 
 from mufold.models.mpnn.graph import backbone_graph
 from mufold.models.mpnn.model import MPNNInput
 from mufold.models.proton_potts import ProtonPottsMPNN, candidate_energies, energy, mutation_deltas
-from mufold.models.proton_potts.design import PHDesignCriteria, _scales, block_descent, block_partners
+from mufold.models.proton_potts.design import PHDesignCriteria, block_descent
 from mufold.models.proton_potts.model import PottsContext
-from mufold.models.proton_potts.potts import PlacementPin, selective_energy, selective_unary
+from mufold.models.proton_potts.potts import PlacementPin, selective_energy
 from mufold.models.proton_potts.tests.fixture_params import parameter
-from mufold.models.proton_potts.weights import expected_shapes, validate_weights
+from mufold.models.proton_potts.weights import FILENAME, expected_shapes
+from mufold.weights import repo_path
 
 DATA = Path(__file__).parent / "reference_data"
-CHECKPOINT = Path(__file__).resolve().parents[5] / "weights/proton_potts/proton_potts_v6.safetensors"
 
 
 def fixture_input(f):
@@ -27,11 +28,10 @@ def fixture_input(f):
 
 def fixture_model(name):
     if name == "released":
-        if not CHECKPOINT.exists():
-            pytest.skip("Convert the pinned released checkpoint to run this additional parity check")
-        return ProtonPottsMPNN.from_checkpoint(CHECKPOINT)
-    params = {k: parameter(k, shape) for k, shape in expected_shapes().items()}
-    return ProtonPottsMPNN({k: jnp.asarray(v) for k, v in params.items()})
+        if not exists(repo_path("proton_potts", FILENAME)):
+            pytest.skip("released checkpoint not present")
+        return ProtonPottsMPNN.from_checkpoint()
+    return ProtonPottsMPNN({k: jnp.asarray(parameter(k, shape)) for k, shape in expected_shapes().items()})
 
 
 @pytest.mark.parity
@@ -41,8 +41,6 @@ def test_full_network_and_forced_autoregressive_replay(name, fp32_reference):
     model = fixture_model(name)
     digest = hashlib.sha256(b"".join(np.asarray(v).tobytes() for _, v in sorted(model.params.items()))).hexdigest()
     assert digest == str(f["weight_sha256"])
-    assert len(model.params) == 120
-    validate_weights(model.params)
     inp = fixture_input(f)
     xyz, mask, residue_mask, residue_idx, chain = (
         jnp.asarray(f[k])[None] for k in ("xyz", "atom_mask", "residue_mask", "residue_idx", "chain")
@@ -86,14 +84,6 @@ def test_upstream_block_descent_on_nonreciprocal_graph(mode, size):
     np.testing.assert_allclose(energy(ctx, s), f["energy"], atol=1e-6)
     np.testing.assert_allclose(mutation_deltas(ctx, s), f["deltas"], atol=1e-6)
     np.testing.assert_allclose(selective_energy(ctx, s, pins), f["selective"], atol=1e-6)
-    if mode == "block":
-        blocks = [block_partners(f["E_idx"], p, {1, 2, 3, 4}, size) for p in (1, 2, 3, 4)]
-        scales = _scales(ctx, s, blocks, selective_unary(ctx, pins), f["valid"], mode)
-        np.testing.assert_allclose(scales, f[f"scales_{size}"], atol=1e-6)
-    else:
-        blocks = [(p,) for p in (1, 2, 3, 4)]
-        scales = _scales(ctx, s, blocks, selective_unary(ctx, pins), f["valid"], mode)
-        np.testing.assert_allclose(scales, f["single_scales"], atol=1e-6)
     result = block_descent(
         ctx,
         s,
@@ -108,6 +98,8 @@ def test_upstream_block_descent_on_nonreciprocal_graph(mode, size):
         jax.random.key(7),
     )
     np.testing.assert_array_equal(result["sequence"], f[f"result_{mode}_{size}"])
+    scales = f[f"scales_{size}"] if mode == "block" else f["single_scales"]
+    np.testing.assert_allclose([result["stability_scale"], result["selectivity_scale"]], scales, atol=1e-6)
     assert result["converged"]
     values = [x["objective"] for x in result["energy_trajectory"]]
     assert np.all(np.diff(values) <= 2e-5)

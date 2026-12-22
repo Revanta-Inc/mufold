@@ -5,7 +5,6 @@ import pytest
 
 from mufold import AtomArray
 from mufold.models.proton_potts import TOKENS, from_atom_array
-from mufold.models.proton_potts.convert_labeler import convert
 from mufold.models.proton_potts.label_features import FeatureTable
 from mufold.models.proton_potts.label_weights import CATEGORIES, OPERATING_POINTS
 from mufold.models.proton_potts.labeler import ProtonLabeler, TreeEnsemble, discretize, encode
@@ -95,13 +94,6 @@ def test_labels_count_selenomethionine_and_keep_plain_names_without_side_chain_a
     assert [call.token for call in labeler.label(atoms)] == ["HIS-P"]
     inp = from_atom_array(atoms, labeler=labeler)
     assert [TOKENS[i] for i in inp.features.sequence] == ["MET", "HIS-P", "ASP"]
-
-
-def test_conversion_checks_pickle_digests_before_unpickling(tmp_path):
-    (tmp_path / "his").mkdir()
-    (tmp_path / "his/fold1.pkl").write_bytes(b"cos\nsystem\n(S'echo unsafe'\ntR.")
-    with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        convert(tmp_path, tmp_path / "labeler.safetensors")
 
 
 def test_input_rejects_tokens_together_with_a_labeler():

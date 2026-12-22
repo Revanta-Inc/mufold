@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mufold.models.proton_potts.convert import convert
+from mufold.models.proton_potts import convert, convert_labeler
 from mufold.models.proton_potts.weights import expected_shapes, validate_weights
 
 
@@ -16,8 +16,9 @@ def test_loader_reports_all_checkpoint_mismatches():
         assert name in str(error.value)
 
 
-def test_conversion_rejects_wrong_digest_before_reading_checkpoint(tmp_path):
-    source = tmp_path / "bad.ckpt"
-    source.write_bytes(b"not the released model")
+@pytest.mark.parametrize(("module", "source"), [(convert, "his/fold1.pkl"), (convert_labeler, "")])
+def test_conversion_checks_digests_before_unpickling(tmp_path, module, source):
+    (tmp_path / "his").mkdir()
+    (tmp_path / "his/fold1.pkl").write_bytes(b"cos\nsystem\n(S'echo unsafe'\ntR.")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        convert(source, tmp_path / "model.safetensors")
+        module.convert(tmp_path / source, tmp_path / "converted.safetensors")
