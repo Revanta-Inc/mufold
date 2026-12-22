@@ -11,17 +11,16 @@ from tensorferry import Pending
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.outputs import OutputRequirements
 from mufold.design.structure import OutputLoss, StructureOutput
-from mufold.models.proton_potts.alphabet import CANONICAL, DEP_MAP, TOKEN_TO_IDX
+from mufold.models.proton_potts.alphabet import CANONICAL, DEP_MAP, TITRATABLE, TOKEN_TO_IDX
 from mufold.models.proton_potts.model import PottsContext, ProtonPottsMPNN, expected_energy
 from mufold.weights import resolve_model
 
-_PARENTS = ("HIS", "ASP", "GLU")
 _BACKGROUND = ("HIS-S", "ASP-D", "GLU-D")
 
 
 def _token_indices(states: tuple[str, ...]) -> Array:
     tokens = list(range(20))
-    for parent, state in zip(_PARENTS, states, strict=True):
+    for parent, state in zip(TITRATABLE, states, strict=True):
         tokens[AMINO_ACIDS.index(CANONICAL[TOKEN_TO_IDX[parent]])] = TOKEN_TO_IDX[state]
     return jnp.asarray(tokens)
 
@@ -81,7 +80,7 @@ class AcidOnLoss(OutputLoss):
         for states in (on_states, off_states):
             if len(states) != 3 or any(
                 state not in (f"{parent}-P", f"{parent}-S" if parent == "HIS" else f"{parent}-D")
-                for parent, state in zip(_PARENTS, states, strict=True)
+                for parent, state in zip(TITRATABLE, states, strict=True)
             ):
                 raise ValueError("background states must be explicit His/Asp/Glu protonated or neutral/anion tokens")
         numbers = (on_weight, gap_weight, margin, temperature, identity_weight)

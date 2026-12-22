@@ -1,16 +1,15 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from mufold.atom_array import AtomArray, get_residue_starts
+from mufold.atom_array import AtomArray, mse_to_met
 from mufold.cif import read_bcif, read_cif
-from mufold.models.mpnn.input import BACKBONE, THREE_TO_ONE
+from mufold.models.mpnn.input import BACKBONE, atom_occupancy, protein_residues
 from mufold.models.mpnn.model import MPNNInput
-from mufold.models.proton_potts.alphabet import TOKENS, encode
+from mufold.models.proton_potts.alphabet import TITRATABLE, TOKENS, encode
 
 if TYPE_CHECKING:
     from mufold.models.proton_potts.labeler import ProtonLabeler
@@ -33,19 +32,17 @@ def from_atom_array(
     designed_mask: np.ndarray | None = None,
     labeler: "ProtonLabeler | None" = None,
 ) -> ProtonInput:
+    atoms = mse_to_met(atoms)
     if labeler is not None:
         if tokens is not None:
             raise ValueError("Pass either tokens or a labeler, not both")
         atoms = labeler.annotate(atoms)
-    protein = np.isin(atoms.res_name, (*THREE_TO_ONE, "UNK"))
-    if "atomize" in atoms.get_annotation_categories():
-        protein &= ~np.asarray(atoms.get_annotation("atomize"), bool)
-    atoms = atoms[protein]
-    if not len(atoms):
+    atoms = atoms[~atoms.hetero]
+    _, groups = protein_residues(atoms)
+    if not groups:
         raise ValueError("AtomArray has no protein residues")
-    starts = get_residue_starts(atoms, add_exclusive_stop=True)
-    n = len(starts) - 1
-    first = starts[:-1]
+    n = len(groups)
+    first = [indices[0] for indices in groups]
     chains = tuple(str(x) for x in atoms.chain_id[first])
     names = tuple(str(x) for x in atoms.res_name[first])
     missing = set(design_chains) - set(chains)
@@ -54,28 +51,32 @@ def from_atom_array(
     labels = list(tokens) if tokens is not None else list(names)
     if len(labels) != n:
         raise ValueError(f"Expected {n} protein-residue tokens, got {len(labels)}")
-    annotations = atoms.get_annotation_categories()
-    occupancy = atoms.occupancy if "occupancy" in annotations else np.ones(len(atoms))
+    if "protonation_label" in atoms.get_annotation_categories():
+        annotation = atoms.get_annotation("protonation_label")
+    else:
+        annotation = np.full(len(atoms), "")
+    occupancy = atom_occupancy(atoms)
     xyz, mask = np.zeros((n, 4, 3), np.float32), np.zeros((n, 4), bool)
     chain_map: dict[str, int] = {}
     counts: dict[str, int] = {}
     chain, residue_idx = np.zeros(n, np.int32), np.zeros(n, np.int32)
-    for r, (start, stop) in enumerate(pairwise(starts)):
-        if tokens is None and "protonation_label" in annotations:
-            found = {str(x) for x in atoms.get_annotation("protonation_label")[start:stop] if str(x) in TOKENS}
+    for r, indices in enumerate(groups):
+        if tokens is None:
+            found = {str(x) for x in annotation[indices] if str(x) in TOKENS}
             if len(found) > 1:
                 raise ValueError(f"Conflicting protonation labels at protein row {r}")
-            if found:
-                labels[r] = found.pop()
-        if tokens is None and names[r] in ("HIS", "ASP", "GLU") and "-" not in labels[r]:
-            raise ValueError(f"Explicit protonation label required for {chains[r]}:{atoms.res_id[start]} {names[r]}")
+            if names[r] in TITRATABLE and not found:
+                raise ValueError(
+                    f"Explicit protonation label required for {chains[r]}:{atoms.res_id[indices[0]]} {names[r]}"
+                )
+            labels[r] = next(iter(found), names[r])
         if labels[r].split("-")[0] != names[r]:
             raise ValueError(f"Token {labels[r]!r} does not match residue {names[r]} at row {r}")
         chain[r] = chain_map.setdefault(chains[r], len(chain_map))
         residue_idx[r] = counts.get(chains[r], 0)
         counts[chains[r]] = int(residue_idx[r]) + 1
         seen = set()
-        for i in range(start, stop):
+        for i in indices:
             if atoms.atom_name[i] not in BACKBONE:
                 continue
             slot = BACKBONE.index(atoms.atom_name[i])

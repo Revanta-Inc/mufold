@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mufold.atom_array import AtomArray, get_residue_starts
+from mufold.atom_array import AtomArray, get_residue_starts, mse_to_met
 from mufold.models.proton_potts._surface import psea_sse, shrake_rupley_sasa
 from mufold.models.proton_potts.hbonds import HBond, find_hbonds
 
@@ -68,6 +68,7 @@ def _partner_class(resn: str, atom: str) -> str:
 
 class _Structure:
     def __init__(self, atoms: AtomArray) -> None:
+        atoms = mse_to_met(atoms)
         element = np.char.upper(np.char.strip(atoms.element.astype(str)))
         self.metals = atoms.coord[np.isin(element, METALS)]
         protein = atoms[~np.isin(element, ("H", "D")) & np.isin(atoms.res_name, tuple(CLASS))]
