@@ -42,7 +42,7 @@ __all__ = [
 
 type Model = ESMFold2Experimental | ESMFold2
 
-DESIGN_DEFAULTS = EvaluationOptions(recycling_steps=1, sampling_steps=1, num_samples=1)
+DESIGN_DEFAULTS = EvaluationOptions(recycling_steps=1, sampling_steps=20, num_samples=1)
 
 
 def soft_alignment(model: Model) -> bool:
