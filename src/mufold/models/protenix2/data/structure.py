@@ -11,15 +11,14 @@ from mufold.ccd import Component as CustomComponent
 from mufold.job import DNA, RNA, Assembly, Ligand, MolType, Polymer, Protein, resolved_chain_ids
 from mufold.models.protenix2.data import ccd
 from mufold.models.protenix2.data.constants import (
-    DNA_ONE_TO_CCD,
     DNA_STD_RESIDUES,
     PROTEIN_ONE_TO_CCD,
     PROTEIN_STD_ONE_TO_THREE,
     RES_ATOMS,
-    RNA_ONE_TO_CCD,
     RNA_STD_RESIDUES,
     STD_RESIDUES,
 )
+from mufold.nn.alphafold3.constants import DNA_ONE_TO_CCD, RNA_ONE_TO_CCD
 from mufold.requests import InputCapabilities, NamedBond, collect_components, used_component_codes
 
 __all__ = [

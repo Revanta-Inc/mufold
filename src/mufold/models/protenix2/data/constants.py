@@ -15,7 +15,6 @@ __all__ = [
     "ATOM37",
     "ATOM37_ORDER",
     "DENSE_ATOM_TO_ATOM37",
-    "DNA_ONE_TO_CCD",
     "DNA_STD_RESIDUES",
     "ELEMENTS",
     "ELEMENT_INDEX",
@@ -30,7 +29,6 @@ __all__ = [
     "RESTYPE_BACKBONE_INDEX",
     "RESTYPE_PSEUDOBETA_INDEX",
     "RES_ATOMS",
-    "RNA_ONE_TO_CCD",
     "RNA_STD_RESIDUES",
     "STD_RESIDUES",
     "STD_RESIDUES_WITH_GAP",
@@ -60,19 +58,6 @@ PROTEIN_ONE_TO_CCD: dict[str, str] = {
     "V": "VAL",
     "X": "UNK",
 }
-
-DNA_ONE_TO_CCD: dict[str, str] = {
-    "A": "DA",
-    "G": "DG",
-    "C": "DC",
-    "T": "DT",
-    "X": "DN",
-    "I": "DI",
-    "N": "DN",
-    "U": "DU",
-}
-
-RNA_ONE_TO_CCD: dict[str, str] = {"A": "A", "G": "G", "C": "C", "U": "U", "X": "N", "I": "I", "N": "N"}
 
 DNA_STD_RESIDUES: tuple[str, ...] = ("DA", "DG", "DC", "DT", "DN")
 

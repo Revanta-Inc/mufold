@@ -182,3 +182,16 @@ RESTYPE_BACKBONE_INDEX: tuple[tuple[int, int, int], ...] = (
     (0, 0, 0),
     (0, 0, 0),
 )
+
+DNA_ONE_TO_CCD: dict[str, str] = {
+    "A": "DA",
+    "G": "DG",
+    "C": "DC",
+    "T": "DT",
+    "X": "DN",
+    "I": "DI",
+    "N": "DN",
+    "U": "DU",
+}
+
+RNA_ONE_TO_CCD: dict[str, str] = {"A": "A", "G": "G", "C": "C", "U": "U", "X": "N", "I": "I", "N": "N"}
