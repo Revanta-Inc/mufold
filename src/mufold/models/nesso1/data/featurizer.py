@@ -133,13 +133,9 @@ def augment_ref_pos(
     return out
 
 
-def _atom_name_to_index(molecules: Mapping[str, CCDMol], res_name: str) -> dict[str, int]:
-    return molecules[res_name].name_to_index
-
-
 def atom_features(
     data: Tokenized,
-    molecules: Mapping[str, CCDMol],
+    molecules: Mapping[str | int, CCDMol],
     *,
     conformer_seed: int = CONFORMER_SEED,
     augment: bool = True,
@@ -166,7 +162,6 @@ def atom_features(
     res_index_to_conf_id: dict[tuple[int, int], int] = {}
 
     for token_id, token in enumerate(tokens):
-        res_name = str(token["res_name"])
         key = (int(token["asym_id"]), int(token["res_idx"]))
         if key not in chain_res_ids:
             chain_res_ids[key] = len(chain_res_ids)
@@ -181,9 +176,9 @@ def atom_features(
         atom_to_token_list.extend([token_id] * n_atoms)
         names.extend(convert_atom_name(str(a["name"]).strip()) for a in token_atoms)
 
-        mol = molecules[res_name]
-        by_name = _atom_name_to_index(molecules, res_name)
-        ref = [by_name[str(a["name"]).strip()] for a in token_atoms]
+        is_ligand = token["mol_type"] == const.chain_type_ids["NONPOLYMER"]
+        mol = molecules[int(token["entity_id"]) if is_ligand else str(token["res_name"])]
+        ref = [mol.name_to_index[str(a["name"]).strip()] for a in token_atoms]
         elements.extend(int(mol.element[i]) for i in ref)
         charges.extend(float(mol.charge[i]) for i in ref)
         chiralities.extend(int(mol.chirality[i]) for i in ref)
@@ -242,33 +237,20 @@ def atom_features(
 # ESM features ------------------------------------------------------------------------------------
 
 
-def esm_features(
-    data: Tokenized,
-    embeddings: Mapping[str, np.ndarray],
-    *,
-    esm_emb_dim: int = ESM_EMB_DIM,
-) -> dict[str, np.ndarray]:
+def esm_features(data: Tokenized, embeddings: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Supply each chain’s embeddings with BOS and EOS rows included. Only residue embeddings are scattered onto protein
     tokens.
     """
     tokens = data.tokens
-    s_esm = np.zeros((len(tokens), esm_emb_dim), np.float32)
+    s_esm = np.zeros((len(tokens), ESM_EMB_DIM), np.float32)
     for chain in data.structure.chains:
         if int(chain["mol_type"]) != const.chain_type_ids["PROTEIN"]:
             continue
-        mask = (tokens["asym_id"] == chain["asym_id"]) & (tokens["mol_type"] == 0)
-        if not np.any(mask):
-            continue
-        name = str(chain["name"]).strip()
+        name = chain["name"]
         if name not in embeddings:
             raise ValueError(f"ESM embedding not found for chain {name!r}")
-        chain_esm = np.asarray(embeddings[name], np.float32)
-        if chain_esm.ndim == 3 and chain_esm.shape[0] == 1:
-            chain_esm = chain_esm[0]
-        chain_esm = chain_esm[1:-1]  # strip BOS/EOS
-        if int(chain["res_num"]) != chain_esm.shape[0]:
-            raise ValueError("ESM embedding length does not match chain length")
-        s_esm[mask] = chain_esm[tokens["res_idx"][mask].astype(np.int64)]
+        mask = tokens["asym_id"] == chain["asym_id"]
+        s_esm[mask] = embeddings[name][1:-1][tokens["res_idx"][mask]]
     return {"s_esm": s_esm}
 
 
@@ -278,16 +260,15 @@ def esm_features(
 def featurize(
     target: Target,
     *,
-    embeddings: Mapping[str, np.ndarray],
     conformer_seed: int = CONFORMER_SEED,
     augment: bool = True,
     augment_rng: np.random.Generator | None = None,
     atoms_per_window_queries: int = ATOMS_PER_WINDOW,
 ) -> dict[str, np.ndarray]:
     tokens, bonds = tokenize_structure(target.structure)
-    data = Tokenized(tokens, bonds, target.structure, target.record)
+    data = Tokenized(tokens, bonds, target.structure)
     features: dict[str, Any] = {
-        **esm_features(data, embeddings),
+        **esm_features(data, target.chain_to_esm),
         **token_features(data),
         **atom_features(
             data,
@@ -298,8 +279,7 @@ def featurize(
             atoms_per_window_queries=atoms_per_window_queries,
         ),
     }
-    # ``InferenceDataset.__getitem__`` adds this after the featurizer runs.
-    binder = target.record.binder_asym_id
+    binder = target.binder_asym_id
     if binder is not None:
         features["affinity_token_mask"] = (features["asym_id"] == binder).astype(np.float32)
     else:
@@ -320,14 +300,8 @@ def features_for_job(
     affinity_binder: str | None = None,
 ) -> dict[str, np.ndarray]:
     target = build_structure(job, ccd=ccd, esm=esm, affinity_binder=affinity_binder)
-    by_chain = {
-        chain: target.entity_to_esm[entity]
-        for chain, entity in target.chain_to_entity.items()
-        if entity in target.entity_to_esm
-    }
     return featurize(
         target,
-        embeddings=by_chain,
         conformer_seed=conformer_seed,
         augment=augment,
         augment_rng=augment_rng,

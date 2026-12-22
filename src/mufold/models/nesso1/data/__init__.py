@@ -1,5 +1,4 @@
 from mufold.models.nesso1.data.ccd import CCDMol, CCDStore, ccd_store, convert_ccd
-from mufold.models.nesso1.data.crop import select_pocket_token_indices
 from mufold.models.nesso1.data.featurizer import (
     ATOMS_PER_WINDOW,
     ESM_EMB_DIM,
@@ -9,7 +8,7 @@ from mufold.models.nesso1.data.featurizer import (
     featurize,
     token_features,
 )
-from mufold.models.nesso1.data.structure import CAPABILITIES, Record, Structure, Target, build_structure
+from mufold.models.nesso1.data.structure import CAPABILITIES, Structure, Target, build_structure
 from mufold.models.nesso1.data.tokenize import Tokenized, tokenize_structure
 
 __all__ = [
@@ -18,7 +17,6 @@ __all__ = [
     "ESM_EMB_DIM",
     "CCDMol",
     "CCDStore",
-    "Record",
     "Structure",
     "Target",
     "Tokenized",
@@ -29,7 +27,6 @@ __all__ = [
     "esm_features",
     "features_for_job",
     "featurize",
-    "select_pocket_token_indices",
     "token_features",
     "tokenize_structure",
 ]
