@@ -40,7 +40,6 @@ _STANDARD_BY_TYPE: dict[str, frozenset[str]] = {"protein": PROTEIN_STANDARD, "dn
 class ChainSpec:
     chain_id: str
     entity_id: int
-    copy_index: int
     mol_type: MolType
     residues: tuple[str, ...]
     entry_index: int
@@ -126,7 +125,7 @@ def build_structure(
     used_codes = set(entries)
 
     smiles_code_by_entry: dict[int, str] = {}
-    unresolved: list[tuple[int, Ligand]] = []
+    unresolved: dict[tuple[str, int], list[int]] = {}
     for idx, comp in enumerate(job.components):
         if isinstance(comp, Ligand) and comp.smiles is not None:
             matched = smiles_to_ccd_code(comp.smiles) if smiles_to_ccd else None
@@ -134,38 +133,46 @@ def build_structure(
                 smiles_code_by_entry[idx] = matched
                 entries.setdefault(matched, ccd_entry(matched))
             else:
-                unresolved.append((idx, comp))
+                unresolved.setdefault((comp.smiles, comp.seed or smiles_seed), []).append(idx)
 
-    for (idx, lig), code in zip(unresolved, _next_ligand_codes(len(unresolved), used_codes), strict=True):
-        assert lig.smiles is not None
-        entry = component_from_smiles(lig.smiles, code=code, seed=lig.seed if lig.seed != 0 else smiles_seed)
-        entries[code], exported_components[code], smiles_code_by_entry[idx] = entry, entry.component, code
+    for ((smiles, seed), indices), code in zip(
+        unresolved.items(), _next_ligand_codes(len(unresolved), used_codes), strict=True
+    ):
+        entry = component_from_smiles(smiles, code=code, seed=seed)
+        entries[code], exported_components[code] = entry, entry.component
+        smiles_code_by_entry.update(dict.fromkeys(indices, code))
+
+    chain_ids = resolved_chain_ids(job)
+    smiles_atom_names = {
+        cid: entries[code].component.atom_name.tolist()
+        for idx, code in smiles_code_by_entry.items()
+        if code in exported_components
+        for cid in chain_ids[idx]
+    }
+    user_bonds = job.named_bonds(smiles_atom_names)
+    bonded_atoms_by_res: dict[tuple[str, int], set[str]] = defaultdict(set)
+    chain_links: dict[str, set[frozenset[tuple[int, str]]]] = defaultdict(set)
+    for (c1, r1, a1), (c2, r2, a2) in user_bonds:
+        bonded_atoms_by_res[(c1, r1)].add(a1)
+        bonded_atoms_by_res[(c2, r2)].add(a2)
+        if c1 == c2:
+            chain_links[c1].add(frozenset(((r1, a1), (r2, a2))))
 
     chains: list[ChainSpec] = []
-    for entity_id, (comp, cids) in enumerate(zip(job.components, resolved_chain_ids(job), strict=True)):
+    entity_ids: dict[tuple, int] = {}
+    for idx, (comp, cids) in enumerate(zip(job.components, chain_ids, strict=True)):
         if isinstance(comp, (Protein, DNA, RNA)):
             residues, cyclic = _polymer_residues(comp), comp.cyclic
         else:
             assert isinstance(comp, Ligand)
-            residues, cyclic = (smiles_code_by_entry[entity_id],) if comp.smiles is not None else comp.ccd_codes, False
+            residues, cyclic = (smiles_code_by_entry[idx],) if comp.smiles is not None else comp.ccd_codes, False
         for code in residues:
             if code not in entries:
                 entries[code] = ccd_entry(code)
-        chains.extend(
-            ChainSpec(cid, entity_id, copy_idx, comp.mol_type, residues, entity_id, cyclic)
-            for copy_idx, cid in enumerate(cids)
-        )
-
-    smiles_atom_names = {
-        c.chain_id: entries[c.residues[0]].component.atom_name.tolist()
-        for c in chains
-        if c.entry_index in smiles_code_by_entry and c.residues[0] in exported_components
-    }
-    user_bonds = job.named_bonds(smiles_atom_names)
-    bonded_atoms_by_res: dict[tuple[str, int], set[str]] = defaultdict(set)
-    for (c1, r1, a1), (c2, r2, a2) in user_bonds:
-        bonded_atoms_by_res[(c1, r1)].add(a1)
-        bonded_atoms_by_res[(c2, r2)].add(a2)
+        for cid in cids:
+            key = (comp.mol_type, residues, cyclic, frozenset(chain_links[cid]))
+            entity_id = entity_ids.setdefault(key, len(entity_ids))
+            chains.append(ChainSpec(cid, entity_id, comp.mol_type, residues, idx, cyclic))
 
     cols: dict[str, list[np.ndarray]] = defaultdict(list)
     bond_chunks: list[np.ndarray] = []
@@ -205,7 +212,6 @@ def build_structure(
             cols["atomize"].append(np.full(n, atomized, dtype=bool))
             cols["entity"].append(np.full(n, chain.entity_id, dtype=np.int64))
             cols["asym"].append(np.full(n, asym_idx, dtype=np.int64))
-            cols["sym"].append(np.full(n, chain.copy_index, dtype=np.int64))
             cols["within_res"].append(np.full(n, res_idx, dtype=np.int32))
             cols["mol_type"].append(np.full(n, chain.mol_type))
             if len(local_bonds):
@@ -231,13 +237,10 @@ def build_structure(
                 bond_chunks.append(np.array([[prev_atoms[fwd], first_atoms[bwd]]], dtype=np.int64))
 
     merged = {k: np.concatenate(v, axis=0) for k, v in cols.items()}
-    is_atomized, entity_arr, asym_arr, sym_arr = merged["atomize"], merged["entity"], merged["asym"], merged["sym"]
+    is_atomized, entity_arr, asym_arr = merged["atomize"], merged["entity"], merged["asym"]
 
-    # FlagAndReassignCovalentModifications: polymer residue bonded to a ligand is atomized
-    # and reassigned to the ligand's asym_id, with sym_id bumped above existing entity copies.
-    max_sym: dict[int, int] = defaultdict(lambda: -1)
-    for c in chains:
-        max_sym[c.entity_id] = max(max_sym[c.entity_id], c.copy_index)
+    # FlagAndReassignCovalentModifications: a polymer residue bonded to a ligand is atomized
+    # and takes the ligand's asym_id.
     chain_mol_type = {c.chain_id: c.mol_type for c in chains}
 
     extra_bonds: list[tuple[int, int]] = []
@@ -251,13 +254,16 @@ def build_structure(
             lo, hi = res_atom_span[(poly_cid, poly_rid)]
             is_atomized[lo:hi] = True
             asym_arr[lo:hi] = chain_asym_map[lig_cid]
-            max_sym[int(entity_arr[lo])] += 1
-            sym_arr[lo:hi] = max_sym[int(entity_arr[lo])]
         elif t1 != "ligand" and t2 != "ligand":
             for pc, pr in ((a[0], a[1]), (b[0], b[1])):
                 lo, hi = res_atom_span[(pc, pr)]
                 if str(merged["res_name"][lo]) not in STANDARD_POLYMER_RESIDUES:
                     is_atomized[lo:hi] = True
+
+    sym_arr = np.empty_like(asym_arr)
+    for entity_id in range(len(entity_ids)):
+        members = entity_arr == entity_id
+        sym_arr[members] = np.unique(asym_arr[members], return_inverse=True)[1]
 
     if extra_bonds:
         bond_chunks.append(np.array(extra_bonds, dtype=np.int64))
