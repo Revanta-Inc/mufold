@@ -42,7 +42,9 @@ def test_redesign_preserves_fixed_target_pins_and_mutation_budget(placement):
 
 
 def test_explicit_insertion_code_and_fixed_binder_seeds():
-    inp = from_atom_array(atoms(), designed_mask=np.array([False, True, True, False, False, False]))
+    resolved = atoms()
+    resolved.occupancy[:] = 1
+    inp = from_atom_array(resolved, designed_mask=np.array([False, True, True, False, False, False]))
     engine = PottsMPNNPHEngine(model=fixture_model("randomized"))
     criteria = PHDesignCriteria(
         explicit_centers=(ExplicitCenter(res_id=10, insertion_code="A", protonation_type="ASP-P"),),
@@ -55,7 +57,7 @@ def test_explicit_insertion_code_and_fixed_binder_seeds():
     assert int(out.sequence[1]) == TOKEN_TO_IDX["ASP-P"]
     with pytest.raises(ValueError, match="exactly one"):
         engine.run_ph_redesign(
-            from_atom_array(atoms()),
+            from_atom_array(resolved),
             criteria_list=[
                 dataclasses.replace(
                     criteria,
@@ -65,12 +67,13 @@ def test_explicit_insertion_code_and_fixed_binder_seeds():
         )
 
 
-def test_model_sampling_keeps_fixed_residues_and_forbids_unknown_states():
+def test_model_sampling_keeps_fixed_and_incomplete_residues_and_forbids_unknown_states():
     inp = from_atom_array(atoms())
     model = fixture_model("randomized")
     out = model.sample(inp, jax.random.key(3), num_sequences=2)
-    np.testing.assert_array_equal(out.sequence[:, 3:], np.broadcast_to(inp.features.sequence[3:], (2, 3)))
-    assert not np.isin(np.asarray(out.sequence[:, :3]), [20, 23, 26, 29]).any()
+    kept = [1, 3, 4, 5]
+    np.testing.assert_array_equal(out.sequence[:, kept], np.broadcast_to(inp.features.sequence[kept], (2, 4)))
+    assert not np.isin(np.asarray(out.sequence[:, [0, 2]]), [20, 23, 26, 29]).any()
 
 
 @pytest.mark.parametrize(

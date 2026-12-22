@@ -106,7 +106,13 @@ def gibbs_sample(
     if not np.asarray(allowed).any():
         raise ValueError("At least one token must be allowed")
     return _gibbs(
-        context, jnp.asarray(sequence), jnp.asarray(free_mask), jnp.asarray(allowed), key, temperature, max_sweeps
+        context,
+        jnp.asarray(sequence),
+        jnp.asarray(free_mask, bool) & context.E_mask.any(-1),
+        jnp.asarray(allowed),
+        key,
+        temperature,
+        max_sweeps,
     )
 
 
