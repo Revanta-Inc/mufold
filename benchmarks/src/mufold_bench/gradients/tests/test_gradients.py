@@ -19,12 +19,11 @@ from mufold.design.losses import BatchLoss
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import OutputLoss, StructureOutput
 from mufold.job import Assembly, Protein
-from mufold_bench._store import GRADIENTS_FD_TABLE, upsert_parquet
+from mufold_bench._store import upsert_parquet
 from mufold_bench.gradients import checks
 from mufold_bench.gradients._adapters import AdapterConfig, DesignTask, ModelBundle, make_smooth_simplex_sequence
-from mufold_bench.gradients.report import load_records, render_report
 from mufold_bench.gradients.report import main as report_main
-from mufold_bench.gradients.run import gradient_record_to_rows, load_completed_keys, parse_tiers, run_suite
+from mufold_bench.gradients.run import gradient_record_to_rows, parse_tiers, run_suite
 
 
 def _weights(seed: int = 0) -> dict[str, jax.Array]:
@@ -230,47 +229,62 @@ def test_tier3_descent_smoke_gates():
     assert (t3["passed"], t3["modes"]["bf16_highpairformer"]["status"]) == (True, "skipped")
 
 
-def test_run_resume_and_report_exit_codes(tmp_path: Path):
-    out_dir, fail_dir = tmp_path / "grad_out", tmp_path / "fail_out"
+_FD_PATHS = {
+    "trunk": {"status": "pass", "passed": True, "max_dir_rel_err": 1e-4, "dir_cosine": 1.0, "wall_s": 1.0},
+    "confidence": {"status": "skipped", "passed": True, "skip_reason": "no head"},
+}
+
+
+def _parity_paths(passed: bool) -> dict[str, Any]:
+    cmp = {"status": "pass" if passed else "fail", "passed": passed, "cosine": 0.91, "norm_ratio": 1.2, "finite": True}
+    return {"trunk": {**cmp, "comparisons": {"bf16_hpf_vs_bf16_xla": cmp}}}
+
+
+def _write_record(out_dir: Path, tier: int, *, passed: bool = True, device: str = "cpu") -> None:
+    table, rows = gradient_record_to_rows({
+        "git_sha": "abc1234", "jax_backend": "cpu", "hpf_backend": "none", "device": device, "schema_version": 1,
+        "model": "boltz2", "tier": tier, "target_id": "1brs", "binder_length": 4, "seed": 0,
+        "status": "pass" if passed else "fail", "paths": _FD_PATHS if tier == 1 else _parity_paths(passed),
+    })
+    upsert_parquet(out_dir / table.filename, rows, table)
+
+
+def test_run_resumes_unfinished_tiers(tmp_path: Path):
+    _write_record(tmp_path, 1)
     seq = make_smooth_simplex_sequence("ACDE", seed=42)
-    task = DesignTask("1brs", Assembly(components=(Protein("ACDE", ids=("B",)),)), "B", "ACDE", 4, True, seq)
-    env = {"git_sha": "abc1234", "jax_backend": "cpu", "hpf_backend": "none", "device": "cpu"}
-    first = {
-        **env, "schema_version": 1, "model": "boltz2", "tier": 1, "tier_name": "fd",
-        "target_id": "1brs", "binder_length": 4, "seed": 42, "status": "pass", "passed": True, "wall_s": 1.0,
-        "paths": {
-            "trunk": {"status": "pass", "passed": True, "max_dir_rel_err": 1e-4, "dir_cosine": 1.0, "wall_s": 1.0},
-            "confidence": {"status": "skipped", "passed": True, "skip_reason": "no head"},
-        },
-    }
-    upsert_parquet(out_dir / GRADIENTS_FD_TABLE.filename, gradient_record_to_rows(first)[1], GRADIENTS_FD_TABLE)
-    assert ("boltz2", 1, "1brs", 42) in load_completed_keys(out_dir)
-    assert (len(load_records(out_dir)), parse_tiers("fd,parity,descent")) == (1, (1, 2, 3))
+    calls: list[int] = []
+
+    def run(**env: str) -> list[int]:
+        calls.clear()
+        run_suite(
+            models=("boltz2",), tiers=parse_tiers("fd,2"), out_dir=tmp_path, seed=0, resume=True,
+            task=DesignTask("1brs", Assembly(components=(Protein("ACDE", ids=("B",)),)), "B", "ACDE", 4, True, seq),
+            env_info={"git_sha": "abc1234", "jax_backend": "cpu", "hpf_backend": "none", "device": "cpu"} | env,
+            bundle_loader=lambda n, t: ModelBundle(n, t, None, None, np.arange(4, dtype=np.int32)),
+            tier_runner=lambda _b, tier: calls.append(tier)
+            or {"status": "pass", "passed": True, "paths": _FD_PATHS if tier == 1 else _parity_paths(True)},
+        )
+        return list(calls)
+
+    assert run() == [2]
+    assert run() == []
+    assert run(device="gpu") == [1, 2]
     with pytest.raises(ValueError, match="unknown tier"):
         parse_tiers("4")
 
-    calls: list[tuple[str, int]] = []
-    run_suite(
-        models=("boltz2",), tiers=parse_tiers("1,2"), task=task, out_dir=out_dir, seed=42, resume=True, env_info=env,
-        bundle_loader=lambda n, t: ModelBundle(n, t, None, None, np.arange(4, dtype=np.int32)),
-        tier_runner=lambda b, tier: calls.append((b.model_name, tier))
-        or {"tier": tier, "tier_name": "parity", "status": "pass", "passed": True, "wall_s": 0.2, "paths": {}},
-    )
-    assert calls == [("boltz2", 2)]
 
-    md_out = tmp_path / "report.md"
-    assert report_main(["--source", str(out_dir), "--out", str(md_out)]) == 0
-    md_text = md_out.read_text(encoding="utf-8")
-    assert ("**PASS**" in md_text, "SKIP" in md_text) == (True, True)
-
-    bad_cmp = {"status": "fail", "passed": False, "cosine": 0.91, "norm_ratio": 1.2, "rel_l2": 0.4, "finite": True}
-    fail_rec = {
-        **first, "tier": 2, "tier_name": "parity", "status": "fail", "passed": False,
-        "paths": {"trunk": {"status": "fail", "passed": False, "comparisons": {"bf16_hpf_vs_bf16_xla": bad_cmp}}},
-    }
-    for rec in (first, fail_rec):
-        tbl, rows = gradient_record_to_rows(rec)
-        upsert_parquet(fail_dir / tbl.filename, rows, tbl)
-    report = render_report(load_records(fail_dir))
-    assert (report.passed, "## Gate Failures" in report.markdown) == (False, True)
-    assert report_main(["--source", str(fail_dir)]) == 1
+@pytest.mark.parametrize(
+    ("written", "tiers", "rc", "text"),
+    [
+        ([(1, True, "a"), (2, True, "a")], "1,2", 0, "SKIP (no head)"),
+        ([(1, True, "a"), (2, True, "a")], "1,2,3", 1, "missing boltz2/3"),
+        ([(1, True, "a"), (2, False, "a")], "1,2", 1, "## Gate Failures"),
+        ([(2, False, "a"), (2, True, "b")], "2", 1, "`boltz2 device=a` Tier 2"),
+        ([(1, True, "a"), (2, True, "a"), (2, True, "b")], "1,2", 1, "missing boltz2 device=b/1"),
+    ],
+)
+def test_report_exit_codes(tmp_path: Path, capsys, written, tiers: str, rc: int, text: str):
+    for tier, passed, device in written:
+        _write_record(tmp_path, tier, passed=passed, device=device)
+    assert report_main(["--source", str(tmp_path), "--models", "boltz2", "--tiers", tiers]) == rc
+    assert text in capsys.readouterr().out
