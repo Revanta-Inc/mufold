@@ -11,10 +11,11 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from ._cystine import add_cystines, packing_record
 from ._kinematics import bond_transform, forward, frames, inverse, rotate_child_frame, torsion
 from ._parameters import parameter_arrays, parameter_bytes
 from ._spline import periodic_spline
-from .nonbonded import REFERENCE_REVISION
+from .nonbonded import REFERENCE_REVISION, database
 from .prepare import PreparedSystem
 from .statistical import measure_torsions, statistical_database
 
@@ -24,6 +25,7 @@ def packing_database() -> dict[str, Any]:
     data = json.loads(parameter_bytes("packing_parameters.json.zst"))
     if data["revision"] != REFERENCE_REVISION:
         raise ValueError("packing parameters do not match the pinned protein database")
+    add_cystines(data["residues"], database()["residues"], packing_record)
     return data
 
 

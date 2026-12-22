@@ -47,7 +47,7 @@ def test_all_native_rotamers_keep_counts_proton_grids_and_transferred_backbone(n
         np.testing.assert_allclose(coords, reference, atol=2e-4, rtol=1e-6)
         np.testing.assert_array_equal(coords[-1], system.coordinates[mapping])
     if name == "catalog":
-        assert set(system.residue_types) == set(packing_database()["residues"])
+        assert set(system.residue_types) == {n for n in packing_database()["residues"] if not n.startswith("CYD")}
 
 
 def test_rotamer_freeze_mask_and_atom_order():

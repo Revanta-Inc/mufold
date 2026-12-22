@@ -8,6 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from ._cystine import add_cystines, nonbonded_record
 from ._neighbors import neighbor_pairs, pair_capacity
 from ._parameters import REFERENCE_REVISION, parameter_bytes
 from ._radial_parameters import RadialParameters
@@ -21,6 +22,7 @@ def database() -> dict[str, Any]:
     data = json.loads(parameter_bytes("parameters.json.zst"))
     if data["revision"] != REFERENCE_REVISION or tuple(data["terms"]) != TERMS:
         raise ValueError("Tmol parameter database does not match the pinned scoring implementation")
+    add_cystines(data["residues"], data["residues"], nonbonded_record)
     return data
 
 

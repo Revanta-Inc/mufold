@@ -7,6 +7,7 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from ._cystine import add_cystines, statistical_record
 from ._parameters import parameter_arrays, parameter_bytes
 from ._spline import periodic_spline
 from ._topology import ProteinTopology
@@ -21,6 +22,7 @@ def statistical_database() -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     metadata = json.loads(parameter_bytes("statistical_parameters.json.zst"))
     if metadata["revision"] != REFERENCE_REVISION:
         raise ValueError("statistical tables do not match the pinned protein database")
+    add_cystines(metadata["residues"], database()["residues"], statistical_record)
     tables = parameter_arrays("statistical_parameters.npz")
     return metadata, tables
 
