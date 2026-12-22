@@ -7,42 +7,9 @@ from mufold.models.alphafold2.data import transforms as T  # noqa: N812
 from mufold.models.alphafold2.data.tf_random import StatefulRandom, op_seeds
 from mufold.models.alphafold2.data.transforms import Emulate
 
-__all__ = ["OUTPUT_KEYS", "TEMPLATE_OUTPUT_KEYS", "process_features"]
+__all__ = ["process_features"]
 
 type FeatureDict = dict[str, np.ndarray]
-
-# What process_features returns (each with a leading axis of num_recycle + 1).
-OUTPUT_KEYS: tuple[str, ...] = (
-    "aatype",
-    "atom14_atom_exists",
-    "atom37_atom_exists",
-    "bert_mask",
-    "extra_deletion_value",
-    "extra_has_deletion",
-    "extra_msa",
-    "extra_msa_mask",
-    "extra_msa_row_mask",
-    "msa_feat",
-    "msa_mask",
-    "msa_row_mask",
-    "random_crop_to_size_seed",
-    "residue_index",
-    "residx_atom14_to_atom37",
-    "residx_atom37_to_atom14",
-    "seq_length",
-    "seq_mask",
-    "target_feat",
-    "true_msa",
-)
-TEMPLATE_OUTPUT_KEYS: tuple[str, ...] = (
-    "template_aatype",
-    "template_all_atom_masks",
-    "template_all_atom_positions",
-    "template_mask",
-    "template_pseudo_beta",
-    "template_pseudo_beta_mask",
-    "template_sum_probs",
-)
 
 # Raw features the pipeline reads (protein_features.FEATURES).
 _SEQUENCE_FEATURES = ("aatype", "between_segment_residues", "residue_index", "seq_length")
@@ -199,6 +166,7 @@ def process_features(
     pad: bool = True,
     tf_threads: int = 1,
     emulate: Emulate = "tensorflow",
+    query_cluster_size: bool = False,
 ) -> FeatureDict:
     """Padding reserves the preset’s template slots before allocating MSA rows."""
     if config.model.global_config.multimer_mode:
@@ -218,4 +186,7 @@ def process_features(
     batches = [
         _ensembled(features, config, ops, pad=pad, tf_threads=tf_threads, emulate=emulate) for _ in range(num_ensemble)
     ]
+    if not query_cluster_size:
+        for batch in batches:
+            del batch["query_cluster_size"]
     return {k: np.stack([b[k] for b in batches]) for k in batches[0]}

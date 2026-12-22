@@ -79,6 +79,7 @@ FEATURE_SCHEMA: Mapping[str, tuple[str | None, ...]] = {
     "msa_row_mask": (NUM_MSA_SEQ,),
     "pseudo_beta": (NUM_RES, None),
     "pseudo_beta_mask": (NUM_RES,),
+    "query_cluster_size": (NUM_RES,),
     "random_crop_to_size_seed": (None,),
     "residue_index": (NUM_RES,),
     "residx_atom14_to_atom37": (NUM_RES, None),
@@ -348,6 +349,7 @@ def summarize_clusters(protein: FeatureDict, emulate: Emulate = "tensorflow") ->
 
     sizes = _cluster_sizes_colabfold if emulate == "colabfold" else _cluster_sizes
     mask_counts = sizes(protein["msa_mask"], csum(mask))
+    protein["query_cluster_size"] = mask_counts[0]
 
     msa_sum = np.bincount(
         cell * 23 + protein["extra_msa"].reshape(-1),

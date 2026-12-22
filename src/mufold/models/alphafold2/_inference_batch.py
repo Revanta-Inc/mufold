@@ -1,5 +1,4 @@
 import copy
-from collections.abc import Mapping
 from typing import Any
 
 import equinox as eqx
@@ -194,30 +193,9 @@ def _trim_af2_outputs(out: dict[str, Any], n_res: int, *, multimer: bool) -> tup
     return trimmed, confidence
 
 
-def _monomer_cluster0_sizes(batch: Mapping[str, np.ndarray], mf: np.ndarray, rows: np.ndarray) -> np.ndarray:
-    """Cluster-0 denominator ``1 + extra_assigned_to_cluster_0`` for ``msa_feat[:, 0, rows, 25:48]``."""
-    extra_mask = np.asarray(batch["extra_msa_mask"], dtype=np.float32)  # [R+1, E, N]
-    n_passes = mf.shape[0]
-    if not extra_mask.any():
-        return np.ones((n_passes, len(rows), 1), dtype=np.float32)
-    extra_msa = np.asarray(batch["extra_msa"], dtype=np.int32)
-    msa_mask = np.asarray(batch["msa_mask"], dtype=np.float32)
-    weights = np.array([1.0] * 21 + [0.0, 0.0], dtype=np.float32)
-    sizes = np.ones((n_passes, len(rows)), dtype=np.float32)
-    for t in range(n_passes):
-        if not extra_mask[t].any():
-            continue
-        centers = mf[t, :, :, :23] * msa_mask[t, :, :, None]
-        extra_oh = np.eye(23, dtype=np.float32)[extra_msa[t]] * extra_mask[t, :, :, None]
-        agreement = np.einsum("erc,src->es", extra_oh, centers * weights)
-        assigned = np.argmax(agreement, axis=-1)
-        in_c0 = assigned == 0
-        if in_c0.any():
-            sizes[t] = 1.0 + extra_mask[t, in_c0][:, rows].sum(axis=0)
-    return sizes[:, :, None]
-
-
-def _apply_monomer_soft(batch: FeatureDict, rows: np.ndarray, probs: np.ndarray, soft: SoftInputs) -> FeatureDict:
+def _apply_monomer_soft(
+    batch: FeatureDict, rows: np.ndarray, probs: np.ndarray, soft: SoftInputs, query_cluster_size: np.ndarray
+) -> FeatureDict:
     out = dict(batch)
     residues, alignment, profile = encode_soft_channels(probs, soft, _AF2_AA_COLUMNS, 23, residues_vocab=21)
     tf = np.array(out["target_feat"], dtype=np.float32, copy=True)
@@ -225,9 +203,8 @@ def _apply_monomer_soft(batch: FeatureDict, rows: np.ndarray, probs: np.ndarray,
     out["target_feat"] = tf
     mf = np.array(out["msa_feat"], dtype=np.float32, copy=True)
     old_msa = mf[:, 0, rows, :23].copy()
-    cluster0_size = _monomer_cluster0_sizes(out, mf, rows)
     mf[:, 0, rows, :23] = alignment[None, :, :]
-    mf[:, 0, rows, 25:48] = mf[:, 0, rows, 25:48] + (profile[None, :, :] - old_msa) / cluster0_size
+    mf[:, 0, rows, 25:48] = mf[:, 0, rows, 25:48] + (profile - old_msa) / query_cluster_size[:, rows, None]
     out["msa_feat"] = mf
     return out
 
