@@ -40,6 +40,7 @@ from ._block_topology import (
 from ._metal import metal_available as metal_available
 from ._triton import triton_available as triton_available
 from .cartbonded import CartBonded
+from .disulfide import DisulfideScore
 from .scoring import Beta2016, ScoreFunction
 from .statistical import StatisticalScore
 
@@ -49,10 +50,11 @@ if TYPE_CHECKING:
 
 
 class BlockScorer(eqx.Module):
-    """Unified block-level scorer evaluating all 10 (subset) or 20 (beta2016) terms."""
+    """Unified block-level scorer evaluating all 11 (subset) or 21 (beta2016) terms."""
 
     blocks: BlockTopology
     cartbonded: CartBonded
+    disulfide: DisulfideScore
     statistical: StatisticalScore | None
     weights: Array
 
@@ -78,16 +80,21 @@ class BlockScorer(eqx.Module):
             coordinates=coordinates,
         )
         return cls(
-            blocks, scorer.cartbonded, scorer.statistical if isinstance(scorer, Beta2016) else None, scorer.weights
+            blocks,
+            scorer.cartbonded,
+            scorer.disulfide,
+            scorer.statistical if isinstance(scorer, Beta2016) else None,
+            scorer.weights,
         )
 
     def interface(self, region_a: np.ndarray, region_b: np.ndarray) -> BlockScorer:
         return eqx.tree_at(
-            lambda s: (s.blocks, s.cartbonded, s.statistical),
+            lambda s: (s.blocks, s.cartbonded, s.disulfide, s.statistical),
             self,
             (
                 self.blocks.with_regions(region_a, region_b),
                 self.cartbonded.interface(region_a, region_b),
+                self.disulfide.interface(region_a, region_b),
                 None if self.statistical is None else self.statistical.interface(region_a, region_b),
             ),
         )
@@ -98,17 +105,24 @@ class BlockScorer(eqx.Module):
 
     def values(self, coordinates: Array) -> Array:
         pair_terms = score_blocks_whole(self.blocks, self.blocks.gather(coordinates))
-        cart = self.cartbonded.values(coordinates)
+        cart, dslf = self.cartbonded.values(coordinates), self.disulfide(coordinates)[None]
         if self.statistical is None:
-            return jnp.concatenate((pair_terms, cart))
-        return jnp.concatenate((pair_terms[:5], cart, pair_terms[5:], self.statistical.values(coordinates)))
+            return jnp.concatenate((pair_terms, cart, dslf))
+        return jnp.concatenate((pair_terms[:5], cart, pair_terms[5:], self.statistical.values(coordinates), dslf))
 
     def __call__(self, coordinates: Array) -> Array:
         return jnp.dot(self.weights, self.values(coordinates))
 
 
 def _pad_scorer(
-    sc: BlockScorer, max_res: int, max_bonded: int, max_atoms: int, max_cart: tuple[int, ...], max_bb: int, max_dun: int
+    sc: BlockScorer,
+    max_res: int,
+    max_bonded: int,
+    max_atoms: int,
+    max_cart: tuple[int, ...],
+    max_dslf: int,
+    max_bb: int,
+    max_dun: int,
 ) -> BlockScorer:
     topo = sc.blocks
     pr, pk = max_res - topo.n_res, max_bonded - len(topo.bonded_paths)
@@ -180,6 +194,7 @@ def _pad_scorer(
         ),
     )
     object.__setattr__(cart, "n_atoms", max_atoms)
+    dslf = jax.tree.map(lambda x: _pad0(x, max_dslf - len(x)), sc.disulfide)
 
     stat = sc.statistical
     if stat is not None:
@@ -213,7 +228,7 @@ def _pad_scorer(
             stat,
             (bb, dun, _pad0(stat.reference, p_ref), _pad0(stat.reference_active, p_ref), _pad0(stat.owners, p_ref)),
         )
-    return BlockScorer(blk, cart, stat, sc.weights)
+    return BlockScorer(blk, cart, dslf, stat, sc.weights)
 
 
 class PoseStack(eqx.Module):
@@ -262,10 +277,13 @@ class PoseStack(eqx.Module):
         ]
         max_bonded = max(len(sc.blocks.bonded_paths) for sc in scorers)
         max_cart = tuple(max(len(sc.cartbonded.indices[k]) for sc in scorers) for k in range(5))
+        max_dslf = max(len(sc.disulfide.active) for sc in scorers)
         max_bb = max((len(sc.statistical.backbone.active) for sc in scorers if sc.statistical is not None), default=0)
         max_dun = max((len(sc.statistical.dunbrack.active) for sc in scorers if sc.statistical is not None), default=0)
 
-        padded = [_pad_scorer(sc, max_res, max_bonded, max_atoms, max_cart, max_bb, max_dun) for sc in scorers]
+        padded = [
+            _pad_scorer(sc, max_res, max_bonded, max_atoms, max_cart, max_dslf, max_bb, max_dun) for sc in scorers
+        ]
         coords = [_pad0(s.coordinates, max_atoms - len(s.coordinates)) for s in systems]
         masks = [jnp.arange(max_atoms) < len(s.coordinates) for s in systems]
         stacked = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs), *padded)

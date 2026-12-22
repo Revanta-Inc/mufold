@@ -11,6 +11,7 @@ from mufold.atom_array import AtomArray, BondType, get_residue_starts
 from ._topology import ProteinTopology
 from .blocks import BlockScorer
 from .cartbonded import prepare_cartbonded
+from .disulfide import find_disulfides, prepare_disulfides
 from .hbond import HBond, hbond_database
 from .lkball import LKBall
 from .nonbonded import Nonbonded, database
@@ -73,11 +74,13 @@ def prepare(
     representatives = np.empty(n, np.int32)
     bonds: set[tuple[int, int]] = set()
     connections: dict[int, str] = {}
+    sulfurs = []
     residue_types, residues, atom_maps = [], [], []
     donors, acceptors = [], []
     donor_proxies, acceptor_proxies = [], []
     residue_indices = np.empty(n, np.int32)
     identities = set()
+    typed = "tmol_residue_type" in atoms.get_annotation_categories()
     starts = get_residue_starts(atoms, add_exclusive_stop=True)
     for start, stop in pairwise(starts):
         residue = atoms[start:stop]
@@ -93,7 +96,7 @@ def prepare(
             for name, record in templates.items()
             if record["name3"] == residue.res_name[0] and set(record["atom_names"]) == set(names)
         ]
-        if "tmol_residue_type" in atoms.get_annotation_categories():
+        if typed:
             explicit = set(residue.get_annotation("tmol_residue_type").tolist())
             if len(explicit) != 1:
                 raise ValueError("tmol_residue_type must be uniform within each residue")
@@ -127,6 +130,8 @@ def prepare(
                 {connection: int(local_to_input[index]) for connection, index in record["connections"].items()},
             )
         )
+        if record["name3"] == "CYS" and ("dslf" in record["connections"] or not typed):
+            sulfurs.append(start + names.index("SG"))
         residue_types.append(name)
     fulfilled = set()
     if atoms.bonds is None:
@@ -143,16 +148,24 @@ def prepare(
             pair = _edge(int(a), int(b))
             if pair in bonds:
                 continue
-            if {connections.get(int(a)), connections.get(int(b))} == {"up", "down"}:
+            if {connections.get(int(a)), connections.get(int(b))} in ({"up", "down"}, {"dslf"}):
                 if a in fulfilled or b in fulfilled:
                     raise ValueError("multiple covalent partners for a residue connection")
                 bonds.add(pair)
                 fulfilled.update(pair)
             else:
                 raise ValueError(f"bond {pair} is inconsistent with the selected protein templates")
+    for pair in find_disulfides([i for i in sulfurs if i not in fulfilled], atoms.coord):
+        if any(connections.get(i) != "dslf" for i in pair):
+            raise ValueError(
+                f"SG atoms {pair} are within disulfide bonding distance but carry HG; "
+                "remove both HG, or annotate tmol_residue_type to keep the cysteines reduced"
+            )
+        bonds.add(pair)
+        fulfilled.update(pair)
     if set(connections) != fulfilled:
-        raise ValueError("unfulfilled residue connections; check chain breaks and termini")
-    peptide_connections = [
+        raise ValueError("unfulfilled residue connections; check chain breaks, termini and disulfides")
+    residue_connections = [
         (int(residue_indices[a]), connections[a], int(residue_indices[b]), connections[b])
         for a, b in sorted(bonds)
         if residue_indices[a] != residue_indices[b]
@@ -168,11 +181,12 @@ def prepare(
         paths[donor_rows[:, 0, None], acceptor_rows[:, 0]],
         paths[np.asarray(donor_proxies, np.int32)[:, None], np.asarray(acceptor_proxies, np.int32)],
     )
-    topology = ProteinTopology(residue_types, atom_maps, peptide_connections)
+    topology = ProteinTopology(residue_types, atom_maps, residue_connections)
     scorer = ScoreFunction(
         Nonbonded(types, charges, paths, elec_paths, tile_size=tile_size, coordinates=atoms.coord),
         HBond(n, donor_rows, acceptor_rows, hbond_paths, tile_size=tile_size),
-        prepare_cartbonded(n, residue_types, atom_maps, peptide_connections),
+        prepare_cartbonded(n, residue_types, atom_maps, residue_connections),
+        prepare_disulfides(topology),
         weights=weights if score_function == "subset" else None,
     )
     if score_function == "beta2016":

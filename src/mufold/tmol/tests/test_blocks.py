@@ -3,13 +3,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.tmol import MinimizationOptions, PoseStack, prepare, relax, relax_batch
+from mufold.tmol import MinimizationOptions, PoseStack, complete_atoms, prepare, relax, relax_batch
 from mufold.tmol._metal import metal_available
 from mufold.tmol._triton import triton_available, triton_score_block_pairs, triton_score_rotamer_pairs
 from mufold.tmol.blocks import BlockScorer, _score_block_pairs_jax, block_neighbor_pairs, build_block_waters
 from mufold.tmol.nonbonded import database
 from mufold.tmol.potentials import elec, lj_score, lk_directed_score
 from mufold.tmol.tests._fixtures import load_fixture
+from mufold.tmol.tests.test_disulfide import cystines
 from mufold.tmol.tests.test_nonbonded import structure
 from mufold.tmol.tests.test_packing import tiled
 
@@ -87,10 +88,11 @@ def test_pose_stack_homogeneous_and_heterogeneous_scoring_and_batch_relax():
         np.testing.assert_allclose(he[i], re, atol=5e-4, rtol=3e-5)
         np.testing.assert_allclose(hg[i], rg, atol=5e-3, rtol=5e-5)
 
-    # 2. Heterogeneous PoseStack (40 atoms + 206 atoms in one batched vmapped call!)
-    het_stack = PoseStack.from_systems([sys_small, sys_mixed])
+    # 2. Heterogeneous PoseStack: three atom counts, one of them with disulfides
+    systems = [sys_small, sys_mixed, prepare(complete_atoms(cystines()).atoms)]
+    het_stack = PoseStack.from_systems(systems)
     se, sg = jax.jit(lambda s: s.value_and_grad())(het_stack)
-    for k, s in enumerate((sys_small, sys_mixed)):
+    for k, s in enumerate(systems):
         re, rg = jax.jit(jax.value_and_grad(s.scorer))(s.coordinates)
         np.testing.assert_allclose(se[k], re, atol=5e-4, rtol=3e-5)
         np.testing.assert_allclose(sg[k, : len(s.coordinates)], rg, atol=5e-3, rtol=5e-5)
@@ -98,7 +100,7 @@ def test_pose_stack_homogeneous_and_heterogeneous_scoring_and_batch_relax():
     # 3. Batched on-device L-BFGS minimization on heterogeneous PoseStack
     opts = MinimizationOptions(max_iter=5, fixed_iterations=True)
     batch_res = relax_batch(het_stack, options=opts)
-    for k, s in enumerate((sys_small, sys_mixed)):
+    for k, s in enumerate(systems):
         single_res = relax(s, options=opts)
         np.testing.assert_allclose(batch_res.energies[k], single_res.energy, atol=2e-3, rtol=3e-5)
         np.testing.assert_allclose(
@@ -331,7 +333,7 @@ def test_triton_block_pair_and_rotamer_kernels_match_jax_via_cpu_simulator(monke
     # 5. Heterogeneous PoseStack vmap (batched topology + coordinates)
     import mufold.tmol.blocks as blocks_mod
 
-    het_stack = PoseStack.from_systems([sys, sys])
+    het_stack = PoseStack.from_systems([sys, prepare(complete_atoms(cystines()).atoms)])
     het_ref_e, het_ref_g = jax.jit(lambda c: het_stack.value_and_grad(c))(het_stack.coordinates)
     monkeypatch.setattr(blocks_mod, "triton_available", lambda _p: True)
     het_tri_e, het_tri_g = jax.jit(lambda c: het_stack.value_and_grad(c))(het_stack.coordinates)
@@ -412,7 +414,6 @@ def test_triton_hbond_chebyshev_and_base_angle_match_jax(monkeypatch: pytest.Mon
 
     # 3. End-to-end active H-bond scoring & gradient parity on a synthetic H-bonded complex.
     from mufold.atom_array import AtomArray
-    from mufold.tmol import complete_atoms
 
     def _dipeptide(chain: str) -> AtomArray:
         coords = np.array(

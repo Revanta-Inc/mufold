@@ -152,7 +152,7 @@ Each model package has its own README with capability matrices, checkpoint varia
 
 | Module & guide | Capabilities | Parameter license | Upstream |
 | --- | --- | --- | --- |
-| [`mufold.tmol`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) | Differentiable 20-term `beta2016` scoring, hydrogen/oxygen completion, rotamer packing, and Cartesian FastRelax for canonical proteins (pure JAX/NumPy/SciPy + MLX Metal stages) | Apache-2.0 | [RosettaCommons/tmol](https://github.com/RosettaCommons/tmol) |
+| [`mufold.tmol`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) | Differentiable 21-term `beta2016` scoring, hydrogen/oxygen completion, rotamer packing, and Cartesian FastRelax for canonical proteins (pure JAX/NumPy/SciPy + MLX Metal stages) | Apache-2.0 | [RosettaCommons/tmol](https://github.com/RosettaCommons/tmol) |
 
 ## Batch sweeps & custom ligands
 
@@ -253,7 +253,7 @@ See the individual guides for full workflows:
 
 ## All-atom scoring & FastRelax
 
-`mufold.tmol` implements Rosetta/Tmol's 20-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step (plus MLX Metal stages on Apple Silicon). It supports canonical, disulfide-free proteins only; ligands, ions, metals, explicit disulfide bonds, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
+`mufold.tmol` implements Rosetta/Tmol's 21-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step (plus MLX Metal stages on Apple Silicon). It supports canonical proteins, including disulfides; ligands, ions, metals, other crosslinks, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
 
 Because structure predictors output heavy atoms only, `complete_atoms` first places missing hydrogens and terminal oxygens and returns a differentiable coordinate map (`completed.builder`). For proteins with neutral histidines (such as His68 in ubiquitin), pass `residue_types` or a `tmol_residue_type` annotation to select `"HIS"` or `"HIS_D"` explicitly so protonation states are never guessed:
 
@@ -281,7 +281,7 @@ energy_and_grad = eqx.filter_jit(
 energy, grad = energy_and_grad(system.scorer, completed.builder, jnp.asarray(heavy_atoms.coord))
 ```
 
-`relaxed.energy` and `energy` are in Tmol score units (`grad` is in score units per Ångström). `prepare` defaults to `score_function="beta2016"` (all 20 terms; pass `score_function="subset"` for the 10-term subset). See the [Tmol guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) for details on residue templates, `pack_rotamers`, and `relax`.
+`relaxed.energy` and `energy` are in Tmol score units (`grad` is in score units per Ångström). `prepare` defaults to `score_function="beta2016"` (all 21 terms; pass `score_function="subset"` for the 11-term subset). See the [Tmol guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/tmol/README.md) for details on residue templates, `pack_rotamers`, and `relax`.
 
 ## Performance & hardware notes
 

@@ -15,6 +15,7 @@ from mufold.atom_array import AtomArray, BondList, BondType, get_residue_starts
 
 from ._cystine import add_cystines, completion_record
 from ._parameters import parameter_bytes
+from .disulfide import find_disulfides
 from .nonbonded import REFERENCE_REVISION, database
 
 
@@ -84,14 +85,17 @@ class CompletedStructure:
     residue_types: tuple[str, ...]
 
 
-def _peptide_connections(atoms: AtomArray, starts: np.ndarray) -> dict[tuple[int, str], tuple[int, str]]:
+def _residue_connections(
+    atoms: AtomArray, starts: np.ndarray, types: Sequence[str | None]
+) -> dict[tuple[int, str], tuple[int, str]]:
     residue_index = np.repeat(np.arange(len(starts) - 1), np.diff(starts))
     peers: dict[tuple[int, str], tuple[int, str]] = {}
 
-    def connect(left: int, right: int) -> None:
-        if (left, "up") in peers or (right, "down") in peers:
-            raise ValueError("multiple covalent partners for a peptide connection")
-        peers[left, "up"], peers[right, "down"] = (right, "down"), (left, "up")
+    def connect(left: int, right: int, ports: tuple[str, str] = ("up", "down")) -> None:
+        a, b = (left, ports[0]), (right, ports[1])
+        if a in peers or b in peers:
+            raise ValueError("multiple covalent partners for a residue connection")
+        peers[a], peers[b] = b, a
 
     if atoms.bonds is None:
         for left in range(len(starts) - 2):
@@ -110,13 +114,23 @@ def _peptide_connections(atoms: AtomArray, starts: np.ndarray) -> dict[tuple[int
             left, right = int(residue_index[a]), int(residue_index[b])
             if left == right:
                 continue
+            if atoms.atom_name[a] == atoms.atom_name[b] == "SG":
+                connect(left, right, ("dslf", "dslf"))
+                continue
             if atoms.atom_name[a] == "N" and atoms.atom_name[b] == "C":
                 a, b, left, right = b, a, right, left
             if atoms.atom_name[a] != "C" or atoms.atom_name[b] != "N":
                 raise ValueError(
-                    "only peptide connections are supported; disulfides and other crosslinks need more templates"
+                    "only peptide and disulfide connections are supported; other crosslinks need templates"
                 )
             connect(left, right)
+    sulfurs = [
+        i
+        for i in np.flatnonzero((atoms.res_name == "CYS") & (atoms.atom_name == "SG")).tolist()
+        if (residue_index[i], "dslf") not in peers and (types[residue_index[i]] or "CYD").startswith("CYD")
+    ]
+    for a, b in find_disulfides(sulfurs, atoms.coord):
+        connect(int(residue_index[a]), int(residue_index[b]), ("dslf", "dslf"))
     return peers
 
 
@@ -131,7 +145,11 @@ def complete_atoms(atoms: AtomArray, *, residue_types: Sequence[str | None] | No
     if residue_types is not None and (isinstance(residue_types, str) or len(residue_types) != len(starts) - 1):
         raise ValueError("residue_types must contain one template name or None per residue")
     protein, construction = database()["residues"], completion_database()["residues"]
-    peers = _peptide_connections(atoms, starts)
+    if "tmol_residue_type" in categories:
+        requested = atoms.get_annotation("tmol_residue_type")[starts[:-1]].tolist()
+    else:
+        requested = [None] * (len(starts) - 1) if residue_types is None else residue_types
+    peers = _residue_connections(atoms, starts, requested)
     selected, input_maps, output_maps = [], [], []
     sources, output_names, output_elements, generated = [], [], [], []
     input_to_output = np.empty(len(atoms), np.int32)
@@ -151,7 +169,12 @@ def complete_atoms(atoms: AtomArray, *, residue_types: Sequence[str | None] | No
             if len(declared) != 1 or (explicit is not None and explicit not in declared):
                 raise ValueError("tmol_residue_type must be uniform and agree with residue_types")
             explicit = declared.pop()
-        connections = {name for name in ("down", "up") if (r, name) in peers}
+        connections = {name for name in ("down", "up", "dslf") if (r, name) in peers}
+        if "dslf" in connections and "HG" in names:
+            raise ValueError(
+                f"disulfide-bonded cysteine {identity} carries HG; "
+                "remove it, or select a CYS residue type to keep the cysteine reduced"
+            )
         candidates = []
         for name, record in protein.items():
             if record["name3"] != residue.res_name[0] or set(record["connections"]) != connections:
@@ -208,10 +231,10 @@ def complete_atoms(atoms: AtomArray, *, residue_types: Sequence[str | None] | No
         for (a, b), kind in zip(record["bonds"], construction[name]["bond_types"], strict=True):
             pair = tuple(sorted((output_maps[r][record["atom_names"][a]], output_maps[r][record["atom_names"][b]])))
             bonds[pair] = bond_types[kind]
-        if (r, "up") in peers:
-            other, _ = peers[r, "up"]
-            pair = tuple(sorted((output_maps[r]["C"], output_maps[other]["N"])))
-            bonds[pair] = BondType.SINGLE
+        for port, atom, partner in (("up", "C", "N"), ("dslf", "SG", "SG")):
+            if (r, port) in peers:
+                other, _ = peers[r, port]
+                bonds[tuple(sorted((output_maps[r][atom], output_maps[other][partner])))] = BondType.SINGLE
     if atoms.bonds is not None:
         for a, b, kind in atoms.bonds.as_array():
             pair = tuple(sorted((int(input_to_output[a]), int(input_to_output[b]))))

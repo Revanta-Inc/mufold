@@ -10,7 +10,6 @@ from mufold.tmol import (
     CoordinateRestraint,
     DihedralRestraint,
     DistanceRestraint,
-    DisulfideScore,
     FastRelaxOptions,
     KinematicMoveMap,
     KinematicTree,
@@ -20,6 +19,7 @@ from mufold.tmol import (
     RestraintSet,
     _metal,
     blocks,
+    complete_atoms,
     fast_relax,
     kinematic_relax,
     prepare,
@@ -29,6 +29,7 @@ from mufold.tmol import (
 from mufold.tmol._kinematics import torsion
 from mufold.tmol.nonbonded import database
 from mufold.tmol.tests._fixtures import load_fixture
+from mufold.tmol.tests.test_disulfide import cystines
 from mufold.tmol.tests.test_nonbonded import structure
 
 pytestmark = pytest.mark.usefixtures("on_cpu")
@@ -67,51 +68,6 @@ def test_restraints_energy_and_gradients_match_finite_differences():
         g = np.asarray(jax.grad(rset)(perturbed))
         fd = _fd_grad(rset, perturbed)
         np.testing.assert_allclose(g, fd, atol=1e-5, rtol=1e-5)
-
-
-# CA, CB, SG, SG, CB, CA of residues 3-22, 15-40, 44-55 and 56-61 in upstream's tests/data/pdb/3plc.pdb
-CYSTINES = np.array(
-    [
-        [[-7.073, 1.180, -5.202], [-7.378, 1.058, -3.707], [-9.076, 1.323, -3.201]],
-        [[-9.562, 3.207, -3.750], [-8.888, 4.232, -2.449], [-9.322, 3.849, -1.025]],
-        [[-10.425, -4.852, -3.188], [-11.142, -3.595, -2.721], [-10.350, -2.095, -3.270]],
-        [[-8.669, -2.019, -2.155], [-9.078, -1.961, -0.443], [-8.577, -0.633, 0.156]],
-        [[-12.729, 6.012, 6.592], [-13.137, 7.313, 5.888], [-11.873, 8.624, 5.905]],
-        [[-10.501, 8.054, 4.505], [-11.257, 8.341, 2.960], [-10.289, 8.768, 1.842]],
-        [[-11.958, 8.784, -1.516], [-10.961, 9.300, -2.543], [-9.484, 8.276, -2.811]],
-        [[-10.089, 7.217, -4.387], [-9.576, 8.266, -5.814], [-8.153, 7.992, -6.320]],
-    ]
-).reshape(-1, 3)
-
-
-@pytest.mark.parity
-def test_disulfide_score_matches_native_baselines_and_finite_differences():
-    dslf = DisulfideScore(jnp.arange(24).reshape(4, 6))
-    energies = dslf.pair_energies(jnp.asarray(CYSTINES, jnp.float32))
-    # tests/data/term_baselines/DisulfideEnergyTerm: test_block_scoring, test_whole_pose_scoring_10
-    np.testing.assert_allclose(energies[0], -1.1717649698, atol=1e-5)
-    np.testing.assert_allclose(energies.sum(), -3.2571642399, atol=2e-5)
-    with jax.enable_x64():
-        x = jnp.asarray(CYSTINES, jnp.float64)
-        np.testing.assert_allclose(jax.grad(dslf)(x), _fd_grad(dslf, x), atol=1e-5, rtol=1e-5)
-
-
-def test_disulfide_detection_pairs_nearest_cysteines_whatever_their_residue_numbers():
-    system = prepare(structure(load_fixture("lkball", "catalog")))
-    assert system.topology is not None
-    records = database()["residues"]
-    sg = [
-        int(mapping[records[name]["atom_names"].index("SG")])
-        for name, mapping in zip(system.topology.residue_types, system.topology.atom_maps, strict=True)
-        if records[name]["name3"] == "CYS"
-    ]
-    assert len(sg) >= 3
-    xyz = np.asarray(system.coordinates).copy()
-    xyz[sg] = 100.0 * np.arange(1, len(sg) + 1)[:, None]
-    xyz[sg[1]] = xyz[sg[0]] + [2.7, 0, 0]
-    xyz[sg[2]] = xyz[sg[0]] + [0, 2.0, 0]
-    found = DisulfideScore.from_system(system, coordinates=jnp.asarray(xyz))
-    np.testing.assert_array_equal(found.indices[:, 2:4], [[sg[0], sg[2]]])
 
 
 def test_kinematic_tree_roundtrip_torsions_and_jumps():
@@ -235,6 +191,7 @@ def test_relax_batch_on_mlx_reports_jax_energies_and_gradients(score_function: s
         prepare(structure(load_fixture(*name)), score_function=score_function)
         for name in (("fast_relax", "beta2016"), ("", "charged_complex"))
     ]
+    systems.append(prepare(complete_atoms(cystines()).atoms, score_function=score_function))
     first = systems[0]
     restraints = RestraintSet((CoordinateRestraint.ca(first, weight=10.0), lambda xyz: 0.1 * jnp.sum(xyz[0] ** 2)))
     for stack in (
@@ -264,7 +221,7 @@ def test_mlx_stage_cache_separates_static_fields(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(
         _metal, "_hpf_mlx_module", lambda: SimpleNamespace(compile_stage=lambda fn, _: compiled.append(1) or fn)
     )
-    for weight in (1.25, 1.25, 2.5):
-        term = DisulfideScore(indices=jnp.zeros((0, 6), jnp.int32), weight=weight)
+    for upper_only in (False, False, True):
+        term = DistanceRestraint.from_pairs([(0, 1)], target=1.0, upper_only=upper_only)
         _metal.run_mlx_stage("key", lambda m, x: m(x), term, jnp.zeros((2, 3)))
     assert len(compiled) == 2
