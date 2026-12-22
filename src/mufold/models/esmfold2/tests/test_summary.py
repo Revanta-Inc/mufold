@@ -115,6 +115,13 @@ def test_padded_tokens_still_count_in_the_interface_test():
     assert summary.complex_iplddt == pytest.approx(center(0.1), abs=1e-6)
 
 
+@pytest.mark.parametrize("asym_id", [[0, 0, 2, 2], [2, 2, 2, 2]])
+def test_pair_chains_iptm_is_indexed_by_asym_id(asym_id):
+    table = summarize_confidence(**{**toy(4), "asym_id": np.array(asym_id)}).pair_chains_iptm
+    present = np.isin(np.arange(3), asym_id)
+    np.testing.assert_array_equal(table > 0, np.outer(present, present))
+
+
 def peaked_pae(n_tokens, bin_index, n_bins=64):
     logits = np.full((n_tokens, n_tokens, n_bins), -1e4, np.float32)
     logits[..., bin_index] = 0.0

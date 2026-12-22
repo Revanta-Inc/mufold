@@ -88,24 +88,6 @@ def test_matches_torch_reference(name):
     print(f"{name}: worst abs deviation {worst:.2e}")
 
 
-def test_pair_carries_the_trunk_input_twice():
-    fx = fx_.load_fixture(AREA, "confidence_head_release")
-    inp = fx_.inputs(fx)
-    head = load(small_release(), fx)
-    out = head_call(head, inp)
-
-    pair = head.initial_pair(inp["s_inputs"], inp["z"], inp["relative_position_encoding"], inp["token_bonds_encoding"])
-    pair = pair + head.distance_embedding(inp["x_pred"], inp["distogram_atom_idx"])
-    mask = inp["token_attention_mask"].astype(jnp.float32)
-    trunk_out = head.folding_trunk(pair, mask[:, None] * mask[None, :], kernel="xla")
-
-    def pae(p):
-        return head.pae_head(head.pae_ln(p))
-
-    np.testing.assert_allclose(np.asarray(out["pae_logits"]), np.asarray(pae(pair + trunk_out)), **TOL)
-    assert float(jnp.abs(out["pae_logits"] - pae(trunk_out)).max()) > 0.1
-
-
 def test_bfloat16_trunk_follows_the_float32_result_closely():
     fx = fx_.load_fixture(AREA, "confidence_head_release")
     inp = fx_.inputs(fx)

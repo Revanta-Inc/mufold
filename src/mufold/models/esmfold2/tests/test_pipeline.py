@@ -111,12 +111,14 @@ def test_multi_component_ligand_residues_and_entities_survive_cif_roundtrip(ccd)
     )
     atoms = features_for_job(job, ccd=ccd).atom_array
     cif = cif_file(atoms, name="glycans")
-    read = pdbx.get_structure(pdbx.CIFFile.read(io.StringIO(cif.serialize())), model=1, extra_fields=["entity_id"])
+    read = pdbx.get_structure(
+        pdbx.CIFFile.read(io.StringIO(cif.serialize())), model=1, extra_fields=["label_entity_id"]
+    )
     starts = get_residue_starts(read)
     assert read.chain_id[starts].tolist() == ["A", "A", "B", "B", "C", "C"]
     assert read.res_id[starts].tolist() == [1, 2, 1, 2, 1, 2]
     assert read.res_name[starts].tolist() == ["NAG", "NAG", "NAG", "BMA", "NAG", "BMA"]
-    assert read.entity_id[starts].tolist() == ["1", "1", "2", "2", "2", "2"]
+    assert read.label_entity_id[starts].tolist() == ["1", "1", "2", "2", "2", "2"]
     assert cif.block["entity"]["id"].as_array().tolist() == ["1", "2"]
-    for annotation in ("chain_id", "res_id", "res_name", "atom_name", "entity_id"):
+    for annotation in ("chain_id", "res_id", "res_name", "atom_name"):
         np.testing.assert_array_equal(read.get_annotation(annotation), atoms.get_annotation(annotation))

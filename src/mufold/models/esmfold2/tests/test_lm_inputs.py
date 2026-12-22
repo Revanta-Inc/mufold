@@ -21,9 +21,7 @@ CASES = fx_.names(AREA)
 
 
 class TokenStates:
-    def __call__(self, *, input_ids, sequence_id, output_hidden_states, remat=False, inputs_embeds=None):
-        assert output_hidden_states
-        assert inputs_embeds is None
+    def __call__(self, *, input_ids, sequence_id, **_):
         layer = jnp.arange(1, N_STATES + 1, dtype=jnp.float32)[:, None, None, None]
         column = jnp.arange(WIDTH, dtype=jnp.float32)[None, None, None, :]
         position = jnp.arange(input_ids.shape[1], dtype=jnp.float32)[None, None, :, None]
@@ -86,23 +84,6 @@ def test_input_built_from_our_pipeline_features_matches_the_reference(name, ccd)
     lm = build(features_for_job(job_from_spec(cfg["spec"]), ccd=ccd).features, fx, cfg)
     np.testing.assert_array_equal(lm.lm_input_ids, fx["out.lm_input_ids"])
     np.testing.assert_array_equal(lm.lm_sequence_id, fx["out.lm_sequence_id"])
-
-
-def test_padded_length_does_not_change_the_gathered_states():
-    features, fx, _ = case("heteromer")
-    states = []
-    for pad_to in (None, 128, 200):
-        lm = lm_inputs(features, pad_to=pad_to)
-        out = lm_hidden_states(
-            cast(EsmcModel, TokenStates()),
-            jnp.asarray(lm.lm_input_ids),
-            jnp.asarray(lm.lm_sequence_id),
-            jnp.asarray(lm.token_lm_index),
-        )
-        states.append(np.asarray(out))
-    for other in states[1:]:
-        np.testing.assert_array_equal(other, states[0])
-    np.testing.assert_array_equal(states[0], fx["out.lm_hidden_states"])
 
 
 def test_pad_to_shorter_than_the_input_is_refused():

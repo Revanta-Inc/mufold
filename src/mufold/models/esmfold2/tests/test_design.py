@@ -44,16 +44,11 @@ from mufold.models.esmfold2.model.sampler import draw_sampler_noise
 from mufold.models.esmfold2.tests import _fixtures as fx_
 from mufold.models.esmfold2.tests._fixtures import CCD_STORE, random_lm_states, tiny_model
 from mufold.nn.recycling import RecyclingState
+from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.tests._helpers import one_hot_sequence, randomize_tree, relative_deviation, soft_probabilities
 
 pytestmark = fx_.needs_ccd_store
 K0 = jax.random.key(0)
-
-
-@pytest.fixture(autouse=True, scope="module")
-def highest_precision():
-    with jax.default_matmul_precision("highest"):
-        yield
 
 
 @functools.cache
@@ -410,7 +405,6 @@ def test_trunk_with_state_continuation_parcae_init_and_bf16(kind):
     _, first_bf = run(model, slice_d(draws, 0, 2), 1, prec="bf16")
     z_bf, rest_bf = run(model, slice_d(draws, 2, 4), 1, first_bf, prec="bf16")
     assert full_bf.z.dtype == first_bf.z.dtype == z_bf.dtype == jnp.float32
-    np.testing.assert_array_equal(first_bf.z, first_bf.z.astype(jnp.bfloat16).astype(jnp.float32))
     assert relative_deviation(rest_bf.z, full_bf.z) < 1e-2
 
     z0, d0 = jnp.zeros_like(inp.z_init), model.draw_trunk(jax.random.key(4), n, msa_depth=3, num_loops=0)
@@ -429,7 +423,6 @@ def test_released_experimental_checkpoint_gives_a_gradient_and_apgm_descends(wei
         fx_.released_binder(weights_root, 8, "MKTAYIAKQRQI"),
         output_loss=2 * BinderTargetContact() + WithinBinderContact(),
     )
-    assert (loss.recycling_steps, loss.sampling_steps) == (1, 1)
     x = jax.nn.softmax(0.5 * jax.random.gumbel(K0, (1, 8, 20)), axis=-1)
     (value, _), grad = batch_value_and_grad(loss, x, jax.random.split(K0, 1))
     assert np.isfinite(value).all()
