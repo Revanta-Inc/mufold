@@ -266,7 +266,6 @@ def _protein_residues(sequence: str, ccd: CCDStore) -> list[dict[str, Any]]:
     residues = []
     for j, letter in enumerate(sequence):
         name = const.prot_letter_to_token.get(letter, unk)
-        name = "MET" if name == "MSE" else name
         if name not in const.ref_atoms or not const.ref_atoms[name]:
             raise ValueError(f"Unsupported or unknown residue token {name!r}")
         residues.append(

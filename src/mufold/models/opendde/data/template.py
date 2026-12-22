@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from mufold import AtomArray
+from mufold.atom_array import AtomArray, mse_to_met
 from mufold.models.opendde.data.constants import (
     GAP_RESTYPE,
     RES_ATOM_ORDER,
@@ -82,13 +82,11 @@ class EncodedTemplate:
         aatype = np.full(n_res, GAP_RESTYPE, np.int32)
         positions = np.zeros((n_res, _DENSE_ATOMS, 3), np.float32)
         mask = np.zeros((n_res, _DENSE_ATOMS), np.float32)
-        for i, residue in place_residues(atoms, chain_id, n_res, residue_map=residue_map):
-            name, names = str(residue.res_name[0]), residue.atom_name.tolist()
-            if name == "MSE":  # selenomethionine as methionine, its selenium in SD
-                name, names = "MET", ["SD" if atom == "SE" else atom for atom in names]
+        for i, residue in place_residues(mse_to_met(atoms), chain_id, n_res, residue_map=residue_map):
+            name = str(residue.res_name[0])
             slots = _DENSE_SLOTS.get(name, _UNKNOWN_SLOTS)
             aatype[i] = RESTYPE_INDEX[name] if name in _DENSE_SLOTS else UNKNOWN_RESTYPE
-            for atom, coord in zip(names, residue.coord, strict=True):
+            for atom, coord in zip(residue.atom_name.tolist(), residue.coord, strict=True):
                 slot = slots.get(atom)
                 if slot is not None:
                     positions[i, slot], mask[i, slot] = coord, 1.0
