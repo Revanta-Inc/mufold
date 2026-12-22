@@ -32,7 +32,7 @@ def _ca_complex() -> AtomArray:
     atoms.res_name[:] = ["GLY", "GLY", "GLY", "ALA", "SER", "TRP", "LIG"]
     atoms.atom_name[:] = ["CA", "CA", "CA", "CA", "CA", "CA", "C1"]
     atoms.element[:] = "C"
-    atoms.set_annotation("occupancy", np.asarray([1, 1, 1, 1, 1, 0, 0], np.float32))
+    atoms.set_annotation("occupancy", np.asarray([1, 1, 1, 1, 1, 0, 1], np.float32))
     atoms.set_annotation("atomic_number", np.asarray([6, 6, 6, 6, 6, 6, 7], np.int32))
     return atoms
 
@@ -71,12 +71,14 @@ def test_modified_and_incomplete_residues_waters_and_hydrogens():
     other.element[:] = ["C", "H", "", "O", "ZN"]
     other.hetero[:] = True
     atoms = concatenate([protein, other])
-    atoms.set_annotation("occupancy", 1 - ((atoms.res_name == "LYS") & (atoms.atom_name == "O")).astype(np.float32))
+    atoms.set_annotation("occupancy", np.ones(len(atoms), np.float32))
+    atoms.occupancy[(atoms.res_name == "LYS") & (atoms.atom_name == "O")] = 0
+    atoms.occupancy[atoms.chain_id == "L"] = [1, 1, 1, 1, 0]
     inp = from_atom_array(atoms, DesignSettings(("A",)))
     assert "".join(AMINO_ACIDS_WITH_X[i] for i in inp.sequence) == "AMXKA"
     np.testing.assert_array_equal(inp.residue_idx, [0, 1, 2, 4, 5])
     np.testing.assert_array_equal(inp.residue_mask, [True, True, True, False, True])
-    np.testing.assert_array_equal(inp.ligand_type, [7, 6, 6, 8, 6, 30])
+    np.testing.assert_array_equal(inp.ligand_type, [7, 6, 6, 8, 6])
 
 
 def test_sampling_redesigns_only_resolved_residues():

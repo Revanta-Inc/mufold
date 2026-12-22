@@ -31,6 +31,7 @@ __all__ = [
     "get_chain_starts",
     "get_residue_count",
     "get_residue_starts",
+    "mse_to_met",
     "to_rdkit_mol",
 ]
 
@@ -847,6 +848,19 @@ def filter_polymer(atoms: AtomArray | AtomArrayStack, min_size: int = 2, pol_typ
             mask[int(starts[r]) : int(starts[end])] = True
         r = end
     return mask
+
+
+def mse_to_met(atoms: AtomArray) -> AtomArray:
+    """Selenomethionine as methionine; the input is not modified."""
+    mse = atoms.res_name == "MSE"
+    if not mse.any():
+        return atoms
+    atoms = atoms.copy()
+    selenium = mse & (atoms.atom_name == "SE")
+    atoms.res_name[mse] = "MET"
+    atoms.atom_name[selenium] = "SD"
+    atoms.element[selenium] = "S"
+    return atoms
 
 
 def find_connected(bond_list: BondList, root: int) -> np.ndarray:
