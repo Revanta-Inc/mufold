@@ -110,9 +110,9 @@ relaxed = fast_relax(
 )
 ```
 
-Pass `packable=` (per-residue boolean mask) to restrict which side chains repack
-and `movable=` (per-atom boolean mask) to freeze selected atoms during Cartesian
-minimization.
+Pass `packable=` (per-residue boolean mask) to restrict which side chains repack.
+To freeze atoms, pass `movable=` (per-atom boolean mask) in Cartesian space or
+`move_map=` (a `KinematicMoveMap`) in torsion space.
 
 ### Cartesian, torsion, and batched minimization
 
@@ -169,15 +169,24 @@ restrained = relax(system, restraints=restraints)
 `.from_mask(...)`; `DisulfideScore.from_system` also accepts explicit `pairs=`
 as 0-based residue-index pairs.
 
+In `fast_relax`, restraints act on minimization and on accepting a repeat, not on
+rotamer packing; use `packable=` to hold side chains.
+
+`prepare` rejects an explicit SG-SG bond. Without one, the pair is scored as two
+free cysteines, so `fa_ljrep` outweighs `dslf_fa13` and minimization pulls the
+sulfurs apart; freeze both residues with `movable=` to keep a disulfide.
+
 ### Hardware backends and parameter tables
 
 Fused residue-block kernels dispatch automatically with zero native build step:
 
 - **NVIDIA CUDA**: native `@triton.jit` + `jax_triton` forward/backward and
-  rotamer-pair kernels (`MUFOLD_TMOL_TRITON=0` to disable).
-- **Apple Silicon**: embedded Metal Shading Language (MSL) kernels via MLX and
-  whole-pipeline MLX stages when `mufold[mlx]` is installed
-  (`MUFOLD_TMOL_METAL=0` or `MUFOLD_TMOL_MLX_STAGE=0` to disable).
+  rotamer-pair kernels for scoring and packing (`MUFOLD_TMOL_TRITON=0` to
+  disable). Minimization runs in pure JAX on the GPU.
+- **Apple Silicon**: embedded Metal Shading Language (MSL) kernels via MLX for
+  scoring, packing, and minimization, with `relax_batch` running as one MLX
+  stage, when `mufold[mlx]` is installed (`MUFOLD_TMOL_METAL=0` or
+  `MUFOLD_TMOL_MLX_STAGE=0` to disable).
 - **Pure JAX fallback**: set `MUFOLD_TMOL_KERNELS=0` or pass
   `execution_device="cpu"` to `relax`, `kinematic_relax`, or `fast_relax`.
 

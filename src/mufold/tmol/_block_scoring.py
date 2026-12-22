@@ -260,11 +260,11 @@ def score_block_pairs(
     compact_hbond: bool = True,
 ) -> Array:
     """Unified pairwise energy kernel dispatching to Triton (CUDA), Metal (MLX), or pure JAX."""
-    if xyz1.dtype == jnp.float32 and not jax.config.jax_enable_x64:
+    if xyz1.dtype == jnp.float32:
         blocks_mod = sys.modules.get("mufold.tmol.blocks")
         is_triton = getattr(blocks_mod, "triton_available", triton_available)
         is_metal = getattr(blocks_mod, "metal_available", metal_available)
-        if is_triton(topo.platform):
+        if is_triton(topo.platform) and not jax.config.jax_enable_x64:
             return triton_score_block_pairs(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2)
         if topo.platform == "cpu" and is_metal():
             return metal_score_block_pairs(topo, xyz1, xyz2, r1, r2, pair_valid, w1=w1, w2=w2)
