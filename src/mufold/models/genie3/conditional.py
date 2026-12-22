@@ -173,16 +173,12 @@ def _motif_features(
     return accumulator.build()
 
 
-def _center_on(features: dict[str, np.ndarray], *, non_first: bool) -> None:
-    is_ca = np.argmax(features["atom_type"], axis=-1) == ATOM_TYPES.index("CA")
-    chosen = features["asym_id"] > 0 if non_first else features["asym_id"] == 0
-    selected = (chosen * is_ca * features["gt_atom_mask"])[:, None]
+def _center_on_target(features: dict[str, np.ndarray]) -> None:
+    is_ca = np.argmax(features["atom_type"], axis=-1) == _CA
+    selected = ((features["asym_id"] > 0) * is_ca * features["gt_atom_mask"])[:, None]
     count = selected.sum(0, keepdims=True)
     if not count.all():
-        # Dividing by zero here would make every coordinate NaN and propagate
-        # silently all the way to the sampled structure.
-        where = "target chains" if non_first else "the first chain"
-        raise ValueError(f"no resolved C-alpha to center on in {where}")
+        raise ValueError("the target has no resolved C-alpha to center on")
     center = (features["gt_atom_positions"] * selected).sum(0, keepdims=True) / count
     features["gt_atom_positions"] = (features["gt_atom_positions"] - center) * features["gt_atom_mask"][:, None]
 
@@ -219,5 +215,5 @@ def _binder_features(
                 residue_index=res_id - res_ids[0] + 1,
             )
     features = accumulator.build()
-    _center_on(features, non_first=True)
+    _center_on_target(features)
     return features
