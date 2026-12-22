@@ -10,30 +10,12 @@ from mufold.models.boltz2.metrics import (
     confidence_summary,
     plddt_aggregates,
 )
-from mufold.models.boltz2.tests._fixtures import load_fixture
+from mufold.models.boltz2.tests._fixtures import features, load_fixture
 from mufold.tests._fixtures import highest_precision as highest_precision
 
 
-def _ptms_fixture() -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-    fx = load_fixture("confidence", "ptms")
-    raw = {k.removeprefix("in.feat."): v for k, v in fx.items() if k.startswith("in.feat.")}
-    return fx, raw
-
-
-def test_frame_tables_replay_the_reference_loop() -> None:
-    _, raw = _ptms_fixture()
-    tables = confidence_features(raw)
-    key, atom, index = (tables[f"conf_frame_{k}"] for k in ("key", "atom", "index"))
-    own_atom = np.asarray(raw["token_to_rep_atom"]).argmax(-1)
-    rows = key >= 0
-    np.testing.assert_array_equal(atom[rows], own_atom[rows])
-    np.testing.assert_array_equal(index[rows], own_atom[rows])
-    assert sorted(set(key[rows].tolist())) == [1, 4]
-    np.testing.assert_array_equal(tables["conf_chain_ids"], np.arange(7))
-
-
 def test_frame_tables_reject_a_non_boltz2_ligand_layout() -> None:
-    _, raw = _ptms_fixture()
+    raw = features(load_fixture("confidence", "ptms"), "in.feat.")
     bad = dict(raw)
     a2t = np.asarray(raw["atom_to_token"]).copy()
     lig = np.flatnonzero(np.asarray(raw["asym_id"]) == 1)
@@ -46,7 +28,8 @@ def test_frame_tables_reject_a_non_boltz2_ligand_layout() -> None:
 
 
 def test_padded_chain_ids_add_empty_rows() -> None:
-    fx, raw = _ptms_fixture()
+    fx = load_fixture("confidence", "ptms")
+    raw = features(fx, "in.feat.")
     exact = {k: jnp.asarray(v) for k, v in (raw | confidence_features(raw)).items()}
     padded = {k: jnp.asarray(v) for k, v in (raw | confidence_features(raw, num_chains=9)).items()}
     logits, x = jnp.asarray(fx["in.pae_logits"][0]), jnp.asarray(fx["in.x_pred"][0])

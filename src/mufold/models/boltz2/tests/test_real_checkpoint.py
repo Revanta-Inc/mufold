@@ -10,7 +10,7 @@ from mufold.models.boltz2.config import DiffusionConfig, boltz2_conf
 from mufold.models.boltz2.metrics import confidence_features
 from mufold.models.boltz2.model.boltz2 import Boltz2
 from mufold.models.boltz2.sampler import sample
-from mufold.models.boltz2.tests._fixtures import load_fixture, needs
+from mufold.models.boltz2.tests._fixtures import features, load_fixture, needs
 from mufold.sampling import SamplerDraws
 from mufold.tests._fixtures import highest_precision as highest_precision
 from mufold.weights import path as weights_path
@@ -42,7 +42,7 @@ def _check_rel(name: str, got: jax.Array, want: np.ndarray, tol: float = REL_TOL
 @pytest.mark.parametrize("name", CASES)
 def test_released_model_matches_the_reference(released: Boltz2, name: str) -> None:
     ref = load_fixture("reference", name)
-    raw = {k.removeprefix("feat."): v for k, v in ref.items() if k.startswith("feat.")}
+    raw = features(ref)
     feats = {k: jnp.asarray(v) for k, v in (raw | confidence_features(raw)).items()}
 
     trunk = eqx.filter_jit(lambda m: m.trunk(feats, recycling_steps=RECYCLES, templates=True, kernel="xla"))(released)

@@ -4,7 +4,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tensorferry import exists
 
 from mufold import DNA, RNA, Assembly, Bond, Ligand, Modification, Protein
 from mufold.models.boltz2.data import Affinity, Contact, Pocket, const
@@ -15,27 +14,18 @@ from mufold.models.boltz2.data.features import (
     features_for_job,
     featurize,
 )
-from mufold.models.boltz2.data.mols import default_store_path, mol_store
+from mufold.models.boltz2.data.mols import mol_store
 from mufold.models.boltz2.data.structure import build_target, to_atom_array
 from mufold.models.boltz2.data.tokenize import tokenize_structure
-from mufold.models.boltz2.tests._fixtures import fixture_path
+from mufold.models.boltz2.tests._fixtures import features, load_fixture
+from mufold.models.boltz2.tests._tiny import needs_store
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pipeline"
 CASES = sorted(p.stem for p in FIXTURES.glob("*.npz") if not p.stem.endswith("_affinity"))
 AFFINITY_CASES = sorted(p.stem for p in FIXTURES.glob("*_affinity.npz"))
 MOLS_DIR = Path("~/.boltz/mols").expanduser()
 
-needs_store = pytest.mark.skipif(
-    not exists(default_store_path()),
-    reason="no converted molecule store (python -m mufold.models.boltz2.data.mols ~/.boltz/mols ...)",
-)
 pytestmark = needs_store
-
-
-def _has(module: str) -> bool:
-    import importlib.util
-
-    return importlib.util.find_spec(module) is not None
 
 
 def job_from_schema(schema: dict) -> tuple[Assembly, dict]:
@@ -99,42 +89,31 @@ def job_from_schema(schema: dict) -> tuple[Assembly, dict]:
 
 
 def load(name: str) -> tuple[dict[str, np.ndarray], Assembly, dict]:
-    with np.load(fixture_path("pipeline", f"{name}.npz")) as fx:
-        arrays = dict(fx)
+    arrays = load_fixture("pipeline", name)
     job, extras = job_from_schema(json.loads(str(arrays["meta.schema"])))
     return arrays, job, extras
 
 
-def reference_features(fx: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    return {k.removeprefix("feat."): v for k, v in fx.items() if k.startswith("feat.")}
-
-
-def compare_features(
-    mine: dict, ref: dict[str, np.ndarray], *, float_atol: dict[str, float] | None = None
-) -> dict[str, float]:
-    float_atol = float_atol or {}
+def compare_features(mine: dict, fx: dict[str, np.ndarray], *, smiles_ligands: bool = False) -> None:
+    ref = features(fx)
+    nonpolymer = ref["mol_type"] == const.chain_type_ids["NONPOLYMER"]
     extra = {"template_force", "template_force_threshold"} - set(ref)
-    assert set(mine) - extra == set(ref), (
-        sorted(set(ref) - set(mine)),
-        sorted(set(mine) - set(ref) - extra),
-    )
-    worst = {}
+    assert set(mine) - extra == set(ref), set(mine) ^ set(ref)
     for key, want in ref.items():
         got = np.asarray(mine[key])
-        assert got.shape == want.shape, f"{key}: {got.shape} != {want.shape}"
-        assert got.dtype == want.dtype, f"{key}: {got.dtype} != {want.dtype}"
+        assert (got.shape, got.dtype) == (want.shape, want.dtype), key
+        if key in ("rdkit_lower_bounds", "rdkit_upper_bounds"):
+            continue  # RDKit computes these and SMILES conformers; both change between its releases.
+        if key == "ref_pos" and smiles_ligands:
+            kept = ref["atom_to_token"] @ nonpolymer == 0
+            got, want = got[kept], want[kept]
         if want.dtype.kind == "f":
-            with np.errstate(invalid="ignore"):
-                diff = np.where(got == want, 0.0, np.abs(got - want))
-            worst[key] = float(np.max(diff, initial=0.0))
-            np.testing.assert_allclose(got, want, rtol=0, atol=float_atol.get(key, 1e-6), err_msg=key)
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-4 if key == "coords" else 1e-6, err_msg=key)
         elif key == "frames_idx" and platform.machine() not in ("arm64", "aarch64"):
             # Tied nonpolymer frame ordering varies by platform.
-            polymer = np.asarray(ref["mol_type"]) != const.chain_type_ids["NONPOLYMER"]
-            np.testing.assert_array_equal(got[:, polymer], want[:, polymer], err_msg=key)
+            np.testing.assert_array_equal(got[:, ~nonpolymer], want[:, ~nonpolymer], err_msg=key)
         else:
             np.testing.assert_array_equal(got, want, err_msg=key)
-    return worst
 
 
 def _featurize(
@@ -180,24 +159,16 @@ def test_structure_and_tokens_match_reference(case):
 @pytest.mark.parametrize("case", CASES)
 def test_features_match_reference(case):
     fx, job, extras = load(case)
-    feats = _featurize(job, extras)
-    ref = reference_features(fx)
-    atol = {}
-    if case == "protein_smiles" and platform.machine() not in ("arm64", "aarch64"):
-        # Seeded RDKit conformers vary by platform.
-        atol["ref_pos"] = 1e-2
-    compare_features(feats, ref, float_atol=atol)
+    compare_features(_featurize(job, extras), fx, smiles_ligands=case == "protein_smiles")
 
 
 @pytest.mark.parametrize("case", AFFINITY_CASES)
 def test_affinity_features_match_reference(case):
-    pytest.importorskip("mufold.models.boltz2.data.affinity")
-    pytest.importorskip("mufold.models.boltz2.data.templates")
     fx, job, extras = load(case)
     target = build_target(job, seed=42, **extras)
-    feats = affinity_features(target, fx["meta.coords"], augment=False, zero_deletions=True, disto_target=True)
-    worst = compare_features(feats, reference_features(fx), float_atol={"coords": 1e-4})
-    assert worst["coords"] < 1e-4
+    compare_features(
+        affinity_features(target, fx["meta.coords"], augment=False, zero_deletions=True, disto_target=True), fx
+    )
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -265,13 +236,24 @@ def test_head_to_tail_bond_only_detected_on_the_first_chain():
     assert cyclic("B").max() == 0
 
 
-def test_smiles_conformer_is_seeded():
-    job = Assembly((Ligand(smiles="CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O", ids="A"),))
-    first = build_target(job, seed=5).extra_mols["LIG1"].conformers
-    again = build_target(job, seed=5).extra_mols["LIG1"].conformers
-    other = build_target(job, seed=6).extra_mols["LIG1"].conformers
-    np.testing.assert_array_equal(first, again)
-    assert not np.allclose(first, other)
+def test_smiles_conformer_and_bounds_come_from_seeded_rdkit():
+    from rdkit import Chem
+    from rdkit.Chem import rdDistGeom, rdForceFieldHelpers
+
+    smiles = "CC(C)Cc1ccc(cc1)[C@@H](C)C(=O)O"
+    feats = _featurize(Assembly((Ligand(smiles=smiles, ids="A"),)))
+    mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+    options = rdDistGeom.ETKDGv3()
+    options.randomSeed = 42
+    rdDistGeom.EmbedMolecule(mol, options)
+    rdForceFieldHelpers.UFFOptimizeMolecule(mol, maxIters=1000)
+    heavy = Chem.MolFromSmiles(smiles).GetNumAtoms()
+    np.testing.assert_allclose(feats["ref_pos"][:heavy], mol.GetConformer().GetPositions()[:heavy], atol=1e-5)
+    bounds = rdDistGeom.GetMoleculeBoundsMatrix(mol, set15bounds=True, scaleVDW=True, doTriangleSmoothing=True)
+    i, j = np.triu_indices(heavy, k=1)
+    np.testing.assert_array_equal(feats["rdkit_bounds_index"], [i, j])
+    np.testing.assert_allclose(feats["rdkit_upper_bounds"], bounds[i, j], atol=1e-5)
+    np.testing.assert_allclose(feats["rdkit_lower_bounds"], bounds[j, i], atol=1e-5)
 
 
 def test_provided_alignments_override_query_only_default():
@@ -322,16 +304,3 @@ def test_mol_store_matches_the_reference_pickles():
     tricky = ["ATP", "NAG", "HEM", "SEP", "PSU", "5CM", "MG", "HOH", "SAH", "ALA", "DA", "UNK"]
     assert verify(MOLS_DIR, store, tricky) == []
     assert verify(MOLS_DIR, store, sample=40) == []
-
-
-@pytest.mark.skipif(not MOLS_DIR.exists(), reason="no reference mols at ~/.boltz/mols")
-def test_store_molecule_weight_matches_the_pickle():
-    import pickle
-
-    from rdkit.Chem import Descriptors
-
-    for code in ("SAH", "ATP", "NAG"):
-        with (MOLS_DIR / f"{code}.pkl").open("rb") as f:
-            ref = pickle.load(f)
-        mol_wt = Descriptors.MolWt  # ty: ignore[unresolved-attribute]
-        assert mol_wt(mol_store()[code].rdkit()) == mol_wt(ref)
