@@ -39,7 +39,7 @@ def test_soft_amino_acids_preserve_order_mass_and_gradient():
     close(out.sum(axis=-1), p.sum(axis=-1))
     assert np.all(np.asarray(out)[..., [0, 1, 2, 3, 32]] == 0)
     close(jax.grad(lambda p: amino_acid_probabilities(p).sum())(p), jnp.ones_like(p))
-    with pytest.raises(ValueError, match="Last dimension"):
+    with pytest.raises(ValueError, match="last axis"):
         amino_acid_probabilities(jnp.zeros((1, 19)))
 
 
