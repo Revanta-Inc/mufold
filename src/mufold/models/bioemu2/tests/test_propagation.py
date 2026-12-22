@@ -1,32 +1,21 @@
 import importlib
 from dataclasses import replace
-from pathlib import Path
 
-import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import mufold.models.bioemu2.propagation as propagation
-from mufold import Assembly, Protein
+from mufold import Assembly, PadTo, Protein, SoftInputs, SoftSequence
 from mufold.atom_array import AtomArrayStack
-from mufold.convert import load_weights
 from mufold.models.bioemu2._structure import atom_stack
-from mufold.models.bioemu2.config import tiny_config
 from mufold.models.bioemu2.data import features_for_job
 from mufold.models.bioemu2.model import BioEmu2
+from mufold.models.bioemu2.potentials import DistancePotential
 from mufold.models.bioemu2.predict import compilation_cache, embed, predict
 from mufold.models.bioemu2.sampler import sampler_from_preset
 from mufold.tests.test_stages import FakeCudaArray
-
-
-@pytest.fixture(scope="module")
-def model():
-    with np.load(Path(__file__).parent / "fixtures/model.npz") as fixture:
-        weights = {name.removeprefix("weight."): value for name, value in fixture.items() if name.startswith("weight.")}
-    shape = eqx.filter_eval_shape(BioEmu2, tiny_config(), key=jax.random.key(0))
-    return load_weights(shape, weights)
 
 
 @pytest.fixture
@@ -76,18 +65,23 @@ def test_join_rejects_empty_mismatched_and_reordered_frames(starting):
         propagation.join_trajectory_steps(["start.cif"], lag_time_ns=1)
 
 
-def _rotating_sampler(model, features, trunk, *, num_samples, **options):
-    del model, trunk, options
-    assert features["coords_cond"].shape[0] == num_samples
-    rotation = jnp.asarray([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], jnp.float32)
-    return 2 * features["coords_cond"] @ rotation
+@pytest.fixture
+def rotating_sampler(monkeypatch):
+    def sample(model, features, trunk, *, num_samples, **options):
+        del model, trunk, options
+        assert features["coords_cond"].shape[0] == num_samples
+        rotation = jnp.asarray([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], jnp.float32)
+        return 2 * features["coords_cond"] @ rotation
 
-
-def test_each_condition_is_centered_padded_chunked_and_aligned(model, prepared, starting, monkeypatch):
-    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
-
-    monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
+    monkeypatch.setattr(importlib.import_module("mufold.models.bioemu2.predict"), "sample_structures", sample)
     compilation_cache.clear()
+    yield
+    compilation_cache.clear()
+
+
+def test_each_condition_is_centered_padded_chunked_and_aligned(
+    model, prepared, starting, rotating_sampler, monkeypatch
+):
     embeddings = embed(model, prepared, recycling_steps=0, kernel="xla")
     observed = []
     original = propagation._sample_executable
@@ -113,33 +107,34 @@ def test_each_condition_is_centered_padded_chunked_and_aligned(model, prepared, 
     assert all(call["dt"] == 2000 and call["is_dynamics_conditioned"] for call in observed)
     np.testing.assert_allclose(result.coord, initial.mean(axis=1, keepdims=True) + 2 * centered, atol=2e-5)
     np.testing.assert_array_equal(starting.coord, initial)
-    compilation_cache.clear()
 
 
-def test_rollout_embeds_once_and_uses_each_previous_frame(model, prepared, starting, monkeypatch, caplog):
-    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
+def test_rollout_embeds_once_and_uses_each_previous_frame(
+    model, prepared, starting, rotating_sampler, monkeypatch, caplog
+):
+    embedded = []
 
-    monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
-    original_embed, calls = propagation.embed, []
+    def record(*args, **options):
+        embedded.append(embed(*args, **options))
+        return embedded[-1]
 
-    def count(*args, **options):
-        calls.append(1)
-        return original_embed(*args, **options)
-
-    monkeypatch.setattr(propagation, "embed", count)
-    compilation_cache.clear()
+    monkeypatch.setattr(propagation, "embed", record)
     trajectories = propagation.simulate_trajectory(
         model,
-        prepared,
+        Assembly([Protein("GW", ids="A")]),
         x0=starting,
         lag_time_ns=1.5,
         num_trajectory_steps=3,
         recycling_steps=0,
         kernel="xla",
+        pad_to=PadTo(tokens=3, atoms=prepared.n_allocated_atom + 4),
+        soft_inputs=SoftInputs(SoftSequence("A", [{"G": 0.6, "A": 0.4}], positions=[1]), straight_through=()),
         sampling_steps=2,
         batch_size=2,
     )
-    assert len(calls) == 1
+    assert len(embedded) == 1
+    np.testing.assert_array_equal(embedded[0].features["token_pad_mask"], [True, True, False])
+    np.testing.assert_allclose(np.max(embedded[0].features["res_type"][0]), 0.6, rtol=1e-6)
     assert len(trajectories) == 3
     for index, trajectory in enumerate(trajectories):
         centered = starting.coord[index] - starting.coord[index].mean(axis=0)
@@ -151,7 +146,6 @@ def test_rollout_embeds_once_and_uses_each_previous_frame(model, prepared, start
         assert len(trajectory.physicality.passed) == 4
         assert trajectory.physicality.stats["bad_bonds_backbone"].shape == (4,)
     assert "All frames are retained" in caplog.text
-    compilation_cache.clear()
 
 
 @pytest.mark.parametrize("sampler", ["edm_fk", "edm_fkc"])
@@ -170,7 +164,7 @@ def test_rollout_requires_positive_integer_steps(steps, starting):
         propagation.simulate_trajectory(None, None, x0=starting, lag_time_ns=1, num_trajectory_steps=steps)
 
 
-def test_resampling_condition_groups_and_batch_boundaries(model, prepared, starting, monkeypatch):
+def test_resampling_condition_groups_and_batch_boundaries(model, prepared, starting, rotating_sampler):
     embeddings = embed(model, prepared, recycling_steps=0, kernel="xla")
     config = replace(sampler_from_preset("edm_fk"), resampling_group_size=2)
     with pytest.raises(ValueError, match="identical starting"):
@@ -180,15 +174,10 @@ def test_resampling_condition_groups_and_batch_boundaries(model, prepared, start
         propagation.propagate_with_embeddings(
             model, embeddings, x0=grouped, lag_time_ns=1, sampler=config, batch_size=3
         )
-    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
-
-    monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
-    compilation_cache.clear()
     result = propagation.propagate_with_embeddings(
         model, embeddings, x0=grouped, lag_time_ns=1, sampler=config, potentials=(), batch_size=2, sampling_steps=2
     )
     assert result.stack_depth() == 4
-    compilation_cache.clear()
 
 
 def test_native_sampling_reuses_embeddings_and_supports_distinct_frames(model, prepared, starting, monkeypatch):
@@ -216,8 +205,6 @@ def test_native_sampling_reuses_embeddings_and_supports_distinct_frames(model, p
 
 
 def test_guided_prediction_has_dynamic_potential_parameters(model, prepared):
-    from mufold.models.bioemu2.potentials import DistancePotential
-
     sampler = replace(sampler_from_preset("edm_gd"), num_gd_steps=1, alignment_reverse_diff=False)
 
     def run(bound):
@@ -253,11 +240,7 @@ def test_default_guidance_runs_with_native_model(model, prepared, starting, algo
     assert np.isfinite(result.coordinates).all()
 
 
-def test_rollout_can_draw_separate_trajectories_from_one_frame(model, prepared, starting, monkeypatch):
-    predict_module = importlib.import_module("mufold.models.bioemu2.predict")
-
-    monkeypatch.setattr(predict_module, "sample_structures", _rotating_sampler)
-    compilation_cache.clear()
+def test_rollout_can_draw_separate_trajectories_from_one_frame(model, prepared, starting, rotating_sampler):
     trajectories = propagation.simulate_trajectory(
         model,
         prepared,
@@ -269,6 +252,4 @@ def test_rollout_can_draw_separate_trajectories_from_one_frame(model, prepared, 
         kernel="xla",
         sampling_steps=2,
     )
-    assert len(trajectories) == 2
-    assert all(len(trajectory) == 3 for trajectory in trajectories)
-    compilation_cache.clear()
+    assert [len(trajectory) for trajectory in trajectories] == [3, 3]
