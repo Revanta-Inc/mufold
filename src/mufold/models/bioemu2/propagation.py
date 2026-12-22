@@ -132,6 +132,7 @@ def propagate_with_embeddings(
     key: jax.Array | int = 0,
     sampling_steps: int = 200,
     sampler: SamplerConfig | str = "edm",
+    precision: Precision | None = None,
     sampler_precision: Precision | None = None,
     potentials: Sequence[Potential] | None = None,
 ) -> AtomArrayStack:
@@ -169,6 +170,7 @@ def propagate_with_embeddings(
         mode="equilibrium",
         sampling_steps=sampling_steps,
         sampler=settings,
+        precision=precision,
         sampler_precision=sampler_precision,
         starting_coordinates=coordinates[0],
         lag_time_ns=lag_time_ns,
@@ -228,7 +230,7 @@ def propagate(
         pad_to=pad_to,
         soft_inputs=soft_inputs,
     )
-    return propagate_with_embeddings(model, embeddings, x0=x0, lag_time_ns=lag_time_ns, **options)
+    return propagate_with_embeddings(model, embeddings, x0=x0, lag_time_ns=lag_time_ns, precision=precision, **options)
 
 
 def simulate_trajectory_with_embeddings(
@@ -320,5 +322,6 @@ def simulate_trajectory(
         lag_time_ns=lag_time_ns,
         num_trajectory_steps=num_trajectory_steps,
         sampler=settings,
+        precision=precision,
         **options,
     )
