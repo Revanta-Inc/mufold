@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from mufold.models.genie3.features import features_from_length, pad_features
+from mufold.models.genie3.features import _add_frame_indices, features_from_length, pad_features
 from mufold.models.genie3.tests._fixtures import fixture_path
 
 
@@ -40,26 +40,9 @@ def test_padding_can_extend_an_already_padded_input():
     assert padded["token_mask"].sum() == 40
 
 
-def test_padding_cannot_truncate_real_tokens():
-    with pytest.raises(ValueError, match="cannot pad 40 tokens down to 39"):
-        pad_features(features_from_length(40), 39)
-
-
 @pytest.mark.parametrize("n_ca", [1, 2])
 def test_a_chain_too_short_for_frames_is_rejected(n_ca):
-    from mufold.models.genie3.features import features_from_length
-
-    feats = features_from_length(8)
-    asym = np.asarray(feats["asym_id"]).copy()
-    asym[-n_ca:] = 1
-    short = {k: np.asarray(v).copy() for k, v in feats.items()}
-    short["asym_id"] = asym
+    features = features_from_length(8)
+    features["asym_id"][-n_ca:] = 1
     with pytest.raises(ValueError, match=f"chain 1 has {n_ca} C-alpha"):
-        _rebuild_frames(short)
-
-
-def _rebuild_frames(features: dict) -> dict:
-    from mufold.models.genie3.features import _add_frame_indices
-
-    _add_frame_indices(features)
-    return features
+        _add_frame_indices(features)

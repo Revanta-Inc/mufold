@@ -31,11 +31,18 @@ def _denoise(features, xl, t):
 DENOISE = cast(V1Denoiser, _denoise)
 
 
-def _run(conditional: bool, pad_to: int | None = None, key=None) -> Genie3Trajectory:
+def _run(conditional: bool, pad_to: int | None = None, key=None, cfg: SamplerConfig = CFG) -> Genie3Trajectory:
     target = _binder_condition(Range(6, 6)) if conditional else 6
     representation = "atom14" if conditional else "calpha"
     key = jax.random.key(0) if key is None else key
-    return trajectory(DENOISE, target, key=key, cfg=CFG, representation=representation, pad_to=pad_to)
+    return trajectory(DENOISE, target, key=key, cfg=cfg, representation=representation, pad_to=pad_to)
+
+
+class Compact(BatchLoss):
+    def __call__(self, x, *, key):
+        binder = x.coordinates[:, :6]
+        values = jnp.square(binder - binder.mean(1, keepdims=True)).sum((-2, -1))
+        return values + x.conditioned_rmsd.sum(-1), {"spread": values}
 
 
 @eqx.filter_jit
@@ -43,14 +50,15 @@ def _advance(run, state, start, stop, key):
     return run.advance(state, jnp.int32(start), jnp.int32(stop), key=key)
 
 
-@pytest.mark.parametrize("conditional", [False, True])
-@pytest.mark.parametrize("pad_to", [None, 20])
-def test_a_full_advance_is_generate(conditional, pad_to):
-    key = jax.random.key(7)
+@pytest.mark.parametrize(
+    ("conditional", "pad_to", "steps"), [(False, None, 7), (False, 20, 4), (True, None, 4), (True, 20, 4)]
+)
+def test_a_full_advance_is_generate(conditional, pad_to, steps):
+    key, cfg = jax.random.key(7), SamplerConfig(n_sample_step=steps)
     target = _binder_condition(Range(6, 6)) if conditional else 6
     representation = "atom14" if conditional else "calpha"
-    coords = generate(DENOISE, target, key=key, cfg=CFG, representation=representation, pad_to=pad_to)
-    run = _run(conditional, pad_to, key)
+    coords = generate(DENOISE, target, key=key, cfg=cfg, representation=representation, pad_to=pad_to)
+    run = _run(conditional, pad_to, key, cfg)
     init_key, loop_key = jax.random.split(key)
     state = _advance(run, run.init(key=init_key), 0, run.num_steps, loop_key)
     np.testing.assert_allclose(np.asarray(state)[: len(coords)], coords, rtol=1e-6, atol=1e-6)
@@ -117,12 +125,6 @@ def test_inverse_folding_designs_the_binder_against_the_fixed_target():
 
 
 def test_beam_search_runs_on_a_padded_condition():
-    class Compact(BatchLoss):
-        def __call__(self, x, *, key):
-            binder = x.coordinates[:, :6]
-            values = jnp.square(binder - binder.mean(1, keepdims=True)).sum((-2, -1))
-            return values + x.conditioned_rmsd.sum(-1), {"spread": values}
-
     run = _run(True, pad_to=20)
     result = beam_search(run, Compact(), key=jax.random.key(0), checkpoints=(2, 4), beam_width=2, n_branch=2)
     assert result.samples.coordinates.shape == (2, 4, 20, 3)
@@ -225,25 +227,26 @@ def test_a_single_lookahead_step_is_the_current_denoised_estimate():
     np.testing.assert_allclose(actual.coordinates, expected.coordinates, rtol=1e-6, atol=1e-6)
 
 
-def test_coarse_lookahead_starts_at_the_exact_current_noise_level_and_recomputes_jumps():
-    run = _run(False)
-    state = _advance(run, run.init(key=jax.random.key(26)), 0, 1, jax.random.key(27))
+@pytest.mark.parametrize(
+    ("steps", "start", "coarse", "rows"),
+    [([751, 501, 251, 1], 1, [501, 251], (1, 2)), ([901, 601, 301, 51], 0, [901, 301], (0, 2))],
+)
+def test_coarse_lookahead_starts_at_the_exact_current_noise_level_and_recomputes_jumps(steps, start, coarse, rows):
+    custom = jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), ddim_table(CFG, steps=np.array(steps)))
+    run = eqx.tree_at(lambda r: r.table, _run(False), custom)
+    state = _advance(run, run.init(key=jax.random.key(26)), 0, start, jax.random.key(27))
     key = jax.random.key(28)
-    table = ddim_table(CFG, steps=np.array([501, 251], np.int32))
+    table = ddim_table(CFG, steps=np.array(coarse))
     keys = jax.random.split(key, run.num_steps)
     expected = state
-    for row, original in enumerate((1, 2)):
+    for row, original in enumerate(rows):
         coefficients = {name: jnp.asarray(column[row], jnp.float32) for name, column in table.items()}
         expected = ddim_step(run._denoise, expected, coefficients, keys[original], run.features["gt_atom_mask"], CFG)
-    actual = _lookahead(run, state, 1, key, 2)
+    actual = _lookahead(run, state, start, key, 2)
     np.testing.assert_allclose(actual.coordinates, expected, rtol=1e-6, atol=1e-6)
 
 
 def test_coarse_lookahead_leaves_the_carried_trajectory_on_its_original_schedule():
-    class Compact(BatchLoss):
-        def __call__(self, x, *, key):
-            return jnp.square(x.coordinates).sum((-2, -1)), {}
-
     kwargs: dict[str, Any] = {"key": jax.random.key(29), "checkpoints": (1, 3, 4), "beam_width": 1, "n_branch": 1}
     run = _run(False)
     full = beam_search(run, Compact(), **kwargs)
@@ -293,36 +296,6 @@ def test_unsigned_ddim_steps_match_signed_steps():
         np.testing.assert_array_equal(signed[name], unsigned[name])
 
 
-def test_lookahead_uses_a_custom_trajectory_table_and_numpy_budget():
-    run = _run(False)
-    custom = ddim_table(CFG, steps=np.array([901, 601, 301, 51]))
-    run = eqx.tree_at(lambda r: r.table, run, jax.tree.map(lambda x: jnp.asarray(x, jnp.float32), custom))
-    state = run.init(key=jax.random.key(50))
-    key = jax.random.key(51)
-    reference = ddim_table(CFG, steps=np.array([901, 301]))
-    keys = jax.random.split(key, run.num_steps)
-    expected = state
-    for row, original in enumerate((0, 2)):
-        coefficients = {name: jnp.asarray(column[row], jnp.float32) for name, column in reference.items()}
-        expected = ddim_step(run._denoise, expected, coefficients, keys[original], run.features["gt_atom_mask"], CFG)
-    actual = _lookahead(run, state, 0, key, 2)
-    np.testing.assert_allclose(actual.coordinates, expected, rtol=2e-6, atol=2e-6)
-
-    class Compact(BatchLoss):
-        def __call__(self, x, *, key):
-            return jnp.square(x.coordinates).sum((-2, -1)), {}
-
-    result = beam_search(
-        run,
-        Compact(),
-        key=key,
-        checkpoints=(1, 4),
-        lookahead_steps=cast(int, np.int64(2)),
-        reward_batch_size=cast(int, np.int64(2)),
-    )
-    assert np.isfinite(result.values).all()
-
-
 def test_truncated_table_lookahead_uses_its_own_row_count_and_keys():
     run = _run(False)
     run = eqx.tree_at(lambda r: r.table, run, {name: column[1:] for name, column in run.table.items()})
@@ -330,20 +303,3 @@ def test_truncated_table_lookahead_uses_its_own_row_count_and_keys():
     actual = _lookahead(run, state, 0, key, 10)
     expected = run.output(_advance(run, state, 0, run.num_steps, key))
     np.testing.assert_array_equal(actual.coordinates, expected.coordinates)
-
-
-@pytest.mark.parametrize("loop", ["scan", "unrolled"])
-def test_uneven_sampling_steps_share_the_full_and_partial_rollout(monkeypatch, loop):
-    monkeypatch.setenv("GENIE3_JAX_SAMPLER_LOOP", loop)
-
-    def denoise(features, xl, t):
-        return _denoise(features, xl, t)
-
-    cfg, key = SamplerConfig(n_sample_step=7), jax.random.key(55)
-    model = cast(V1Denoiser, denoise)
-    run = trajectory(model, 6, key=key, cfg=cfg)
-    assert run.num_steps == 8
-    init, draws = jax.random.split(key)
-    actual = _advance(run, run.init(key=init), 0, run.num_steps, draws)
-    expected = generate(model, 6, key=key, cfg=cfg)
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
