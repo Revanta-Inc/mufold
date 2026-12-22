@@ -69,22 +69,23 @@ def test_free_ligand_tokens_follow_their_component_type(code, flag, restype, seq
 
 
 def test_msa_parsing_sampling_and_e1_tokenization():
-    a3m = ">q\nMKTAY\n>h1\nM-TaaAY\n>h2\nMKSAY\n>h3\nMKTA-\n"
+    a3m = ">q\nMKTAY\n>h1\nM-TaaAY\n>h2\nMKSAY\n>h3\nMKTA-\n>h4\n-----\n"
     arr = parse_a3m_text(a3m)
-    assert arr.shape == (4, 5)
+    assert arr.shape == (5, 5)
     job = Assembly([Protein("MKTAY", ids="A", unpaired_msa=a3m)])
     prepared = features_for_job(job)
     assert "A" in prepared.chain_msas
-    msa_in = sample_msa_inputs(
-        full_seqs=prepared.full_seqs,
-        seq_scatter_idxs=prepared.seq_scatter_idxs,
-        chain_msas=prepared.chain_msas,
-        rng=np.random.default_rng(7),
-        n_msa=2,
-    )
-    assert msa_in["e1_chains"] == ["A"]
-    assert msa_in["msa_contexts"]["A"].count(",") == 2
-    assert int(msa_in["e1_query_mask"][0].sum()) == 5
+    for n_msa, kept in ((2, 2), (4, 3)):
+        msa_in = sample_msa_inputs(
+            full_seqs=prepared.full_seqs,
+            seq_scatter_idxs=prepared.seq_scatter_idxs,
+            chain_msas=prepared.chain_msas,
+            rng=np.random.default_rng(7),
+            n_msa=n_msa,
+        )
+        assert msa_in["e1_chains"] == ["A"]
+        assert msa_in["msa_contexts"]["A"].count(",") == kept
+        assert int(msa_in["e1_query_mask"][0].sum()) == 5
 
 
 def test_pad_features_preserves_real_count_and_masks():
