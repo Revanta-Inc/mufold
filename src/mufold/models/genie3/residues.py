@@ -86,7 +86,7 @@ class ResidueFeatures:
 def residue_features(structure: AtomArray, chain: str, res_id: int) -> ResidueFeatures:
     selection = (structure.chain_id == chain) & (structure.res_id == res_id)
     if not selection.any():
-        raise KeyError(f"no residue {chain}{res_id} in structure")
+        raise ValueError(f"the structure has no protein residue {chain}{res_id}")
     atoms = structure[selection]
     name = str(atoms.res_name[0])
     name = MODIFIED_RESTYPES.get(name, name)
