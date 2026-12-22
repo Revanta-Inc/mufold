@@ -1,6 +1,8 @@
 import numpy as np
+import pytest
 
 from mufold.job import DNA, RNA, Assembly, Bond, Ligand, Protein
+from mufold.models.simplefold2.data.constants import AF3_TOKEN_TO_IDX
 from mufold.models.simplefold2.data.featurize import features_for_job, pad_features
 from mufold.models.simplefold2.data.msa import parse_a3m_text, sample_msa_inputs
 from mufold.padding import PadTo
@@ -50,6 +52,22 @@ def test_identical_chains_share_an_entity():
     np.testing.assert_array_equal(crosslinked["sym_id"][:14], crosslinked["asym_id"][:14])
 
 
+@pytest.mark.parametrize(
+    ("code", "flag", "restype", "seq"),
+    [("GLU", "is_protein", "GLU", "E"), ("GDP", "is_rna", "UNK", "G"), ("ATP", "is_ligand", "UNK", None)],
+)
+def test_free_ligand_tokens_follow_their_component_type(code, flag, restype, seq):
+    prepared = features_for_job(Assembly([Protein("ACD", ids="A"), Ligand(code, ids="B")]))
+    f = prepared.features
+    for name in ("is_protein", "is_rna", "is_dna", "is_ligand"):
+        assert bool((f[name][3:] == (name == flag)).all()), name
+    assert set(f["restype"][3:].argmax(-1).tolist()) == {AF3_TOKEN_TO_IDX[restype]}
+    assert prepared.full_seqs.get("B") == seq
+    if seq:
+        np.testing.assert_array_equal(prepared.seq_scatter_idxs["B"], np.arange(3, prepared.n_token))
+        np.testing.assert_array_equal(prepared.seq_gather_idxs["B"], 0)
+
+
 def test_msa_parsing_sampling_and_e1_tokenization():
     a3m = ">q\nMKTAY\n>h1\nM-TaaAY\n>h2\nMKSAY\n>h3\nMKTA-\n"
     arr = parse_a3m_text(a3m)
@@ -83,8 +101,6 @@ def test_pad_features_preserves_real_count_and_masks():
 
 
 def test_input_capabilities_reject_unsupported_inputs_and_allow_fetched_paired_msa(monkeypatch):
-    import pytest
-
     from mufold import Template
     from mufold.models.simplefold2.data import structure as sf_structure
     from mufold.tests.test_templates import chain as template_chain
