@@ -33,13 +33,12 @@ TokenBond = [
 
 
 class Tokenized:
-    __slots__ = ("bonds", "record", "structure", "tokens")
+    __slots__ = ("bonds", "structure", "tokens")
 
-    def __init__(self, tokens, bonds, structure, record=None) -> None:  # noqa: ANN001
+    def __init__(self, tokens, bonds, structure) -> None:  # noqa: ANN001
         self.tokens = tokens
         self.bonds = bonds
         self.structure = structure
-        self.record = record
 
 
 def _unk_token_id(chain: np.ndarray) -> int:

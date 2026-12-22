@@ -1,4 +1,3 @@
-import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
@@ -17,11 +16,9 @@ __all__ = [
     "Atom",
     "Bond",
     "Chain",
-    "ChainInfo",
     "Coords",
     "Ensemble",
     "Interface",
-    "Record",
     "Residue",
     "Structure",
     "Target",
@@ -37,7 +34,6 @@ CAPABILITIES = InputCapabilities(
 # ETKDG seed for SMILES ligands.
 CONFORMER_SEED = 42
 
-# ``types.py``'s structured dtypes, unchanged.
 Atom = [
     ("name", np.dtype("<U4")),
     ("coords", np.dtype("3f4")),
@@ -66,7 +62,7 @@ Residue = [
     ("is_present", np.dtype("?")),
 ]
 Chain = [
-    ("name", np.dtype("<U5")),
+    ("name", np.dtype("O")),
     ("mol_type", np.dtype("i1")),
     ("entity_id", np.dtype("i4")),
     ("sym_id", np.dtype("i4")),
@@ -79,18 +75,6 @@ Chain = [
 Interface = [("chain_1", np.dtype("i4")), ("chain_2", np.dtype("i4"))]
 Coords = [("coords", np.dtype("3f4"))]
 Ensemble = [("atom_coord_idx", np.dtype("i4")), ("atom_num", np.dtype("i4"))]
-
-
-@dataclass(frozen=True)
-class ChainInfo:
-    chain_name: str
-    msa_id: str | int
-
-
-@dataclass(frozen=True)
-class Record:
-    chains: list[ChainInfo]
-    binder_asym_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -192,11 +176,9 @@ class Structure:
 @dataclass(frozen=True)
 class Target:
     structure: Structure
-    record: Record
-    entity_to_seq: dict[int, str]
-    entity_to_esm: dict[int, np.ndarray]
-    molecules: dict[str, CCDMol]
-    chain_to_entity: dict[str, int]
+    binder_asym_id: int | None
+    chain_to_esm: dict[str, np.ndarray]
+    molecules: dict[str | int, CCDMol]  # amino acids by residue name, ligands by entity id
 
 
 # Chemistry ---------------------------------------------------------------------------------------
@@ -241,7 +223,7 @@ def _esm_array(esm: Any, seq_len: int) -> np.ndarray:
     return array
 
 
-def ligand_mol(entry: Ligand, *, ccd: CCDStore, chain_id: str | None = None, seed: int = CONFORMER_SEED) -> CCDMol:
+def ligand_mol(entry: Ligand, *, ccd: CCDStore, seed: int = CONFORMER_SEED) -> CCDMol:
     from rdkit import Chem
 
     if entry.smiles is None:
@@ -258,15 +240,7 @@ def ligand_mol(entry: Ligand, *, ccd: CCDStore, chain_id: str | None = None, see
     _embed_conformer(mol, entry.seed if entry.seed != 0 else seed)
     mol = Chem.RemoveHs(mol, sanitize=False)
     _assign_ligand_atom_names(mol)
-    return CCDMol.from_rdkit(_ligand_residue_name(entry, chain_id), mol)
-
-
-def _ligand_residue_name(entry: Ligand, chain_id: str | None = None) -> str:
-    return (
-        _single_ccd_code(entry)[:5]
-        if entry.smiles is None
-        else (chain_id or (entry.ids[0] if entry.ids else "LIG"))[:5]
-    )
+    return CCDMol.from_rdkit("LIG", mol)
 
 
 def standard_residue_atoms(name: str, mol: CCDMol) -> list[dict[str, Any]]:
@@ -310,7 +284,7 @@ def _protein_residues(sequence: str, ccd: CCDStore) -> list[dict[str, Any]]:
     return residues
 
 
-def _ligand_residue(mol: CCDMol, res_name: str) -> dict[str, Any]:
+def _ligand_residue(mol: CCDMol) -> dict[str, Any]:
     atoms = [
         {
             "name": str(mol.atom_name[i])[:4],
@@ -323,7 +297,7 @@ def _ligand_residue(mol: CCDMol, res_name: str) -> dict[str, Any]:
     bonds = [(int(a), int(b), int(t)) for (a, b), t in zip(mol.bond_atoms, mol.bond_type, strict=True)]
     atom_disto = min(1, len(atoms) - 1) if len(atoms) > 1 else 0
     return {
-        "name": res_name[:5],
+        "name": mol.code,
         "type": int(const.unk_token_ids["PROTEIN"]),
         "idx": 0,
         "is_standard": False,
@@ -380,7 +354,7 @@ def _structure_from_chains(chains_map: dict[str, _ChainData], chain_order: list[
         sym_count[eid] = sid + 1
         chain_rows.append(
             (
-                str(cname)[:5],
+                cname,
                 chain.mol_type,
                 eid,
                 sid,
@@ -443,6 +417,9 @@ def _validate_job(job: Assembly, affinity_binder: str | None) -> list[tuple[str,
     for entry in job.components:
         if isinstance(entry, Ligand) and entry.smiles is None:
             _single_ccd_code(entry)
+    for kind in (Protein, Ligand):
+        if not any(isinstance(entry, kind) for entry in job.components):
+            raise ValueError(f"Nesso-1 predicts protein-ligand affinity, and this job has no {kind.__name__}")
     if affinity_binder is not None:
         by_chain = {cid: entry for entry, cids in zip(job.components, assigned, strict=True) for cid in cids}
         if affinity_binder not in by_chain:
@@ -465,42 +442,32 @@ def build_structure(
 
     chains_map: dict[str, _ChainData] = {}
     chain_order: list[str] = []
-    chain_to_entity: dict[str, int] = {}
-    entity_to_seq: dict[int, str] = {}
-    entity_to_esm: dict[int, np.ndarray] = {}
-    molecules: dict[str, CCDMol] = {aa: ccd[aa] for aa in const.canonical_tokens}
+    chain_to_esm: dict[str, np.ndarray] = {}
+    molecules: dict[str | int, CCDMol] = {aa: ccd[aa] for aa in const.canonical_tokens}
 
     for entity_id, (first, items) in enumerate(_group_entities(job, assigned)):
+        chain_ids = [cid for _, cids in items for cid in cids]
         if isinstance(first, Protein):
             data = _ChainData(
                 mol_type=const.chain_type_ids["PROTEIN"],
                 entity_id=entity_id,
                 residues=_protein_residues(first.sequence, ccd),
             )
-            entity_to_seq[entity_id] = first.sequence
             if esm is not None and first.sequence in esm:
-                entity_to_esm[entity_id] = _esm_array(esm[first.sequence], len(first.sequence))
+                embedding = _esm_array(esm[first.sequence], len(first.sequence))
+                chain_to_esm.update(dict.fromkeys(chain_ids, embedding))
         else:
             assert isinstance(first, Ligand)
-            first_cid = items[0][1][0]
-            mol = ligand_mol(first, ccd=ccd, chain_id=first_cid, seed=conformer_seed)
-            res_name = _ligand_residue_name(first, first_cid)
-            molecules.setdefault(res_name, mol)
+            mol = molecules[entity_id] = ligand_mol(first, ccd=ccd, seed=conformer_seed)
             data = _ChainData(
                 mol_type=const.chain_type_ids["NONPOLYMER"],
                 entity_id=entity_id,
-                residues=[_ligand_residue(mol, res_name)],
+                residues=[_ligand_residue(mol)],
             )
-        for _, cids in items:
-            for chain_id in cids:
-                if chain_id not in chains_map:
-                    chain_order.append(chain_id)
-                chains_map[chain_id] = data
-                chain_to_entity[chain_id] = entity_id
+        chain_order.extend(chain_ids)
+        chains_map.update(dict.fromkeys(chain_ids, data))
 
     structure = _structure_from_chains(chains_map, chain_order)
-    binder_asym_id = chain_order.index(affinity_binder) if affinity_binder is not None else None
-    record = _record(structure, entity_to_seq, binder_asym_id)
 
     # ``InferenceDataset.__getitem__``, in order: drop invalid chains (which
     # zeroes `coords`), then name the single protein-ligand interface.
@@ -515,36 +482,7 @@ def build_structure(
 
     return Target(
         structure=structure,
-        record=record,
-        entity_to_seq=entity_to_seq,
-        entity_to_esm=entity_to_esm,
+        binder_asym_id=chain_order.index(affinity_binder) if affinity_binder is not None else None,
+        chain_to_esm=chain_to_esm,
         molecules=molecules,
-        chain_to_entity=chain_to_entity,
     )
-
-
-def _record(
-    structure: Structure,
-    entity_to_seq: dict[int, str],
-    binder_asym_id: int | None,
-) -> Record:
-    protein = const.chain_type_ids["PROTEIN"]
-    chains: list[ChainInfo] = []
-    for i in range(len(structure.chains)):
-        if not structure.mask[i]:
-            continue
-        chain = structure.chains[i]
-        entity_id, mol_type = int(chain["entity_id"]), int(chain["mol_type"])
-        msa_id: str | int = -1
-        if mol_type == protein and entity_id in entity_to_seq:
-            msa_id = hashlib.md5(entity_to_seq[entity_id].encode("utf-8")).hexdigest()
-        chains.append(ChainInfo(chain_name=str(chain["name"]).strip(), msa_id=msa_id))
-    return Record(chains=chains, binder_asym_id=binder_asym_id)
-
-
-def sequences_by_msa_id(job: Assembly) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for entry in job.components:
-        if isinstance(entry, Protein):
-            out[hashlib.md5(entry.sequence.encode("utf-8")).hexdigest()] = entry.sequence
-    return out

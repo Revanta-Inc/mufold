@@ -8,7 +8,7 @@ differentiable with respect to the protein sequence, based on
 
 | Capability | Support |
 | --- | --- |
-| Proteins (monomers & multimers) | Yes |
+| Proteins (monomers & multimers) | Yes, with at least one ligand |
 | Ligands (CCD & SMILES) | Yes |
 | DNA / RNA | No |
 | Protein / RNA MSAs | No |
