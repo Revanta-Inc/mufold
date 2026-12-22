@@ -4,6 +4,7 @@ import numpy as np
 
 from mufold import AtomArray
 from mufold.alphabet import AMINO_ACIDS
+from mufold.atom_array import mse_to_met
 from mufold.ccd import ATOMIC_NUMBERS
 from mufold.models.mpnn.alphabet import LEGACY_ALPHABET, RESTYPE_ALPHABET
 from mufold.models.mpnn.model import MPNNInput
@@ -44,18 +45,6 @@ WATERS = ("HOH", "DOD", "WAT")
 class DesignSettings:
     design_chains: tuple[str, ...]
     temperature: float = 0.1
-
-
-def mse_to_met(atoms: AtomArray) -> AtomArray:
-    mse = atoms.res_name == "MSE"
-    if not mse.any():
-        return atoms
-    atoms = atoms.copy()
-    selenium = mse & (atoms.atom_name == "SE")
-    atoms.res_name[mse] = "MET"
-    atoms.atom_name[selenium] = "SD"
-    atoms.element[selenium] = "S"
-    return atoms
 
 
 def protein_residues(atoms: AtomArray) -> tuple[np.ndarray, list[list[int]]]:
@@ -137,7 +126,7 @@ def from_atom_array(atoms: AtomArray, settings: DesignSettings, *, ca_only: bool
         atomic_number = np.asarray(atoms.get_annotation("atomic_number"), np.int32)
     else:
         atomic_number = np.asarray([ATOMIC_NUMBERS.get(str(e).upper(), 0) for e in atoms.element], np.int32)
-    context = atomize & ~np.isin(residue_names, WATERS) & (atomic_number > 1)
+    context = atomize & ~np.isin(residue_names, WATERS) & (atomic_number > 1) & (occupancy > 0)
     return MPNNInput(
         xyz,
         mask,
