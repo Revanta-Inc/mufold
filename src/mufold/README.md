@@ -3,9 +3,8 @@
 The pieces shared by the model ports in this repository.
 
 [`steering.py`](steering.py) optimizes pair-state offsets through one native
-trunk pass, then releases them before sampling. See the [steering API and
-validation](../../docs/steering.md) for the six supported ports, objectives,
-distance conventions, and confidence limitations.
+trunk pass, then releases them before sampling. Six ports expose it as
+`steered_predict`.
 
 `benchmark.py` runs design benchmark sweeps with isolated cold and warm caches
 and times the gradient step inside each child process.

@@ -30,7 +30,8 @@ IPSAE_PAE_CUTOFF = 10.0
 
 @dataclass(frozen=True, slots=True)
 class ConfidenceOutputs:
-    """Shared confidence outputs across samples (`[S, ...]`); pLDDT values use ``[0, 1]``."""
+    """Shared confidence outputs across samples (`[S, ...]`); pLDDT values use ``[0, 1]`` and ``chain_pair_iptm`` is
+    `[S, aligned, scored]`."""
 
     plddt_token: Any
     plddt_atom: Any | None = None

@@ -253,7 +253,7 @@ See the individual guides for full workflows:
 
 ## All-atom scoring & FastRelax
 
-`mufold.tmol` implements Rosetta/Tmol's 20-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step (plus MLX Metal stages on Apple Silicon). It supports canonical, disulfide-free proteins only; ligands, ions, metals, disulfides, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
+`mufold.tmol` implements Rosetta/Tmol's 20-term `beta2016` force field, rotamer packing (`pack_rotamers`), and Cartesian FastRelax (`fast_relax`) in pure JAX, NumPy, and SciPy with no C++ build step (plus MLX Metal stages on Apple Silicon). It supports canonical, disulfide-free proteins only; ligands, ions, metals, explicit disulfide bonds, non-canonical residues, and missing side-chain heavy atoms raise before scoring.
 
 Because structure predictors output heavy atoms only, `complete_atoms` first places missing hydrogens and terminal oxygens and returns a differentiable coordinate map (`completed.builder`). For proteins with neutral histidines (such as His68 in ubiquitin), pass `residue_types` or a `tmol_residue_type` annotation to select `"HIS"` or `"HIS_D"` explicitly so protonation states are never guessed:
 
