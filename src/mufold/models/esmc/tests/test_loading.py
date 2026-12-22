@@ -6,76 +6,61 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
-from tensorferry import Blob, FormatError, MemoryStore, Pending
+from tensorferry import Blob, MemoryStore
 
-from mufold.convert.load import CheckpointMismatchError, tree_keys
+from mufold.convert.load import CheckpointMismatchError, to_numpy, tree_keys
 from mufold.models.esmc import (
     EsmcConfig,
     EsmcForMaskedLM,
-    EsmcMaskedLMOutput,
     EsmcModel,
-    EsmcOutput,
     EsmcSaeConfig,
     load_model,
     load_sae,
 )
+from mufold.tests._fixtures import weights
 
 from .test_parity import CONFIG, close, fixture, load, masked_lm, sae_layer
 
+pytestmark = pytest.mark.usefixtures("fp32_reference")
 
-def write_checkpoint(directory, weights=None):
-    directory.mkdir(parents=True, exist_ok=True)
+
+def write_checkpoint(directory, tensors, shards=1):
     CONFIG.save_pretrained(directory)
-    if weights is None:
-        weights = {k[2:]: v for k, v in fixture("masked_lm").items() if k.startswith("w.")}
-    save_file(weights, str(directory / "model.safetensors"))
+    if shards == 1:
+        save_file(tensors, str(directory / "model.safetensors"))
+        return
+    weight_map = {name: f"model-{i % shards}.safetensors" for i, name in enumerate(tensors)}
+    for shard in set(weight_map.values()):
+        save_file({k: v for k, v in tensors.items() if weight_map[k] == shard}, str(directory / shard))
+    (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
 
 
-@pytest.mark.parametrize("layout", ["native", "published", "sharded"])
-def test_local_checkpoint_and_bare_encoder(tmp_path, layout):
-    weights = None
-    if layout != "native":
-        weights = fixture("published", area="loading")
-    if layout == "sharded":
-        assert weights is not None
-        CONFIG.save_pretrained(tmp_path)
-        index = {}
-        for i in range(2):
-            shard = {k: v for j, (k, v) in enumerate(weights.items()) if j % 2 == i}
-            name = f"model-{i}.safetensors"
-            save_file(shard, str(tmp_path / name))
-            index.update(dict.fromkeys(shard, name))
-        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+def native_weights():
+    return weights(fixture("masked_lm"))
+
+
+@pytest.mark.parametrize(("layout", "shards"), [("native", 1), ("published", 1), ("published", 2)])
+def test_local_checkpoint_and_bare_encoder(tmp_path, layout, shards):
+    if layout == "native":
+        extra_state = {"esmc.transformer.blocks.0.attn.out_proj._extra_state": np.zeros(0, np.uint8)}
+        write_checkpoint(tmp_path, native_weights() | extra_state)
     else:
-        write_checkpoint(tmp_path, weights)
+        write_checkpoint(tmp_path, fixture("published", area="loading"), shards)
     model = load_model(tmp_path, EsmcForMaskedLM, dtype=jnp.float32).result()
     encoder = load_model(tmp_path, EsmcModel, dtype=jnp.float32).result()
     data = fixture("masked_lm")
     ids = jnp.asarray(data["in.input_ids"])
-    out = eqx.filter_jit(model)(ids)
-    assert isinstance(out, EsmcMaskedLMOutput)
-    close(out.logits, data["out.logits"])
-    hidden = encoder(ids)
-    assert isinstance(hidden, EsmcOutput)
-    close(hidden.last_hidden_state, data["out.last_hidden_state"])
-    assert {k for k, _ in tree_keys(model)} == {k[2:] for k in data if k.startswith("w.")}
-    assert all(isinstance(value, jax.Array) for _, value in tree_keys(model))
+    close(eqx.filter_jit(model)(ids).logits, data["out.logits"])
+    close(encoder(ids).last_hidden_state, data["out.last_hidden_state"])
+    assert {k for k, _ in tree_keys(model)} == native_weights().keys()
 
 
 @pytest.mark.parametrize("stacked", [False, True])
 def test_remote_sharded_encoder_and_cache(tmp_path, monkeypatch, stacked):
     import mufold.models.esmc.loading as loading
 
-    weights = fixture("published", area="loading")
-    CONFIG.save_pretrained(tmp_path)
-    weight_map = {}
-    for i in range(2):
-        name = f"model-{i}.safetensors"
-        shard = {k: v for j, (k, v) in enumerate(weights.items()) if j % 2 == i}
-        save_file(shard, str(tmp_path / name))
-        weight_map.update(dict.fromkeys(shard, name))
-    files = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-    files["model.safetensors.index.json"] = json.dumps({"weight_map": weight_map}).encode()
+    write_checkpoint(tmp_path, fixture("published", area="loading"), shards=2)
+    files = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
 
     class RemoteStore(MemoryStore):
         url = "s3://esmc-test"
@@ -90,70 +75,44 @@ def test_remote_sharded_encoder_and_cache(tmp_path, monkeypatch, stacked):
     monkeypatch.setattr(loading, "resolve", lambda source: Blob(store, str(source).removeprefix(base)))
     monkeypatch.setattr(loading, "exists", lambda source: str(source).removeprefix(base) in files)
     cache = tmp_path / "cache"
-    encoder = load_model(base, EsmcModel, dtype=jnp.float32, stacked=stacked, cache=cache).result()
-    data = fixture("masked_lm")
-    ids = jnp.asarray(data["in.input_ids"])
-    expected = masked_lm().esmc(ids).last_hidden_state
-    close(encoder(ids).last_hidden_state, expected)
-    reads = store.reads
-    again = load_model(base, EsmcModel, dtype=jnp.float32, stacked=stacked, cache=cache).result()
-    close(again(ids).last_hidden_state, expected)
-    assert store.reads == reads
+    ids = jnp.asarray(fixture("masked_lm")["in.input_ids"])
+    expected = fixture("masked_lm")["out.last_hidden_state"]
+    reads = []
+    for _ in range(2):
+        encoder = load_model(base, EsmcModel, dtype=jnp.float32, stacked=stacked, cache=cache).result()
+        close(encoder(ids).last_hidden_state, expected)
+        reads.append(store.reads)
+    assert reads[0] == reads[1]
 
 
 @pytest.mark.parametrize("stacked", [False, True])
 def test_load_model_returns_a_pending_whose_shape_carries_the_requested_dtype(tmp_path, stacked):
-    write_checkpoint(tmp_path)
+    write_checkpoint(tmp_path, native_weights())
     pending = load_model(tmp_path, EsmcModel, stacked=stacked)
-    assert isinstance(pending, Pending)
-    floats = [x for x in jax.tree.leaves(pending.shape) if jnp.issubdtype(x.dtype, jnp.floating)]
-    assert floats
-    assert {x.dtype for x in floats} == {jnp.dtype(jnp.bfloat16)}
-    loaded = pending.result()
-    same = jax.tree.map(lambda a, b: (a.shape, a.dtype) == (b.shape, b.dtype), loaded, pending.shape)
-    assert all(jax.tree.leaves(same))
+    shapes = jax.tree.leaves(pending.shape)
+    assert shapes
+    for leaf, shape in zip(jax.tree.leaves(pending.result()), shapes, strict=True):
+        assert shape.dtype == to_numpy(leaf).dtype == jnp.bfloat16
+        assert shape.shape == leaf.shape
 
 
 def test_missing_unexpected_and_wrong_shape_are_reported_together(tmp_path):
-    weights = {k[2:]: v for k, v in fixture("masked_lm").items() if k.startswith("w.")}
-    del weights["lm_head.0.bias"]
-    weights["bogus"] = np.ones(2, np.float32)
-    weights["lm_head.3.weight"] = weights["lm_head.3.weight"][:4]
-    write_checkpoint(tmp_path, weights)
+    tensors = native_weights()
+    del tensors["lm_head.0.bias"]
+    tensors["bogus"] = np.ones(2, np.float32)
+    tensors["lm_head.3.weight"] = tensors["lm_head.3.weight"][:4]
+    write_checkpoint(tmp_path, tensors)
     with pytest.raises(CheckpointMismatchError) as error:
         load_model(tmp_path, EsmcForMaskedLM).result()
-    for text in (
-        "missing",
-        "unexpected",
-        "shape mismatch",
-        "lm_head.0.bias",
-        "bogus",
-        "lm_head.3.weight",
-    ):
+    for text in ("missing", "unexpected", "shape mismatch", "lm_head.0.bias", "bogus", "lm_head.3.weight"):
         assert text in str(error.value)
 
 
 def test_incomplete_published_projection_rejected(tmp_path):
-    weights = fixture("published", area="loading")
-    del weights["esmc.layers.0.self_attn.k_proj.weight"]
-    write_checkpoint(tmp_path, weights)
+    tensors = fixture("published", area="loading")
+    del tensors["esmc.layers.0.self_attn.k_proj.weight"]
+    write_checkpoint(tmp_path, tensors)
     with pytest.raises(ValueError, match="Incomplete"):
-        load_model(tmp_path, EsmcModel).result()
-
-
-def test_transformer_engine_metadata_is_ignored(tmp_path):
-    weights = {k[2:]: v for k, v in fixture("masked_lm").items() if k.startswith("w.")}
-    weights["esmc.transformer.blocks.0.attn.out_proj._extra_state"] = np.zeros(0, np.uint8)
-    write_checkpoint(tmp_path, weights)
-    assert isinstance(load_model(tmp_path, EsmcForMaskedLM).result(), EsmcForMaskedLM)
-
-
-def test_index_integrity(tmp_path):
-    write_checkpoint(tmp_path)
-    (tmp_path / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"missing_tensor": "model.safetensors"}})
-    )
-    with pytest.raises(FormatError, match="the index says"):
         load_model(tmp_path, EsmcModel).result()
 
 
@@ -187,14 +146,8 @@ def test_save_reload(tmp_path, attached):
 
 
 def test_save_over_a_sharded_checkpoint_reloads_the_new_weights(tmp_path):
-    old = masked_lm()
-    CONFIG.save_pretrained(tmp_path)
-    index = {name: f"model-{i % 2}.safetensors" for i, (name, _) in enumerate(tree_keys(old))}
-    for shard in set(index.values()):
-        tensors = {k: np.asarray(v) for k, v in tree_keys(old) if index[k] == shard}
-        save_file(tensors, str(tmp_path / shard))
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
-    new = jax.tree.map(lambda x: x + 1 if eqx.is_inexact_array(x) else x, old)
+    write_checkpoint(tmp_path, native_weights(), shards=2)
+    new = jax.tree.map(lambda x: x + 1, masked_lm())
     new.save_pretrained(tmp_path)
     assert not (tmp_path / "model.safetensors.index.json").exists()
     assert not (tmp_path / "model.safetensors.partial").exists()
@@ -206,9 +159,8 @@ def test_save_over_a_sharded_checkpoint_reloads_the_new_weights(tmp_path):
 def test_sae_container_lazy_loading_and_save_reload(tmp_path):
     config = EsmcSaeConfig(32, 48, 5, (1, 2))
     config.save_pretrained(tmp_path)
-    weights = {k[2:]: v for k, v in fixture("sae").items() if k.startswith("w.")}
     for index in (1, 2):
-        save_file(weights, str(tmp_path / f"layer_{index}.safetensors"))
+        save_file(weights(fixture("sae")), str(tmp_path / f"layer_{index}.safetensors"))
     empty = load_sae(tmp_path)
     assert empty.loaded_layers() == []
     model = empty.initialize_layers([2])

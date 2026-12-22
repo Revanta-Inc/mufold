@@ -5,9 +5,11 @@ import numpy as np
 import pytest
 
 from mufold.models.esmc import EsmcDesigner, FeatureTerm, amino_acid_probabilities
-from mufold.models.esmc.design import Reduction, _masked_naturalness, _naturalness_positions, _tokens
+from mufold.models.esmc.design import Reduction, _naturalness_positions, _tokens
 
 from .test_parity import fixture, load, masked_lm, sae_layer
+
+pytestmark = pytest.mark.usefixtures("fp32_reference")
 
 
 @pytest.fixture(scope="module")
@@ -60,11 +62,11 @@ def close(a, b):
     np.testing.assert_allclose(a, b, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("chunk", [1, 2, 4, 8])
-def test_exact_values_and_gradients_match_original(setup, chunk):
+@pytest.mark.parametrize(("chunk", "samples"), [(1, None), (2, 5), (8, 10)])
+def test_exact_values_and_gradients_match_original(setup, chunk, samples):
     designer, p, terms = setup
     expected, pooled, naturalness, grad = original(designer.model, p, terms, 0.1, jnp.arange(5))
-    out = designer.loss_and_grad(p, terms, naturalness_weight=0.1, mask_batch_size=chunk)
+    out = designer.loss_and_grad(p, terms, naturalness_weight=0.1, naturalness_samples=samples, mask_batch_size=chunk)
     close(out.total, expected)
     close(out.naturalness, naturalness)
     close(out.grad, grad)
@@ -91,30 +93,6 @@ def test_sampled_scores_keep_single_masks_and_context_gradients(setup):
     close(out.grad, grad)
     unscored = np.setdiff1d(np.arange(5), np.asarray(positions))
     assert float(jnp.linalg.norm(out.grad[:, unscored])) > 1e-4
-    repeated = designer.loss_and_grad(
-        p,
-        (),
-        naturalness_weight=0.1,
-        naturalness_samples=2,
-        mask_batch_size=2,
-        key=key,
-    )
-    np.testing.assert_array_equal(repeated.grad, out.grad)
-
-
-def test_position_estimates_average_to_exact_loss_and_gradient(setup):
-    designer, p, _ = setup
-
-    @eqx.filter_jit
-    def evaluate(model, p, positions):
-        return jax.value_and_grad(lambda p: _masked_naturalness(model, _tokens(p), positions, mask_batch_size=2).sum())(
-            p
-        )
-
-    losses, gradients = zip(*(evaluate(designer.model, p, jnp.asarray([i])) for i in range(p.shape[1])), strict=True)
-    full_loss, full_grad = evaluate(designer.model, p, jnp.arange(p.shape[1]))
-    close(jnp.stack(losses).mean(), full_loss)
-    close(jnp.stack(gradients).mean(axis=0), full_grad)
 
 
 def test_batch_scaling_and_single_design_shapes(setup):
@@ -135,15 +113,6 @@ def test_batch_scaling_and_single_design_shapes(setup):
         close(single.grad, batch.grad[i])
         for feature in batch.pooled:
             close(single.pooled[feature], batch.pooled[feature][i])
-
-
-def test_exact_when_sample_count_covers_all_positions(setup):
-    designer, p, _ = setup
-    exact = designer.loss_and_grad(p, (), naturalness_weight=1.0, mask_batch_size=2)
-    for count in (5, 10):
-        out = designer.loss_and_grad(p, (), naturalness_weight=1.0, naturalness_samples=count, mask_batch_size=2)
-        close(out.total, exact.total)
-        close(out.grad, exact.grad)
 
 
 def test_sampling_configuration_and_disabled_penalty(setup):

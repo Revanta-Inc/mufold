@@ -6,7 +6,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.convert.load import load_weights
 from mufold.models.esmc import (
     EsmcConfig,
     EsmcForMaskedLM,
@@ -17,24 +16,15 @@ from mufold.models.esmc import (
     EsmcTokenizer,
 )
 from mufold.models.esmc.layers import EsmcRotaryEmbedding
+from mufold.tests._fixtures import FixtureSet, load
 
 CONFIG = EsmcConfig(hidden_size=32, num_attention_heads=4, num_hidden_layers=3)
+FIXTURES = FixtureSet(Path(__file__).with_name("fixtures"), lambda _: "scripts/esmc/capture_reference.py")
 pytestmark = [pytest.mark.parity, pytest.mark.usefixtures("fp32_reference")]
 
 
 def fixture(name, area="modules"):
-    path = Path(__file__).with_name("fixtures") / area / f"{name}.npz"
-    if not path.is_file():
-        pytest.skip(f"missing {path.name}; run scripts/esmc/capture_reference.py")
-    with np.load(path, allow_pickle=False) as archive:
-        return dict(archive)
-
-
-def load(module, data):
-    weights = {k[2:]: value for k, value in data.items() if k.startswith("w.")}
-    assert weights, "A parameterized fixture must contain weights"
-    assert any(np.std(value) > 0.01 for value in weights.values() if value.size > 1)
-    return load_weights(module, weights)
+    return FIXTURES.load_fixture(area, name)
 
 
 def close(actual, expected, *, atol=1e-5, rtol=1e-4):
