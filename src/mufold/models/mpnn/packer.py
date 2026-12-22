@@ -17,7 +17,7 @@ from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.model import all_atom, all_atom_multimer, geometry
 from mufold.models.mpnn.alphabet import LEGACY_ALPHABET, LEGACY_TO_RESTYPE, RESTYPE_ALPHABET
 from mufold.models.mpnn.encodings import PERIODIC_TABLE_GROUPS, PERIODIC_TABLE_PERIODS
-from mufold.models.mpnn.input import DesignSettings, atom_occupancy, from_atom_array, protein_residues
+from mufold.models.mpnn.input import DesignSettings, atom_occupancy, from_atom_array, mse_to_met, protein_residues
 from mufold.models.mpnn.layers import dec_layer, enc_layer, linear, norm
 from mufold.nn.precision import Precision, precision_jit
 from mufold.weights import checkpoint_path, load_params, resolve_model
@@ -532,6 +532,7 @@ def pack_side_chains(
     repack_mask: np.ndarray | None = None,
     precision: Precision | None = None,
 ) -> PackerOutput:
+    atoms = mse_to_met(atoms)
     inp = from_atom_array(atoms, DesignSettings(()))
     backbone = np.asarray(inp.xyz, np.float32)
     if not np.asarray(inp.atom_mask).all():
