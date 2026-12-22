@@ -34,6 +34,11 @@ out = sample(model, inp, key=jax.random.key(0), num_sequences=8)
 print(out.sequences)
 ```
 
+`from_atom_array` reads selenomethionine as methionine and ignores waters and
+hydrogens. Atoms of other modified residues are ligand context and get no
+sequence position. Residues missing a backbone atom (N, CA, C or O; only CA for
+`ca_protein_mpnn`) are not designed and keep their input amino acid.
+
 ## Usage
 
 ### Side-chain packing

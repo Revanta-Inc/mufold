@@ -8,10 +8,10 @@ from mufold.models.alphafold2.common import residue_constants as rc
 from mufold.models.alphafold2.model import all_atom_multimer
 from mufold.models.mpnn import packer
 from mufold.models.mpnn.alphabet import RESTYPE_ALPHABET
+from mufold.nn.precision import precision_jit
 
 
-def _complex():
-    sequence = "KW"
+def _complex(sequence="KW"):
     aatype = jnp.array([rc.restype_order[aa] for aa in sequence])
     backbone = jnp.array(
         [
@@ -99,8 +99,11 @@ def test_fixed_residue_sidechain_reaches_every_decoder_step(monkeypatch, fixed_r
     np.testing.assert_allclose(np.asarray(out.torsion_angles)[designed_row], 2.0)
 
 
-def test_fixed_atom_array_rows_pass_full_atoms_and_require_sequence_identity():
-    sequence, _xyz14, xyz37, mask37, atoms = _complex()
+@pytest.mark.parametrize("sequence", ["KW", "MW"])
+def test_fixed_atom_array_rows_pass_full_atoms_and_require_sequence_identity(sequence):
+    _, _, xyz37, mask37, atoms = _complex(sequence)
+    atoms.res_name[atoms.res_name == "MET"] = "MSE"
+    atoms.atom_name[atoms.atom_name == "SD"] = "SE"
     calls = []
 
     class CaptureModel:
@@ -117,7 +120,7 @@ def test_fixed_atom_array_rows_pass_full_atoms_and_require_sequence_identity():
     np.testing.assert_array_equal(kwargs["fixed_atom37_mask"][0], mask37[0])
     np.testing.assert_allclose(kwargs["fixed_xyz37"][0, mask37[0]], xyz37[0, mask37[0]])
     packer.pack_side_chains(
-        atoms, "KA", jax.random.PRNGKey(0), model=CaptureModel(), repack_mask=np.array([False, True])
+        atoms, f"{sequence[0]}A", jax.random.PRNGKey(0), model=CaptureModel(), repack_mask=np.array([False, True])
     )
     with pytest.raises(ValueError, match=r"(?i)(fixed|sequence)"):
         packer.pack_side_chains(
@@ -150,9 +153,7 @@ def test_undefined_fixed_chi_is_sampled_inside_transforms(monkeypatch):
     )
     monkeypatch.setattr(packer, "_decode", lambda _p, _inp, _encoded: (jnp.zeros((2, 4, 3)),) * 3)
     monkeypatch.setattr(packer, "_sample_mixture", lambda *_: (jnp.full((2, 4), 2.0), jnp.full((2, 4), -3.0)))
-    monkeypatch.setattr(
-        packer, "_pack_jit", jax.jit(packer._pack, static_argnames=("num_steps", "num_samples", "has_fixed"))
-    )
+    monkeypatch.setattr(packer, "_pack_jit", precision_jit(packer._pack))
 
     def pack(atom_mask):
         return packer.PackerNetwork({}).pack(
