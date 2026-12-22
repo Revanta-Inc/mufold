@@ -9,9 +9,12 @@ import pytest
 from mufold.tmol import (
     DEFAULT_RELAX_SCHEDULE,
     FastRelaxOptions,
+    KinematicMoveMap,
     MinimizationOptions,
     PackingOptions,
+    blocks,
     fast_relax,
+    packing,
     prepare,
     relax,
 )
@@ -122,7 +125,9 @@ def test_fixed_atoms_are_fixed_during_packing_and_minimization():
     assert result.energy <= result.initial_energy
 
 
-def test_protein_target_remains_exactly_fixed_through_sidechain_packing_and_minimization():
+def test_protein_target_remains_exactly_fixed_on_cpu_without_native_kernels(monkeypatch):
+    for module in (blocks, packing):
+        monkeypatch.setattr(module, "metal_available", lambda: pytest.fail("execution_device='cpu' reached Metal"))
     data = load_fixture("", "charged_complex")
     atoms = structure(data)
     system = prepare(atoms, score_function="beta2016")
@@ -130,6 +135,7 @@ def test_protein_target_remains_exactly_fixed_through_sidechain_packing_and_mini
     result = fast_relax(
         system,
         movable=movable,
+        execution_device="cpu",
         options=FastRelaxOptions(repeats=1, schedule=((1.0, 1.0),), minimization=MinimizationOptions(max_iter=3)),
     )
     stage = result.stages[0]
@@ -149,6 +155,10 @@ def test_fast_relax_validates_score_masks_and_schedule():
     system = prepare(atoms)
     with pytest.raises(ValueError, match="movable"):
         fast_relax(system, movable=np.ones(len(atoms), int))
+    with pytest.raises(ValueError, match="movable is a Cartesian mask"):
+        fast_relax(system, movable=np.ones(len(atoms), bool), coordinate_space="torsion")
+    with pytest.raises(ValueError, match="move_map needs"):
+        fast_relax(system, move_map=KinematicMoveMap())
     with pytest.raises(ValueError, match="packable"):
         fast_relax(system, packable=np.ones(3, int))
     with pytest.raises(ValueError, match="final"):

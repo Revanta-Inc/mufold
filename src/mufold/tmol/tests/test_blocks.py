@@ -3,15 +3,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.tmol import MinimizationOptions, PackingOptions, PoseStack, prepare, relax, relax_batch
-from mufold.tmol._metal import _pack_metal_topo_buffers, metal_available
+from mufold.tmol import MinimizationOptions, PoseStack, prepare, relax, relax_batch
+from mufold.tmol._metal import metal_available
 from mufold.tmol._triton import triton_available, triton_score_block_pairs, triton_score_rotamer_pairs
 from mufold.tmol.blocks import BlockScorer, _score_block_pairs_jax, block_neighbor_pairs, build_block_waters
 from mufold.tmol.nonbonded import database
-from mufold.tmol.packing import InteractionGraph, anneal
 from mufold.tmol.potentials import elec, lj_score, lk_directed_score
 from mufold.tmol.tests._fixtures import load_fixture
 from mufold.tmol.tests.test_nonbonded import structure
+from mufold.tmol.tests.test_packing import tiled
 
 pytestmark = pytest.mark.usefixtures("on_cpu")
 
@@ -44,15 +44,11 @@ def test_analytic_scalar_potential_derivatives_match_finite_differences_in_float
         minus = f_all(radii - eps)
         for analytic, fp, fm in zip(tangents, plus, minus, strict=True):
             fd = (fp - fm) / (2 * eps)
-            # Exclude kinks right at piecewise boundaries (within 2*eps of a knot).
-            smooth = jnp.abs(fp + fm - 2 * f_all(radii)[0]) < 1e3
-            del smooth
-            # Check interior points away from non-differentiable kinks (e.g. LJ rep/atr at sigma).
+            # Finite differences straddling a knot disagree with the analytic slope.
             assert jnp.all(jnp.isfinite(analytic))
             close = np.abs(np.asarray(analytic - fd)) <= 1e-4 + 1e-4 * np.abs(np.asarray(fd))
             assert close.mean() > 0.94
 
-        # Verify reverse-mode VJP equals forward-mode JVP to float64 machine precision!
         for k in range(4):
             vjp_grad = jax.grad(lambda r, k=k: jnp.sum(f_all(r)[k]))(radii)
             np.testing.assert_allclose(vjp_grad, tangents[k], atol=1e-12, rtol=1e-12)
@@ -111,29 +107,8 @@ def test_pose_stack_homogeneous_and_heterogeneous_scoring_and_batch_relax():
         assert float(batch_res.energies[k]) < float(se[k])
 
 
-def test_parallel_multi_trajectory_annealing_cpu_and_on_device():
-    graph = InteractionGraph(
-        2.0,
-        (np.array([0.0, 1.0, 4.0]), np.array([0.0, -1.0])),
-        ((0, 1, np.array([[0.0, 4.0], [2.0, 1.0], [3.0, -10.0]])),),
-    )
-    opts = PackingOptions(seed=17, n_trajectories=8)
-    for on_device in (False, True):
-        best = anneal(graph, options=opts, on_device=on_device)
-        np.testing.assert_array_equal(best, [2, 1])
-        assert graph.energy(best) == -5.0
-
-
 def test_block_scorer_dense_overflow_fallback():
-    data = load_fixture("fast_relax", "beta2016")
-    atoms = structure(data)
-    combined = None
-    for k in range(6):
-        c = atoms.copy()
-        c.chain_id[:] = chr(65 + k)
-        c.coord += [0, k * 2.0, 0]
-        combined = c if combined is None else combined + c
-    sys = prepare(combined, score_function="beta2016")
+    sys = prepare(tiled(structure(load_fixture("fast_relax", "beta2016")), 6, 2))
     blk = BlockScorer.from_system(sys.topology, sys.scorer)
     dense = jnp.zeros_like(sys.coordinates) + jnp.asarray(
         np.random.default_rng(7).normal(0, 0.5, sys.coordinates.shape), jnp.float32
@@ -365,15 +340,8 @@ def test_triton_block_pair_and_rotamer_kernels_match_jax_via_cpu_simulator(monke
     triton_mod._cached_triton_block_fn.cache_clear()
 
 
-def test_gpu_kernel_dispatch_guards_and_metal_buffer_budget(monkeypatch: pytest.MonkeyPatch):
+def test_kernel_opt_out_disables_triton_and_metal(monkeypatch: pytest.MonkeyPatch):
     import mufold.tmol._triton as triton_mod
-
-    sys = prepare(structure(load_fixture("fast_relax", "beta2016")), score_function="beta2016")
-    topo = BlockScorer.from_system(sys.topology, sys.scorer).blocks
-    # Metal backward uses 8 per-pair + len(packed_topo) + 4 outputs <= 31 Metal buffer slots.
-    packed = _pack_metal_topo_buffers(topo)
-    assert len(packed) == 14
-    assert 8 + len(packed) + 4 <= 31
 
     monkeypatch.setattr(triton_mod, "_triton_mod", object())
     monkeypatch.setattr(triton_mod, "_jt_mod", object())

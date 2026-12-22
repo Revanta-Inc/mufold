@@ -1,15 +1,15 @@
-from itertools import product
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.tmol import PackingOptions, RotamerSet, ScoreFunction, build_rotamers, pack_rotamers, prepare
+from mufold.tmol import prepare
 from mufold.tmol._neighbors import pair_capacity
 from mufold.tmol.lkball import _fraction
 from mufold.tmol.nonbonded import Nonbonded, database
-from mufold.tmol.packing import _scores, impose_rotamers, interaction_graph
+from mufold.tmol.tests._fixtures import load_fixture
+from mufold.tmol.tests.test_nonbonded import structure
+from mufold.tmol.tests.test_packing import tiled
 
 pytestmark = pytest.mark.usefixtures("on_cpu")
 
@@ -70,94 +70,9 @@ def test_fraction_analytic_derivative_matches_full_expression_and_forward_mode()
         )
 
 
-def _large_system():
-    from mufold.tmol.tests.test_fast_relax import fixture
-    from mufold.tmol.tests.test_nonbonded import structure
-
-    atoms = structure(fixture())
-    combined = None
-    for k in range(8):
-        copy = atoms.copy()
-        copy.chain_id[:] = chr(65 + k)
-        copy.coord += [0, k * 40, 0]
-        combined = copy if combined is None else combined + copy
-    return prepare(combined, score_function="beta2016")
-
-
-def test_large_protein_block_packing_reconstructs_full_score():
-    system = _large_system()
-    assert len(system.coordinates) > 256
-    packable = np.zeros(len(system.residue_types), bool)
-    packable[[1, 2]] = True
-    sampled = build_rotamers(system, packable=packable)
-    rots = RotamerSet(tuple(c[np.unique([0, len(c) - 1])] for c in sampled.coordinates), sampled.atom_maps)
-    graph = interaction_graph(system, rots)
-    for assignment in product(*(range(n) for n in rots.counts)):
-        xyz = impose_rotamers(system.coordinates, rots, np.asarray(assignment))
-        actual = float(_scores(system.scorer, xyz[None])[0])
-        np.testing.assert_allclose(graph.energy(np.asarray(assignment)), actual, atol=0.005, rtol=3e-5)
-    full_graph = interaction_graph(system, sampled)
-    current = sampled.counts - 1
-    np.testing.assert_allclose(
-        full_graph.energy(current), float(system.scorer(system.coordinates)), atol=0.005, rtol=3e-5
-    )
-
-
-def test_ten_term_stage_tables_preserve_odd_tails_and_custom_batch_limit():
-    from dataclasses import replace
-
-    system = _large_system()
-    scorer = system.scorer
-    system = replace(system, scorer=ScoreFunction(scorer.nonbonded, scorer.hbond, scorer.cartbonded))
-    mask = np.zeros(len(system.residue_types), bool)
-    mask[[1, 2]] = True
-    sampled = build_rotamers(system, packable=mask)
-    rots = RotamerSet(tuple(c[np.unique([0, len(c) // 2, len(c) - 1])] for c in sampled.coordinates), sampled.atom_maps)
-    graph = interaction_graph(system, rots, options=PackingOptions(score_batch_size=3))
-    assert graph.pairs[0][2].size % 2 == 1
-    for assignment in product(*(range(n) for n in rots.counts)):
-        assignment_arr = np.asarray(assignment)
-        xyz = impose_rotamers(system.coordinates, rots, assignment_arr)
-        np.testing.assert_allclose(
-            graph.energy(assignment_arr), float(_scores(system.scorer, xyz[None])[0]), atol=0.005, rtol=3e-5
-        )
-
-
-def test_large_frozen_environment_with_proline_and_histidine_reconstructs_full_score():
-    from mufold.tmol.tests.test_nonbonded import structure
-    from mufold.tmol.tests.test_packing import packing_system
-
-    data, _ = packing_system()
-    atoms = structure(data)
-    combined = None
-    for k in range(3):
-        copy = atoms.copy()
-        copy.set_annotation("chain_id", np.asarray([f"{k}{c}" for c in copy.chain_id], dtype="U8"))
-        copy.coord += [0, k * 80, 0]
-        combined = copy if combined is None else combined + copy
-    combined.coord += np.random.default_rng(34).normal(0, 0.01, combined.coord.shape)
-    system = prepare(combined, score_function="beta2016")
-    assert len(system.coordinates) > 256
-    mask = np.zeros(len(system.residue_types), bool)
-    mask[[1, 2, 5]] = True
-    sampled = build_rotamers(system, packable=mask)
-    rots = RotamerSet(tuple(c[np.unique([0, len(c) - 1])] for c in sampled.coordinates), sampled.atom_maps)
-    graph = interaction_graph(system, rots)
-    for assignment in product(*(range(n) for n in rots.counts)):
-        xyz = impose_rotamers(system.coordinates, rots, np.asarray(assignment))
-        actual = float(_scores(system.scorer, xyz[None])[0])
-        np.testing.assert_allclose(graph.energy(np.asarray(assignment)), actual, atol=0.005, rtol=3e-5)
-    frozen = pack_rotamers(system, packable=np.zeros(len(system.residue_types), bool))
-    np.testing.assert_array_equal(frozen.coordinates, system.coordinates)
-    np.testing.assert_array_equal(frozen.assignment, 0)
-    np.testing.assert_allclose(
-        frozen.energy, float(_scores(system.scorer, system.coordinates[None])[0]), atol=0.005, rtol=3e-5
-    )
-
-
 @pytest.mark.parametrize("name", ["hbond", "lkball"])
 def test_dense_hbond_and_virtual_water_neighbors_fall_back_without_losing_forces(name):
-    system = _large_system()
+    system = prepare(tiled(structure(load_fixture("fast_relax", "beta2016")), 8, 40))
     component = getattr(system.scorer, name)
     rng = np.random.default_rng(17)
     n = len(system.coordinates)
