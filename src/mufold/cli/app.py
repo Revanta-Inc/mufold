@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     predict.add_argument(
         "--msa-server",
-        default=os.environ.get("MMSEQS_SERVICE_HOST_URL", "https://api.colabfold.com"),
+        default=os.environ.get("MMSEQS_SERVICE_HOST_URL") or "https://api.colabfold.com",
         help="ColabFold MMseqs2 server URL (defaults to $MMSEQS_SERVICE_HOST_URL or https://api.colabfold.com).",
     )
     predict.add_argument(
@@ -212,6 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import pydantic  # noqa: F401
         import yaml  # noqa: F401
         from rich.console import Console
+        from rich.markup import escape
     except ModuleNotFoundError as exc:
         raise SystemExit(
             "mufold CLI requires optional dependencies; install with `uv tool install 'mufold[cli]'`."
@@ -224,7 +225,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         console.print("\n[yellow]Interrupted.[/]", highlight=False)
         return 130
     except Exception as exc:
-        console.print(f"[bold red]Error:[/] {exc}", highlight=False)
+        console.print(f"[bold red]Error:[/] {escape(str(exc))}", highlight=False)
         return 1
 
 

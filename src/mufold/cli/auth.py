@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 
 from mufold.auth import (
     TOKEN_ENV,
@@ -62,7 +63,8 @@ def run_logout(api_url: str | None, *, console: Console) -> None:
             revoke_session(client, url, session)
         except (httpx.HTTPError, AuthError) as exc:
             console.print(
-                f"[yellow]Removed local credentials, but the session could not be revoked:[/] {exc}", highlight=False
+                f"[yellow]Removed local credentials, but the session could not be revoked:[/] {escape(str(exc))}",
+                highlight=False,
             )
             return
     console.print(f"Logged out of {_host(url)}.", highlight=False)

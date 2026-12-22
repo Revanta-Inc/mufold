@@ -39,7 +39,7 @@ __all__ = [
     "run_mmseqs2",
 ]
 
-DEFAULT_HOST_URL = os.environ.get("MMSEQS_SERVICE_HOST_URL", "https://api.colabfold.com")
+DEFAULT_HOST_URL = os.environ.get("MMSEQS_SERVICE_HOST_URL") or "https://api.colabfold.com"
 MSA_CACHE_ENV = "MUFOLD_MSA_CACHE"
 USER_AGENT = f"mufold/{__version__}"
 

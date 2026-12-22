@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 
 from mufold.api import sample_prefix
 from mufold.auth import TOKEN_ENV, AuthError, access_token, token_from_env
@@ -349,7 +350,8 @@ def _cancel(api: _Api, find_job_id: Callable[[], str], result_yaml: Path, consol
         job_id = find_job_id()
         write_document(api.cancel(job_id), result_yaml)
     except (httpx.HTTPError, RemoteJobError, AuthError) as exc:
-        console.print(f"[yellow]Could not cancel {f'job {job_id}' if job_id else 'the job'}:[/] {exc}", highlight=False)
+        target = f"job {job_id}" if job_id else "the job"
+        console.print(f"[yellow]Could not cancel {target}:[/] {escape(str(exc))}", highlight=False)
     else:
         console.print(f"Canceled job {job_id}.", highlight=False)
 

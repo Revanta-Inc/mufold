@@ -76,7 +76,7 @@ def test_model_registry_matches_port_catalogs():
         resolve_model("nonexistent:v99")
 
 
-def test_resolve_chains_and_run_dir(tmp_path: Path):
+def test_resolve_chains_and_run_dir(tmp_path: Path, capsys):
     assert resolve_chains([" aaa ", " ggg "]) == [
         ResolvedInput(kind="protein", sequence="AAA"),
         ResolvedInput(kind="protein", sequence="GGG"),
@@ -88,6 +88,8 @@ def test_resolve_chains_and_run_dir(tmp_path: Path):
         resolve_chains([])
     with pytest.raises(ValueError, match="empty"):
         resolve_chains(["AAA", ""])
+    assert main(["predict", "smile:c1cc[nH]c1", "-o", str(tmp_path)]) == 1
+    assert "c1cc[nH]c1" in capsys.readouterr().err
 
     u1 = new_ulid(timestamp_ms=1_700_000_000_000, randomness=bytes(10))
     u2 = new_ulid(timestamp_ms=1_700_000_000_001, randomness=bytes(10))
@@ -425,7 +427,7 @@ def test_predict_command_writes_bcif_and_pae_npz(monkeypatch, tmp_path: Path):
         PredictRequest(sequences=("AA",), model="boltz2", out=str(tmp_path), name="no_mlx", no_progress=True),
         console=warn_console,
     )
-    assert "without MLX" in warn_buf.getvalue()
+    assert '"mufold[mlx]"' in warn_buf.getvalue()
 
     quiet_buf = StringIO()
     run_predict_command(

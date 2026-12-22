@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import httpx
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from tensorferry import track_downloads
 
@@ -315,7 +316,7 @@ def _print_summary(
             *(_file_name(file, paths, run_dir) for file in (s.structure, s.confidence)),
         )
     console.print()
-    console.print(f"[bold green]Done[/] · {result.model} · {elapsed:.1f}s · {run_dir}", highlight=False)
+    console.print(f"[bold green]Done[/] · {result.model} · {elapsed:.1f}s · {escape(str(run_dir))}", highlight=False)
     console.print(table)
     if pairs := _ipsae_table(samples[0]):
         console.print()
@@ -354,7 +355,7 @@ def _warn_without_mlx(console: Console) -> None:
     ):
         console.print(
             "[yellow]Warning:[/] running on Apple Silicon without MLX (CPU fallback); "
-            "install the 'mlx' extra (`\"mufold[mlx]\"`) for Apple GPU acceleration.",
+            "install the 'mlx' extra (`\"mufold\\[mlx]\"`) for Apple GPU acceleration.",
             highlight=False,
         )
 
