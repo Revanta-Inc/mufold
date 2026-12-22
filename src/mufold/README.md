@@ -39,7 +39,7 @@ bit for bit anyway.
 | `geometry.py` | Rigid-body geometry for AF3-style diffusion samplers |
 
 OpenDDE, Protenix, ESMFold2, Boltz-2, Promera and Nesso use `nn/stages.py` for
-compilation. Each folding port's `inference` module (and `mufold.models.nesso1.predict`) exposes `compilation_cache`:
+compilation. Each of their `inference` modules exposes `compilation_cache`:
 `len(compilation_cache)` counts cached signatures, `compilation_cache.history()`
 returns their cold compilation costs, and `compilation_cache.clear()` resets both.
 Records contain `stage_seconds` in native stage order (`None` for a skipped

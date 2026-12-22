@@ -8,8 +8,8 @@ import pytest
 from highpairformer import jax as hpf_jax
 
 from mufold.models.nesso1.config import nesso1
+from mufold.models.nesso1.inference import Model, predict
 from mufold.models.nesso1.model.nesso1 import Nesso1
-from mufold.models.nesso1.predict import Model, predict
 from mufold.models.nesso1.tests._fixtures import fixture_path, needs
 from mufold.models.nesso1.tests.test_end_to_end import _load, _model
 from mufold.nn.precision import autocast

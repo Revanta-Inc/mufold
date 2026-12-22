@@ -230,7 +230,7 @@ def test_ccd_mol_from_rdkit_round_trips_a_smiles_ligand() -> None:
 
 
 def test_nesso1_validates_mufold_assembly_and_affinity_binder() -> None:
-    from mufold.models.nesso1.predict import predict
+    from mufold.models.nesso1.inference import predict
 
     job = Assembly([Protein("MADQL", ids="A"), Ligand(smiles="CC(=O)Oc1ccccc1C(=O)O", ids="B"), Ligand("ATP", ids="C")])
     assert _validate_job(job, "B") == [("A",), ("B",), ("C",)]

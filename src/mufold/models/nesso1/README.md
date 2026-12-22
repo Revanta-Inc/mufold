@@ -45,7 +45,7 @@ Differentiate predicted binding affinity directly with respect to a soft
 ```python
 import jax
 
-from mufold.models.nesso1.predict import affinity_of_sequence
+from mufold.models.nesso1.inference import affinity_of_sequence
 
 value, grad = jax.value_and_grad(affinity_of_sequence)(probs, model, job)
 ```

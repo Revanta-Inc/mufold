@@ -10,8 +10,8 @@ import pytest
 from mufold.convert import load_weights
 from mufold.models.esm2 import AMINO_ACIDS
 from mufold.models.nesso1.config import InferenceConfig, nesso1
+from mufold.models.nesso1.inference import Model, affinity_of_sequence, res_type_probabilities
 from mufold.models.nesso1.model.nesso1 import Nesso1
-from mufold.models.nesso1.predict import Model, affinity_of_sequence, res_type_probabilities
 from mufold.models.nesso1.tests._fixtures import fixture_path, needs
 from mufold.weights import repo_path
 
@@ -103,7 +103,7 @@ def test_gradient_matches_a_central_difference():
 
 def _arrays(model, feats, probabilities):
     from mufold.models.esm2 import embed_soft_sequence
-    from mufold.models.nesso1.predict import _protein_token_rows
+    from mufold.models.nesso1.inference import _protein_token_rows
 
     rows = _protein_token_rows(feats, 0)
     arrays = {k: jnp.asarray(v) for k, v in feats.items()}
