@@ -249,7 +249,7 @@ def features_for_job(
         if recycling_steps is not None:
             steps = resolve_recycling_steps(recycling_steps, default=cfg.model.num_recycle)
             cfg = cfg.replace({"model.num_recycle": steps, "data.common.num_recycle": steps})
-        batch = process_features(raw, cfg, random_seed=seed, pad=pad, tf_threads=tf_threads)
+        batch = process_features(raw, cfg, random_seed=seed, pad=pad, tf_threads=tf_threads, query_cluster_size=True)
         if chain.cyclic:
             passes = batch["aatype"].shape[0]
             batch["cyclic_period"] = np.full((passes, len(chain.sequence)), len(chain.sequence), dtype=np.int32)
@@ -530,9 +530,11 @@ def _predict_monomer(
             batch["cyclic_period"] = np.full((passes, len(sequence)), len(sequence), dtype=np.int32)
         depth = int(raw["msa"].shape[0])
     n_res = int(batch["aatype"].shape[1])
+    query_cluster_size = batch.pop("query_cluster_size", None)
     if soft_rows is not None:
         rows, probs, soft = soft_rows
-        batch = _apply_monomer_soft(batch, rows, probs, soft)
+        assert query_cluster_size is not None
+        batch = _apply_monomer_soft(batch, rows, probs, soft, query_cluster_size)
     run_batch = _pad_monomer_batch(batch, pad_to) if pad_to is not None else batch
     loaded = model.result() if isinstance(model, Pending) else model
     network = loaded.network
