@@ -19,7 +19,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def fixture(name):
     path = FIXTURES / f"{name}.npz"
     if not path.exists():
-        pytest.skip("capture with scripts/rfd4/capture_reference.py")
+        pytest.skip(f"no {name} fixture: capture it with scripts/rfd4")
     with np.load(path) as f:
         return dict(f)
 

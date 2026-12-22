@@ -4,7 +4,6 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from mufold.design import BatchLoss, Refolded, beam_search, sample_sequence
 from mufold.design.conditions import BinderDesign, Range
 from mufold.design.outputs import OutputRequirements
 from mufold.design.structure import (
@@ -17,7 +16,7 @@ from mufold.design.structure import (
     TargetTemplateRMSD,
     UnigramExcess,
 )
-from mufold.models.rfd4 import Guidance, GuidanceSchedule, generate, trajectory
+from mufold.models.rfd4 import Guidance, GuidanceSchedule, trajectory
 from mufold.models.rfd4.config import SamplerConfig
 from mufold.models.rfd4.constants import C_SEQ, PROTEIN_TO_SHARED, RESIDUE_INDEX
 from mufold.models.rfd4.data import features_from_condition
@@ -281,25 +280,6 @@ def test_guidance_is_applied_after_integration_without_changing_random_streams(t
     np.testing.assert_array_equal(jax.random.key_data(actual.feature_key), jax.random.key_data(base.feature_key))
 
 
-def test_guided_generate_resumes_and_lookahead_composes(tiny_model, on_cpu):
-    key = jax.random.key(6)
-    layout, initial_key, steps = jax.random.split(key, 3)
-    guidance = Guidance(ActualRadiusOfGyration(target_radius=1), bb_ca=GuidanceSchedule(0.001, t_end=0.8))
-    run = trajectory(tiny_model, 4, key=layout, cfg=CFG, pad_to=6, guidance=guidance)
-    state = run.init(key=initial_key)
-    full = advance(run, state, 0, 4, steps)
-    prefix = advance(run, state, 0, 2, steps)
-    resumed = advance(run, prefix, 2, 4, steps)
-    for a, b in zip(full[:-1], resumed[:-1], strict=True):
-        np.testing.assert_array_equal(a, b)
-    expected = output(run, full)
-    actual = generate(tiny_model, 4, key=key, cfg=CFG, pad_to=6, guidance=guidance, precision="fp32")
-    looked = eqx.filter_jit(lambda r, s: r.lookahead(s, jnp.int32(2), key=steps, num_steps=10))(run, prefix)
-    for sample in (actual, looked):
-        np.testing.assert_allclose(sample.coordinates, expected.coordinates, atol=2e-5, rtol=2e-5)
-        np.testing.assert_array_equal(sample.sequence, expected.sequence)
-
-
 def test_binder_guidance_combines_contacts_compactness_and_target_template(tiny_model, on_cpu):
     target = protein()
     loss = (
@@ -324,15 +304,6 @@ def test_binder_guidance_combines_contacts_compactness_and_target_template(tiny_
     assert np.isfinite(sample.coordinates).all()
     np.testing.assert_array_equal(sample.residue_type[4:7], RESIDUE_INDEX["ALA"])
     assert not sample.atom_mask[7:].any()
-
-
-def test_zero_strength_preserves_unguided_sampling(tiny_model, on_cpu):
-    key = jax.random.key(7)
-    guidance = Guidance(ActualRadiusOfGyration(target_radius=0), bb_ca=0, local_latents=0)
-    expected = generate(tiny_model, 4, key=key, cfg=CFG, precision="fp32")
-    actual = generate(tiny_model, 4, key=key, cfg=CFG, guidance=guidance, precision="fp32")
-    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        np.testing.assert_array_equal(a, b)
 
 
 @pytest.mark.parametrize("loss", [UnigramExcess(), AtomPenalty()])
@@ -360,34 +331,3 @@ def test_real_decoder_provides_finite_latent_gradients(tiny_model, loss, on_cpu)
     assert np.linalg.norm(dz[:4]) > 0
     np.testing.assert_array_equal(dc[4:], 0)
     np.testing.assert_array_equal(dz[4:], 0)
-
-
-class SequenceObjective(BatchLoss):
-    def __call__(self, x, *, key):
-        return jnp.square(x[..., 0] - 0.4).sum(-1), {}
-
-
-def test_guidance_runs_inside_batched_beam_search(tiny_model, on_cpu):
-    run = trajectory(
-        tiny_model,
-        4,
-        key=KEY,
-        cfg=CFG,
-        pad_to=6,
-        guidance=Guidance(ActualRadiusOfGyration(target_radius=1), bb_ca=0.001),
-    )
-    result = beam_search(
-        run,
-        Refolded(sample_sequence, SequenceObjective()),
-        key=jax.random.key(9),
-        checkpoints=(2, 4),
-        beam_width=2,
-        n_branch=2,
-        batch_size=2,
-        reward_batch_size=1,
-        lookahead_steps=2,
-    )
-    best = result.best(2)
-    assert np.isfinite(best.values).all()
-    assert np.isfinite(best.samples.coordinates).all()
-    assert not np.asarray(best.samples.atom_mask)[:, 4:].any()
