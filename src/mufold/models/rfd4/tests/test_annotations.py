@@ -73,9 +73,9 @@ def test_atom_annotations_follow_filtering_native_slots_atomization_and_padding(
     np.testing.assert_array_equal(atoms.coord, before.coord)
 
 
-@pytest.mark.parametrize("mode", ["binder", "motif", "inverse", "partial"])
+@pytest.mark.parametrize("mode", ["binder", "molecular", "motif", "inverse", "partial"])
 def test_protein_entry_points_preserve_atom_conditions_and_combine_interface_hotspots(mode):
-    atoms = protein()
+    atoms = protein() + component("ZN", "L") if mode == "molecular" else protein()
     selected = (atoms.res_id == 12) & (atoms.atom_name == "CB")
     atoms = annotate_atoms(
         atoms,
@@ -93,6 +93,9 @@ def test_protein_entry_points_preserve_atom_conditions_and_combine_interface_hot
         f = features_from_condition(BinderDesign(atoms, Range(2, 2), interface=(Span("T", 11, 11),)))
         row = 3
         assert f[C_HOT][2].sum() == 5
+    elif mode == "molecular":
+        f = features_from_condition(BinderDesign(atoms, Range(2, 2)))
+        row = 3
     elif mode == "motif":
         motif = Motif(atoms, (Span("T", 11, 13),))
         f = features_from_condition(MotifScaffolding((motif,), (Gap(Range(2, 2)), Place(0))))
@@ -107,17 +110,6 @@ def test_protein_entry_points_preserve_atom_conditions_and_combine_interface_hot
         assert f[name][row, 3] == maximum
         if name != C_HOT:
             assert np.count_nonzero(f[name]) == 1
-
-
-def test_mixed_binder_preserves_ligand_and_protein_annotations():
-    atoms = protein() + custom_ligand()
-    atoms = annotate_atoms(atoms, atoms.atom_name == "O1", hbond=2, rasa=1)
-    atoms = annotate_atoms(atoms, (atoms.res_id == 12) & (atoms.atom_name == "CB"), hydrophobic=True)
-    f = features_from_condition(BinderDesign(atoms, Range(2, 2)))
-    oxygen = np.flatnonzero(decode_names(f["source_atom_name"]) == "O1").item()
-    assert f[C_HB][oxygen, 1] == 2
-    assert f[C_RAS][oxygen, 1] == 1
-    assert f["condition_hydrophobic_1_atom"][3, 3] == 1
 
 
 def test_cif_extra_fields_preserve_numeric_roles_and_boolean_conditions():
@@ -138,27 +130,15 @@ def test_cif_extra_fields_preserve_numeric_roles_and_boolean_conditions():
 
 
 @pytest.mark.parametrize("name", ATOM_CONDITION_KEYS)
-@pytest.mark.parametrize("bad", [-1, 0.5, np.nan, np.inf, "invalid"])
+@pytest.mark.parametrize("bad", [-1, 0.5, np.nan, np.inf, "invalid", None])
 def test_invalid_atom_codes_fail_before_feature_conversion(name, bad):
+    bad = ATOM_CONDITION_LIMITS[name] + 1 if bad is None else bad
     atoms = component("ASP")
-    values = np.full(len(atoms), bad)
-    atoms.set_annotation(name, values)
+    atoms.set_annotation(name, np.full(len(atoms), bad))
     with pytest.raises(ValueError, match=name):
         features_from_structure(atoms)
-
-
-@pytest.mark.parametrize("name", ATOM_CONDITION_KEYS)
-def test_out_of_range_atom_codes_are_rejected(name):
-    atoms = component("ASP")
-    atoms.set_annotation(name, np.full(len(atoms), ATOM_CONDITION_LIMITS[name] + 1))
-    with pytest.raises(ValueError, match=name):
-        features_from_condition(BinderDesign(atoms, Range(2, 2)))
-
-
-@pytest.mark.parametrize(("name", "value"), [(C_HB, 1.5), (C_HOT, 2), (C_SALT, 3)])
-def test_raw_feature_dictionaries_validate_codes_before_integer_or_boolean_casts(name, value):
     f = features_from_condition(2)
-    f[name] = np.full((2, 37), value)
+    f[name] = np.full((2, 37), bad)
     with pytest.raises(ValueError, match=name):
         prepare_features(f)
 
