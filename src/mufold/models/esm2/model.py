@@ -38,6 +38,16 @@ __all__ = [
 # Training mask rate used for embedding rescaling.
 MASK_RATIO_TRAIN = 0.15 * 0.8
 
+# Checkpoint keys omitted from the encoder.
+UNUSED_KEYS = frozenset(
+    {
+        "esm.embeddings.position_embeddings.weight",
+        "esm.embeddings.position_ids",
+        "esm.contact_head.regression.weight",
+        "esm.contact_head.regression.bias",
+    }
+)
+
 
 def gelu(x: Array) -> Array:
     return x * 0.5 * (1.0 + jax.scipy.special.erf(x / math.sqrt(2.0)))
@@ -406,7 +416,7 @@ def build(config: Esm2Config | None = None, *, seed: int = 0) -> Esm2ForMaskedLM
 
 
 def load(path: str | Path, config: Esm2Config | None = None, *, cache: CacheLike = None) -> Esm2ForMaskedLM:
-    return load_weights(build(config), path, cache=cache)
+    return load_weights(build(config), path, ignore=UNUSED_KEYS, cache=cache)
 
 
 def embed_sequence(
