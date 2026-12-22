@@ -5,7 +5,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.model.encoders import AtomAttentionEncoder, AtomEncoder
 from mufold.models.nesso1.config import Dims, EmbedderConfig
-from mufold.models.nesso1.model.encoders import NUM_CHAIN_TYPES, NUM_TOKENS, atom_encoder, atom_index
+from mufold.models.nesso1.model.encoders import NUM_CHAIN_TYPES, NUM_TOKENS, atom_encoder, atom_index, run_layers
 from mufold.nn.embedding import Embedding
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
@@ -13,12 +13,6 @@ from mufold.nn.norm import LayerNorm
 __all__ = ["InputEmbedder"]
 
 type Feats = dict[str, Array]
-
-
-def _run(layers: list, x: Array) -> Array:
-    for layer in layers:
-        x = layer(x)
-    return x
 
 
 class InputEmbedder(eqx.Module):
@@ -33,7 +27,7 @@ class InputEmbedder(eqx.Module):
 
     def __init__(self, dims: Dims, cfg: EmbedderConfig, *, key: PRNGKeyArray) -> None:
         keys = jax.random.split(key, 6)
-        self.atom_encoder = atom_encoder(dims, cfg, key=keys[0])
+        self.atom_encoder = atom_encoder(dims, key=keys[0])
         self.atom_enc_proj_z = [
             LayerNorm(dims.atom_z),
             linear(dims.atom_z, cfg.atom_encoder_depth * cfg.atom_encoder_heads, keys[1]),
@@ -57,7 +51,7 @@ class InputEmbedder(eqx.Module):
 
     def __call__(self, feats: Feats) -> Float[Array, "n token_s"]:
         enc = self.atom_encoder(feats)
-        biases = self.atom_attention_encoder.atom_encoder.pair_biases(_run(self.atom_enc_proj_z, enc.p))
+        biases = self.atom_attention_encoder.atom_encoder.pair_biases(run_layers(self.atom_enc_proj_z, enc.p))
         a, _ = self.atom_attention_encoder(atom_index(feats), enc.q, enc.c, biases)
 
         s = a + self.res_type_encoding(feats["res_type"].astype(jnp.float32))

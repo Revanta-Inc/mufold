@@ -8,6 +8,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.models.boltz2.model.pairformer import PairformerNoSeqModule
 from mufold.models.nesso1.config import NessoConfig
 from mufold.models.nesso1.model.crop import PROTEIN
+from mufold.models.nesso1.model.encoders import relu, run_layers
 from mufold.nn.conditioning import PairwiseConditioning
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear, linear
@@ -25,17 +26,6 @@ __all__ = [
 type Feats = dict[str, Array]
 
 
-def _relu(x: Array) -> Array:
-    return jax.nn.relu(x)
-
-
-def _run(layers: list, x: Array) -> Array:
-    """An ``nn.Sequential`` kept as a list, so its weights stay at their indices."""
-    for layer in layers:
-        x = layer(x)
-    return x
-
-
 def affinity_pair_mask(feats: Feats) -> Float[Array, "n n"]:
     pad = (feats["token_pad_mask"] != 0).astype(jnp.float32)
     rec = (feats["mol_type"] == PROTEIN).astype(jnp.float32) * pad
@@ -51,22 +41,22 @@ class AffinityHeadsTransformer(eqx.Module):
 
     def __init__(self, token_z: int, hidden_dim: int, *, key: PRNGKeyArray) -> None:
         k = jax.random.split(key, 9)
-        relu = eqx.nn.Lambda(_relu)
+        activation = eqx.nn.Lambda(relu)
 
         def head(k1: PRNGKeyArray, k2: PRNGKeyArray, k3: PRNGKeyArray) -> list:
             return [
                 linear(hidden_dim, hidden_dim, k1, bias=True),
-                relu,
+                activation,
                 linear(hidden_dim, hidden_dim, k2, bias=True),
-                relu,
+                activation,
                 linear(hidden_dim, 1, k3, bias=True),
             ]
 
         self.affinity_out_mlp = [
             linear(token_z, token_z, k[0], bias=True),
-            relu,
+            activation,
             linear(token_z, hidden_dim, k[1], bias=True),
-            relu,
+            activation,
         ]
         self.to_affinity_pred_value = head(k[2], k[3], k[4])
         self.to_affinity_pred_score = head(k[5], k[6], k[7])
@@ -76,10 +66,10 @@ class AffinityHeadsTransformer(eqx.Module):
         n = z.shape[0]
         mask = affinity_pair_mask(feats) * (1.0 - jnp.eye(n, dtype=jnp.float32))
         g = jnp.sum(z * mask[..., None], axis=(0, 1)) / (jnp.sum(mask) + 1e-7)
-        g = _run(self.affinity_out_mlp, g)
-        score = _run(self.to_affinity_pred_score, g)
+        g = run_layers(self.affinity_out_mlp, g)
+        score = run_layers(self.to_affinity_pred_score, g)
         return {
-            "affinity_pred_value": _run(self.to_affinity_pred_value, g)[0],
+            "affinity_pred_value": run_layers(self.to_affinity_pred_value, g)[0],
             "affinity_logits_binary": self.to_affinity_logits_binary(score)[0],
             "affinity_repr": g,
         }
@@ -114,7 +104,7 @@ class AffinityModule(eqx.Module):
         self.esm_proj = [
             LayerNorm(esm_embed_dim),
             linear(esm_embed_dim, token_s, k[1], bias=True),
-            eqx.nn.Lambda(_relu),
+            eqx.nn.Lambda(relu),
             # Zeroing the gate weight and bias initializes the residual to zero.
             Linear(token_s, token_s, key=k[2], initializer="gating", bias_init=0.0),
         ]
@@ -146,7 +136,7 @@ class AffinityModule(eqx.Module):
         with autocast(None):
             pad = (feats["token_pad_mask"] != 0).astype(jnp.float32)
             is_protein = ((feats["mol_type"] == PROTEIN).astype(jnp.float32) * pad)[:, None]
-            s_inputs = s_inputs + _run(self.esm_proj, feats["s_esm"]) * is_protein
+            s_inputs = s_inputs + run_layers(self.esm_proj, feats["s_esm"]) * is_protein
 
             z = self.z_linear(self.z_norm(z.astype(jnp.float32)))
             z = z + self.s_to_z_prod_in1(s_inputs)[:, None, :] + self.s_to_z_prod_in2(s_inputs)[None, :, :]
