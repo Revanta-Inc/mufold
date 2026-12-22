@@ -147,6 +147,7 @@ class JobFeatures(PreparedJob):
     chain_ids: tuple[str, ...] = ()
     multimer: bool = False
     msa_depth: int = 1
+    seed: int = 0
     _atom_token_key = "atom_to_token"
     _atom_mask_key = "atom_mask"
     _token_mask_key = "seq_mask"
@@ -164,6 +165,22 @@ class JobFeatures(PreparedJob):
     def token_mask(self) -> np.ndarray:
         mask = self.features["seq_mask"]
         return np.asarray(mask[0] if mask.ndim == 2 else mask, bool)
+
+    def _token_ids(self, key: str) -> np.ndarray:
+        ids = np.asarray(self.features.get(key, np.ones(self.n_allocated_token)), np.intp)
+        return (ids[0] if ids.ndim == 2 else ids)[self.token_mask]
+
+    @property
+    def residue_index(self) -> np.ndarray:
+        return self._token_ids("residue_index")
+
+    @property
+    def asym_id(self) -> np.ndarray:
+        return self._token_ids("asym_id")
+
+    @property
+    def entity_id(self) -> np.ndarray:
+        return self._token_ids("entity_id")
 
 
 def _af2_atom_array(sequences: Sequence[str], chain_ids: Sequence[str]) -> tuple[AtomArray, np.ndarray]:
@@ -259,6 +276,7 @@ def features_for_job(
         chain_ids=chain_ids,
         multimer=multimer,
         msa_depth=msa_depth,
+        seed=seed,
     )
 
 
@@ -647,12 +665,27 @@ def predict(
 ) -> Prediction:
     if key is not None and seed is not None:
         raise TypeError("provide key or seed, not both")
-    seed = random_seed(key) if key is not None else (0 if seed is None else seed)
+    if key is not None:
+        seed = random_seed(key)
     kernel = check_kernel(kernel)
     shape = model.shape if isinstance(model, Pending) else model
+    if isinstance(sequences, JobFeatures) and not shape.multimer and seed not in (None, sequences.seed):
+        raise ValueError(
+            f"seed={seed}, but these features drew their MSA sample with seed={sequences.seed}; "
+            f"pass seed={seed} to features_for_job"
+        )
+    seed = 0 if seed is None else seed
     if shape.profile == "colabfold":
-        if pad_to is not None or soft_inputs is not None:
-            raise NotImplementedError("pad_to and soft_inputs are supported on profile='deepmind' models")
+        deepmind_only = {
+            "pad_to": pad_to is not None,
+            "soft_inputs": soft_inputs is not None,
+            "pairing": pairing is not None,
+            "pad": pad,
+            "tf_threads": tf_threads != 1,
+        }
+        if any(deepmind_only.values()):
+            given = [name for name, is_set in deepmind_only.items() if is_set]
+            raise NotImplementedError(f"{given} need a profile='deepmind' model")
         if isinstance(sequences, JobFeatures):
             raise TypeError("ColabFold predict expects an Assembly or sequence strings, not JobFeatures")
         from mufold.models.alphafold2.colabfold.model import predict as predict_colabfold

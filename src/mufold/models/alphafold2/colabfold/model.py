@@ -170,6 +170,7 @@ def run_network(
     stop_at_score: float = 100.0,
     rank_by: str = "plddt",
     kernel: TriangleKernel = "auto",
+    precision: Precision | None = None,
 ) -> tuple[dict[str, Any], int, list[dict[str, float]]]:
     multimer = isinstance(network, AlphaFoldMultimer)
     feat = {k: jnp.asarray(v) for k, v in batch.items()}
@@ -191,7 +192,7 @@ def run_network(
         for r in range(num_recycle + 1):
             sub_feat = feat if multimer else {k: v[r] for k, v in feat.items()}
             key, sub_key = jax.random.split(key)
-            out = _to_half(_network_pass(network, sub_feat, prev, sub_key, rank_by, kernel))
+            out = _to_half(_network_pass(network, sub_feat, prev, sub_key, rank_by, kernel, precision=precision))
             prev = out.pop("prev")
             result = jax.device_get(out)
             passes.append({k: float(result[k]) for k in ("tol", "ranking_confidence", "mean_plddt")} | {"r": r})
@@ -555,6 +556,7 @@ def predict(
         stop_at_score=options["stop_at_score"],
         rank_by=rank_by,
         kernel=kernel,
+        precision=None if options["use_bfloat16"] else "fp32",
     )
     seq_len = sum(len(s) for s in seqs)
     scores = cf_scores.scores_json(
