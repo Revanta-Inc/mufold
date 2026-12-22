@@ -49,7 +49,7 @@ Defaults: `recycling_steps=19` (20 passes), `sampling_steps=200`, `num_samples=5
 ### Pair-state steering
 
 Call `mol1.steered_predict(model, job, objective=...)` to steer predicted
-distances before sampling ([docs/steering.md](../../../../docs/steering.md)).
+distances before sampling.
 
 ### Sequence design
 
