@@ -19,7 +19,7 @@ from mufold.models.rfd4 import (
 from mufold.models.rfd4.constants import C_CRDGRP, C_SEQ, RESIDUE_INDEX, RESIDUES
 from mufold.models.rfd4.molecules import residue_chemistry
 from mufold.models.rfd4.packing_geometry import packing_geometry_findings
-from mufold.models.rfd4.tests.test_molecules import component, edges, identity, source_sample
+from mufold.models.rfd4.tests.test_molecules import component, edges, identity, selenomethionine, source_sample
 
 
 def packing_input(complex=True):
@@ -111,6 +111,14 @@ def test_missing_input_side_chain_atoms_are_generated(decode_as):
     np.testing.assert_allclose(packed.coord[cb], full.coord[selection & (full.atom_name == "CB")], atol=1e-4)
     assert packed.ins_code[cb][0] == "A"
     assert edges(packed) == edges(full)
+
+
+def test_selenomethionine_is_packed_as_methionine(decode_as):
+    atoms = selenomethionine()
+    decode_as()
+    (result,) = pack_side_chains(None, atoms, repack_mask=np.ones(len(atoms), bool), key=jax.random.key(0))
+    assert set(result.atoms.res_name) == {"MET"}
+    assert "SD" in result.atoms.atom_name
 
 
 def test_geometry_findings_report_strain_and_clashes():

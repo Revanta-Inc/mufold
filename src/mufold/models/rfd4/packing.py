@@ -8,7 +8,14 @@ from jaxtyping import PRNGKeyArray
 from rdkit import Chem
 from tensorferry import Pending
 
-from mufold.atom_array import AtomArray, BondList, concatenate, connect_via_residue_names, get_residue_starts
+from mufold.atom_array import (
+    AtomArray,
+    BondList,
+    concatenate,
+    connect_via_residue_names,
+    get_residue_starts,
+    mse_to_met,
+)
 from mufold.models.rfd4.config import SamplerConfig
 from mufold.models.rfd4.constants import ATOM_NAMES, RESIDUE_INDEX, RESIDUES
 from mufold.models.rfd4.generate import generate, to_atom_array
@@ -148,6 +155,7 @@ def pack_side_chains(
     """
     if not isinstance(atoms, AtomArray) or not len(atoms):
         raise ValueError("atoms must be a nonempty AtomArray")
+    atoms = mse_to_met(atoms)
     if atoms.bonds is None:
         raise ValueError("atoms must carry a BondList with every covalent bond, including disulfides")
     selected = np.asarray(repack_mask)

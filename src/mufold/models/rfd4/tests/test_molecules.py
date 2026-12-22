@@ -10,7 +10,7 @@ import pytest
 from mufold import cif as pdbx
 from mufold.atom_array import AtomArray, BondList, BondType, concatenate, get_residue_starts
 from mufold.atom_array import ccd_residue as residue
-from mufold.design.conditions import BinderDesign, Range, Span
+from mufold.design.conditions import BinderDesign, Motif, MotifScaffolding, Place, Range, Span
 from mufold.models.rfd4 import (
     RFD4Sample,
     SamplerConfig,
@@ -29,7 +29,12 @@ from mufold.models.rfd4.constants import (
     PROBABILITY_KEYS,
     RESIDUE_INDEX,
 )
-from mufold.models.rfd4.data import features_from_condition, prepare_features
+from mufold.models.rfd4.data import (
+    features_from_backbone,
+    features_from_condition,
+    features_from_partial_structure,
+    prepare_features,
+)
 from mufold.models.rfd4.molecules import SOURCE_KEYS, decode_names
 from mufold.models.rfd4.tests.test_data import compare_features
 from mufold.models.rfd4.tests.test_parity import fixture
@@ -42,6 +47,14 @@ def component(name, chain="T", number=10):
     atoms = atoms[~np.isin(atoms.element, ("H", "D"))]
     atoms.chain_id[:] = chain
     atoms.res_id[:] = number
+    return atoms
+
+
+def selenomethionine():
+    atoms = component("MET")
+    sulfur = atoms.atom_name == "SD"
+    atoms.res_name[:] = "MSE"
+    atoms.atom_name[sulfur], atoms.element[sulfur] = "SE", "SE"
     return atoms
 
 
@@ -370,6 +383,23 @@ def test_bad_structures_fail_before_jit(failure):
         match=r"reference|native slot|duplicate|uniform|coordinate_groups|finite|explicit bonds|design_rows|element",
     ):
         features_from_structure(atoms, **options)
+
+
+@pytest.mark.parametrize("mode", ["binder", "motif", "inverse", "partial"])
+def test_selenomethionine_is_read_as_methionine(mode):
+    def build(atoms):
+        if mode == "inverse":
+            return features_from_backbone(atoms)
+        if mode == "partial":
+            return features_from_partial_structure(atoms)
+        condition = BinderDesign(atoms, Range(2, 2))
+        if mode == "motif":
+            condition = MotifScaffolding((Motif(atoms, (Span("T", 10, 10),)),), (Place(0),))
+        return features_from_condition(condition, rng=np.random.default_rng(0))
+
+    actual, expected = build(selenomethionine()), build(component("MET"))
+    for name, value in expected.items():
+        np.testing.assert_array_equal(actual[name], value, err_msg=name)
 
 
 @pytest.mark.parity
