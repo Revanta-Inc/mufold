@@ -12,7 +12,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.precision import bf16_pair_carry, compute_dtype
+from mufold.nn.precision import bf16_pair_carry
 
 __all__ = ["TemplateEmbedder", "fold_template_slots", "template_pair_features"]
 
@@ -194,11 +194,7 @@ class TemplateEmbedder(eqx.Module):
         """Hoist template pairformer weights and (within 512 MiB) projected template features outside recycles."""
         n_tok = int(z.shape[-2])
         c_out = self.linear_no_bias_u.in_features
-        acc_dtype = (
-            jnp.bfloat16
-            if bf16_pair_carry(n_tok, remat=remat)
-            else (compute_dtype() or jnp.result_type(z.dtype, self.linear_no_bias_z.weight.dtype))
-        )
+        acc_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok, remat=remat) else jnp.float32
         groups = self.pairformer_stack.prepare_pair(
             jax.ShapeDtypeStruct((*z.shape[:-1], c_out), acc_dtype),
             trimul_kernel=trimul_kernel,
@@ -226,7 +222,6 @@ class TemplateEmbedder(eqx.Module):
     ) -> Float[Array, "n n c_z"]:
         n_tok = int(z.shape[0])
         c_z = int(z.shape[-1])
-        bf16_carry = bf16_pair_carry(n_tok, remat=remat)
         r_chunk = row_chunk_size(n_tok, n_tok * max(c_z, 108) * 4)
 
         def _rows(fn: Any) -> Array:
@@ -235,7 +230,7 @@ class TemplateEmbedder(eqx.Module):
         z_proj = _rows(
             lambda i0, sz: self.linear_no_bias_z(self.layernorm_z(jax.lax.dynamic_slice_in_dim(z, i0, sz, axis=0)))
         )
-        acc_dtype = jnp.bfloat16 if bf16_carry else z_proj.dtype
+        acc_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok, remat=remat) else jnp.float32
         prepared_groups, precomputed_a = (None, None) if prepared is None else prepared
         if prepared_groups is None:
             v_spec = jax.ShapeDtypeStruct((*z.shape[:-1], self.linear_no_bias_u.in_features), acc_dtype)

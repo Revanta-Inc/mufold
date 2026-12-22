@@ -296,7 +296,7 @@ class MSAPairWeightedAveraging(eqx.Module):
         b = project_pair_bias(z, self.layernorm_z, self.linear_no_bias_z, heads_first=True)
         if token_mask is not None:
             b = jnp.where(token_mask, b, -1e9)
-        return jax.nn.softmax(b, axis=-1), "...hij,...mjhc->...mihc"
+        return jax.nn.softmax(b.astype(jnp.float32), axis=-1).astype(b.dtype), "...hij,...mjhc->...mihc"
 
     def apply_with_weights(self, m_c: Array, w: Array, eqn: str) -> Array:
         heads = (self.n_heads, self.c)

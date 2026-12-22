@@ -528,6 +528,10 @@ def test_msa_opm_embedding_and_chunking():
         g_got = jax.grad(lambda a: (opm(a, mask, chunk_size=2) ** 2).sum())(m)
     np.testing.assert_allclose(g_got, g_ref, rtol=1e-5, atol=1e-5)
 
+    with autocast(jnp.bfloat16):
+        weights, _ = pwa.pair_weights(jax.random.normal(jax.random.key(7), (256, 256, c_z)))
+    np.testing.assert_allclose(weights.astype(jnp.float32).sum(-1), 1, atol=1e-3)
+
     module = _randomize(
         MSAModule(key=jax.random.key(0), n_blocks=1, c_m=c_m, c_z=c_z, c_s_inputs=10), jax.random.key(1)
     )
@@ -598,6 +602,9 @@ def test_templates_and_heads():
     z = jax.random.normal(jax.random.key(2), (n, n, 8))
     one = jax.random.normal(jax.random.key(3), (1, n, n, 108))
     np.testing.assert_allclose(embedder(one, z, **XLA), embedder(jnp.concatenate([one, one]), z, **XLA), atol=1e-4)
+    with autocast(jnp.bfloat16):
+        jaxpr = jax.make_jaxpr(lambda feats, z: embedder(feats, z, **XLA))(one, z)
+    assert next(e for e in jaxpr.eqns if e.primitive.name == "scan").outvars[0].aval.dtype == jnp.float32
 
     binned = bin_one_hot(jnp.array([0.5, 1.5, 100.0]), jnp.array([0.0, 1.0, 2.0]), jnp.array([1.0, 2.0, 1e6]))
     np.testing.assert_array_equal(binned.argmax(-1), [0, 1, 2])
