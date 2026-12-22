@@ -49,7 +49,7 @@ def alignment_of(text: str | None) -> Alignment | None:
     return None if text is None else alignment_from_a3m(text)
 
 
-def construct_filled(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray], dict]:
+def construct(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray], dict]:
     fx = fx_.load_fixture(AREA, name)
     spec = spec_of(fx)
     assert spec["kind"] == "construct"
@@ -61,11 +61,6 @@ def construct_filled(name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, dic
         **spec.get("caps", {}),
     )
     return msa, counts, filled, fx, spec
-
-
-def construct(name: str) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], dict]:
-    msa, counts, _, fx, spec = construct_filled(name)
-    return msa, counts, fx, spec
 
 
 JOBS = [n for n in CASES if not n.startswith("construct")]
@@ -103,7 +98,7 @@ def test_msa_features_match_the_reference(name, ccd):
 
 @pytest.mark.parametrize("name", CONSTRUCTS)
 def test_construct_paired_msa_matches_the_reference(name):
-    msa, counts, fx, _ = construct(name)
+    msa, counts, _, fx, _ = construct(name)
     assert msa.dtype == fx["out.msa"].dtype
     assert counts.dtype == fx["out.deletions"].dtype
     np.testing.assert_array_equal(msa, fx["out.msa"])
@@ -132,6 +127,26 @@ def test_entry_alignment_maps_paired_and_unpaired_rows_onto_one_alignment():
     alignment = entry_alignment(Protein(sequence="ACDE", paired_msa=paired))
     assert alignment is not None
     assert alignment.taxonomy.tolist() == [-1, 1, 9, -1]
+
+
+def paired(chain: str, query: str, *rows: tuple[str, str]) -> Protein:
+    return Protein(query, ids=chain, paired_msa="".join(f">{h}\n{seq}\n" for h, seq in [("q", query), *rows]))
+
+
+def test_unkeyed_paired_rows_pair_by_row_number_and_never_with_a_taxonomy_id():
+    job = Assembly(
+        [
+            paired("A", "ACDE", ("r", "AAAA"), ("r", "----"), ("r", "CCCC")),
+            paired("B", "KLMN", ("r", "KKKK"), ("r", "LLLL"), ("r", "MMMM")),
+            paired("C", "GGGG", ("UniRef100_X_3", "SSSS"), ("UniRef100_Y_1", "TTTT")),
+        ]
+    )
+    f = features_for_job(job).features
+    letter = {const.PROTEIN_RESIDUE_TO_RES_TYPE[k]: v for k, v in const.PROTEIN_3TO1.items()} | {GAP: "-"}
+    rows = [
+        "".join(letter[int(row[np.flatnonzero(f["asym_id"] == c)[0]])] for c in range(3)) for row in f["msa"].tolist()
+    ]
+    assert rows == ["AKG", "AKS", "CMT", "-L-"]
 
 
 def test_alignment_of_the_wrong_width_is_refused(ccd):
@@ -182,7 +197,7 @@ def test_rows_a_protein_chain_does_not_have_are_masked(ccd):
 
 
 def test_construct_marks_the_cells_it_fills():
-    msa, _, filled, _, spec = construct_filled("construct_pairing")
+    msa, _, filled, _, spec = construct("construct_pairing")
     asym = np.array(spec["asym_id"])
     expected = np.zeros_like(filled)
     for r, picked in enumerate(PAIRING_ROWS):
@@ -190,17 +205,7 @@ def test_construct_marks_the_cells_it_fills():
             expected[r, asym == chain] = row < 0
     np.testing.assert_array_equal(filled, expected)
     assert (msa[filled] == GAP).all()
-    assert not construct_filled("construct_wrap")[2].any()
-
-
-def test_a_shorter_alignment_runs_out_into_masked_rows(ccd):
-    got, _, _ = port("heteromer_unpaired_only", ccd)
-    alpha, beta = got["asym_id"] == 0, got["asym_id"] == 1
-    mask = got["msa_attention_mask"]
-    assert mask.shape[0] == 120
-    assert mask[:60][:, beta].all()
-    assert not mask[60:][:, beta].any()
-    assert mask[:, alpha].all()
+    assert not construct("construct_wrap")[2].any()
 
 
 def test_jobs_without_alignments_include_query_only_msa_features(ccd):

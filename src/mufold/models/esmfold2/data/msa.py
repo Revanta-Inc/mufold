@@ -97,14 +97,15 @@ def alignment_from_a3m(text: str) -> Alignment:
 
 
 _SPECIES_KEY_BASE = 10**12
-_MAX_DIRECT_KEY = 10**12 - 1
+_ROW_KEY_BASE = 2 * 10**12
+_MAX_DIRECT_KEY = _SPECIES_KEY_BASE - 1
 
 
 def _keyed_paired_headers(headers: Sequence[str], species_ids: dict[str, int]) -> list[str]:
     """Make cross-chain pairing keys explicit as ``key=<N>`` tokens on paired rows."""
     has_explicit = any(_KEY.search(header) or pairing_key(header) is not None for header in headers)
     if not has_explicit:
-        return [f"{header} key={row}" for row, header in enumerate(headers, start=1)]
+        return [f"{header} key={_ROW_KEY_BASE + row}" for row, header in enumerate(headers, start=1)]
     out: list[str] = []
     for header in headers:
         if _KEY.search(header):
