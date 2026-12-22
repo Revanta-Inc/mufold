@@ -18,7 +18,7 @@ from .kinematics import KinematicMoveMap, kinematic_relax
 from .minimization import MinimizationOptions, MinimizationResult, relax
 from .packing import PackingOptions, PackingResult, _pack_rotamers, _scores
 from .prepare import PreparedSystem
-from .restraints import RestraintSet, _ensure_restraint_fn
+from .restraints import RestraintSet, _as_restraint_set
 from .rotamers import _residue_builder, build_rotamers
 from .scoring import Beta2016
 
@@ -96,6 +96,10 @@ def fast_relax(
     movable_mask = np.ones(len(xyz), bool) if movable is None else np.asarray(movable)
     if movable_mask.shape != (len(xyz),) or movable_mask.dtype != bool:
         raise ValueError("movable must be a boolean mask with one entry per atom")
+    if coordinate_space == "torsion" and movable is not None:
+        raise ValueError("movable is a Cartesian mask; with coordinate_space='torsion' use move_map and packable")
+    if coordinate_space == "cartesian" and move_map is not None:
+        raise ValueError("move_map needs coordinate_space='torsion'; Cartesian FastRelax takes movable")
     topology = system.topology
     n_residues = len(topology.residue_types)
     packable_mask = np.ones(n_residues, bool) if packable is None else np.asarray(packable).copy()
@@ -105,6 +109,8 @@ def fast_relax(
     input_device = xyz.device
     target_device = jax.devices("cpu")[0] if execution_device == "cpu" else input_device
     blocks = system.blocks if system.blocks is not None else BlockScorer.from_system(topology, system.scorer)
+    if execution_device == "cpu":
+        blocks = blocks.without_kernels()
 
     with jax.default_device(target_device):
         xyz_dev = jax.device_put(xyz, target_device)
@@ -123,13 +129,13 @@ def fast_relax(
         base_blocks = local.blocks
         weights = local.scorer.weights
         weights_host = np.asarray(weights, np.float64)
-        rest_fn = _ensure_restraint_fn(restraints)
+        rest_fn = _as_restraint_set(restraints)
         rest_dev = None if rest_fn is None else jax.device_put(rest_fn, target_device)
 
         def full_score(coords: Array) -> float:
             val = float(_scores(base_blocks, coords[None])[0])
             if rest_dev is not None:
-                val += float(rest_dev(coords))  # type: ignore[operator]
+                val += float(rest_dev(coords))
             return val
 
         initial_energy = full_score(xyz_dev)

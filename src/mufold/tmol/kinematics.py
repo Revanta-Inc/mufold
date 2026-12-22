@@ -14,10 +14,9 @@ import numpy as np
 from jaxtyping import Array
 
 from ._kinematics import frames, inverse
-from ._metal import mlx_stage_available, run_mlx_stage
 from .blocks import BlockScorer
 from .nonbonded import database
-from .restraints import RestraintSet, _ensure_restraint_fn
+from .restraints import RestraintSet, _as_restraint_set
 from .rotamers import packing_database
 
 if TYPE_CHECKING:
@@ -463,7 +462,9 @@ def kinematic_relax(
         if system.topology is None:
             raise ValueError("kinematic_relax requires a system returned by prepare")
         blocks = BlockScorer.from_system(system.topology, system.scorer)
-    rest_fn = _ensure_restraint_fn(restraints)
+    if execution_device == "cpu":
+        blocks = blocks.without_kernels()
+    rest_fn = _as_restraint_set(restraints)
 
     with jax.default_device(target_device):
         xyz_dev = jax.device_put(xyz, target_device)
@@ -473,28 +474,10 @@ def kinematic_relax(
         tree = KinematicTree.from_system(system, coordinates=xyz_dev)
         mask = tree.dof_mask(move_map)
         x0 = jnp.zeros((tree.n_dofs,), jnp.float32)
-        use_mlx_stage = (
-            isinstance(target_device, jax.Device)
-            and target_device.platform == "cpu"
-            and execution_device != "cpu"
-            and mlx_stage_available()
-        )
-        use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps" and not use_mlx_stage
+        use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps"
         kw = _options_kwargs(options, use_x64_gram=use_x64)
-        if use_mlx_stage:
-            final_xyz, final_state = run_mlx_stage(
-                ("kinematic_relax", tuple(kw.items())),
-                partial(_kinematic_relax_impl, **kw),
-                tree,
-                blocks_dev,
-                weights_dev,
-                rest_dev,
-                mask,
-                x0,
-            )
-        else:
-            with _maybe_x64(use_x64):
-                final_xyz, final_state = _run_kinematic_relax(tree, blocks_dev, weights_dev, rest_dev, mask, x0, **kw)
+        with _maybe_x64(use_x64):
+            final_xyz, final_state = _run_kinematic_relax(tree, blocks_dev, weights_dev, rest_dev, mask, x0, **kw)
 
         res = _unpack_result(
             final_state,  # type: ignore[arg-type]

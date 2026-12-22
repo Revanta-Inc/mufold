@@ -212,10 +212,23 @@ class DihedralRestraint(eqx.Module):
         )
 
 
+class _StaticRestraint(eqx.Module):
+    """Wrap an arbitrary Python callable as a JAX-pytree-compatible restraint."""
+
+    fn: Callable[[Array], Array] = eqx.field(static=True)
+
+    def __call__(self, coordinates: Array) -> Array:
+        return self.fn(coordinates)
+
+
+def _as_modules(terms: Sequence[Callable[[Array], Array]]) -> tuple[Callable[[Array], Array], ...]:
+    return tuple(term if isinstance(term, eqx.Module) else _StaticRestraint(term) for term in terms)
+
+
 class RestraintSet(eqx.Module):
     """Composable collection of differentiable restraint/auxiliary energy terms."""
 
-    terms: tuple[Callable[[Array], Array], ...] = ()
+    terms: tuple[Callable[[Array], Array], ...] = eqx.field(converter=_as_modules, default=())
 
     def __call__(self, coordinates: Array) -> Array:
         total = jnp.asarray(0.0, coordinates.dtype)
@@ -227,22 +240,8 @@ class RestraintSet(eqx.Module):
         return RestraintSet((*self.terms, *terms))
 
 
-class _StaticRestraint(eqx.Module):
-    """Wrap an arbitrary Python callable as a JAX-pytree-compatible restraint."""
-
-    fn: Callable[[Array], Array] = eqx.field(static=True)
-
-    def __call__(self, coordinates: Array) -> Array:
-        return self.fn(coordinates)
-
-
-def _ensure_restraint_fn(
-    restraints: RestraintSet | Callable[[Array], Array] | None,
-) -> Callable[[Array], Array] | None:
+def _as_restraint_set(restraints: RestraintSet | Callable[[Array], Array] | None) -> RestraintSet | None:
     if restraints is None:
         return None
-    if isinstance(restraints, RestraintSet) and not restraints.terms:
-        return None
-    if isinstance(restraints, eqx.Module):
-        return restraints
-    return _StaticRestraint(restraints)
+    terms = restraints if isinstance(restraints, RestraintSet) else RestraintSet((restraints,))
+    return terms if terms.terms else None

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 
@@ -845,7 +844,7 @@ def _seeded_anneal(
 
 
 def anneal(
-    graph: InteractionGraph, *, options: PackingOptions = _DEFAULT_PACKING_OPTIONS, on_device: bool = False
+    graph: InteractionGraph, *, options: PackingOptions = _DEFAULT_PACKING_OPTIONS, kernels: bool = True
 ) -> np.ndarray:
     """Run seeded (optionally parallel multi-trajectory) simulated annealing."""
     counts = np.asarray([len(e) for e in graph.one_body], np.int32)
@@ -870,7 +869,7 @@ def anneal(
     one_host = np.concatenate(graph.one_body)
     pairs_host = np.concatenate(tables) if tables else np.zeros(1)
 
-    if not on_device and metal_available():
+    if kernels and metal_available():
         metal_best = metal_anneal(
             one_host,
             pairs_host,
@@ -886,15 +885,11 @@ def anneal(
         if metal_best is not None:
             return metal_best
 
-    with ExitStack() as stack:
-        if not on_device:
-            stack.enter_context(jax.default_device(jax.devices("cpu")[0]))
-            stack.enter_context(jax.enable_x64())
-        dtype = jnp.float32 if on_device else jnp.float64
+    with jax.default_device(jax.devices("cpu")[0]), jax.enable_x64():
         return np.asarray(
             _seeded_anneal(
-                jnp.asarray(one_host, dtype),
-                jnp.asarray(pairs_host, dtype),
+                jnp.asarray(one_host, jnp.float64),
+                jnp.asarray(pairs_host, jnp.float64),
                 jnp.asarray(counts),
                 jnp.asarray(layout),
                 jnp.asarray(all_residues),
@@ -944,7 +939,7 @@ def _pack_rotamers(
         return PackingResult(
             xyz, initial_energy, initial_energy, rotamers.counts - 1, rotamers.counts, initial_energy, dev
         )
-    assignment = anneal(graph, options=options)
+    assignment = anneal(graph, options=options, kernels=system.blocks is None or system.blocks.blocks.platform != "jax")
     packed = impose_rotamers(xyz, rotamers, assignment)
     blocks = (
         eqx.tree_at(lambda b: b.weights, system.blocks, system.scorer.weights)

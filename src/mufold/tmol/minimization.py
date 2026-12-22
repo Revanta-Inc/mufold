@@ -19,7 +19,7 @@ from jaxtyping import Array
 from ._metal import mlx_stage_available, run_mlx_stage
 from .blocks import BlockScorer, PoseStack
 from .prepare import PreparedSystem
-from .restraints import RestraintSet, _ensure_restraint_fn
+from .restraints import RestraintSet, _as_restraint_set
 from .scoring import Beta2016
 
 
@@ -712,8 +712,10 @@ def relax(
         if system.topology is None:
             raise ValueError("relax requires a system returned by prepare")
         blocks = BlockScorer.from_system(system.topology, system.scorer)
+    if execution_device == "cpu":
+        blocks = blocks.without_kernels()
     weights = system.scorer.weights
-    rest_fn = _ensure_restraint_fn(restraints)
+    rest_fn = _as_restraint_set(restraints)
 
     with jax.default_device(target_device):
         xyz_dev, blocks_dev, weights_dev = jax.device_put((xyz, blocks, weights), target_device)
@@ -722,7 +724,7 @@ def relax(
             terms = _block_values(blocks_dev, xyz_dev)
             energy_val = jnp.dot(weights_dev, terms)
             if rest_dev is not None:
-                energy_val = energy_val + rest_dev(xyz_dev)  # type: ignore[operator]
+                energy_val = energy_val + rest_dev(xyz_dev)
             energy = float(energy_val)
             if not isfinite(energy):
                 raise FloatingPointError("initial minimization energy or gradient is nonfinite")
@@ -745,28 +747,10 @@ def relax(
         all_movable = bool(mask.all())
         indices = jnp.asarray(np.flatnonzero(mask), jnp.int32)
         x0 = (xyz_dev if all_movable else xyz_dev[indices]).reshape(-1)
-        use_mlx_stage = (
-            isinstance(target_device, jax.Device)
-            and target_device.platform == "cpu"
-            and execution_device != "cpu"
-            and mlx_stage_available()
-        )
-        use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps" and not use_mlx_stage
+        use_x64 = isinstance(target_device, jax.Device) and target_device.platform != "mps"
         kw = _options_kwargs(options, use_x64_gram=use_x64, all_movable=all_movable)
-        if use_mlx_stage:
-            final = run_mlx_stage(
-                ("cartesian_relax", tuple(kw.items())),
-                partial(_cartesian_relax_impl, **kw),
-                blocks_dev,
-                weights_dev,
-                xyz_dev,
-                indices,
-                x0,
-                rest_dev,
-            )
-        else:
-            with _maybe_x64(use_x64):
-                final = _run_cartesian_relax(blocks_dev, weights_dev, xyz_dev, indices, x0, rest_dev, **kw)
+        with _maybe_x64(use_x64):
+            final = _run_cartesian_relax(blocks_dev, weights_dev, xyz_dev, indices, x0, rest_dev, **kw)
 
         res = _unpack_result(
             final, (len(indices), 3), options.record_trajectory, has_terms=True, device=str(target_device)
@@ -870,13 +854,15 @@ def relax_batch(
 ) -> BatchMinimizationResult:
     """Minimize all B poses in a PoseStack in parallel via vmapped on-device L-BFGS."""
     options = MinimizationOptions() if options is None else options
+    if options.record_trajectory:
+        raise ValueError("relax_batch does not support record_trajectory=True")
     xyz = stack.coordinates if coordinates is None else jnp.asarray(coordinates)
     if xyz.shape != stack.coordinates.shape:
         raise ValueError(f"coordinates must have shape {stack.coordinates.shape}")
     mask = stack.atom_mask if movable is None else (stack.atom_mask & jnp.asarray(movable, bool))
     use_mlx_stage = isinstance(xyz.device, jax.Device) and xyz.device.platform == "cpu" and mlx_stage_available()
     use_x64 = isinstance(xyz.device, jax.Device) and xyz.device.platform != "mps" and not use_mlx_stage
-    rest_fn = _ensure_restraint_fn(restraints)
+    rest_fn = _as_restraint_set(restraints)
     kw = _options_kwargs(options, use_x64_gram=use_x64, include_trajectory=False, homogeneous=stack.homogeneous)
     if use_mlx_stage:
         final = run_mlx_stage(
