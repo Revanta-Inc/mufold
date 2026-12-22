@@ -32,16 +32,16 @@ The `bf16_pair_carry(n, remat=...)` predicate controls when $O(N^2)$ pair tensor
 ## 3. Model Stages (under default `precision="bf16"`)
 
 Every folding model shares the same global rules above:
-- **One-shot $O(N)$ boundaries** (`InputEmbedder`, `RelativePositionEncoding`, `DiffusionConditioning`, `DistogramHead`, and confidence output projections) keep `fp32_weights` and run under `autocast(None)`.
+- **One-shot $O(N)$ boundaries** (`InputEmbedder`, `RelativePositionEncoding`, `DiffusionConditioning`, `DistogramHead`, and confidence output projections) keep `fp32_weights` and run under `autocast(None)`. Promera follows its reference instead: only its single conditioning and distogram head do.
 - **Pairformer single tracks** (`s`, single attention, single transition) stay **FP32** in all models.
 - **Pair carries** (`z`, MSA/template pair state) stay **FP32** for `N <= 2048` forward and narrow to **BF16** (`→ bf16`) at `N > 2048` or `remat=True`.
 - **Confidence heads** stream PAE/PDE expectations in FP32 by default (`keep_confidence_logits=False`). When logits are kept, they are stored in FP32 for `N <= 2048` or AD, and BF16 for `N > 2048` forward.
 
 | Model | Input / Conditioning | Trunk (`s`, `z`) | Diffusion (Token) | Diffusion (Atom) | Distogram / Confidence / Heads |
 |---|---|---|---|---|---|
-| **Boltz-2** | **FP32** (`InputEmbedder`, `PairwiseCond`) | `s` **FP32** · `z` **FP32** (`→ bf16`) · template `a_proj` **FP32** | BF16 (`DtBf16Weights`; `fp32_attention` on non-`cuda_dt`) | `AtomEncoder` / projections **FP32** · `AtomTransformer` BF16 | Disto & Affinity **FP32** · Conf `z` **FP32** (`→ bf16`) |
+| **Boltz-2** | **FP32** (`InputEmbedder`, `PairwiseCond`) | `s` **FP32** · `z` **FP32** (`→ bf16`) · template `a_proj` **FP32** | BF16 (`DtBf16Weights`) | `AtomEncoder` / projections **FP32** · `AtomTransformer` BF16 | Disto & Affinity **FP32** · Conf `z` **FP32** (`→ bf16`) |
 | **Protenix-2 / Mol-1** | **FP32** (`InputEmbedder`, `DiffCond`) | `s` **FP32** · `z` **FP32** (`→ bf16`) | BF16 (`DtBf16Weights` / `AttentionPairBias`) | **FP32** (`AtomAttentionEncoder` / `Decoder`) | Disto **FP32** · Conf LN/Linear **FP32** (`z` `→ bf16`) |
-| **Promera** | **FP32** (`DiffCond`, `SingleCond`) | `s` **FP32** · `z` **FP32** (`→ bf16`) | BF16 (`DtBf16Weights`; `fp32_attention` on non-`cuda_dt`) | Encoder/Decoder projections **FP32** · `AtomTransformer` BF16 | Disto & Conf **FP32** |
+| **Promera** | `SingleCond` **FP32** · `s_init`, `z_init`, `rel_pos` BF16 | `s` **FP32** · `z` **FP32** (`→ bf16`) | BF16 (`DtBf16Weights`) | Encoder/Decoder projections **FP32** · `AtomTransformer` BF16 | Disto **FP32** · Conf output projections BF16 |
 | **ESMFold2** (`release` / `fast`) | ESM-C BF16 · `Embedder` **FP32** · Parcae init **FP32** (`→ bf16`) | `z` **FP32** (`→ bf16`) · MSA OPM BF16/FP32 | BF16 (SWA3D RoPE; FP32 under `fp32` / AD) | BF16 (output linear **FP32**) | Heads LN/Linear **FP32** · Conf trunk **FP32** (`→ bf16`) |
 | **BioEmu-2** | **FP32** (`InputEmbedder`, `rel_pos`, `token_bonds`) | `s` **FP32** · `z` **FP32** (`→ bf16`) | BF16 (`DualStream` / `PairwiseCond`) | **FP32** (`atoms.py`) | Disto **FP32** |
 | **OpenDDE-2** | **FP32** (`InputEmbedder`, `DiffCond`) | `s` **FP32** · `z` **FP32** (`→ bf16`) | BF16 (`DtBf16Weights` / `AttentionPairBias`) | **FP32** (`AtomAttentionEncoder` / `Decoder`) | Disto **FP32** · Conf LN/Linear **FP32** (`z` `→ bf16`) |
