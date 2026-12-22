@@ -356,6 +356,8 @@ def _atom_site_and_extras(
 
     categories: dict[str, dict[str, Any]] = {}
     if include_metadata:
+        if "mol_type" not in annotations:
+            raise ValueError("mmCIF export needs a 'mol_type' annotation: protein, dna, rna or ligand for every atom")
         categories["entry"] = {"id": name}
         categories["chem_comp"] = _chem_comp_columns(
             np.unique(atoms.res_name).tolist(), standard, components=components

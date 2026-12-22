@@ -155,15 +155,18 @@ def write_pdb(atoms: AtomArray, target: PathLike[str] | str | IO[str]) -> None:
     occ = atoms.get_annotation("occupancy") if "occupancy" in cats else np.ones(len(atoms))
     bf = atoms.get_annotation("b_factor") if "b_factor" in cats else np.zeros(len(atoms))
     charges = atoms.get_annotation("charge") if "charge" in cats else None
+    for field, width in (("chain_id", 1), ("res_name", 3), ("atom_name", 4)):
+        if long := sorted({v for v in atoms.get_annotation(field).tolist() if len(v.strip()) > width}):
+            raise ValueError(f"PDB {field} holds at most {width} characters, got {', '.join(long)}; write mmCIF")
 
     lines: list[str] = []
     for i in range(len(atoms)):
         rec = "HETATM" if bool(atoms.hetero[i]) else "ATOM  "
         elem = str(atoms.element[i]).strip().upper()
         raw_name = str(atoms.atom_name[i]).strip()
-        name = raw_name[:4] if len(raw_name) >= 4 else (raw_name.ljust(4) if len(elem) == 2 else f" {raw_name:<3}")
-        res_name = str(atoms.res_name[i]).strip()[:3].rjust(3)
-        chain = (str(atoms.chain_id[i]).strip() or " ")[0]
+        name = raw_name.ljust(4) if len(elem) == 2 else f" {raw_name:<3}"[-4:]
+        res_name = str(atoms.res_name[i]).strip().rjust(3)
+        chain = str(atoms.chain_id[i]).strip() or " "
         res_id = int(atoms.res_id[i])
         if res_id < -999 or res_id > 9999:
             res_id = res_id % 10000

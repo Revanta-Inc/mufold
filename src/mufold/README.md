@@ -167,7 +167,9 @@ For a single structure or generated backbone, use `mufold.cif.write_cif(atoms, p
 for text mmCIF or `mufold.cif.write_bcif(atoms, path)` for BinaryCIF. Both accept
 a filesystem path or an open stream (`StringIO` for mmCIF, `BytesIO` for BinaryCIF)
 and leave caller-owned streams open. The entry name defaults to the filename stem
-for a path or `"structure"` for a stream. Use `name=` to override it.
+for a path or `"structure"` for a stream. Use `name=` to override it. The atoms need a
+`mol_type` annotation (`protein`, `dna`, `rna` or `ligand`), which predictions have
+and structures read from a file do not.
 
 For a structure that needs terminal oxygen completion before force-field
 preparation, call `add_terminal_oxygens` explicitly on its atom array:
