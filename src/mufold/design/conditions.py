@@ -138,4 +138,6 @@ def sample_layout(condition: MotifScaffolding, rng: np.random.RandomState | np.r
         remaining_min = max(0, remaining_min - length)
         remaining_max -= length
         index += 1
+    if remaining_min > 0:
+        raise ValueError(f"a layout without gaps cannot reach total_length {condition.total_length}")
     return resolved
