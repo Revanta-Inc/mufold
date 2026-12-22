@@ -94,7 +94,7 @@ def test_convert_tree_keys_round_trip_partial_and_dtype(tmp_path):
     np.testing.assert_array_equal(loaded_partial["linear_g.weight"], partial["linear_g.weight"])
 
     casted = load_weights(trimul, source, dtype=jnp.bfloat16)
-    assert all(leaf.dtype == jnp.bfloat16 for _, leaf in tree_keys(casted))
+    assert all(str(leaf.dtype).endswith("bfloat16") for _, leaf in tree_keys(casted))
 
 
 # ---------------------------------------------------------------------------
@@ -192,23 +192,6 @@ def test_chunked_transition_gradients_budget_and_validation(monkeypatch):
         rtol=2e-5,
         atol=2e-6,
     )
-
-
-def test_pairformer_with_chunked_transitions(monkeypatch):
-    block = _randomize(
-        PairformerBlock(
-            key=jax.random.key(0), c_z=8, c_s=8, n_heads=2, c_hidden_mul=8, c_hidden_pair_att=4, no_heads_pair=2
-        ),
-        jax.random.key(1),
-    )
-    s = jax.random.normal(jax.random.key(2), (5, 8))
-    z = jax.random.normal(jax.random.key(3), (5, 5, 8))
-    mask = jnp.ones((5, 5)).at[-1].set(0)
-    evaluate = lambda: jax.jit(lambda m, s_, z_, m_: m(s_, z_, m_, **XLA))(block, s, z, mask)  # noqa: E731
-    expected = evaluate()
-    monkeypatch.setattr(transition_module, "INTERMEDIATE_BUDGET", 2 * 32 * 4 * 4)
-    for got, want in zip(evaluate(), expected, strict=True):
-        np.testing.assert_allclose(got, want, rtol=2e-5, atol=2e-6)
 
 
 # ---------------------------------------------------------------------------

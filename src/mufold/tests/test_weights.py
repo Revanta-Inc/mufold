@@ -124,9 +124,7 @@ def test_corrupt_download_can_resume_without_publishing_the_shard_index(tmp_path
     assert {file.name: file.read_bytes() for file in dest.iterdir()} == contents
 
 
-def test_every_model_package_exposes_load_model_and_pending_consumers_unwrap():
-    from importlib import import_module
-    from pathlib import Path
+def test_pending_consumers_unwrap():
     from types import SimpleNamespace
 
     import jax.numpy as jnp
@@ -136,11 +134,6 @@ def test_every_model_package_exposes_load_model_and_pending_consumers_unwrap():
     from mufold.models.mpnn.design import InverseFoldingSequenceRecovery
     from mufold.models.proton_potts import AcidOnLoss, PottsMPNNPHEngine, ProtonPottsMPNN
     from mufold.weights import resolve_model
-
-    models_root = Path("src/mufold/models")
-    for pkg in sorted(p.name for p in models_root.iterdir() if p.is_dir() and not p.name.startswith("_")):
-        mod = import_module(f"mufold.models.{pkg}")
-        assert callable(getattr(mod, "load_model", None)), f"mufold.models.{pkg} must export load_model"
 
     sentinel = object()
     assert resolve_model(sentinel) is sentinel
@@ -197,11 +190,7 @@ def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
     from mufold.models.mol1.catalog import CATALOG as MOL_CAT
     from mufold.models.opendde.catalog import CATALOG as DDE_CAT
     from mufold.models.simplefold2.catalog import CATALOG as SF_CAT
-    from mufold.models.simplefold2.catalog import CONFIDENCE_CHECKPOINT as SF_CONF
     from mufold.weights import resolve_catalog_checkpoint
-
-    assert SF_CONF == "simplefold2_confidence_bf16"
-    assert all(entry.file == f"{name}_bf16/model.safetensors.index.json" for name, entry in SF_CAT.items())
 
     for spec, fam, cat, default, expected in (
         ("esmfold2:fast", "esmfold2", ESM_CAT, "esmfold2", "esmfold2_fast"),

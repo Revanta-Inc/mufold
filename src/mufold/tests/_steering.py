@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import jax
 import numpy as np
 from highpairformer import jax as hpf_jax
@@ -22,9 +24,9 @@ def check_prediction(predict, steered_predict, model, job, **options):
         np.testing.assert_array_equal(plain.distogram_distribution.logits, zero.distogram_distribution.logits)
     np.testing.assert_array_equal(plain.ranking, zero.ranking)
     assert report.steps == 0
-    result, report = steered_predict(
-        model, job, objective=objective, config=SteeringConfig(steps=3, lr=0.01), key=key, **options
-    )
+    # One round and one pass, so the reported loss is the one being minimized.
+    config = SteeringConfig(steps=3, lr=0.01, rounds=1, lookahead=1)
+    result, report = steered_predict(model, job, objective=objective, config=config, key=key, **options)
     assert type(result) is type(plain)
     assert result.coords.shape == plain.coords.shape
     assert np.isfinite(np.asarray(result.coords)).all()
@@ -45,7 +47,7 @@ def check_prediction(predict, steered_predict, model, job, **options):
         model,
         job,
         objective=objective,
-        config=SteeringConfig(steps=3, lr=0.01, probe_releases=(2, 4)),
+        config=replace(config, probe_releases=(2, 4)),
         key=key,
         **options,
     )

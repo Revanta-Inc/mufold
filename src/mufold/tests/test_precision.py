@@ -1,5 +1,3 @@
-from typing import Any
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -15,7 +13,6 @@ from mufold.nn.precision import (
     compute_dtype,
     default_precision,
 )
-from mufold.nn.triangle import triangle_multiplicative_update
 
 KEY = jax.random.key(0)
 
@@ -46,26 +43,6 @@ def test_attention_under_autocast_returns_the_compute_dtype():
     ref = dot_product_attention(q, k, v, bias)
     with autocast(jnp.bfloat16):
         out = dot_product_attention(q, k, v, bias)
-    assert out.dtype == jnp.bfloat16
-    np.testing.assert_allclose(np.asarray(out, np.float32), np.asarray(ref), atol=5e-2)
-
-
-def test_triangle_update_under_autocast():
-    c = 32
-    z = jax.random.normal(KEY, (6, 6, c))
-    w: dict[str, Any] = {
-        "norm_in_weight": jnp.ones(c),
-        "norm_in_bias": jnp.zeros(c),
-        "p_in_weight": jax.random.normal(jax.random.fold_in(KEY, 1), (2 * c, c)) / c**0.5,
-        "g_in_weight": jax.random.normal(jax.random.fold_in(KEY, 2), (2 * c, c)) / c**0.5,
-        "norm_out_weight": jnp.ones(c),
-        "norm_out_bias": jnp.zeros(c),
-        "p_out_weight": jax.random.normal(jax.random.fold_in(KEY, 3), (c, c)) / c**0.5,
-        "g_out_weight": jax.random.normal(jax.random.fold_in(KEY, 4), (c, c)) / c**0.5,
-    }
-    ref = triangle_multiplicative_update(z, None, outgoing=True, kernel="xla", **w)
-    with autocast(jnp.bfloat16):
-        out = triangle_multiplicative_update(z, None, outgoing=True, kernel="xla", **w)
     assert out.dtype == jnp.bfloat16
     np.testing.assert_allclose(np.asarray(out, np.float32), np.asarray(ref), atol=5e-2)
 

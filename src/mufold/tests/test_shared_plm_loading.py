@@ -30,14 +30,13 @@ class _ModelSpec:
     module: Any
     folds: dict[str, tuple[Path, Any]]
     plms: dict[str, Any]
-    load_kwargs: dict[str, Any]
     check_distinct_folds: Callable[[Any, Any], None]
     check_plm_dtypes: Callable[[Any], None]
     bad_configs: tuple[tuple[str, Callable[[Any], Any], str], ...]
     run_split_vs_full: Callable[[Path, Any, dict[str, Any]], None]
 
     def load(self, path: Path, config: Any, plms: dict[str, Any], **extra: Any):
-        return self.module.load_model(path, config=config, cache=False, **self.load_kwargs, **plms, **extra)
+        return self.module.load_model(path, config=config, cache=False, precision="fp32", **plms, **extra)
 
 
 def _esmfold2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) -> None:
@@ -53,13 +52,13 @@ def _esmfold2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) -> No
     with pytest.raises(RuntimeError, match="closed"):
         lm.result()
 
-    with esmfold2_inference.load_model(path, config=config, esmc=None, cache=False) as fold_only:
+    with esmfold2_inference.load_model(path, config=config, esmc=None, precision="fp32", cache=False) as fold_only:
         assert fold_only.shape.esmc is None
         pred_split = esmfold2_inference.predict(
             fold_only, job, key=0, recycling_steps=1, sampler=sampler, lm_hidden_states=states, precision="fp32"
         )
 
-    full = esmfold2_inference.load_model(path, config=config, esmc=encoder, cache=False).result(timeout=30)
+    full = esmfold2_inference.load_model(path, config=config, esmc=encoder, precision="fp32", cache=False).result()
     pred_full = esmfold2_inference.predict(full, job, key=0, recycling_steps=1, sampler=sampler, precision="fp32")
     np.testing.assert_allclose(
         np.asarray(pred_split.distogram_logits), np.asarray(pred_full.distogram_logits), atol=1e-5, rtol=1e-5
@@ -126,7 +125,6 @@ def spec(request, tmp_path_factory) -> _ModelSpec:
             module=esmfold2_inference,
             folds=folds,
             plms={"esmc": esmc},
-            load_kwargs={},
             check_distinct_folds=check_distinct,
             check_plm_dtypes=check_dtypes,
             bad_configs=(
@@ -163,7 +161,6 @@ def spec(request, tmp_path_factory) -> _ModelSpec:
         module=simplefold2_inference,
         folds=folds,
         plms={"esmc": esmc, "e1": e1},
-        load_kwargs={"precision": "fp32"},
         check_distinct_folds=check_distinct_sf,
         check_plm_dtypes=check_dtypes_sf,
         bad_configs=(

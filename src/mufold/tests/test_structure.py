@@ -167,31 +167,23 @@ def test_trailing_cap_blocks_completion_even_without_bonds():
 
 
 @pytest.mark.parametrize("missing", ["N", "CA", "C", "O"])
-def test_incomplete_backbone_is_left_unchanged(missing):
+def test_incomplete_or_ambiguous_backbone_is_left_unchanged(missing):
     atoms = peptide()
-    atoms = atoms[~((atoms.res_id == 2) & (atoms.atom_name == missing))]
+    incomplete = atoms[~((atoms.res_id == 2) & (atoms.atom_name == missing))]
+    assert add_terminal_oxygens(incomplete) == incomplete
+    atoms.atom_name[-1] = missing
     assert add_terminal_oxygens(atoms) == atoms
 
 
-def test_ambiguous_backbone_is_left_unchanged():
+@pytest.mark.parametrize(
+    ("atom", "coord"), [(8, [3, 0, 0]), (8, [2, 0, 0]), (8, [np.nan, 1, 0]), (8, [np.inf, 1, 0]), (6, [3, 0, 0])]
+)
+def test_degenerate_or_nonfinite_carboxyl_frame_is_left_unchanged(atom, coord):
     atoms = peptide()
-    atoms.atom_name[-1] = "O"
-    assert add_terminal_oxygens(atoms) == atoms
-
-
-@pytest.mark.parametrize("oxygen", [[3, 0, 0], [2, 0, 0], [np.nan, 1, 0], [np.inf, 1, 0]])
-def test_degenerate_or_nonfinite_carboxyl_frame_is_left_unchanged(oxygen):
-    atoms = peptide()
-    atoms.coord[8] = oxygen
+    atoms.coord[atom] = coord
     completed = add_terminal_oxygens(atoms)
     assert len(completed) == len(atoms)
     np.testing.assert_equal(completed.coord, atoms.coord)
-
-
-def test_zero_c_ca_axis_is_left_unchanged():
-    atoms = peptide()
-    atoms.coord[6] = atoms.coord[7]
-    assert add_terminal_oxygens(atoms) == atoms
 
 
 def test_empty_input_is_copied():
