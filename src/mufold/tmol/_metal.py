@@ -1095,6 +1095,15 @@ def _to_mx(*arrays: Any) -> list[Any]:
     return [mx.array(np.ascontiguousarray(np.asarray(a))) for a in arrays]
 
 
+def _dispatch(kernel: Any, n_groups: int, inputs: Sequence[Any], **kwargs: Any) -> Any:
+    """Run one 32-lane threadgroup per item."""
+    mx = _mlx_module()
+    assert mx is not None
+    # MLX binds inputs under 8 elements as `constant`, which the shaders' `device` pointers reject.
+    padded = [mx.pad(a.reshape(-1), (0, 8 - a.size)) if a.size < 8 else a for a in inputs]
+    return kernel(inputs=padded, grid=(32 * n_groups, 1, 1), threadgroup=(32, 1, 1), **kwargs)
+
+
 @cache
 def _compiled_anneal_kernel() -> Any:
     mx = _mlx_module()
@@ -1144,11 +1153,12 @@ def metal_anneal(
             (seed_u64 >> 32) & 0xFFFFFFFF,
             seed_u64 & 0xFFFFFFFF,
         ],
-        dtype=np.int32,
+        dtype=np.uint32,
     )
-    kernel = _compiled_anneal_kernel()
-    best_out, energy_out = kernel(
-        inputs=_to_mx(
+    best_out, energy_out = _dispatch(
+        _compiled_anneal_kernel(),
+        n_trajectories,
+        _to_mx(
             np.asarray(one, np.float32),
             pairs_in,
             np.asarray(counts, np.int32),
@@ -1159,8 +1169,6 @@ def metal_anneal(
             meta,
         ),
         template=[("MAX_RES", max_res_cap)],
-        grid=(32 * n_trajectories, 1, 1),
-        threadgroup=(32, 1, 1),
         output_shapes=[(n_trajectories, n_res), (n_trajectories,)],
         output_dtypes=[mx.int32, mx.float32],
     )
@@ -1169,15 +1177,31 @@ def metal_anneal(
     return np.asarray(best_out[best_idx], dtype=np.int32)
 
 
-_TOPO_UNBATCHED_NDIMS = (2, 2, 3, 3, 3, 3, 2, 4, 4, 2, 2, 2, 3, 1)
+_PAIR_NDIMS = (3, 3, 4, 4, 1, 1, 1, 2)
+_TOPO_NDIMS = (2, 2, 3, 3, 3, 3, 2, 4, 4, 2, 2, 2, 3, 1)
 
 
-def _flat_pair_idx(mx: Any, arr: Any, bsz: int, n_pairs: int) -> Any:
-    return (mx.broadcast_to(arr, (bsz, n_pairs)) if arr.ndim == 1 else arr).reshape(bsz * n_pairs)
-
-
-def _slice_pose_topo(topo: Sequence[Any], b: int) -> list[Any]:
-    return [arr[b] if arr.ndim > nd else arr for arr, nd in zip(topo, _TOPO_UNBATCHED_NDIMS, strict=True)]
+def _over_poses(run: Callable[..., Sequence[Any]], args: Sequence[Any], topo: Sequence[Any]) -> list[Any]:
+    """Run a pair kernel on inputs of which any may carry a leading pose axis."""
+    mx = _mlx_module()
+    assert mx is not None
+    ndims = _PAIR_NDIMS[: len(args)]
+    batched_topo = [t.ndim > nd for t, nd in zip(topo, _TOPO_NDIMS, strict=True)]
+    batched = [a for a, nd in zip(args, ndims, strict=True) if a.ndim > nd]
+    batched += [t for t, is_batched in zip(topo, batched_topo, strict=True) if is_batched]
+    if not batched:
+        return list(run(*args, *topo))
+    bsz, n_pairs = batched[0].shape[0], args[0].shape[-3]
+    args = [mx.broadcast_to(a, (bsz, *a.shape[-nd:])) for a, nd in zip(args, ndims, strict=True)]
+    if not any(batched_topo):
+        outs = run(*(a.reshape(bsz * n_pairs, *a.shape[2:]) for a in args), *topo)
+        return [out.reshape(bsz, n_pairs, *out.shape[1:]) for out in outs]
+    topo = [
+        t if is_batched else mx.broadcast_to(t, (bsz, *t.shape))
+        for t, is_batched in zip(topo, batched_topo, strict=True)
+    ]
+    poses = [run(*(a[b] for a in (*args, *topo))) for b in range(bsz)]
+    return [mx.stack(out) for out in zip(*poses, strict=True)]
 
 
 def _mx_block_pair_fwd(tmpl: list[tuple[str, Any]], n_out: int, *mx_args: Any) -> Any:
@@ -1186,108 +1210,41 @@ def _mx_block_pair_fwd(tmpl: list[tuple[str, Any]], n_out: int, *mx_args: Any) -
     assert mx is not None
     fwd_k, _, _ = _compiled_metal_kernels()
     xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo = mx_args
-    pv = pair_valid.astype(mx.uint8)
 
-    def _run(x1: Any, x2: Any, wa: Any, wb: Any, ra: Any, rb: Any, pva: Any, t_args: Sequence[Any]) -> Any:
-        n_p = x1.shape[0]
-        (out,) = fwd_k(
-            inputs=[x1, x2, wa, wb, ra, rb, pva, *t_args],
+    def _run(*inputs: Any) -> Any:
+        n_p = inputs[0].shape[0]
+        return _dispatch(
+            fwd_k,
+            n_p,
+            inputs,
             template=tmpl,
-            grid=(32 * n_p, 1, 1),
-            threadgroup=(32, 1, 1),
             output_shapes=[(n_p, n_out)],
             output_dtypes=[mx.float32],
         )
-        return out
 
-    if xyz1.ndim == 3:
-        return _run(xyz1, xyz2, w1, w2, r1, r2, pv, topo)
-    bsz, n_pairs = xyz1.shape[0], xyz1.shape[1]
-    if topo[0].ndim == 2:
-        bp = bsz * n_pairs
-        out = _run(
-            xyz1.reshape(bp, *xyz1.shape[2:]),
-            xyz2.reshape(bp, *xyz2.shape[2:]),
-            w1.reshape(bp, *w1.shape[2:]),
-            w2.reshape(bp, *w2.shape[2:]),
-            _flat_pair_idx(mx, r1, bsz, n_pairs),
-            _flat_pair_idx(mx, r2, bsz, n_pairs),
-            _flat_pair_idx(mx, pv, bsz, n_pairs),
-            topo,
-        )
-        return out.reshape(bsz, n_pairs, n_out)
-    outs = [
-        _run(
-            xyz1[b],
-            xyz2[b],
-            w1[b],
-            w2[b],
-            r1[b] if r1.ndim > 1 else r1,
-            r2[b] if r2.ndim > 1 else r2,
-            pv[b] if pv.ndim > 1 else pv,
-            _slice_pose_topo(topo, b),
-        )
-        for b in range(bsz)
-    ]
-    return mx.stack(outs, axis=0)
+    return _over_poses(_run, (xyz1, xyz2, w1, w2, r1, r2, pair_valid.astype(mx.uint8)), topo)[0]
 
 
-def _mx_block_pair_bwd(tmpl: list[tuple[str, Any]], *mx_args: Any) -> tuple[Any, Any, Any, Any]:
+def _mx_block_pair_bwd(tmpl: list[tuple[str, Any]], *mx_args: Any) -> tuple[Any, ...]:
     """Native MLX handler for ``tmol_block_pair_bwd_metal`` (supports unbatched & vmapped inputs)."""
     mx = _mlx_module()
     assert mx is not None
     _, bwd_k, _ = _compiled_metal_kernels()
     xyz1, xyz2, w1, w2, r1, r2, pair_valid, cot, *topo = mx_args
-    pv = pair_valid.astype(mx.uint8)
-    cot_f = cot.astype(mx.float32)
 
-    def _run(
-        x1: Any, x2: Any, wa: Any, wb: Any, ra: Any, rb: Any, pva: Any, cf: Any, t_args: Sequence[Any]
-    ) -> tuple[Any, Any, Any, Any]:
-        n_p = x1.shape[0]
-        gx1, gx2, gw1, gw2 = bwd_k(
-            inputs=[x1, x2, wa, wb, ra, rb, pva, cf, *t_args],
+    def _run(*inputs: Any) -> Any:
+        return _dispatch(
+            bwd_k,
+            inputs[0].shape[0],
+            inputs,
             template=tmpl,
-            grid=(32 * n_p, 1, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[x1.shape, x2.shape, wa.shape, wb.shape],
-            output_dtypes=[mx.float32, mx.float32, mx.float32, mx.float32],
+            output_shapes=[a.shape for a in inputs[:4]],
+            output_dtypes=[mx.float32] * 4,
         )
-        return gx1, gx2, gw1, gw2
 
-    if xyz1.ndim == 3:
-        return _run(xyz1, xyz2, w1, w2, r1, r2, pv, cot_f, topo)
-    bsz, n_pairs = xyz1.shape[0], xyz1.shape[1]
-    if topo[0].ndim == 2:
-        bp = bsz * n_pairs
-        cot_b = mx.broadcast_to(cot_f, (bsz, n_pairs, cot_f.shape[-1])) if cot_f.ndim == 2 else cot_f
-        gx1, gx2, gw1, gw2 = _run(
-            xyz1.reshape(bp, *xyz1.shape[2:]),
-            xyz2.reshape(bp, *xyz2.shape[2:]),
-            w1.reshape(bp, *w1.shape[2:]),
-            w2.reshape(bp, *w2.shape[2:]),
-            _flat_pair_idx(mx, r1, bsz, n_pairs),
-            _flat_pair_idx(mx, r2, bsz, n_pairs),
-            _flat_pair_idx(mx, pv, bsz, n_pairs),
-            cot_b.reshape(bp, cot_f.shape[-1]),
-            topo,
-        )
-        return gx1.reshape(xyz1.shape), gx2.reshape(xyz2.shape), gw1.reshape(w1.shape), gw2.reshape(w2.shape)
-    rows = [
-        _run(
-            xyz1[b],
-            xyz2[b],
-            w1[b],
-            w2[b],
-            r1[b] if r1.ndim > 1 else r1,
-            r2[b] if r2.ndim > 1 else r2,
-            pv[b] if pv.ndim > 1 else pv,
-            cot_f[b] if cot_f.ndim > 2 else cot_f,
-            _slice_pose_topo(topo, b),
-        )
-        for b in range(bsz)
-    ]
-    return tuple(mx.stack([r[i] for r in rows], axis=0) for i in range(4))  # type: ignore[return-value]
+    return tuple(
+        _over_poses(_run, (xyz1, xyz2, w1, w2, r1, r2, pair_valid.astype(mx.uint8), cot.astype(mx.float32)), topo)
+    )
 
 
 _MLX_STAGE_CACHE: dict[Any, Any] = {}
@@ -1335,39 +1292,22 @@ def _cached_metal_block_fn(
         hpf_mlx._register_custom(fwd_name, partial(_mx_block_pair_fwd, tmpl, n_out), nin=21, nout=1)
         hpf_mlx._register_custom(bwd_name, partial(_mx_block_pair_bwd, tmpl), nin=22, nout=4)
 
-    def _fwd_mlx_stub(
-        xyz1: Array,
-        xyz2: Array,
-        w1: Array,
-        w2: Array,
-        r1: Array,
-        r2: Array,
-        pair_valid: Array,
-        *topo_bufs: Array,
-    ) -> Array:
-        # Depend on traced xyz1 so partial-eval cannot constant-fold away the named jit node.
-        zero = jnp.sum(xyz1, axis=(-2, -1)) * 0.0
-        return jnp.broadcast_to(zero[:, None], (len(r1), n_out))
+    # highpairformer replaces these jits by name and argument position, so every argument must survive tracing in order.
+    # NaN exposes a call it did not replace.
+    def _unswapped(args: tuple[Array, ...]) -> Array:
+        return jnp.nan * jnp.sum(jnp.stack([jnp.sum(a, dtype=jnp.float32) for a in args]))
+
+    def _fwd_mlx_stub(*args: Array) -> Array:
+        return jnp.broadcast_to(_unswapped(args), (args[0].shape[0], n_out))
 
     _fwd_mlx_stub.__name__ = fwd_name
-    _fwd_mlx_jit = jax.jit(_fwd_mlx_stub, inline=False, keep_unused=True)
+    _fwd_mlx_jit = jax.jit(_fwd_mlx_stub, inline=False)
 
-    def _bwd_mlx_stub(
-        xyz1: Array,
-        xyz2: Array,
-        w1: Array,
-        w2: Array,
-        r1: Array,
-        r2: Array,
-        pair_valid: Array,
-        cot: Array,
-        *topo_bufs: Array,
-    ) -> tuple[Array, Array, Array, Array]:
-        z = jnp.sum(cot) * 0.0
-        return xyz1 * z, xyz2 * z, w1 * z, w2 * z
+    def _bwd_mlx_stub(*args: Array) -> tuple[Array, ...]:
+        return tuple(jnp.broadcast_to(_unswapped(args), a.shape) for a in args[:4])
 
     _bwd_mlx_stub.__name__ = bwd_name
-    _bwd_mlx_jit = jax.jit(_bwd_mlx_stub, inline=False, keep_unused=True)
+    _bwd_mlx_jit = jax.jit(_bwd_mlx_stub, inline=False)
 
     def _run_fwd_host(
         xyz1: Any,
@@ -1418,7 +1358,7 @@ def _cached_metal_block_fn(
         *topo_bufs: Array,
     ) -> Array:
         if _is_hpf_tracing():
-            return _fwd_mlx_jit(xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)
+            return _fwd_mlx_jit(*jax.lax.optimization_barrier((xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)))
         return jax.pure_callback(
             _run_fwd_host,
             jax.ShapeDtypeStruct((len(r1), n_out), jnp.float32),
@@ -1443,18 +1383,17 @@ def _cached_metal_block_fn(
         pair_valid: Array,
         *topo_bufs: Array,
     ) -> tuple[Array, tuple[Array, ...]]:
-        y = (
-            _fwd_mlx_jit(xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)
-            if _is_hpf_tracing()
-            else _eval(xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)
-        )
-        return y, (xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)
+        args = (xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs)
+        if _is_hpf_tracing():
+            return _fwd_mlx_jit(*jax.lax.optimization_barrier(args)), args
+        return _eval(*args), args
 
     def _bwd(res: tuple[Array, ...], cotangent: Array) -> tuple[Array | None, ...]:
         xyz1, xyz2, w1, w2, r1, r2, pair_valid, *topo_bufs = res
         cot32 = cotangent.astype(jnp.float32)
         if _is_hpf_tracing():
-            gx1, gx2, gw1, gw2 = _bwd_mlx_jit(xyz1, xyz2, w1, w2, r1, r2, pair_valid, cot32, *topo_bufs)
+            args = (xyz1, xyz2, w1, w2, r1, r2, pair_valid, cot32, *topo_bufs)
+            gx1, gx2, gw1, gw2 = _bwd_mlx_jit(*jax.lax.optimization_barrier(args))
             return (gx1, gx2, gw1, gw2, None, None, None, *((None,) * len(topo_bufs)))
         out_types = (
             jax.ShapeDtypeStruct(xyz1.shape, jnp.float32),
@@ -1500,6 +1439,7 @@ def metal_score_block_pairs(
     fn = _cached_metal_block_fn(
         topo.block_size, topo.heavy_size, topo.polar_size, topo.radial.n_types, topo.n_res, topo.has_beta2016
     )
+    r1, r2 = r1.astype(jnp.int32), r2.astype(jnp.int32)
     return fn(xyz1, xyz2, w1_in, w2_in, r1, r2, pair_valid, *_pack_metal_topo_buffers(topo))
 
 
@@ -1530,11 +1470,11 @@ def metal_score_rotamer_pairs(
         ("N_RES", topo.n_res),
         ("HAS_BETA", topo.has_beta2016),
     ]
-    (out,) = rot_k(
-        inputs=_to_mx(rot_xyz, rw, k1, k2, r1, r2, pw, *_pack_metal_topo_buffers(topo)),
+    (out,) = _dispatch(
+        rot_k,
+        n_jobs,
+        _to_mx(rot_xyz, rw, k1, k2, r1, r2, pw, *_pack_metal_topo_buffers(topo)),
         template=tmpl,
-        grid=(32 * n_jobs, 1, 1),
-        threadgroup=(32, 1, 1),
         output_shapes=[(n_jobs,)],
         output_dtypes=[mx.float32],
     )
