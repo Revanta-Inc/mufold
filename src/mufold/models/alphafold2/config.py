@@ -27,6 +27,9 @@ class Config(Mapping[str, Any]):
         except KeyError:
             raise AttributeError(name) from None
 
+    def __reduce__(self) -> tuple[type["Config"], tuple[dict[str, Any]]]:
+        return Config, (self.to_dict(),)
+
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("Config is read-only; use .replace()")
 
