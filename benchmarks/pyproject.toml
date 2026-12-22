@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 authors = [{ name = "Revanta" }]
 dependencies = [
+  "biotite>=2.0",
   "mufold",
   "polars>=1.20",
 ]
