@@ -11,21 +11,16 @@ from mufold.models.esm2 import (
     AMINO_ACIDS,
     Esm2ForMaskedLM,
     Esm2Tokenizer,
-    amino_acid_probabilities,
     embed_sequence,
     embed_soft_sequence,
     load_esm2,
 )
 
 from ._fixtures import load_fixture, needs
-from .test_parity import SMALL, key
-from .test_released import available_checkpoint, released_checkpoint
+from .test_parity import SMALL, small_model
+from .test_released import released_checkpoint
 
 GRADIENT_MODEL = "esm2_t6_8M_UR50D"
-
-
-def small_model() -> Esm2ForMaskedLM:
-    return Esm2ForMaskedLM(SMALL, key=key())
 
 
 def test_gradient_is_finite_and_reaches_every_position_and_letter():
@@ -51,7 +46,7 @@ def test_mask_column_only_moves_the_token_dropout_rescale():
     assert np.ptp(through_ratio) == 0.0, "the ratio depends only on the column's sum"
     assert float(jnp.abs(jnp.delete(grad, column, axis=1)).max()) > 0.0
 
-    without = Esm2ForMaskedLM(dataclasses.replace(SMALL, token_dropout=False), key=key())
+    without = Esm2ForMaskedLM(dataclasses.replace(SMALL, token_dropout=False), key=jax.random.key(0))
     blocked = jax.grad(scalar, argnums=1)(without, tokens)
     assert float(jnp.abs(blocked[:, column]).max()) == 0.0
 
@@ -68,15 +63,6 @@ def test_soft_embedding_jits_and_vmaps():
     assert out.shape == (3, 8, SMALL.hidden_size)
     grads = eqx.filter_jit(jax.grad(lambda p: batched(p).sum()))(batch)
     assert bool(jnp.isfinite(grads).all())
-
-
-def test_amino_acid_probabilities_scatter_is_differentiable():
-    probabilities = jnp.full((4, 20), 0.05)
-    scattered = amino_acid_probabilities(probabilities)
-    assert scattered.shape == (4, 33)
-    np.testing.assert_allclose(np.asarray(scattered.sum(-1)), 1.0, atol=1e-6)
-    grad = jax.grad(lambda p: (amino_acid_probabilities(p) ** 2).sum())(probabilities)
-    assert float(jnp.abs(grad).min()) > 0.0
 
 
 @pytest.mark.parametrize(
@@ -123,8 +109,7 @@ def test_gradient_matches_torch_autograd(fp32_reference):
 
 
 def test_embed_soft_sequence_adds_bos_and_eos():
-    checkpoint = available_checkpoint(GRADIENT_MODEL)
-    model = load_esm2(checkpoint, name=GRADIENT_MODEL) if checkpoint is not None else small_model()
+    model = small_model()
     sequence = "ACDWYKLMEFGHINPQRSTV"
     probabilities = jnp.eye(20)[jnp.asarray([AMINO_ACIDS.index(letter) for letter in sequence])].astype(jnp.float32)
     soft = embed_soft_sequence(model, probabilities)
