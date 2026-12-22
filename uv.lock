@@ -472,15 +472,15 @@ wheels = [
 
 [[package]]
 name = "highpairformer"
-version = "0.7.1"
+version = "0.7.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "zstandard", marker = "python_full_version < '3.14' or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13') or (extra == 'extra-6-mufold-convert' and extra == 'extra-6-mufold-cuda13-fractional') or (extra == 'extra-6-mufold-cuda13' and extra == 'extra-6-mufold-cuda13-fractional')" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/68/efb6d8b786c0d67c7b84cc7c7dae314459db6c619dac169d6da894d78329/highpairformer-0.7.1.tar.gz", hash = "sha256:869ea84d8f74293c8a68f7e8279bc399ba524f11583515bac1d150c805f6c82b", size = 305253, upload-time = "2026-12-22T22:29:05.867Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f3/98/b2d101932db76d870c6d6fcf2496835f5c3ed0313458cca76900befffa93/highpairformer-0.7.2.tar.gz", hash = "sha256:d138c2d4180651da8660ee0bca871c0f9d98c5dccc4266d47b446d30f0e1e4fe", size = 305736, upload-time = "2026-12-22T23:41:23.863Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/98/02/8680d20a959819595474f1f4314a67b2bafad2716eec562a5ea69841ad7b/highpairformer-0.7.1-py3-none-any.whl", hash = "sha256:793c3d12dfc35b65780b2fe8db63c0a561cd4e9f5b0d4fad2750e3a06127642c", size = 200781, upload-time = "2026-12-22T22:29:04.359Z" },
+    { url = "https://files.pythonhosted.org/packages/32/46/235da578dcceb921f20932761a18cffbfa2727a973fefaf6a03d515a1fd6/highpairformer-0.7.2-py3-none-any.whl", hash = "sha256:69b38d5c2d4d3fe31e03d845984f4ee82bdb78968dfe66b0816d4bdfd7ac0ee5", size = 200908, upload-time = "2026-12-22T23:41:22.673Z" },
 ]
 
 [package.optional-dependencies]
@@ -1195,7 +1195,7 @@ dev = [
 requires-dist = [
     { name = "chembl-structure-pipeline", specifier = ">=1.2.2" },
     { name = "equinox", specifier = ">=0.13.8" },
-    { name = "highpairformer", specifier = ">=0.7.1" },
+    { name = "highpairformer", specifier = ">=0.7.2" },
     { name = "highpairformer", extras = ["cuda"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13'" },
     { name = "highpairformer", extras = ["cuda"], marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'cuda13-fractional'" },
     { name = "highpairformer", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'" },
