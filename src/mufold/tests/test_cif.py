@@ -57,11 +57,11 @@ def test_the_file_holds_the_shared_categories_and_the_atom_site():
 def test_write_to_an_open_stream(write, buffer_type, file_type):
     array = atoms()
     with buffer_type() as buffer:
-        write(array, path=buffer)
+        write(array, path=buffer, name="my design")
         buffer.seek(0)
         file = file_type.read(buffer)
 
-    assert file["structure"]["entry"]["id"].as_item() == "structure"
+    assert file.block["entry"]["id"].as_item() == "my design"
     np.testing.assert_array_equal(pdbx.get_structure(file, model=1).coord, array.coord)
 
 

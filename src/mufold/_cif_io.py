@@ -350,7 +350,9 @@ class CIFFile(BlockFile):
         return out
 
     def serialize(self) -> str:
-        return "".join(f"data_{name}\n#\n{block.serialize()}" for name, block in self._data.items())
+        return "".join(
+            f"data_{re.sub(r'\s+', '_', name)}\n#\n{block.serialize()}" for name, block in self._data.items()
+        )
 
     def __str__(self) -> str:
         return self.serialize()

@@ -17,7 +17,7 @@ from mufold.atom_array import (
 )
 from mufold.cif import read_cif
 from mufold.models.alphafold2.data.templates import _align_semiglobal
-from mufold.pdb import read_pdb
+from mufold.pdb import read_pdb, write_pdb
 
 
 def test_top_level_export_and_edge_cases():
@@ -84,6 +84,12 @@ def test_pdb_altloc_and_blank_element_inference():
     assert occ.element[2] == "FE"
     assert read_pdb(io.StringIO(pdb_alt), altloc="first").coord[0, 0] == pytest.approx(1.0)
     assert len(read_pdb(io.StringIO(pdb_alt), altloc="all")) == 5
+
+    for field, value in (("chain_id", "AA"), ("res_name", "A1LU6")):
+        wide = occ.copy()
+        wide.set_annotation(field, np.array([value] * len(wide)))
+        with pytest.raises(ValueError, match=value):
+            write_pdb(wide, io.StringIO())
 
 
 def test_cif_struct_conn_filters_noncovalent_symmetry_and_disordered_waters():
