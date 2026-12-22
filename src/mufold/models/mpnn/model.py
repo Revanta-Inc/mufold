@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax.core import Tracer
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
@@ -368,6 +369,8 @@ def sample(
     if num_sequences < 1:
         raise ValueError("num_sequences must be positive")
     temperature = jnp.broadcast_to(jnp.asarray(inp.temperature, jnp.float32), (length,))
+    if not isinstance(temperature, Tracer) and not (jnp.isfinite(temperature) & (temperature > 0)).all():
+        raise ValueError(f"temperature must be finite and positive, got {inp.temperature}")
     bias = jnp.zeros((length, 21), jnp.float32) if inp.bias is None else jnp.asarray(inp.bias, jnp.float32)
     # The unknown token is excluded by foundry settings and again after softmax.
     bias = bias.at[:, 20].add(-1e8)
@@ -377,6 +380,8 @@ def sample(
         if inp.symmetry_group is None
         else jnp.asarray(inp.symmetry_group, jnp.int32)
     )
+    if not isinstance(group, Tracer) and (group < 0).any():
+        raise ValueError(f"symmetry_group ids must be non-negative, got {group.min()}")
     weight = (
         jnp.ones((length,), jnp.float32)
         if inp.symmetry_weight is None
@@ -390,7 +395,7 @@ def sample(
         noise = jax.vmap(lambda k: jax.random.normal(k, (length,)))(keys[1:])
         # Share the noise within a symmetry group, as foundry does.
         if inp.symmetry_group is not None:
-            noise = noise[:, group]
+            noise = noise[:, jnp.argmax(group[:, None] == group, axis=1)]
         order = jnp.argsort(
             (designed_mask & residue_mask)[None] * jnp.abs(noise) + 1e-4 * jnp.abs(noise),
             axis=-1,
