@@ -51,7 +51,8 @@ class EsmcTokenClassifierOutput(EsmcSequenceClassifierOutput):
 def cross_entropy(logits: Array, labels: Array) -> Array:
     valid = labels != -100
     indices = jnp.where(valid, labels, 0)[..., None]
-    loss = -jnp.take_along_axis(jax.nn.log_softmax(logits, axis=-1), indices, axis=-1)[..., 0]
+    log_probabilities = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
+    loss = -jnp.take_along_axis(log_probabilities, indices, axis=-1)[..., 0]
     # Ignoring all labels gives NaN.
     return jnp.where(valid, loss, 0).sum() / valid.sum()
 
@@ -302,12 +303,13 @@ class EsmcForSequenceClassification(_WithEncoder):
                         else "multi_label_classification"
                     )
                 )
+            scores = logits.astype(jnp.float32)
             if problem == "regression":
-                loss = jnp.mean((logits.reshape(labels.shape) - labels) ** 2)
+                loss = jnp.mean((scores.reshape(labels.shape) - labels) ** 2)
             elif problem == "single_label_classification":
-                loss = cross_entropy(logits, labels)
+                loss = cross_entropy(scores, labels)
             elif problem == "multi_label_classification":
-                loss = jnp.mean(jax.nn.softplus(logits) - labels * logits)
+                loss = jnp.mean(jax.nn.softplus(scores) - labels * scores)
             else:
                 raise ValueError(f"Unknown classification problem_type: {problem}")
         result = EsmcSequenceClassifierOutput(
