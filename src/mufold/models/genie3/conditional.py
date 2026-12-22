@@ -73,19 +73,10 @@ class _Accumulator:
         group: int,
         atomize: bool,
         interface: bool = False,
-        include_backbone: bool = True,
-        include_sidechain: bool | None = None,
         chain: tuple[int, int, int] = (0, 0, 0),
         residue_index: int | None = None,
     ) -> None:
         atomized = atomize and not residue.is_unknown
-        # Default: condition on whatever tokens the residue actually emits.
-        if include_sidechain is None:
-            include_sidechain = atomized
-        if include_sidechain and not atomized:
-            raise ValueError("sidechain cannot be conditioned without atomizing")
-        if include_sidechain and not include_backbone:
-            raise ValueError("sidechain cannot be conditioned without the backbone")
         n_token = 1 + (len(residue.atom_mask) - 4 if atomized else 0)
 
         self.restype.append(np.tile(residue.restype, (n_token, 1)))
@@ -97,12 +88,9 @@ class _Accumulator:
         self.cond_seq_mask.append(np.full(n_token, float(not residue.is_unknown)))
         self.cond_interface_mask.append(np.full(n_token, float(interface)))
 
-        parts = [(slice(1, 2), include_backbone)]
-        if atomized:
-            parts.append((slice(4, None), include_sidechain))
-        for part, conditioned in parts:
+        for part in (slice(1, 2), slice(4, None)) if atomized else (slice(1, 2),):
             mask = residue.atom_mask[part].astype(float)
-            self.cond_struct_mask.append(mask if conditioned else np.zeros_like(mask))
+            self.cond_struct_mask.append(mask)
             self.atom_type.append(residue.atom_type[part])
             self.atom_symbol.append(residue.atom_symbol[part])
             self.atom_mask.append(mask)
@@ -216,23 +204,15 @@ def _binder_features(
     )
     for index, chain in enumerate(chains, start=1):
         res_ids = list(dict.fromkeys(int(r) for r in target.res_id[target.chain_id == chain]))
-        # Number each chain's residues from one.
-        offset = 1 - res_ids[0]
         for res_id in res_ids:
-            residue = residue_features(target, chain, res_id)
-            # A non-standard residue has no sidechain to atomize (it maps to
-            # UNK), so an interface hit there conditions the backbone only
-            # rather than failing the whole design.
-            contacts = (chain, res_id) in interface and not residue.is_unknown
+            hotspot = (chain, res_id) in interface
             accumulator.add_residue(
-                residue,
+                residue_features(target, chain, res_id),
                 group=1,
-                atomize=contacts,
-                interface=(chain, res_id) in interface,
-                include_backbone=True,
-                include_sidechain=contacts,
+                atomize=hotspot,
+                interface=hotspot,
                 chain=(index, 0, index),
-                residue_index=res_id + offset,
+                residue_index=res_id - res_ids[0] + 1,
             )
     features = accumulator.build()
     _center_on(features, non_first=True)
