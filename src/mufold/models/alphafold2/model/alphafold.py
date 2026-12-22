@@ -119,14 +119,18 @@ class AlphaFold(eqx.Module):
         self.resample_msa_in_recycling = config.resample_msa_in_recycling
 
     def __call__(
-        self, batch: Batch, *, return_representations: bool = False, kernel: TriangleKernel = "auto"
+        self,
+        batch: Batch,
+        *,
+        return_representations: bool = False,
+        kernel: TriangleKernel = "auto",
+        num_recycle: int | None = None,
     ) -> dict[str, Any]:
+        num_recycle = self.num_recycle if num_recycle is None else num_recycle
         num_res = batch["aatype"].shape[1]
         passes = batch["aatype"].shape[0]
-        if self.resample_msa_in_recycling and passes != self.num_recycle + 1:
-            raise ValueError(
-                f"batch has {passes} samplings; num_recycle={self.num_recycle} needs {self.num_recycle + 1}"
-            )
+        if self.resample_msa_in_recycling and passes != num_recycle + 1:
+            raise ValueError(f"batch has {passes} samplings; num_recycle={num_recycle} needs {num_recycle + 1}")
 
         def do_call(prev: dict[str, Array], i: Array | int) -> dict[str, Any]:
             index = i if self.resample_msa_in_recycling else 0
@@ -134,9 +138,9 @@ class AlphaFold(eqx.Module):
             return self.alphafold_iteration({**member, **prev}, kernel=kernel)
 
         prev = _initial_prev(num_res, self.embeddings_config)
-        if self.num_recycle:
-            prev = jax.lax.fori_loop(0, self.num_recycle, lambda i, p: _get_prev(do_call(p, i)), prev)
-        ret = do_call(prev, self.num_recycle)
+        if num_recycle:
+            prev = jax.lax.fori_loop(0, num_recycle, lambda i, p: _get_prev(do_call(p, i)), prev)
+        ret = do_call(prev, num_recycle)
         if not return_representations:
             del ret["representations"]
         return ret
@@ -193,7 +197,9 @@ class AlphaFoldMultimer(eqx.Module):
         *,
         return_representations: bool = False,
         kernel: TriangleKernel = "auto",
+        num_recycle: int | None = None,
     ) -> dict[str, Any]:
+        num_recycle = self.num_recycle if num_recycle is None else num_recycle
         key = model_key(rng)
         num_res = batch["aatype"].shape[0]
         seq_mask = batch["seq_mask"]
@@ -203,7 +209,7 @@ class AlphaFoldMultimer(eqx.Module):
 
         prev = _initial_prev(num_res, self.embeddings_config)
         num_recycles: Array | int = 0
-        if self.num_recycle:
+        if num_recycle:
 
             def body(state: tuple) -> tuple:
                 i, _, prev, key = state
@@ -220,7 +226,7 @@ class AlphaFoldMultimer(eqx.Module):
                 mask = seq_mask[:, None] * seq_mask[None, :]
                 sq_diff = jnp.sum(mask * sq_diff) / (jnp.sum(mask) + 1e-10)
                 diff = jnp.sqrt(sq_diff + 1e-8)
-                return (i < self.num_recycle) & ((i == 0) | (diff > self.recycle_early_stop_tolerance))
+                return (i < num_recycle) & ((i == 0) | (diff > self.recycle_early_stop_tolerance))
 
             num_recycles, _, prev, key = jax.lax.while_loop(cond, body, (0, prev, prev, key))
         ret = apply_network(prev, key)

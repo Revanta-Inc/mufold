@@ -20,9 +20,6 @@ from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution
 from mufold.job import Assembly, resolved_chain_ids
 from mufold.models.alphafold2._inference_batch import (
-    _EXECUTABLES as _EXECUTABLES,
-)
-from mufold.models.alphafold2._inference_batch import (
     FeatureDict,
     _apply_monomer_soft,
     _apply_multimer_soft,
@@ -31,12 +28,6 @@ from mufold.models.alphafold2._inference_batch import (
     _run_monomer,
     _run_multimer,
     _trim_af2_outputs,
-)
-from mufold.models.alphafold2._inference_batch import (
-    _executable as _executable,
-)
-from mufold.models.alphafold2._inference_batch import (
-    compiler_options as compiler_options,
 )
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.confidence import predicted_tm_score
@@ -542,11 +533,7 @@ def _predict_monomer(
     batch_dev = {k: jnp.asarray(v) for k, v in run_batch.items()}
     run_out = run_stage(
         "trunk",
-        lambda: (
-            _run_monomer(network, batch_dev, kernel)
-            if recycling_steps is None
-            else _run_monomer(network, batch_dev, kernel, num_recycle=steps)
-        ),
+        lambda: _run_monomer(network, batch_dev, kernel, num_recycle=steps),
         total=steps + 1,
         unit="recycles",
     )
@@ -618,11 +605,7 @@ def _predict_multimer(
     rng = jax.random.PRNGKey(seed)
     run_out = run_stage(
         "trunk",
-        lambda: (
-            _run_multimer(network, batch_dev, rng, kernel)
-            if recycling_steps is None
-            else _run_multimer(network, batch_dev, rng, kernel, num_recycle=steps)
-        ),
+        lambda: _run_multimer(network, batch_dev, rng, kernel, num_recycle=steps),
         total=steps + 1,
         unit="recycles",
     )
