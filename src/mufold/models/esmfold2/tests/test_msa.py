@@ -15,18 +15,11 @@ from mufold.models.esmfold2.model.msa import (
 )
 from mufold.nn.scan import Stacked
 from mufold.tests._fixtures import highest_precision as highest_precision
+from mufold.tests._helpers import randomize_tree
 
 KEY = jax.random.key(0)
 L, M = 10, 7
 C_MSA, D_HIDDEN, C_PAIR, HEADS, HEAD_WIDTH, D_INPUTS, N_LAYERS = 16, 8, 32, 4, 8, 24, 4
-
-
-def _randomize(module, seed: int):
-    rng = np.random.default_rng(seed)
-    return jax.tree.map(
-        lambda x: jnp.asarray(rng.normal(0.0, 0.25, x.shape), x.dtype) if eqx.is_inexact_array(x) else x,
-        module,
-    )
 
 
 def opm(before_proj: bool) -> OuterProductMean:
@@ -74,8 +67,8 @@ def n_valid(mask):
 
 def test_release_opm_divides_the_projection_bias_too():
     m, mask = _opm_inputs(seed=2)
-    release = _randomize(opm(False), seed=3)
-    experimental = _randomize(opm(True), seed=3)
+    release = randomize_tree(opm(False), jax.random.key(3))
+    experimental = randomize_tree(opm(True), jax.random.key(3))
     out_release = np.asarray(release(m, mask))
     out_experimental = np.asarray(experimental(m, mask))
     bias = np.asarray(release.Wout.bias)
@@ -87,7 +80,7 @@ def test_release_opm_divides_the_projection_bias_too():
 def test_opm_clamps_n_valid_so_padded_pairs_receive_the_bias():
     m, mask = _opm_inputs(seed=4)
     for before_proj in (False, True):
-        module = _randomize(opm(before_proj), seed=5)
+        module = randomize_tree(opm(before_proj), jax.random.key(5))
         out = np.asarray(module(m, mask))
         bias = np.asarray(module.Wout.bias)
         np.testing.assert_allclose(out[8:, :], np.broadcast_to(bias, out[8:, :].shape), atol=1e-6)
@@ -99,7 +92,7 @@ def test_pair_averaging_masks_with_minus_1e5_and_padded_queries_attend_uniformly
     rng = np.random.default_rng(6)
     pair = jnp.asarray(rng.normal(size=(L, L, C_PAIR)), jnp.float32)
     mask = jnp.ones((L, L), jnp.float32).at[8:, :].set(0.0).at[:, 8:].set(0.0)
-    attn = np.asarray(_randomize(averaging(), seed=7).attention_weights(pair, mask))
+    attn = np.asarray(randomize_tree(averaging(), jax.random.key(7)).attention_weights(pair, mask))
     np.testing.assert_allclose(attn.sum(axis=1), 1.0, atol=1e-6)
     np.testing.assert_allclose(attn[8:], 1.0 / L, atol=1e-6)
     assert attn[:8, 8:].max() == 0.0
@@ -119,7 +112,7 @@ def test_encoders_return_the_pair_that_already_contains_their_input(name):
 
 def test_experimental_encoder_output_is_zero_with_no_non_query_rows():
     args = _encoder_args(seed=9)
-    encoder = _randomize(experimental_encoder(), seed=10)
+    encoder = randomize_tree(experimental_encoder(), jax.random.key(10))
     out = encoder(*args, kernel="xla")
     assert float(jnp.abs(out).max()) > 1e-2
     one_row = (*args[:2], *(a[:, :1] for a in args[2:]))
@@ -132,7 +125,7 @@ def test_experimental_encoder_output_is_zero_with_no_non_query_rows():
 def test_prestacked_encoders_match_the_list_forms():
     args = _encoder_args(seed=11)
     for i, build in enumerate(ENCODERS.values()):
-        encoder = _randomize(build(), seed=12 + i)
+        encoder = randomize_tree(build(), jax.random.key(12 + i))
         stacked = encoder.prestacked()
         assert stacked is not encoder
         want = encoder(*args, kernel="xla")
@@ -154,7 +147,7 @@ def test_release_prestacking_keeps_the_final_block_apart():
 @pytest.mark.parametrize("before_proj", [False, True])
 def test_chunked_outer_product_mean_matches_unchunked(before_proj):
     m, mask = _opm_inputs(seed=14)
-    module = _randomize(opm(before_proj), seed=15)
+    module = randomize_tree(opm(before_proj), jax.random.key(15))
     want = module(m, mask)
     for chunk_size in (3, 4, 10, 64):
         got = module(m, mask, chunk_size=chunk_size)
@@ -164,7 +157,7 @@ def test_chunked_outer_product_mean_matches_unchunked(before_proj):
 @pytest.mark.parametrize("name", sorted(ENCODERS))
 def test_encoders_pass_the_chunk_size_down_to_the_outer_product_mean(name):
     args = _encoder_args(seed=16)
-    encoder = _randomize(ENCODERS[name](), seed=17)
+    encoder = randomize_tree(ENCODERS[name](), jax.random.key(17))
     want = encoder(*args, kernel="xla")
     got = encoder(*args, kernel="xla", chunk_size=4)
     np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=1e-5, rtol=1e-5)

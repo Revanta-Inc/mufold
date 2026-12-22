@@ -28,20 +28,14 @@ from mufold.tests._fixtures import inputs as inputs
 from mufold.tests._fixtures import load as load
 from mufold.tests._fixtures import weights as weights
 
-ROOT = Path(__file__).resolve().parents[5]
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 CCD_STORE = FIXTURES / "pipeline" / "store" / "ccd.npz"
 
 CAPTURE = {
-    "atom": "capture_atom.py",
-    "conditioning": "capture_diffusion.py",
-    "embedders": "capture_heads.py",
     "heads": "capture_heads.py",
     "lm": "capture_lm.py",
     "model": "capture_model.py",
-    "msa": "capture_msa.py",
     "msa_features": "capture_msa_features.py",
-    "pair": "capture_pair.py",
     "real": "capture_real.py (requires the converted checkpoints and the original ESM-C 6B encoder)",
     "pipeline": "capture_pipeline.py",
     "sampler": "capture_diffusion.py",

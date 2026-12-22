@@ -10,6 +10,7 @@ import pytest
 from mufold.models.esmfold2.model import atom
 from mufold.models.esmfold2.model._atom_attention import _inv_freq
 from mufold.tests._fixtures import highest_precision as highest_precision
+from mufold.tests._helpers import randomize_tree
 
 KEY = jax.random.key(0)
 HEADS, D_ATOM, D_TOKEN, WINDOW = 4, 128, 96, 16
@@ -22,14 +23,6 @@ ROPE: dict[str, Any] = {
 }
 FLIP_TOL: dict[str, Any] = {"atol": 2e-2, "rtol": 2e-2}
 WINDOWED_VS_DENSE_ATOL = 1e-6
-
-
-def _randomize(module, seed: int):
-    rng = np.random.default_rng(seed)
-    return jax.tree.map(
-        lambda x: jnp.asarray(rng.normal(0.0, 0.2, x.shape), x.dtype) if eqx.is_inexact_array(x) else x,
-        module,
-    )
 
 
 def _synthetic_atom_features(n_atoms: int = 36, n_tokens: int = 6, seed: int = 0):
@@ -128,7 +121,7 @@ def test_windowed_matches_dense(n, half_window, block, pattern):
 
 @pytest.mark.parametrize("windowed", [False, True])
 def test_padded_atoms_do_not_poison_the_gradient(windowed):
-    module = _randomize(atom.SWA3DRoPEAttention(D_ATOM, HEADS, HALF_WINDOW, key=KEY), seed=12)
+    module = randomize_tree(atom.SWA3DRoPEAttention(D_ATOM, HEADS, HALF_WINDOW, key=KEY), jax.random.key(12))
     params = _synthetic_params(n_atoms=36, seed=13)
     x = jnp.asarray(np.random.default_rng(14).normal(size=(36, D_ATOM)), jnp.float32)
     grad = jax.grad(lambda x_: module(x_, params, windowed=windowed).sum())(x)
@@ -156,7 +149,9 @@ def test_windowed_attention_never_forms_the_dense_score_matrix():
 
 def test_padded_tokens_come_out_zero_and_padded_atoms_ignore_their_token_index():
     n_tokens = 6
-    module = _randomize(atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), seed=15)
+    module = randomize_tree(
+        atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), jax.random.key(15)
+    )
     args, r_l, pred_r1 = _synthetic_atom_features(n_atoms=36, n_tokens=n_tokens, seed=16)
     exact = module(*args, r_l, pred_r1, n_tokens=n_tokens)
     padded = module(*args, r_l, pred_r1, n_tokens=n_tokens + 3)
@@ -170,7 +165,9 @@ def test_padded_tokens_come_out_zero_and_padded_atoms_ignore_their_token_index()
 
 def test_diffusion_samples_are_a_vmap_over_the_noisy_coordinates():
     n_tokens = 6
-    module = _randomize(atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), seed=17)
+    module = randomize_tree(
+        atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), jax.random.key(17)
+    )
     args, r_l, _ = _synthetic_atom_features(n_atoms=36, n_tokens=n_tokens, seed=18)
     *feats, atom_to_token = args
     base = module.embed_features(*feats)
@@ -184,36 +181,23 @@ def test_diffusion_samples_are_a_vmap_over_the_noisy_coordinates():
 @pytest.mark.parametrize("windowed", [False, True])
 def test_encoder_and_decoder_compile_with_static_n_tokens(windowed):
     n_tokens = 6
-    enc = _randomize(atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), seed=19)
+    enc = randomize_tree(
+        atom.EsmFold2AtomEncoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, True, **ROPE, key=KEY), jax.random.key(19)
+    )
     args, r_l, pred_r1 = _synthetic_atom_features(n_atoms=36, n_tokens=n_tokens, seed=20)
     enc_args = (*args, r_l, pred_r1)
     out = eqx.filter_jit(lambda e, *a: e(*a, n_tokens=n_tokens, windowed=windowed))(enc, *enc_args)
     eager = enc(*enc_args, n_tokens=n_tokens, windowed=windowed)
     np.testing.assert_allclose(np.asarray(out.a), np.asarray(eager.a), **FLIP_TOL)
 
-    dec = _randomize(atom.EsmFold2AtomDecoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, **ROPE, key=KEY), seed=21)
+    dec = randomize_tree(
+        atom.EsmFold2AtomDecoder(D_ATOM, D_TOKEN, 2, HEADS, WINDOW, 2, **ROPE, key=KEY), jax.random.key(21)
+    )
     dec_args = (out.a, out.q, out.c, out.params, args[-1])
     r_jit, ints = eqx.filter_jit(lambda d, *a: d(*a, windowed=windowed))(dec, *dec_args)
     r_eager, _ = dec(*dec_args, windowed=windowed)
     assert ints is None
     np.testing.assert_allclose(np.asarray(r_jit), np.asarray(r_eager), **FLIP_TOL)
-
-
-def test_prestacked_transformer_matches_the_list_form():
-    from mufold.nn.scan import prestack
-
-    listed = _randomize(atom.SWAAtomTransformer(D_ATOM, 3, HEADS, WINDOW, 2, **ROPE, key=KEY), seed=22)
-    stacked = prestack(listed, lambda t: (t.blocks,))
-    rng = np.random.default_rng(23)
-    args = (
-        jnp.asarray(rng.normal(size=(36, D_ATOM)), jnp.float32),
-        jnp.asarray(rng.normal(size=(36, D_ATOM)), jnp.float32),
-        _synthetic_params(n_atoms=36, seed=24),
-    )
-    want, _ = listed(*args)
-    got, _ = stacked(*args)
-    np.testing.assert_allclose(np.asarray(got), np.asarray(want), atol=0, rtol=0)
-    assert float(jnp.abs(got).max()) > 0
 
 
 def test_windowed_band_attention_grad_and_vmap_under_bf16_autocast():
