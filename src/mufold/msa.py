@@ -3,13 +3,22 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
-__all__ = ["has_pairing_keys", "pairing_key", "parse_fasta", "read_a3m", "split_insertions"]
+__all__ = [
+    "has_pairing_keys",
+    "integer_key",
+    "paired_row_keys",
+    "pairing_key",
+    "parse_fasta",
+    "read_a3m",
+    "split_insertions",
+]
 
 _UNIPROT_SPECIES = re.compile(
     r"^(?:tr|sp)\|[A-Z0-9]{6,10}(?:_\d+)?\|[A-Z0-9]{1,10}_(?P<species>[A-Z0-9]{1,5})(?:_\d+)?(?:\s|/|$)"
 )
 _UNIREF_SPECIES = re.compile(r"^UniRef100_[^_\s]+_([^_/\s]+)(?:/|\s|$)")
 _EXPLICIT_KEY = re.compile(r"(?:^|\s)key=(-?\d+)(?:\s|$)")
+_NAMED_KEY_BASE = 10**9
 
 
 def pairing_key(header: str) -> str | None:
@@ -30,6 +39,20 @@ def pairing_key(header: str) -> str | None:
 def has_pairing_keys(headers: Sequence[str]) -> bool:
     """Whether any non-query header (index >= 1) carries a recognized pairing key."""
     return any(pairing_key(header) is not None for header in headers[1:])
+
+
+def paired_row_keys(sequences: Sequence[str], headers: Sequence[str]) -> list[str | None]:
+    """Cross-chain pairing key of each paired row; without any key in the headers, rows pair by position."""
+    if has_pairing_keys(headers):
+        return [None, *map(pairing_key, headers[1:])]
+    return [f"row {k}" if k and set(sequence) - {"-"} else None for k, sequence in enumerate(sequences)]
+
+
+def integer_key(key: str, names: dict[str, int]) -> int:
+    """`key` as an int32: taxonomy ids keep their value, other keys are numbered in `names`, shared by all chains."""
+    if key.isdigit() and int(key) < _NAMED_KEY_BASE:
+        return int(key)
+    return names.setdefault(key, _NAMED_KEY_BASE + len(names))
 
 
 def parse_fasta(text: str) -> tuple[list[str], list[str]]:

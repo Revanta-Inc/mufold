@@ -8,7 +8,7 @@ import httpx
 import numpy as np
 
 from mufold.models.boltz2.data import const
-from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
+from mufold.msa import integer_key, paired_row_keys, parse_fasta
 from mufold.msa_server import DEFAULT_HOST_URL, PairingStrategy, run_mmseqs2
 
 __all__ = [
@@ -122,9 +122,6 @@ def server_msa_rows(paired: str | None, unpaired: str) -> list[tuple[int, str]]:
     return list(zip(keys + [-1] * len(unpaired_rows), paired_rows + unpaired_rows, strict=True))
 
 
-_SPECIES_KEY_BASE = 1_000_000_000
-
-
 def chain_msa_from_a3m(
     unpaired: str | None,
     paired: str | None = None,
@@ -143,7 +140,6 @@ def chain_msa_from_a3m(
 
     paired_seqs = paired_seqs[:MAX_PAIRED_SEQS]
     paired_headers = paired_headers[:MAX_PAIRED_SEQS]
-    keyed = has_pairing_keys(paired_headers)
     species_map = {} if species_ids is None else species_ids
 
     rows: list[tuple[int | None, str]] = []
@@ -155,20 +151,10 @@ def chain_msa_from_a3m(
     elif unpaired_seqs:
         rows.append((None, unpaired_seqs[0]))
         has_query = True
-    for k, (seq, header) in enumerate(zip(paired_seqs[1:], paired_headers[1:], strict=True), start=1):
+    for seq, key in zip(paired_seqs[1:], paired_row_keys(paired_seqs, paired_headers)[1:], strict=True):
         if not seq or seq == "-" * len(seq):
             continue
-        if not keyed:
-            row_key: int | None = k
-        else:
-            pk = pairing_key(header)
-            if pk is None:
-                row_key = None
-            elif pk.isdigit() and int(pk) < _SPECIES_KEY_BASE:
-                row_key = int(pk)
-            else:
-                row_key = species_map.setdefault(pk, _SPECIES_KEY_BASE + len(species_map))
-        rows.append((row_key, seq))
+        rows.append((None if key is None else integer_key(key, species_map), seq))
 
     extra_unpaired = unpaired_seqs[1:] if has_query and unpaired_seqs else unpaired_seqs
     extra_unpaired = extra_unpaired[: max(0, MAX_TOTAL_SEQS - len(rows))]

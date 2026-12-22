@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from mufold.models.protenix2.data.constants import GAP, MSA_DNA_TO_ID, MSA_PROTEIN_TO_ID, MSA_RNA_TO_ID, N_RESTYPES
-from mufold.msa import has_pairing_keys, pairing_key, parse_fasta
+from mufold.msa import paired_row_keys, pairing_key, parse_fasta
 
 __all__ = [
     "MAX_MSA_SIZE",
@@ -14,7 +14,6 @@ __all__ = [
     "assemble_msa",
     "map_to_standard",
     "parse_fasta",
-    "species_ids",
 ]
 
 MAX_MSA_SIZE = 16384
@@ -33,19 +32,6 @@ class ChainMsa:
     chain_id: str
     unpaired: str = ""
     paired: str = ""
-
-
-def species_ids(descriptions: Sequence[str]) -> list[str]:
-    return [pairing_key(description) or "" for description in descriptions]
-
-
-def _paired_species_ids(sequences: Sequence[str], descriptions: Sequence[str]) -> list[str]:
-    """Species/pairing keys for a paired alignment: explicit header keys, or 1-based row indices when unkeyed."""
-    if len(sequences) <= 1:
-        return [""] * len(sequences)
-    if has_pairing_keys(descriptions):
-        return ["", *(pairing_key(d) or "" for d in descriptions[1:])]
-    return ["", *(str(k) if s and not (set(s) <= {"-"}) else "" for k, s in enumerate(sequences[1:], start=1))]
 
 
 def _encode(sequences: Sequence[str], mol_type: str) -> tuple[np.ndarray, np.ndarray]:
@@ -114,8 +100,8 @@ class _RawMsa:
 
     def featurize(self, *, paired: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         msa, deletions = _encode(self.sequences, self.mol_type)
-        ids = _paired_species_ids(self.sequences, self.descriptions) if paired else species_ids(self.descriptions)
-        return msa, deletions, np.array(ids, dtype=object)
+        keys = paired_row_keys(self.sequences, self.descriptions) if paired else map(pairing_key, self.descriptions)
+        return msa, deletions, np.array([key or "" for key in keys], dtype=object)
 
 
 def _newline(a3m: str | None) -> str | None:

@@ -10,6 +10,7 @@ from mufold.models.boltz2.data.msa import (
     MAX_TOTAL_SEQS,
     ChainMSA,
     affinity_msa_features,
+    chain_msa_from_a3m,
     fetch_server_msas,
     msa_features,
     server_msa_rows,
@@ -132,6 +133,15 @@ def test_pairing_fills_missing_chains_from_available_rows():
     )
     np.testing.assert_array_equal(is_paired[:5], [[1, 1, 1], [1, 1, 1], [1, 1, 0], [1, 0, 1], [1, 0, 1]])
     assert not is_paired[5:].any()
+
+
+def test_unkeyed_rows_pair_across_chains_but_not_with_taxonomy_ids():
+    names: dict[str, int] = {}
+    texts = (">q\nACDE\n>r\nAAAA\n>r\nCCCC\n", ">q\nKLMN\n>r\nKKKK\n>r\nLLLL\n", ">q\nGGGG\n>UniRef100_X_2\nSSSS\n")
+    a, b, c = (chain_msa_from_a3m(None, text, species_ids=names).keys.tolist() for text in texts)
+    assert a == b
+    assert c == [-1, 2]
+    assert 2 not in a
 
 
 def test_deletion_value_formula():

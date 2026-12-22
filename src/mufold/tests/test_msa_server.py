@@ -5,8 +5,7 @@ import httpx
 import pytest
 
 from mufold import msa_server
-from mufold.models.opendde.data.msa import species_ids
-from mufold.msa import parse_fasta
+from mufold.msa import pairing_key, parse_fasta
 from mufold.msa_server import (
     MsaServerError,
     fetch_alignments,
@@ -148,9 +147,9 @@ def test_row_keys_use_protenixs_header_convention():
     keyed = key_paired_rows(">101\nAC\n>UniRef100_P1\t5\t0.1\nAC\n>env_hit 7\nA-\n")
     _, headers = parse_fasta(keyed)
     assert headers == ["query", "UniRef100_P1_1/\t5\t0.1", "UniRef100_env-hit_2/\t7"]
-    assert species_ids(headers) == ["", "1", "2"]
+    assert [pairing_key(h) for h in headers] == [None, "1", "2"]
     assert [paired_row_key(h) for h in headers] == [-1, 1, 2]
-    assert species_ids(["UniRef100_P1\t5\t0.1"]) == [""]
+    assert pairing_key("UniRef100_P1\t5\t0.1") is None
 
 
 def test_client_sends_a_user_agent():
