@@ -170,19 +170,6 @@ def crop_size(config: NessoConfig, feats: dict[str, Any]) -> int | None:
     return refine_crop_size(feats, max_tokens=inference.refine_protein_tokens_budget)
 
 
-def _run(
-    network: Nesso1,
-    feats: dict[str, Array],
-    kernel: TriangleKernel,
-    reference_gradients: bool,
-    precision: Precision,
-    size: int | None,
-) -> dict[str, Array]:
-    with autocast(precision_dtype(precision)):
-        out = network(feats, crop_size=size, kernel=kernel, reference_gradients=reference_gradients)
-    return widen_float32(out)
-
-
 compilation_cache = StageCache()
 
 
@@ -254,7 +241,6 @@ def predict(
     kernel: TriangleKernel = "auto",
     precision: Precision | None = None,
     reference_gradients: bool = False,
-    jit: bool = True,
     **featurize_kwargs: Any,
 ) -> Prediction:
     """Supplied features bypass featurization. The optional key controls conformer augmentation."""
@@ -281,30 +267,12 @@ def predict(
     )
     arrays = {k: jnp.asarray(v) for k, v in built.items()}
     size = crop_size(resolved.network.config, built)
-    record = None
     total_recycles = resolved.network.config.inference.recycling_steps + 1
-    if jit:
-        params, trunk, affinity, record = _compiled(
-            resolved.network, arrays, kernel, reference_gradients, precision, size
-        )
-        trunk_result = run_stage("trunk", trunk, params, arrays, total=total_recycles, unit="recycles")
-        s_inputs, masked_feats, out = trunk_result
-        if resolved.network.config.affinity_prediction:
-            out = {**out, **run_stage("affinity", affinity, params, (s_inputs, masked_feats, out))}
-    else:
-        check_weight_precision(resolved.network, precision)
-        out = run_stage(
-            "trunk",
-            _run,
-            resolved.network,
-            arrays,
-            kernel,
-            reference_gradients,
-            precision,
-            size,
-            total=total_recycles,
-            unit="recycles",
-        )
+    params, trunk, affinity, record = _compiled(resolved.network, arrays, kernel, reference_gradients, precision, size)
+    trunk_result = run_stage("trunk", trunk, params, arrays, total=total_recycles, unit="recycles")
+    s_inputs, masked_feats, out = trunk_result
+    if resolved.network.config.affinity_prediction:
+        out = {**out, **run_stage("affinity", affinity, params, (s_inputs, masked_feats, out))}
     out = jax.device_get(out)
     entropy = compute_distogram_entropy(jnp.asarray(out["pdistogram"]), arrays)
     distogram = np.asarray(out["pdistogram"])
