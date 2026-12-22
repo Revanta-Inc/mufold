@@ -1,3 +1,4 @@
+import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, PRNGKeyArray
 
@@ -10,7 +11,7 @@ from mufold.models.boltz2.model.encoders import (
     token_atom_features,
 )
 from mufold.models.boltz2.model.trunk import RelativePositionEncoder
-from mufold.models.nesso1.config import Dims, EmbedderConfig
+from mufold.models.nesso1.config import Dims
 from mufold.nn.conditioning import PairwiseConditioning
 
 __all__ = [
@@ -27,6 +28,8 @@ __all__ = [
     "atom_features",
     "atom_index",
     "relative_position_encoder",
+    "relu",
+    "run_layers",
     "token_atom_features",
 ]
 
@@ -35,6 +38,17 @@ type Feats = dict[str, Array]
 NUM_TOKENS = 33  # const.num_tokens
 NUM_CHAIN_TYPES = 4  # len(const.chain_type_ids)
 ATOM_FEATURE_DIM = 390  # what embed_atom_features.weight's second axis must be
+
+
+def relu(x: Array) -> Array:
+    return jax.nn.relu(x)
+
+
+def run_layers(layers: list, x: Array) -> Array:
+    """An ``nn.Sequential`` kept as a list, so its weights stay at their indices."""
+    for layer in layers:
+        x = layer(x)
+    return x
 
 
 def atom_features(feats: Feats) -> Float[Array, "N 390"]:
@@ -53,13 +67,7 @@ def atom_features(feats: Feats) -> Float[Array, "N 390"]:
     )
 
 
-def atom_encoder(dims: Dims, cfg: EmbedderConfig, *, key: PRNGKeyArray) -> AtomEncoder:
-    if cfg.use_no_atom_char or not cfg.add_additional_atom_features:
-        raise ValueError(
-            "the released checkpoint fixes the 390-column layout "
-            "(use_no_atom_char=False, add_additional_atom_features=True); "
-            f"got {cfg.use_no_atom_char=}, {cfg.add_additional_atom_features=}"
-        )
+def atom_encoder(dims: Dims, *, key: PRNGKeyArray) -> AtomEncoder:
     return AtomEncoder(
         dims.atom_s,
         dims.atom_z,
