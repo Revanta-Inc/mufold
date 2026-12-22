@@ -1,7 +1,10 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from mufold import AtomArray
+from mufold.atom_array import Atom, array
 from mufold.design.conditions import BinderDesign, Condition, Gap, Motif, MotifScaffolding, Place, Range, Span
 from mufold.models.genie3.conditional import features_from_condition, sample_layout
 from mufold.models.genie3.features import ATOM_SYMBOLS, ATOM_TYPES
@@ -70,12 +73,34 @@ def test_sampled_layouts_respect_the_constraints():
         assert all(0 <= gap <= 100 for gap in gaps)
 
 
-def _scaffold(span: Span, total_length: Range | None = None) -> MotifScaffolding:
-    return MotifScaffolding((Motif(BINDER.target, (span,)),), (Gap(Range(0, 10)), Place(0)), total_length)
+def _with_water(chain: str) -> AtomArray:
+    water = Atom([0, 0, 9], chain_id=chain, res_id=4, res_name="HOH", atom_name="O", element="O", hetero=True)
+    return array([*BINDER.target, water])
+
+
+@pytest.mark.parametrize("chain", ["T", "W"])
+def test_water_is_not_a_target_residue(chain):
+    expected = features_from_condition(BINDER, representation="atom14")
+    actual = features_from_condition(replace(BINDER, target=_with_water(chain)), representation="atom14")
+    for key, value in expected.items():
+        np.testing.assert_array_equal(actual[key], value, err_msg=key)
+
+
+def _scaffold(structure: AtomArray, end: int, total_length: Range | None = None) -> MotifScaffolding:
+    motif = Motif(structure, (Span("T", 1, end),))
+    return MotifScaffolding((motif,), (Gap(Range(0, 10)), Place(0)), total_length)
 
 
 @pytest.mark.parametrize(
-    ("condition", "match"), [(_scaffold(Span("T", 1, 3), Range(2, 2)), "total_length is shorter than the motifs")]
+    ("condition", "match"),
+    [
+        (_scaffold(BINDER.target, 3, Range(2, 2)), "total_length is shorter than the motifs"),
+        (_scaffold(_with_water("T"), 4), "no protein residue T4"),
+        (replace(BINDER, interface=(Span("A", 1, 1),)), "absent from the target: A1$"),
+        (replace(BINDER, interface=(Span("T", 3, 5),)), "absent from the target: T4, T5$"),
+        (replace(BINDER, target=_with_water("W"), interface=(Span("W", 4, 4),)), "absent from the target: W4$"),
+        (replace(BINDER, target_chain="A", interface=()), "no protein chain 'A'"),
+    ],
 )
 def test_conditions_that_cannot_be_met_are_refused(condition, match):
     with pytest.raises(ValueError, match=match):

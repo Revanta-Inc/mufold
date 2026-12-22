@@ -3,7 +3,8 @@ from typing import Literal
 
 import numpy as np
 
-from mufold.design.conditions import BinderDesign, Condition, Motif, MotifScaffolding, sample_layout
+from mufold.atom_array import filter_amino_acids
+from mufold.design.conditions import BinderDesign, Condition, MotifScaffolding, sample_layout
 from mufold.models.genie3.features import (
     ATOM_SYMBOLS,
     ATOM_TYPES,
@@ -156,16 +157,16 @@ def _motif_features(
     condition: MotifScaffolding, representation: Representation, rng: np.random.Generator
 ) -> dict[str, np.ndarray]:
     accumulator = _Accumulator()
+    structures = [motif.structure[filter_amino_acids(motif.structure)] for motif in condition.motifs]
     for item in sample_layout(condition, rng):
         if isinstance(item, int):
             if item:
                 accumulator.add_scaffold(item)
             continue
-        motif: Motif = condition.motifs[item.motif]
-        span = motif.spans[item.span]
+        span = condition.motifs[item.motif].spans[item.span]
         for res_id in range(span.start, span.end + 1):
             accumulator.add_residue(
-                residue_features(motif.structure, span.chain, res_id),
+                residue_features(structures[item.motif], span.chain, res_id),
                 group=item.motif + 1,
                 atomize=representation != "calpha",
             )
@@ -195,15 +196,18 @@ def _binder_features(
     length = int(rng.integers(condition.binder_length.minimum, condition.binder_length.maximum + 1))
     accumulator.add_scaffold(length, chain=(0, 0, 0))
 
-    target = condition.target
+    target = condition.target[filter_amino_acids(condition.target)]
+    if condition.target_chain is not None:
+        target = target[target.chain_id == condition.target_chain]
+        if not len(target):
+            raise ValueError(f"the target has no protein chain {condition.target_chain!r}")
+    residues = dict.fromkeys(zip(target.chain_id.tolist(), target.res_id.tolist(), strict=True))
     interface = condition.contacts()
-    chains = (
-        [condition.target_chain]
-        if condition.target_chain is not None
-        else list(dict.fromkeys(str(c) for c in target.chain_id))
-    )
-    for index, chain in enumerate(chains, start=1):
-        res_ids = list(dict.fromkeys(int(r) for r in target.res_id[target.chain_id == chain]))
+    if absent := interface.difference(residues):
+        names = ", ".join(f"{chain}{res_id}" for chain, res_id in sorted(absent))
+        raise ValueError(f"interface residues are absent from the target: {names}")
+    for index, chain in enumerate(dict.fromkeys(chain for chain, _ in residues), start=1):
+        res_ids = [res_id for c, res_id in residues if c == chain]
         for res_id in res_ids:
             hotspot = (chain, res_id) in interface
             accumulator.add_residue(
