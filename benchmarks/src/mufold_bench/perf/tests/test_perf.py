@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -45,35 +45,50 @@ def _write_pq(path: Path, records: list[dict[str, Any]]) -> Path:
     return path
 
 
-def test_regression_gate_and_parquet_cli_exit_codes(tmp_path: Path):
-    base_p, fast_p, slow_p, md_out = (
-        tmp_path / "base.parquet", tmp_path / "fast.parquet", tmp_path / "slow.parquet", tmp_path / "report.md"
-    )
-    base = [
-        _inf("boltz2", "ubq76", "matched_3r_200s_5n", "msa", 0.50),
-        _inf("boltz2", "tryp227", "matched_3r_200s_5n", "msa", 1.20),
-        _inf("boltz2", "hb746", "matched_3r_200s_5n", "msa", 6.00),
-    ]
-    fast = [{**r, "warm_wall_med_s": round(r["warm_wall_med_s"] * 1.03, 4)} for r in base]
-    slow = [*base[:2], {**base[2], "warm_wall_med_s": round(base[2]["warm_wall_med_s"] * 1.12, 4)}]
-    for p, recs in ((base_p, base), (fast_p, fast), (slow_p, slow)):
-        _write_pq(p, recs)
+_CFG = "matched_3r_200s_5n"
+_INFERENCE = [_inf("boltz2", "ubq76", _CFG, "msa", 0.50), _inf("boltz2", "hb746", _CFG, "msa", 6.00)]
+_DESIGN = [
+    _grad("boltz2", "ubq76_b12", "design_trunk", 3.5),
+    _grad("boltz2", "ubq76_b12", "design_diffusion", 5.0),
+    _grad("bioemu2", "ubq76_b12", "design_confidence", None, status="skipped"),
+]
 
-    common = ["--baseline", str(base_p), "--max-regression-pct", "5.0", "--out", str(md_out)]
-    assert report.main(["--candidate", str(fast_p), *common]) == 0
-    assert "PASS" in md_out.read_text(encoding="utf-8")
 
-    assert report.main(["--candidate", str(slow_p), *common]) == 1
-    fail_text = md_out.read_text(encoding="utf-8")
-    assert "**FAIL**" in fail_text
-    assert "+12.0%" in fail_text
+@pytest.mark.parametrize(
+    ("base", "changes", "rc", "text"),
+    [
+        (_INFERENCE, {"warm_wall_med_s": 6.18}, 0, "**PASS**"),
+        (_INFERENCE, {"warm_wall_med_s": 6.72}, 1, "+12.0%"),
+        (_INFERENCE, None, 1, "missing inference/boltz2/hb746"),
+        (_INFERENCE, {"finite": False}, 1, "missing inference/boltz2/hb746"),
+        (_DESIGN, {"warm_wall_med_s": 2.5}, 0, "**PASS**"),
+        (_DESIGN, {"warm_wall_med_s": 6.0}, 1, "[design] `boltz2` / `ubq76_b12` / `design_diffusion`"),
+        (_DESIGN, {"warm_wall_med_s": None, "status": "error"}, 1, "missing design/boltz2/ubq76_b12/design_diffusion"),
+    ],
+)
+def test_regression_gate(tmp_path: Path, capsys, base: list[dict[str, Any]], changes, rc: int, text: str):
+    cand = [base[0], *([] if changes is None else [{**base[1], **changes}]), *base[2:]]
+    base_p, cand_p = _write_pq(tmp_path / "base.parquet", base), _write_pq(tmp_path / "cand.parquet", cand)
+    argv = ["--candidate", str(cand_p), "--baseline", str(base_p), "--max-regression-pct", "5.0"]
+    assert report.main(argv) == rc
+    assert text in capsys.readouterr().out
 
-    assert report.main(["--candidate", str(fast_p), "--out", str(md_out)]) == 0
-    assert "no baseline" in md_out.read_text(encoding="utf-8")
+
+def test_report_selects_one_run_and_summarizes_gradients(tmp_path: Path):
+    pq = _write_pq(tmp_path / "perf.parquet", [*_INFERENCE, *({**r, "precision": "fp32"} for r in _INFERENCE)])
+    with pytest.raises(ValueError, match=r"precision \(bf16, fp32\)"):
+        report.load_perf_file(pq)
+    assert len(report.load_perf_file(pq, precision="fp32").records) == 2
+
+    base, fast = [*_INFERENCE, *_DESIGN], [*_INFERENCE, _DESIGN[0], {**_DESIGN[1], "warm_wall_med_s": 2.5}, _DESIGN[2]]
+    rep = report.render_report(report.load_perf_payload(fast), report.load_perf_payload(base))
+    assert rep.matched_count == 4
+    assert rep.gradient_geomean == pytest.approx(2**0.5)
+    assert "## Headline Comparison" in rep.markdown
+    assert "## Gradient Performance (Compiled `value_and_grad` Step)" in rep.markdown
 
 
 def test_targets_job_building_and_msa_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    assert targets.resolve_model_names("all") == targets.ALL_MODELS
     assert targets.resolve_model_names("Boltz2,esmfold2:fast") == ("boltz2", "esmfold2:fast")
     assert targets.resolve_msa_modes(targets.MODEL_SPECS["esmfold2:fast"], "default") == ("seq",)
     assert targets.resolve_msa_modes(targets.MODEL_SPECS["esmfold2"], "both") == ("msa", "seq")
@@ -128,33 +143,44 @@ def test_targets_job_building_and_msa_loading(tmp_path: Path, monkeypatch: pytes
     assert tryp_job.components[0].unpaired_msa == fake_files["msas/tryp.a3m"]
 
 
-def test_run_resume_and_extract_metrics(tmp_path: Path):
-    @dataclass
-    class _Sample:
-        ptm: float | None
-        iptm: float | None
-        plddt_atom: np.ndarray | None
-        plddt_token: np.ndarray | None
+def test_extract_metrics():
+    sample = SimpleNamespace(ptm=0.91234, iptm=float("nan"), plddt_atom=np.array([0.91, 0.95]), plddt_token=None)
+    pred = SimpleNamespace(best=0, samples=lambda: [sample])
+    assert run.extract_metrics(pred) == (pytest.approx(0.9123), None, pytest.approx(93.0))
 
-    class _Pred:
-        best = 0
 
-        def samples(self) -> list[_Sample]:
-            return [_Sample(0.91234, float("nan"), np.array([0.91, 0.95]), None)]
+@pytest.mark.parametrize(
+    ("suite", "stored", "loads"),
+    [
+        (suite, stored, bool(stored))
+        for suite in ("inference", "gradients")
+        for stored in ({}, {"precision": "fp32"}, {"kernel": "xla"}, {"seed": 7})
+    ]
+    + [("gradients", {"status": "error"}, True)],
+)
+def test_resume_skips_only_finished_cases_of_the_same_run(tmp_path: Path, monkeypatch, suite: str, stored, loads: bool):
+    def load(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("model loaded")
 
-    assert run.extract_metrics(_Pred()) == (pytest.approx(0.9123), None, pytest.approx(93.0))
+    env = {k: v for k, v in _ENV.items() if k != "timestamp"} | {"profile": "gpu"}
+    monkeypatch.setattr(_accel, "runtime_info", lambda **_kw: env)
+    monkeypatch.setattr(run, "start_load", load)
+    monkeypatch.setattr(gradients._adapters, "open_design_model", load)
+    arm = {"precision": "bf16", "kernel": "highpairformer", "seed": 42} | stored
+    configs = [c.name for c in targets.MODEL_SPECS["boltz2"].configs]
+    _write_pq(tmp_path / PERF_INFERENCE_TABLE.filename, [_inf("boltz2", "ubq76", c, "msa", 0.5) | arm for c in configs])
+    design = _grad("boltz2", "ubq76_b12", "design_trunk", 3.5) | {"profile": "gpu"} | arm
+    _write_pq(tmp_path / PERF_GRADIENTS_TABLE.filename, [design])
 
-    out_dir = tmp_path / "perf_out"
-    _write_pq(
-        out_dir / PERF_INFERENCE_TABLE.filename,
-        [
-            _inf("boltz2", "ubq76", "matched_3r_200s_5n", "msa", 0.50),
-            _inf("boltz2", "tryp227", "matched_3r_200s_5n", "msa", 1.20),
-        ],
-    )
-    loaded = run.load_existing_records(out_dir)
-    assert len(loaded) == 2
-    assert loaded[0]["model"] == "boltz2"
+    kw: dict[str, Any] = {
+        "suite": suite, "profile": "gpu", "models": "boltz2", "target_names": "ubq76", "gradient_models": "boltz2",
+        "gradient_cases": "design_trunk", "design_targets": "ubq76_b12", "out_dir": tmp_path, "resume": True,
+    }
+    if loads:
+        with pytest.raises(RuntimeError, match="model loaded"):
+            run.run_benchmark(**kw)
+    else:
+        assert run.run_benchmark(**kw) == []
 
 
 def test_profiles_and_design_job_building(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -164,7 +190,6 @@ def test_profiles_and_design_job_building(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr("mufold_bench.perf._accel.sys.platform", "linux")
     monkeypatch.setattr("mufold_bench.perf._accel.platform.machine", lambda: "x86_64")
     assert _accel.resolve_profile("auto") == "gpu"
-    assert gradients.resolve_gradient_cases("design") == gradients.ALL_GRADIENT_CASES
 
     dest = tmp_path / "msas/ubq.a3m"
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -179,46 +204,3 @@ def test_profiles_and_design_job_building(tmp_path: Path, monkeypatch: pytest.Mo
     djob_seq = targets.build_design_job("tryp227_b12", msa_mode="seq")
     assert isinstance(djob_seq.components[0], Protein)
     assert djob_seq.components[0].unpaired_msa is None
-
-
-def test_gradient_perf_report_and_regression_gate(tmp_path: Path):
-    base = [
-        _inf("boltz2", "ubq76", "matched_3r_200s_5n", "msa", 12.0, profile="apple"),
-        _grad("boltz2", "ubq76_b12", "design_trunk", 3.5),
-        _grad("boltz2", "ubq76_b12", "design_confidence", 3.8),
-        _grad("boltz2", "ubq76_b12", "design_diffusion", 5.0),
-        _grad("bioemu2", "ubq76_b12", "design_confidence", None, status="skipped"),
-    ]
-    fast = [
-        _inf("boltz2", "ubq76", "matched_3r_200s_5n", "msa", 11.5, profile="apple"),
-        *base[1:3],
-        _grad("boltz2", "ubq76_b12", "design_diffusion", 2.5),
-        base[4],
-    ]
-    slow = [*fast[:3], _grad("boltz2", "ubq76_b12", "design_diffusion", 6.0), fast[4]]
-
-    base_ds, fast_ds, slow_ds = (
-        report.load_perf_payload(base), report.load_perf_payload(fast), report.load_perf_payload(slow)
-    )
-    standalone = report.render_report(fast_ds)
-    assert "## Headline Comparison" in standalone.markdown
-    assert "## Gradient Performance (Compiled `value_and_grad` Step)" in standalone.markdown
-
-    rep_pass = report.render_report(fast_ds, base_ds, max_regression_pct=5.0)
-    assert rep_pass.passed is True
-    assert rep_pass.matched_count == 4
-    assert rep_pass.gradient_geomean is not None
-    assert rep_pass.gradient_geomean > 1.2
-
-    rep_fail = report.render_report(slow_ds, base_ds, max_regression_pct=5.0)
-    assert rep_fail.passed is False
-    assert len(rep_fail.failures) == 1
-    assert rep_fail.failures[0]["kind"] == "design"
-    assert rep_fail.failures[0]["config"] == "design_diffusion"
-    assert "[design]" in rep_fail.markdown
-
-    base_p, slow_p = tmp_path / "grad_base.parquet", tmp_path / "grad_slow.parquet"
-    _write_pq(base_p, [r for r in base if r["kind"] == "design"])
-    _write_pq(slow_p, [r for r in slow if r["kind"] == "design"])
-    assert report.main(["--candidate", str(slow_p), "--baseline", str(base_p), "--max-regression-pct", "5.0"]) == 1
-    assert len(report.load_perf_file(base_p, profile="apple").records) == 4
