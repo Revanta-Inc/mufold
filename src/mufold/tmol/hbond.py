@@ -8,9 +8,10 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from ._cystine import add_cystines, hbond_record
 from ._neighbors import compact_indices, pair_capacity
 from ._parameters import parameter_bytes
-from .nonbonded import REFERENCE_REVISION, interface_masks
+from .nonbonded import REFERENCE_REVISION, database, interface_masks
 
 
 @cache
@@ -18,6 +19,7 @@ def hbond_database() -> dict[str, Any]:
     data = json.loads(parameter_bytes("hbond_parameters.json.zst"))
     if data["revision"] != REFERENCE_REVISION:
         raise ValueError("hydrogen-bond parameters do not match the pinned Tmol revision")
+    add_cystines(data["residues"], database()["residues"], hbond_record)
     return data
 
 

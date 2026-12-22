@@ -13,6 +13,7 @@ from jaxtyping import Array
 
 from mufold.atom_array import AtomArray, BondList, BondType, get_residue_starts
 
+from ._cystine import add_cystines, completion_record
 from ._parameters import parameter_bytes
 from .nonbonded import REFERENCE_REVISION, database
 
@@ -22,6 +23,7 @@ def completion_database() -> dict[str, Any]:
     data = json.loads(parameter_bytes("completion_parameters.json.zst"))
     if data["revision"] != REFERENCE_REVISION:
         raise ValueError("atom-completion tables do not match the pinned protein database")
+    add_cystines(data["residues"], database()["residues"], completion_record)
     return data
 
 

@@ -10,9 +10,10 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
 
+from ._cystine import add_cystines, cartbonded_record
 from ._parameters import parameter_bytes
 from .hbond import _angle, _norm
-from .nonbonded import REFERENCE_REVISION, interface_masks
+from .nonbonded import REFERENCE_REVISION, database, interface_masks
 
 TERMS = ("cart_lengths", "cart_angles", "cart_torsions", "cart_impropers", "cart_hxltorsions")
 
@@ -24,6 +25,7 @@ def cartbonded_database() -> dict[str, Any]:
         raise ValueError("Cartesian bonded parameters do not match the pinned protein database")
     if tuple(data["terms"]) != TERMS:
         raise ValueError("Cartesian bonded score terms do not match")
+    add_cystines(data["residues"], database()["residues"], cartbonded_record)
     return data
 
 
