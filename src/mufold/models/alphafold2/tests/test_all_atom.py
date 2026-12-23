@@ -95,7 +95,11 @@ MONOMER_CASES = (
 @pytest.mark.parametrize("name", MONOMER_CASES)
 def test_monomer_all_atom_parity(name: str, on_cpu):
     f = load_fixture("functions", name)
-    compare(_monomer_outputs(name, f.jnp_inputs), f.outputs, **TOL)
+    out = _monomer_outputs(name, f.jnp_inputs)
+    if name == "all_atom_quat_affine":  # q and -q are the same rotation, and LAPACK builds pick different signs
+        q = out["rot_to_quat"]
+        out["rot_to_quat"] = q * jnp.sign(jnp.sum(q * f.outputs["rot_to_quat"], axis=-1, keepdims=True))
+    compare(out, f.outputs, **TOL)
 
 
 def _multimer_outputs(i: dict[str, jax.Array]) -> dict[str, jax.Array]:
