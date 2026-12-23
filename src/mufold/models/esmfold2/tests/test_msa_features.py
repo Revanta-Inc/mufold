@@ -10,7 +10,7 @@ from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.data.msa import Alignment, alignment_from_a3m, construct_paired_msa, entry_alignment
 from mufold.models.esmfold2.tests import _fixtures as fx_
-from mufold.models.esmfold2.tests._jobs import ccd_fixture, job_from_spec  # noqa: F401
+from mufold.models.esmfold2.tests._jobs import ccd_fixture, comparable_tokens, job_from_spec  # noqa: F401
 
 AREA = "msa_features"
 MSA_KEYS = ("msa", "deletion_value", "has_deletion", "deletion_mean", "msa_attention_mask")
@@ -42,7 +42,14 @@ def port(name: str, ccd: Ccd) -> tuple[dict[str, np.ndarray], dict[str, np.ndarr
             for entry in spec["sequences"]
         ],
     }
-    return features_for_job(job_from_spec(cleaned), ccd=ccd).features, ref_features(fx), spec
+    got, want = features_for_job(job_from_spec(cleaned), ccd=ccd).features, ref_features(fx)
+    keep = comparable_tokens(spec, got["asym_id"])
+    keys = (*MSA_KEYS, "res_type")
+    return (
+        {k: got[k][..., keep] for k in (*keys, "mol_type")},
+        {k: want[k][..., keep] for k in keys},
+        spec,
+    )
 
 
 def alignment_of(text: str | None) -> Alignment | None:
@@ -147,15 +154,6 @@ def test_unkeyed_paired_rows_pair_by_row_number_and_never_with_a_taxonomy_id():
         "".join(letter[int(row[np.flatnonzero(f["asym_id"] == c)[0]])] for c in range(3)) for row in f["msa"].tolist()
     ]
     assert rows == ["AKG", "AKS", "CMT", "-L-"]
-
-
-def test_alignment_of_the_wrong_width_is_refused(ccd):
-    job = Assembly([Protein(sequence="ACDE", unpaired_msa=">q\nACD\n")])
-    with pytest.raises(ValueError, match="3 columns but its sequence has 4"):
-        features_for_job(job, ccd=ccd)
-    broken = Assembly([Protein(sequence="AC:DE", unpaired_msa=">q\nAC:D\n")])
-    with pytest.raises(ValueError, match="4 columns but its sequence has 5"):
-        features_for_job(broken, ccd=ccd)
 
 
 @pytest.mark.parametrize(

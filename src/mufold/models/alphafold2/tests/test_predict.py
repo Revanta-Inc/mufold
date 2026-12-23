@@ -18,6 +18,7 @@ from mufold.models.alphafold2.colabfold import model as cf_model
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.confidence import predicted_tm_score
 from mufold.models.alphafold2.config import model_config
+from mufold.models.alphafold2.data.multimer import ChainInput
 from mufold.models.alphafold2.inference import Model, Prediction, _build_confidence
 from mufold.models.alphafold2.model.alphafold import AlphaFold, AlphaFoldMultimer
 from mufold.prediction import ConfidenceOutputs, StructurePrediction
@@ -222,6 +223,16 @@ DIFFERENT_MSAS = Assembly([Protein(SEQ_A), Protein(SEQ_A, unpaired_msa=f">q\n{SE
         ("model_1_ptm", "deepmind", TWO_CHAINS, {"fetch_msas": True}, ValueError, "monomer model"),
         ("model_3_ptm", "deepmind", WITH_TEMPLATE, {"fetch_msas": True}, ValueError, "model_3_ptm does not take temp"),
         ("model_3_ptm", "deepmind", SEQ_A, {"templates": {}}, ValueError, "model_3_ptm does not take templates"),
+        *(
+            (name, profile, SEQ_A, {"msas": msas}, ValueError, "MSA's first row")
+            for name, profile, msas in (
+                ("model_1_ptm", "deepmind", [f">q\n{SEQ_B}\n"]),
+                ("model_1_ptm", "colabfold", f">q\n{SEQ_B}\n"),
+                ("model_1_multimer_v3", "deepmind", [ChainInput(SEQ_A, [f">q\n{SEQ_B}\n"])]),
+            )
+        ),
+        ("model_1_ptm", "deepmind", SEQ_A.lower(), {}, ValueError, "unsupported letters"),
+        ("model_1_ptm", "colabfold", SEQ_A.lower(), {}, ValueError, "unsupported letters"),
         (
             "model_3_ptm",
             "deepmind",

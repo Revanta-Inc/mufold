@@ -21,6 +21,7 @@ from mufold.models.alphafold2.data.multimer import (
     process_final,
     process_unmerged_features,
 )
+from mufold.requests import check_msa_rows
 
 __all__ = [
     "ColabFoldChain",
@@ -62,10 +63,16 @@ def _query_a3m(sequence: str, index: int) -> str:
     return f">{101 + index}\n{sequence}"
 
 
+def _msa_features(sequence: str, a3m: str) -> FeatureDict:
+    msa = parse_a3m(a3m)
+    check_msa_rows(sequence, msa.sequences)
+    return make_msa_features([msa], deduplicate=False)
+
+
 def _monomer_raw(sequence: str, a3m: str, templates: Mapping[str, np.ndarray] | None) -> FeatureDict:
     return {
         **make_sequence_features(sequence, "none", len(sequence)),
-        **make_msa_features([parse_a3m(a3m)], deduplicate=False),
+        **_msa_features(sequence, a3m),
         **(templates if templates is not None else mock_template(sequence)),
     }
 
@@ -98,7 +105,7 @@ def process_multimer_features(chains: Sequence[ColabFoldChain], *, min_num_seq: 
         key = (chain.sequence, chain.cyclic, id(chain.templates))
         if key not in per_sequence:
             query = _query_a3m(chain.sequence, len(per_sequence))
-            all_seq = make_msa_features([parse_a3m(chain.paired or query)], deduplicate=False)
+            all_seq = _msa_features(chain.sequence, chain.paired or query)
             per_sequence[key] = {
                 **_monomer_raw(chain.sequence, chain.unpaired or query, chain.templates),
                 **{f"{k}_all_seq": v for k, v in all_seq.items()},

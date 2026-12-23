@@ -77,10 +77,7 @@ class JobFeatures(PreparedJob):
 
 
 def _rows(text: str | None, sequence: str, max_rows: int) -> list[str]:
-    rows = parse_fasta(text)[0] if text else [sequence]
-    if not rows or "".join(c for c in rows[0] if not c.islower() and c not in "-.").upper() != sequence:
-        raise ValueError("MSA query must match the protein sequence")
-    return rows[:max_rows]
+    return (parse_fasta(text or "")[0] or [sequence])[:max_rows]
 
 
 def _encode_rows(rows: Sequence[str], length: int) -> tuple[np.ndarray, np.ndarray]:

@@ -29,7 +29,9 @@ from mufold.requests import InputCapabilities, NamedBond, collect_components
 
 __all__ = ["CAPABILITIES", "ChainSpec", "StructureBundle", "build_structure"]
 
-CAPABILITIES = InputCapabilities(smiles=True, templates=False, cyclic=True, rna_msa=False)
+CAPABILITIES = InputCapabilities(
+    smiles=True, templates=False, cyclic=True, dna_letters="".join(DNA_1TO3), rna_letters="".join(RNA_1TO3)
+)
 
 _SEQ_TABLE: dict[str, dict[str, str]] = {"protein": PROTEIN_1TO3, "dna": DNA_1TO3, "rna": RNA_1TO3}
 _POLYMER_LINK: dict[str, tuple[str, str]] = {"protein": ("C", "N"), "dna": ("O3'", "P"), "rna": ("O3'", "P")}
@@ -79,8 +81,6 @@ def _next_ligand_codes(n_needed: int, used: set[str]) -> list[str]:
 
 def _polymer_residues(entity: Polymer) -> tuple[str, ...]:
     table = _SEQ_TABLE[entity.mol_type]
-    if unknown := sorted(set(entity.sequence) - set(table)):
-        raise ValueError(f"{entity.mol_type} sequence has unsupported letters: {''.join(unknown)}")
     codes = [table[c] for c in entity.sequence]
     for mod in entity.modifications:
         codes[mod.position - 1] = mod.code

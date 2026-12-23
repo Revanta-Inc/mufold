@@ -82,12 +82,6 @@ class _RawMsa:
             sequences, descriptions = kept_sequences, kept_descriptions
         sequences = sequences or [query]
         descriptions = descriptions or [_QUERY_DESCRIPTION]
-        if mol_type in _POLYMERS:
-            # Only the width is checked: the alignment need not repeat the query verbatim.
-            if _encode([query], mol_type)[0].shape != _encode([sequences[0]], mol_type)[0].shape:
-                raise ValueError(f"MSA query/size mismatch for a {mol_type} chain")
-        elif sequences[0] != query:
-            raise ValueError(f"MSA query mismatch for a {mol_type} chain")
         return cls(query, mol_type, sequences, descriptions)
 
     @classmethod

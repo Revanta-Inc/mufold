@@ -1,4 +1,5 @@
 import gzip
+from importlib import import_module
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,7 @@ from mufold.models.promera.data import features_for_job as promera_features
 from mufold.msa import has_pairing_keys, integer_key, paired_row_keys, pairing_key
 from mufold.msa_server import ChainAlignments
 from mufold.pdb import write_pdb
+from mufold.requests import InputCapabilities
 from mufold.tests._helpers import (
     ALL_ATOM_FEATURIZERS,
     CUSTOM_AA_CIF,
@@ -433,6 +435,43 @@ def test_single_template_job_featurizes_across_template_ports():
     af2_chains, af2_pairing = af2_chains_from_job(job)
     af2_feats = af2_build_features(af2_chains, pairing=af2_pairing)
     assert bool(af2_feats["template_all_atom_mask"].any())
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        (Protein("mkt"), "unsupported letters 'kmt'"),
+        (Protein("MKUB"), "unsupported letters 'BU'"),
+        (DNA("ACGU"), "unsupported letters 'U'"),
+        (RNA("ACGT"), "unsupported letters 'T'"),
+        (Protein("MKT", unpaired_msa="query.a3m"), "not its path"),
+        (Protein("MKT", unpaired_msa=">q\nMKT\n>h\nMK\n"), "MSA row 2 has 2 columns but the sequence has 3"),
+        (Protein("MKT", paired_msa=">q\nMWT\n"), "1 of 3 positions differ .position 2: 'W' in the MSA, 'K' in"),
+        (Protein("MKT", unpaired_msa=">q\nM-T\n"), "position 2: '-'"),
+        (RNA("ACGU", unpaired_msa=">q\nACGA\n"), "position 4"),
+    ],
+)
+def test_unreadable_sequences_and_foreign_msas_are_refused(entry, message):
+    with pytest.raises(ValueError, match=message):
+        InputCapabilities(rna_msa=True).validate([entry])
+
+
+def test_msa_query_may_use_unknown_letters_insertions_and_t_for_u():
+    InputCapabilities(rna_msa=True, chain_breaks=True).validate(
+        [
+            Protein("MXTC", unpaired_msa=">q\nMKTU\n>h\nMaaK.T-\n", paired_msa=" \n"),
+            Protein("MK:T", unpaired_msa=">q\nMK-T\n"),
+            RNA("ACGU", unpaired_msa=">q\nACGT\n"),
+        ]
+    )
+
+
+@pytest.mark.parametrize("port", [*ALL_ATOM_FEATURIZERS, "alphafold2", "simplefold2", "bioemu2", "nesso1"])
+def test_every_port_checks_its_msa(port):
+    featurize = ALL_ATOM_FEATURIZERS.get(port) or import_module(f"mufold.models.{port}").features_for_job
+    job = Assembly([Protein(_PROT_A, unpaired_msa=f">q\n{_PROT_B}\n"), *([Ligand("ATP")] * (port == "nesso1"))])
+    with pytest.raises(ValueError, match="MSA inputs are not supported" if port == "nesso1" else "MSA's first row"):
+        featurize(job)
 
 
 def test_capability_rejections_across_ports():

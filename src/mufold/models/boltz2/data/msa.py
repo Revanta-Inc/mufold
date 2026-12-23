@@ -1,5 +1,4 @@
 import time
-import warnings
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,7 +29,6 @@ MAX_TOTAL_SEQS = 16384
 
 NUM_TOKENS = const.num_tokens
 _GAP = const.token_ids["-"]
-_MET = const.token_ids["MET"]
 _UNK = const.token_ids["UNK"]
 _PROTEIN = const.chain_type_ids["PROTEIN"]
 
@@ -206,24 +204,12 @@ def _chain_alignment(
         return dummy
     query = msa.residues[0].astype(np.int64)
     if len(query) != len(residue_types):
-        warnings.warn(
-            f"MSA of chain {asym_id} has {len(query)} columns but the chain has "
-            f"{len(residue_types)} residues; using a single-sequence MSA",
-            stacklevel=3,
-        )
-        return dummy
+        raise ValueError(f"chain {asym_id} has {len(residue_types)} residues but its MSA has {len(query)} columns")
+    mismatch = residue_types != query
+    if (mismatch & (residue_types != _UNK) & (query != _UNK)).any():
+        raise ValueError(f"the first row of chain {asym_id}'s MSA is not its sequence")
     residues = msa.residues
-    mismatch = np.flatnonzero(residue_types != query)
-    if len(mismatch):
-        input_met = residue_types[mismatch] == _MET
-        input_unk = residue_types[mismatch] == _UNK
-        msa_unk = query[mismatch] == _UNK
-        if not ((input_met.all() and msa_unk.all()) or input_unk.all()):
-            warnings.warn(
-                f"MSA query of chain {asym_id} does not match its sequence; using a single-sequence MSA",
-                stacklevel=3,
-            )
-            return dummy
+    if mismatch.any():
         residues = residues.copy()
         residues[0] = residue_types
     return residues, msa.deletions, msa.keys

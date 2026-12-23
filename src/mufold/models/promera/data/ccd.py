@@ -65,14 +65,11 @@ def is_std(rname: str, mol_type: str) -> bool:
 
 
 def letter_to_rname(letter: str, mol_type: str) -> str:
-    """One-letter code -> CCD code. M is MET, X is UNK; unknown letters raise ValueError."""
+    """One-letter code -> CCD code. M is MET, X is UNK."""
     table = {v: k for k, v in _STD[mol_type].items()}
     if mol_type == PROTEIN:
         table["M"] = "MET"  # MSE also maps to M; the letter means MET
-    try:
-        return table[letter]
-    except KeyError:
-        raise ValueError(f"{mol_type} sequence has letter {letter!r} outside {''.join(sorted(table))}") from None
+    return table[letter]
 
 
 def rname_to_letter(rname: str, mol_type: str) -> str:

@@ -1,4 +1,3 @@
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -95,15 +94,14 @@ def test_msa_features_match_reference(case, zero_deletions):
     f = load_fixture("msa", case)
     variant = "stock" if zero_deletions else "v20"
     msas = chain_msas(f)
+    if case == "mixed":
+        del msas[2]  # its query is not the chain's sequence, which the reference replaces by no MSA
     runs = [False, True] if "in.crop" in f else [False]
     for crop in runs:
         args = (*inputs(f, crop), msas)
         prefix = "crop_" if crop else ""
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            got = msa_features(*args, zero_deletions=zero_deletions)
-            got_aff = affinity_msa_features(*args, zero_deletions=zero_deletions)
-        assert bool(caught) == (case == "mixed" and not crop)
+        got = msa_features(*args, zero_deletions=zero_deletions)
+        got_aff = affinity_msa_features(*args, zero_deletions=zero_deletions)
         assert_features(got, features(f, f"out.{prefix}{variant}."))
         assert_features(got_aff, features(f, f"out.{prefix}affinity_{variant}."))
 
@@ -212,9 +210,9 @@ def test_non_protein_chain_takes_no_msa():
         msa_features(np.zeros(2), np.arange(2), np.full(2, 2), {0: np.array([23, 25])}, {0: m})
 
 
-def test_mismatched_msa_falls_back_to_single_sequence():
+def test_msa_of_another_sequence_is_refused():
     m = ChainMSA.from_rows([(None, "ACD"), (None, "AC-")])
-    with pytest.warns(UserWarning, match="single-sequence"):
-        got = msa_features(np.zeros(3), np.arange(3), np.zeros(3), {0: np.array([2, 6, 6])}, {0: m})
-    assert got["msa"].shape == (1, 3)
-    np.testing.assert_array_equal(got["msa"][0], [2, 6, 6])
+    for res_types, message in (([2, 6, 6], "first row"), ([2, 6], "2 residues but its MSA has 3 columns")):
+        n = len(res_types)
+        with pytest.raises(ValueError, match=message):
+            msa_features(np.zeros(n), np.arange(n), np.zeros(n), {0: np.array(res_types)}, {0: m})

@@ -18,7 +18,7 @@ from mufold.atom_array import AtomArray
 from mufold.cif import cif_file
 from mufold.convert.load import default_backend
 from mufold.distributions import DistanceDistribution
-from mufold.job import Assembly, resolved_chain_ids
+from mufold.job import Assembly, Protein, resolved_chain_ids
 from mufold.models.alphafold2._inference_batch import (
     FeatureDict,
     _apply_monomer_soft,
@@ -57,7 +57,7 @@ from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.prepared import PreparedJob
 from mufold.progress import run_stage
-from mufold.requests import expand_chain_ids
+from mufold.requests import check_msa_rows, expand_chain_ids
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -520,6 +520,8 @@ def _predict_monomer(
                 )
     else:
         msa_list = _monomer_msas(sequence, msas, fetch_msas)
+        for msa in msa_list:
+            check_msa_rows(sequence, msa.sequences)
         raw = {
             **raw_features.make_sequence_features(sequence, "query", len(sequence)),
             **raw_features.make_msa_features(msa_list),
@@ -821,6 +823,7 @@ def predict(
     if soft_inputs is not None:
         raise TypeError("soft_inputs requires a mufold.Assembly or JobFeatures")
     seqs = [sequences] if isinstance(sequences, str) else list(sequences)
+    CAPABILITIES.validate([Protein(s) for s in seqs])
     (chain_ids,) = expand_chain_ids([(None, len(seqs))])
     if shape.multimer:
         if isinstance(msas, ChainAlignments) or (isinstance(msas, Sequence) and msas and isinstance(msas[0], str)):

@@ -38,8 +38,8 @@ def test_modifications_replace_unknown_and_canonical_residues():
 def test_modified_dna_bases_override_canonical_lookup():
     job = Assembly(
         (
-            DNA("AUT", ids="A", modifications=[Modification(2, "DU")]),
-            DNA("CIG", ids="B", modifications=[Modification(2, "DI")]),
+            DNA("ANT", ids="A", modifications=[Modification(2, "DU")]),
+            DNA("CNG", ids="B", modifications=[Modification(2, "DI")]),
         ),
     )
     structure = build_structure(job)
@@ -72,7 +72,6 @@ def test_alignments_become_each_chains_rows_and_empty_means_query_only():
 @pytest.mark.parametrize(
     ("entry", "epitopes", "message"),
     [
-        (Protein("MBK", ids="T"), None, "outside"),
         (
             Ligand(Component.from_cif(CUSTOM_AA_CIF.replace("CB", "CBETA")), ids="T"),
             None,

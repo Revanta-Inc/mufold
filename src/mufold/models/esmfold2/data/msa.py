@@ -133,22 +133,11 @@ def chain_alignments(job: Assembly, chains: Sequence[Chain]) -> list[Alignment |
             start, end = chain.span
             letters = letters[start:end]
             if alignment is not None:
-                _check_width(alignment, len(entry.sequence), chain)
                 alignment = alignment.columns(start, end)
                 if alignment.depth == 0:
                     alignment = None
-        elif alignment is not None:
-            _check_width(alignment, len(chain.residues), chain)
         out.append(alignment if alignment is not None else alignment_from_records([""], [letters]))
     return out
-
-
-def _check_width(alignment: Alignment, n_residues: int, chain: Chain) -> None:
-    if alignment.depth and alignment.width != n_residues:
-        raise ValueError(
-            f"the alignment of chain {chain.chain_id!r} has {alignment.width} columns but its sequence has "
-            f"{n_residues} residues (an alignment must cover the whole sequence, chain-break separators included)"
-        )
 
 
 def construct_paired_msa(
