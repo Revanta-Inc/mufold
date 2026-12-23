@@ -99,8 +99,8 @@ loss = ESMFold2DesignLoss(pending.result(), design_feats, output_loss=objective)
 ```
 
 Defaults: `recycling_steps=1`, `sampling_steps=20`, `num_samples=1`. Objectives that read only the
-distogram never run the sampler. Objectives that read coordinates or confidence do, and with 10
-steps or fewer they would score mostly noise.
+distogram never run the sampler. Objectives that read coordinates or confidence do. With too few steps
+they would score noise; mufold warns when that is the case.
 
 ### Fixed shapes and precompilation
 

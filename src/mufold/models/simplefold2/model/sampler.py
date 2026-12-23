@@ -8,7 +8,7 @@ from jaxtyping import Array, Bool, Float, PRNGKeyArray
 from mufold.models.simplefold2.config import SamplerConfig
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
 from mufold.progress import emit_step
-from mufold.sampling import atom_noise
+from mufold.sampling import atom_noise, warn_undersampled
 
 __all__ = [
     "SamplerConfig",
@@ -33,12 +33,12 @@ def karras_sigmas(
     s_max: float = 160.0,
     s_min: float = 4e-4,
     rho: float = 7.0,
-) -> Float[Array, " num_steps_plus_1"]:
+) -> np.ndarray:
     """AF3 Karras EDM noise ladder in units of ``sigma_data``, computed in float64."""
     i = np.arange(num_timesteps + 1, dtype=np.float64) / float(num_timesteps)
     sigma = (s_max ** (1.0 / rho) + i * (s_min ** (1.0 / rho) - s_max ** (1.0 / rho))) ** rho
     sigma[-1] = 0.0
-    return jnp.asarray(sigma, dtype=jnp.float32)
+    return sigma.astype(np.float32)
 
 
 def sample_with_noise(
@@ -56,6 +56,13 @@ def sample_with_noise(
 ) -> Float[Array, "1 n 3"]:
     """Run the Karras/EDM flow sampler with explicit initial and per-step noise tensors."""
     sigmas = karras_sigmas(sampler.num_steps, sampler.s_max, sampler.s_min, sampler.rho)
+    warn_undersampled(
+        sigmas * sampler.sigma_data,
+        gamma_0=sampler.gamma_0,
+        gamma_min=sampler.gamma_min,
+        noise_scale=sampler.noise_scale,
+        step_scale=sampler.step_scale,
+    )
     gamma_min_r = sampler.gamma_min / sampler.sigma_data
     self_cond = sampler.use_self_cond and model.config.use_self_conditioning
     mask = jnp.ones(init_noise.shape[:2], dtype=jnp.bool_) if atom_mask is None else atom_mask
@@ -111,7 +118,7 @@ def sample_with_noise(
     (x_final, _, _), _ = jax.lax.scan(
         jax.checkpoint(body) if remat else body,
         (x0, jnp.zeros_like(x0), jnp.asarray(False)),
-        (jnp.arange(sampler.num_steps), sigmas[:-1], sigmas[1:], step_noises),
+        (jnp.arange(sampler.num_steps), jnp.asarray(sigmas[:-1]), jnp.asarray(sigmas[1:]), step_noises),
     )
     return x_final
 

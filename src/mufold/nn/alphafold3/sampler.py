@@ -4,6 +4,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.typing import DTypeLike
 from jaxtyping import Array, Float, PRNGKeyArray
 
@@ -16,6 +17,7 @@ from mufold.sampling import (
     hoisted_draws,
     integrate,
     replay_draws,
+    warn_undersampled,
 )
 
 __all__ = [
@@ -75,6 +77,16 @@ def noise_schedule(
     edge = sigma_max ** (1 / rho)
     levels = sigma_data * (edge + steps * (sigma_min ** (1 / rho) - edge)) ** rho
     return levels.at[-1].set(0.0)
+
+
+def _config_schedule(config: SamplerConfig) -> Float[Array, " num_steps_plus_one"]:
+    return noise_schedule(
+        config.num_steps,
+        sigma_max=config.sigma_max,
+        sigma_min=config.sigma_min,
+        rho=config.rho,
+        sigma_data=config.sigma_data,
+    )
 
 
 def corrector_noise(
@@ -137,12 +149,15 @@ def sample_diffusion(
 ) -> Float[Array, "... num_samples n_atom 3"]:
     config = config or SamplerConfig()
     if schedule is None:
-        schedule = noise_schedule(
-            config.num_steps,
-            sigma_max=config.sigma_max,
-            sigma_min=config.sigma_min,
-            rho=config.rho,
-            sigma_data=config.sigma_data,
+        schedule = _config_schedule(config)
+        with jax.ensure_compile_time_eval():
+            levels = np.asarray(_config_schedule(config))
+        warn_undersampled(
+            levels,
+            gamma_0=config.gamma_0,
+            gamma_min=config.gamma_min,
+            noise_scale=config.noise_scale,
+            step_scale=config.step_scale,
         )
 
     num_steps = schedule.shape[0] - 1

@@ -1,4 +1,6 @@
+import warnings
 from collections.abc import Callable
+from itertools import pairwise
 from typing import Any, NamedTuple
 
 import jax
@@ -118,6 +120,28 @@ def karras_schedule(
     return np.concatenate([f32(sigma_data) * np.power(base, f32(rho)), np.zeros(1, f32)])
 
 
+# The step counts ESMFold2 ships for its shortest samplers (14 and 15) are the first to stay below this.
+_MAX_LEFTOVER_NOISE = 0.02
+
+
+def warn_undersampled(
+    sigmas: np.ndarray, *, gamma_0: float, gamma_min: float, noise_scale: float, step_scale: float
+) -> None:
+    """Warn when even a perfect denoiser would end with noise (in Å) in the coordinates."""
+    levels = np.asarray(sigmas, np.float64)
+    variance = levels[0] ** 2
+    for prev, following in pairwise(levels):
+        t_hat = prev * (1 + gamma_0 * (following > gamma_min))
+        variance += noise_scale**2 * (t_hat**2 - prev**2)
+        variance *= (1 + step_scale * (following / t_hat - 1)) ** 2
+    if (leftover := variance**0.5) > _MAX_LEFTOVER_NOISE:
+        warnings.warn(
+            f"too few sampling steps for step_scale={step_scale:g}: about {leftover:.2g} Å of noise stays in the "
+            "coordinates, which pLDDT does not show; use at least 16 steps or step_scale=1",
+            stacklevel=2,
+        )
+
+
 def edm_schedule(
     sigmas: np.ndarray,
     *,
@@ -128,6 +152,7 @@ def edm_schedule(
     variance_first: bool = False,
 ) -> SamplerSchedule:
     """Churn and Euler coefficients in float64, rounded to float32 at the tensor boundary."""
+    warn_undersampled(sigmas, gamma_0=gamma_0, gamma_min=gamma_min, noise_scale=noise_scale, step_scale=step_scale)
     prev, following = sigmas[:-1].astype(np.float64), sigmas[1:].astype(np.float64)
     gamma = np.where(sigmas[1:] > gamma_min, np.asarray(gamma_0, sigmas.dtype), 0.0).astype(np.float64)
     t_hat = prev * (1 + gamma)

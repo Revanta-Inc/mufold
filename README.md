@@ -107,7 +107,7 @@ To add MSAs, call `fetch_msas(job)` (cached on disk by default; pass `cache=Fals
 Shared prediction options across the diffusion folding ports:
 
 - `recycling_steps`: extra trunk passes (`0` runs a single pass; omit to use the model's preset).
-- `sampling_steps`: diffusion denoising steps (default `200`).
+- `sampling_steps`: diffusion denoising steps (default `200`). At the default `step_scale` of 1.5, use at least 16. With fewer, the sampler leaves noise in the coordinates that pLDDT does not show, and mufold warns. For shorter runs set `step_scale=1`, in `sampler=SamplerConfig(...)` or, for Boltz-2 and ProMERA, in `cfg.diffusion`.
 - `num_samples`: number of structures to sample and rank.
 - `key`: integer seed (`key=0`) or explicit `jax.random.key(...)`.
 - `precision`: `"bf16"` (GPU/MLX only), `"fp32"`, or `None` for the backend/model default.

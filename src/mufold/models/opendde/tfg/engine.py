@@ -9,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.opendde.tfg.potentials import POTENTIALS, Features, PotentialFn
 from mufold.models.opendde.tfg.rigid import RigidConfig, RigidPlan
-from mufold.sampling import atom_noise
+from mufold.sampling import atom_noise, warn_undersampled
 
 __all__ = [
     "GuidanceConfig",
@@ -179,6 +179,9 @@ def guided_sample_diffusion(
         config = eqx.tree_at(lambda c: c.terms, config, (*terms, Term.named(restraint, weight=0.5)))
 
     schedule = noise_schedule(num_steps, sigma_data=sigma_data, sigma_max=s_max, sigma_min=s_min, rho=rho)
+    warn_undersampled(
+        np.asarray(schedule), gamma_0=gamma0, gamma_min=gamma_min, noise_scale=noise_scale, step_scale=step_scale
+    )
     k_init, key = jax.random.split(key)
     x_l = schedule[0] * atom_noise(k_init, (n_sample, n_atom, 3))
 

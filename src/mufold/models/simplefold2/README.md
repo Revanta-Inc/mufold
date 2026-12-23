@@ -77,8 +77,8 @@ loss = SimpleFold2DesignLoss(
 ```
 
 Defaults: `sampling_steps=16`, `num_samples=1`. Every objective runs the sampler, because the distogram
-comes from the confidence head, which reads coordinates. Below 12 steps the sampler has not yet formed
-a chain, so losses score noise.
+comes from the confidence head, which reads coordinates. With fewer steps, set
+`sampler=SamplerConfig(step_scale=1)`; otherwise losses score noise, and mufold warns.
 
 ## Checkpoints
 
