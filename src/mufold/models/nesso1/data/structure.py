@@ -28,7 +28,7 @@ __all__ = [
 ]
 
 CAPABILITIES = InputCapabilities(
-    frozenset(("protein", "ligand")), smiles=True, templates=False, cyclic=False, modifications=False, bonds=False
+    frozenset(("protein", "ligand")), smiles=True, modifications=False, bonds=False, msa=False
 )
 
 # ETKDG seed for SMILES ligands.

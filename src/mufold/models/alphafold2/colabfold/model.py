@@ -14,13 +14,19 @@ from tensorferry import Concat, Pending
 from tensorferry.cache import CacheLike
 
 from mufold.convert.load import default_backend
-from mufold.job import Assembly
+from mufold.job import Assembly, Protein
 from mufold.models.alphafold2.colabfold import config as cf_config
 from mufold.models.alphafold2.colabfold import features as cf_features
 from mufold.models.alphafold2.colabfold import scores as cf_scores
 from mufold.models.alphafold2.config import Config, is_multimer
 from mufold.models.alphafold2.data.features import parse_a3m
-from mufold.models.alphafold2.data.multimer import ChainInput, chains_from_job, check_copies, validate_job
+from mufold.models.alphafold2.data.multimer import (
+    CAPABILITIES,
+    ChainInput,
+    chains_from_job,
+    check_copies,
+    validate_job,
+)
 from mufold.models.alphafold2.model.alphafold import AlphaFold, AlphaFoldIteration, AlphaFoldMultimer
 from mufold.models.alphafold2.model.attention import with_softmax
 from mufold.models.alphafold2.model.common import create_extra_msa_feature
@@ -463,6 +469,7 @@ def predict(
         chain_ids = _chain_ids(source_job)
     else:
         seqs = [sequences] if isinstance(sequences, str) else list(sequences)
+        CAPABILITIES.validate([Protein(s) for s in seqs])
         (chain_ids,) = expand_chain_ids([(None, len(seqs))])
     options = dict(model.options)
     if recycling_steps is not None:

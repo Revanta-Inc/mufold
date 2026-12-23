@@ -1,4 +1,5 @@
 import json
+import re
 
 import numpy as np
 import pytest
@@ -35,8 +36,9 @@ def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> tuple[Assembly,
         ((kind, block),) = item.items()
         ids = block["id"]
         if kind == "protein":
-            entries.append(Protein(block["sequence"], ids=ids))
-            esm_by_seq[block["sequence"]] = esm[ids if isinstance(ids, str) else ids[0]]
+            sequence = re.sub("[BZ]", "X", block["sequence"])  # unknown residues in the reference too
+            entries.append(Protein(sequence, ids=ids))
+            esm_by_seq[sequence] = esm[ids if isinstance(ids, str) else ids[0]]
         else:
             entries.append(Ligand(block.get("ccd"), smiles=block.get("smiles"), ids=ids))
     binder = next((p["affinity"]["binder"] for p in schema.get("properties", ())), None)

@@ -140,7 +140,7 @@ def _with_newline(a3m: str) -> str:
 def _records(
     query: str, mol_type: str, a3m: str, *, dedup: bool, depth_limit: int | None = None
 ) -> tuple[list[str], list[str]]:
-    """Parse, truncate, deduplicate, default to the query, verify."""
+    """Parse, truncate, deduplicate, default to the query."""
     sequences, descriptions = parse_fasta(a3m)
     if depth_limit and 0 < depth_limit < len(sequences):
         sequences, descriptions = sequences[:depth_limit], descriptions[:depth_limit]
@@ -156,13 +156,6 @@ def _records(
         sequences, descriptions = kept_seqs, kept_descs
     sequences = sequences or [query]
     descriptions = descriptions or ["Original query"]
-    if mol_type in _POLYMERS:
-        # Only the width is checked: the file need not repeat the query verbatim.
-        width = encode_alignment([query], mol_type)[0].shape
-        if encode_alignment([sequences[0]], mol_type)[0].shape != width:
-            raise ValueError(f"MSA query/size mismatch for a {mol_type} chain")
-    elif sequences[0] != query:
-        raise ValueError("MSA query mismatch for a non-polymer chain")
     return sequences, descriptions
 
 

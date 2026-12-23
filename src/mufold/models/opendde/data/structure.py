@@ -28,7 +28,14 @@ __all__ = [
     "resolve_components",
 ]
 
-CAPABILITIES = InputCapabilities(smiles=True, templates=True, cyclic=True, rna_msa=True)
+CAPABILITIES = InputCapabilities(
+    smiles=True,
+    templates=True,
+    cyclic=True,
+    rna_msa=True,
+    dna_letters="".join(DNA_ONE_TO_CCD),
+    rna_letters="".join(RNA_ONE_TO_CCD),
+)
 
 _SEQUENCE_TABLES: dict[str, dict[str, str]] = {
     "protein": PROTEIN_ONE_TO_CCD,
@@ -73,9 +80,6 @@ def residues_for_sequence(sequence: str, mol_type: MolType) -> tuple[str, ...]:
         table = _SEQUENCE_TABLES[mol_type]
     except KeyError:
         raise ValueError(f"{mol_type!r} has no one-letter sequence alphabet") from None
-    unknown = sorted(set(sequence) - set(table))
-    if unknown:
-        raise ValueError(f"{mol_type} sequence has unsupported letters {''.join(unknown)!r}")
     return tuple(table[letter] for letter in sequence)
 
 

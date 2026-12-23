@@ -1,4 +1,3 @@
-from mufold.alphabet import AMINO_ACIDS_WITH_X
 from mufold.job import Assembly, Protein, resolved_chain_ids
 from mufold.requests import InputCapabilities
 
@@ -22,8 +21,6 @@ def chains_for_job(job: Assembly) -> tuple[tuple[Protein, str, int, int], ...]:
     groups: dict[str, tuple[Protein, list[str]]] = {}
     for entry, names in zip(job.components, ids, strict=True):
         assert isinstance(entry, Protein)
-        if not entry.sequence or any(letter not in AMINO_ACIDS_WITH_X for letter in entry.sequence):
-            raise ValueError("BioEmu2 protein preparation requires canonical uppercase amino acids or 'X'")
         if entry.sequence not in groups:
             groups[entry.sequence] = entry, []
         previous, copies = groups[entry.sequence]

@@ -19,7 +19,7 @@ from mufold.models.alphafold2.data.features import (
 )
 from mufold.models.alphafold2.data.templates import stack_templates, template_features
 from mufold.msa import pairing_key, parse_fasta
-from mufold.requests import InputCapabilities
+from mufold.requests import InputCapabilities, check_msa_rows
 
 if TYPE_CHECKING:
     from mufold.msa_server import ChainAlignments
@@ -211,9 +211,7 @@ def chain_features(
     num_res = len(chain.sequence)
     msas = [_as_msa(m) for m in chain.unpaired_msas] or [_query_msa(chain.sequence)]
     for msa in msas:
-        widths = {len(s) for s in msa.sequences}
-        if widths != {num_res}:
-            raise ValueError(f"alignment columns {sorted(widths)} do not match the sequence length {num_res}")
+        check_msa_rows(chain.sequence, msa.sequences)
     templates = chain.templates if chain.templates is not None else no_template_hits(num_res)
     features = {
         **make_sequence_features(chain.sequence, description, num_res),
@@ -222,8 +220,7 @@ def chain_features(
     }
     if paired:
         msa = _query_msa(chain.sequence) if chain.paired_msa is None else _as_msa(chain.paired_msa)
-        if {len(s) for s in msa.sequences} != {num_res}:
-            raise ValueError("the paired alignment's columns do not match the sequence length")
+        check_msa_rows(chain.sequence, msa.sequences)
         features.update(_all_seq_features(msa, pairing, max_paired_hits))
     return features
 

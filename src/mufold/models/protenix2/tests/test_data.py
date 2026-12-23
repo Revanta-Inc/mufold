@@ -40,9 +40,6 @@ def test_padding_masks_and_values():
 
 
 def test_polymer_letters():
-    for polymer, unsupported in ((Protein("MKUB"), "BU"), (Protein("mk"), "km"), (DNA("GATZ"), "Z"), (RNA("GAT"), "T")):
-        with pytest.raises(ValueError, match=f"letters outside .*: {unsupported}$"):
-            polymer_residues(polymer)
     assert polymer_residues(DNA("GATUIX")) == ("DG", "DA", "DT", "DU", "DI", "DN")
     assert polymer_residues(RNA("GANIX")) == ("G", "A", "N", "I", "N")
     assert polymer_residues(Protein("MKA", modifications=[Modification(2, "MLY")])) == ("MET", "MLY", "ALA")

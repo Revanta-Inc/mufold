@@ -32,16 +32,10 @@ def test_modification_is_one_based_and_replaces_a_residue():
         ("ACGTXIU", "dna", ("DA", "DC", "DG", "DT", "DN", "DI", "DU")),
         ("ACGUXI", "rna", ("A", "C", "G", "U", "N", "I")),
         ("AX", "protein", ("ALA", "UNK")),
-        ("AZ", "protein", None),
-        ("AT", "rna", None),
     ],
 )
 def test_sequence_to_ccd_codes(sequence, mol_type, expected):
-    if expected is None:
-        with pytest.raises(ValueError, match=f"{mol_type} sequence .* '{sequence[-1]}'"):
-            residues_for_sequence(sequence, mol_type)
-    else:
-        assert residues_for_sequence(sequence, mol_type) == expected
+    assert residues_for_sequence(sequence, mol_type) == expected
 
 
 def test_restype_encoding_folds_ligands_onto_unknown():

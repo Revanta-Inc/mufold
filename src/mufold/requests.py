@@ -1,10 +1,12 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import count, product
-from string import ascii_uppercase
+from string import ascii_lowercase, ascii_uppercase
 from typing import overload
 
+from mufold.alphabet import AMINO_ACIDS_WITH_X
 from mufold.ccd import Component
+from mufold.msa import parse_fasta
 
 type ComponentRef = str | Component
 
@@ -197,6 +199,35 @@ class Bond:
         object.__setattr__(self, "atom2", atom_ref(self.atom2))
 
 
+_WILDCARDS = {"protein": frozenset("XBJOUZ:|"), "rna": frozenset("XNI")}
+_INSERTIONS = str.maketrans("", "", ascii_lowercase + ".")
+
+
+def check_msa_rows(sequence: str, rows: Sequence[str], mol_type: str = "protein") -> None:
+    """Aligned rows must span the sequence, and the first must spell it. Unknown letters match anything."""
+    for i, row in enumerate(rows, start=1):
+        if len(row) != len(sequence):
+            raise ValueError(f"MSA row {i} has {len(row)} columns but the sequence has {len(sequence)} residues")
+    wildcards = _WILDCARDS[mol_type]
+    pairs = enumerate(zip(sequence, rows[0], strict=True), start=1)
+    differs = [(i, a, b) for i, (a, b) in pairs if a != b and wildcards.isdisjoint((a, b))]
+    if differs:
+        position, expected, found = differs[0]
+        raise ValueError(
+            f"the MSA's first row must be the chain's own sequence, but {len(differs)} of {len(sequence)} positions "
+            f"differ (position {position}: {found!r} in the MSA, {expected!r} in the sequence)"
+        )
+
+
+def _check_a3m(sequence: str, a3m: str, mol_type: str) -> None:
+    rows = [row.translate(_INSERTIONS) for row in parse_fasta(a3m)[0]]
+    if not rows:
+        raise ValueError("the MSA has no A3M records; pass the file's text, not its path")
+    if mol_type == "rna":
+        rows[0] = rows[0].replace("T", "U")
+    check_msa_rows(sequence, rows, mol_type)
+
+
 @dataclass(frozen=True, slots=True)
 class InputCapabilities:
     """Inputs a port can prepare, checked before structure or model resources are loaded."""
@@ -209,7 +240,10 @@ class InputCapabilities:
     modifications: bool = True
     bonds: bool = True
     chain_breaks: bool = False
+    msa: bool = True
     rna_msa: bool = False
+    dna_letters: str = "ACGTN"
+    rna_letters: str = "ACGUN"
 
     def validate(
         self,
@@ -232,23 +266,29 @@ class InputCapabilities:
                 raise ValueError("cyclic polymers are not supported")
             if getattr(entry, "modifications", ()) and not self.modifications:
                 raise ValueError("residue modifications are not supported")
-            if (
-                kind == "protein"
-                and isinstance(seq := getattr(entry, "sequence", None), str)
-                and (":" in seq or "|" in seq)
-                and not self.chain_breaks
-            ):
-                raise ValueError("chain breaks (':'/'|') are not supported; pass separate Protein entries")
-            if (
-                kind == "rna"
-                and isinstance(msa := getattr(entry, "unpaired_msa", None), str)
-                and bool(msa.strip())
-                and not self.rna_msa
-            ):
-                raise ValueError("RNA MSA inputs are not supported")
+            if isinstance(sequence := getattr(entry, "sequence", None), str):
+                self._check_letters(sequence, kind)
+                for name in ("unpaired_msa", "paired_msa"):
+                    if (a3m := getattr(entry, name, None) or "").strip():
+                        if not (self.rna_msa if kind == "rna" else self.msa):
+                            raise ValueError(f"{'RNA ' if kind == 'rna' else ''}MSA inputs are not supported")
+                        _check_a3m(sequence, a3m, kind)
         if bonds and not self.bonds:
             raise ValueError("covalent bonds are not supported")
         if templates and not self.templates:
             raise ValueError("templates are not supported")
         if conditioning is not None and not self.conditioning:
             raise ValueError("conditioning is not supported")
+
+    def _check_letters(self, sequence: str, kind: str) -> None:
+        letters = {"protein": AMINO_ACIDS_WITH_X, "dna": self.dna_letters, "rna": self.rna_letters}[kind]
+        unknown = set(sequence) - set(letters)
+        if kind == "protein" and unknown & set(":|"):
+            if not self.chain_breaks:
+                raise ValueError("chain breaks (':'/'|') are not supported; pass separate Protein entries")
+            unknown -= set(":|")
+        if unknown:
+            raise ValueError(
+                f"{kind} sequence has unsupported letters {''.join(sorted(unknown))!r}: use uppercase codes, "
+                f"with {'X' if kind == 'protein' else 'N'} or a Modification for other residues"
+            )

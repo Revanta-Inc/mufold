@@ -93,8 +93,5 @@ def test_unknown_residue_x_uses_unk_template_and_unsupported_input_is_rejected()
     # N-CA, CA-C, CA-CB and C=O, plus the peptide bonds to G and W.
     assert is_x[prep.atom_array.bonds.as_array()[:, :2]].any(axis=1).sum() == 6
 
-    for bad in ("GBW", "gxw"):
-        with pytest.raises(ValueError, match="canonical uppercase amino acids or 'X'"):
-            features_for_job(Assembly([Protein(bad)]))
     with pytest.raises(ValueError, match="ligand"):
         features_for_job(Assembly([Protein("GW"), Ligand("ATP")]))

@@ -31,7 +31,14 @@ __all__ = [
     "residue_starts",
 ]
 
-CAPABILITIES = InputCapabilities(smiles=True, templates=True, cyclic=True, rna_msa=True)
+CAPABILITIES = InputCapabilities(
+    smiles=True,
+    templates=True,
+    cyclic=True,
+    rna_msa=True,
+    dna_letters="".join(DNA_ONE_TO_CCD),
+    rna_letters="".join(RNA_ONE_TO_CCD),
+)
 
 _ONE_TO_CCD: dict[str, dict[str, str]] = {
     "protein": PROTEIN_ONE_TO_CCD,
@@ -67,9 +74,6 @@ def chains_for_job(job: Assembly) -> list[Chain]:
 
 def polymer_residues(entity: Polymer) -> tuple[str, ...]:
     table = _ONE_TO_CCD[entity.mol_type]
-    unknown = sorted(set(entity.sequence) - set(table))
-    if unknown:
-        raise ValueError(f"{entity.mol_type} sequence has letters outside {''.join(table)}: {''.join(unknown)}")
     codes = [table[letter] for letter in entity.sequence]
     for mod in entity.modifications:
         codes[mod.position - 1] = mod.code

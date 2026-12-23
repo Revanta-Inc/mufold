@@ -161,7 +161,7 @@ def test_atom_array_bonds_are_ccd_bonds_backbone_links_and_covalent_bonds(ccd):
 
 
 def test_unknown_nucleotides_are_named_by_their_ccd_component_in_the_atom_array(ccd):
-    got = features_for_job(Assembly([DNA("X", ids="A"), RNA("N", ids="B")]), ccd=ccd)
+    got = features_for_job(Assembly([DNA("N", ids="A"), RNA("N", ids="B")]), ccd=ccd)
     assert set(got.atom_array.res_name[got.atom_array.chain_id == "A"]) == {"DN"}
     assert set(got.atom_array.res_name[got.atom_array.chain_id == "B"]) == {"N"}
     assert got.features["res_type"].tolist() == [32, 27]

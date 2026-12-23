@@ -519,9 +519,8 @@ def build_target(
                 "dna": const.dna_letter_to_token,
                 "rna": const.rna_letter_to_token,
             }[first.mol_type]
-            unk_token = const.unk_token[first.mol_type.upper()]
             entity_to_seq[entity_id] = first.sequence
-            seq = [token_map.get(c, unk_token) for c in first.sequence]
+            seq = [token_map[c] for c in first.sequence]
             for mod in first.modifications:
                 seq[mod.position - 1] = mod.code
             parsed = parse_polymer(
