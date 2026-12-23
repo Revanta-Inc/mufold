@@ -10,7 +10,7 @@ from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.data.msa import Alignment, alignment_from_a3m, construct_paired_msa, entry_alignment
 from mufold.models.esmfold2.tests import _fixtures as fx_
-from mufold.models.esmfold2.tests._jobs import ccd_fixture, comparable_tokens, job_from_spec  # noqa: F401
+from mufold.models.esmfold2.tests._jobs import ccd_fixture, job_from_spec  # noqa: F401
 
 AREA = "msa_features"
 MSA_KEYS = ("msa", "deletion_value", "has_deletion", "deletion_mean", "msa_attention_mask")
@@ -18,7 +18,7 @@ REFERENCE_KEYS = ("msa", "deletion_value", "has_deletion")
 TOL: dict[str, Any] = {"atol": 1e-6, "rtol": 1e-6}
 GAP = const.MSA_GAP_TOKEN_ID
 
-pytestmark = fx_.needs(AREA)
+pytestmark = [fx_.needs(AREA), pytest.mark.usefixtures("any_letters")]
 
 CASES = fx_.names(AREA)
 
@@ -42,14 +42,7 @@ def port(name: str, ccd: Ccd) -> tuple[dict[str, np.ndarray], dict[str, np.ndarr
             for entry in spec["sequences"]
         ],
     }
-    got, want = features_for_job(job_from_spec(cleaned), ccd=ccd).features, ref_features(fx)
-    keep = comparable_tokens(spec, got["asym_id"])
-    keys = (*MSA_KEYS, "res_type")
-    return (
-        {k: got[k][..., keep] for k in (*keys, "mol_type")},
-        {k: want[k][..., keep] for k in keys},
-        spec,
-    )
+    return features_for_job(job_from_spec(cleaned), ccd=ccd).features, ref_features(fx), spec
 
 
 def alignment_of(text: str | None) -> Alignment | None:

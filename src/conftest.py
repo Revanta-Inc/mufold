@@ -1,4 +1,5 @@
 import os
+import string
 from collections.abc import Iterator
 
 import pytest
@@ -13,6 +14,12 @@ def fp32_reference() -> Iterator[None]:
 
     with autocast(jnp.float32):
         yield
+
+
+@pytest.fixture
+def any_letters(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some reference fixtures use letters that jobs refuse."""
+    monkeypatch.setattr("mufold.requests._LETTERS", dict.fromkeys(("protein", "dna", "rna"), string.ascii_letters))
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

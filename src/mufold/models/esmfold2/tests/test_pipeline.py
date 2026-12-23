@@ -12,11 +12,11 @@ from mufold.models.esmfold2.data import JobFeatures, features_for_job
 from mufold.models.esmfold2.data import constants as const
 from mufold.models.esmfold2.data.ccd import Ccd
 from mufold.models.esmfold2.tests import _fixtures as fx_
-from mufold.models.esmfold2.tests._jobs import ccd_fixture, comparable_tokens, job_from_spec  # noqa: F401
+from mufold.models.esmfold2.tests._jobs import ccd_fixture, job_from_spec  # noqa: F401
 
 AREA = "pipeline"
 
-pytestmark = fx_.needs(AREA)
+pytestmark = [fx_.needs(AREA), pytest.mark.usefixtures("any_letters")]
 
 DROPPED_KEYS = {"pocket_feature", "gt_coords", "is_resolved", "frames_idx", "disto_cond", "disto_cond_mask"}
 
@@ -36,16 +36,12 @@ JOBS = fx_.names(AREA)
 @pytest.mark.parametrize("name", JOBS)
 def test_features_match_the_reference(name, ccd):
     got, fx = load(name, ccd)
-    keep = comparable_tokens(json.loads(str(fx["spec"])), got.features["asym_id"])
     produced = set(got.features)
     wanted = {k.removeprefix("feat.") for k in fx if k.startswith("feat.")} - DROPPED_KEYS
     assert produced == wanted
     for key in sorted(produced):
         want, have = ref(fx, key), got.features[key]
         assert have.shape == want.shape, f"{key}: {have.shape} != {want.shape}"
-        if key in {"msa", "deletion_value", "deletion_mean", "has_deletion", "profile"}:
-            axis = 0 if key == "profile" else -1
-            want, have = np.compress(keep, want, axis), np.compress(keep, have, axis)
         assert have.dtype == want.dtype, f"{key}: {have.dtype} != {want.dtype}"
         if np.issubdtype(have.dtype, np.floating) and key in {"deletion_value", "deletion_mean"}:
             # NumPy and Torch arctan can differ by one float32 ulp.

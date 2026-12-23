@@ -19,7 +19,7 @@ from mufold.models.alphafold2.data.features import (
 )
 from mufold.models.alphafold2.data.templates import stack_templates, template_features
 from mufold.msa import pairing_key, parse_fasta
-from mufold.requests import InputCapabilities, check_msa_rows
+from mufold.requests import InputCapabilities, check_msa
 
 if TYPE_CHECKING:
     from mufold.msa_server import ChainAlignments
@@ -133,8 +133,10 @@ def check_copies(chains: Sequence[Any]) -> None:
             )
 
 
-def _as_msa(msa: str | Msa) -> Msa:
-    return parse_a3m(msa) if isinstance(msa, str) else msa
+def as_msa(sequence: str, msa: str | Msa) -> Msa:
+    msa = parse_a3m(msa) if isinstance(msa, str) else msa
+    check_msa(sequence, msa.sequences)
+    return msa
 
 
 def _query_msa(sequence: str) -> Msa:
@@ -209,9 +211,7 @@ def chain_features(
     max_paired_hits: int = MAX_UNIPROT_HITS,
 ) -> FeatureDict:
     num_res = len(chain.sequence)
-    msas = [_as_msa(m) for m in chain.unpaired_msas] or [_query_msa(chain.sequence)]
-    for msa in msas:
-        check_msa_rows(chain.sequence, msa.sequences)
+    msas = [as_msa(chain.sequence, m) for m in chain.unpaired_msas] or [_query_msa(chain.sequence)]
     templates = chain.templates if chain.templates is not None else no_template_hits(num_res)
     features = {
         **make_sequence_features(chain.sequence, description, num_res),
@@ -219,8 +219,7 @@ def chain_features(
         **templates,
     }
     if paired:
-        msa = _query_msa(chain.sequence) if chain.paired_msa is None else _as_msa(chain.paired_msa)
-        check_msa_rows(chain.sequence, msa.sequences)
+        msa = _query_msa(chain.sequence) if chain.paired_msa is None else as_msa(chain.sequence, chain.paired_msa)
         features.update(_all_seq_features(msa, pairing, max_paired_hits))
     return features
 

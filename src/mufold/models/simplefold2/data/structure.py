@@ -29,11 +29,8 @@ from mufold.requests import InputCapabilities, NamedBond, collect_components
 
 __all__ = ["CAPABILITIES", "ChainSpec", "StructureBundle", "build_structure"]
 
-CAPABILITIES = InputCapabilities(
-    smiles=True, templates=False, cyclic=True, dna_letters="".join(DNA_1TO3), rna_letters="".join(RNA_1TO3)
-)
-
 _SEQ_TABLE: dict[str, dict[str, str]] = {"protein": PROTEIN_1TO3, "dna": DNA_1TO3, "rna": RNA_1TO3}
+CAPABILITIES = InputCapabilities(smiles=True, cyclic=True, letters=_SEQ_TABLE)
 _POLYMER_LINK: dict[str, tuple[str, str]] = {"protein": ("C", "N"), "dna": ("O3'", "P"), "rna": ("O3'", "P")}
 _STANDARD_BY_TYPE: dict[str, frozenset[str]] = {"protein": PROTEIN_STANDARD, "dna": DNA_STANDARD, "rna": RNA_STANDARD}
 
