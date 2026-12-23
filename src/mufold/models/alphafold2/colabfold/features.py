@@ -6,7 +6,7 @@ import numpy as np
 from mufold.models.alphafold2.common import residue_constants
 from mufold.models.alphafold2.config import Config
 from mufold.models.alphafold2.data import msa_pairing
-from mufold.models.alphafold2.data.features import make_msa_features, make_sequence_features, parse_a3m
+from mufold.models.alphafold2.data.features import make_msa_features, make_sequence_features
 from mufold.models.alphafold2.data.monomer import process_features
 from mufold.models.alphafold2.data.multimer import (
     MAX_TEMPLATES,
@@ -14,6 +14,7 @@ from mufold.models.alphafold2.data.multimer import (
     PDB_CHAIN_IDS,
     _is_homomer_or_monomer,
     add_assembly_features,
+    as_msa,
     check_copies,
     convert_monomer_features,
     crop_chains,
@@ -21,7 +22,6 @@ from mufold.models.alphafold2.data.multimer import (
     process_final,
     process_unmerged_features,
 )
-from mufold.requests import check_msa_rows
 
 __all__ = [
     "ColabFoldChain",
@@ -63,16 +63,10 @@ def _query_a3m(sequence: str, index: int) -> str:
     return f">{101 + index}\n{sequence}"
 
 
-def _msa_features(sequence: str, a3m: str) -> FeatureDict:
-    msa = parse_a3m(a3m)
-    check_msa_rows(sequence, msa.sequences)
-    return make_msa_features([msa], deduplicate=False)
-
-
 def _monomer_raw(sequence: str, a3m: str, templates: Mapping[str, np.ndarray] | None) -> FeatureDict:
     return {
         **make_sequence_features(sequence, "none", len(sequence)),
-        **_msa_features(sequence, a3m),
+        **make_msa_features([as_msa(sequence, a3m)], deduplicate=False),
         **(templates if templates is not None else mock_template(sequence)),
     }
 
@@ -105,7 +99,7 @@ def process_multimer_features(chains: Sequence[ColabFoldChain], *, min_num_seq: 
         key = (chain.sequence, chain.cyclic, id(chain.templates))
         if key not in per_sequence:
             query = _query_a3m(chain.sequence, len(per_sequence))
-            all_seq = _msa_features(chain.sequence, chain.paired or query)
+            all_seq = make_msa_features([as_msa(chain.sequence, chain.paired or query)], deduplicate=False)
             per_sequence[key] = {
                 **_monomer_raw(chain.sequence, chain.unpaired or query, chain.templates),
                 **{f"{k}_all_seq": v for k, v in all_seq.items()},

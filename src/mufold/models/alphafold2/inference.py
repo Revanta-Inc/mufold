@@ -38,6 +38,7 @@ from mufold.models.alphafold2.data.multimer import (
     CAPABILITIES,
     ChainInput,
     Pairing,
+    as_msa,
     build_features,
     chains_from_alignments,
     chains_from_job,
@@ -57,7 +58,7 @@ from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
 from mufold.prepared import PreparedJob
 from mufold.progress import run_stage
-from mufold.requests import check_msa_rows, expand_chain_ids
+from mufold.requests import expand_chain_ids
 from mufold.soft import (
     RoundedResidue,
     SoftInputs,
@@ -475,7 +476,7 @@ def _monomer_msas(sequence: str, msas: Sequence[str] | ChainAlignments | None, f
         texts = run_mmseqs2([sequence])
     else:
         texts = []
-    parsed = [raw_features.parse_a3m(t) for t in texts]
+    parsed = [as_msa(sequence, t) for t in texts]
     return parsed or [raw_features.Msa([sequence], [[0] * len(sequence)], ["query"])]
 
 
@@ -520,8 +521,6 @@ def _predict_monomer(
                 )
     else:
         msa_list = _monomer_msas(sequence, msas, fetch_msas)
-        for msa in msa_list:
-            check_msa_rows(sequence, msa.sequences)
         raw = {
             **raw_features.make_sequence_features(sequence, "query", len(sequence)),
             **raw_features.make_msa_features(msa_list),
@@ -677,6 +676,9 @@ def predict(
             f"pass seed={seed} to features_for_job"
         )
     seed = 0 if seed is None else seed
+    if not isinstance(sequences, Assembly | JobFeatures):
+        sequences = [sequences] if isinstance(sequences, str) else list(sequences)
+        CAPABILITIES.validate([Protein(s) for s in sequences])
     if shape.profile == "colabfold":
         deepmind_only = {
             "pad_to": pad_to is not None,
@@ -822,8 +824,7 @@ def predict(
         )
     if soft_inputs is not None:
         raise TypeError("soft_inputs requires a mufold.Assembly or JobFeatures")
-    seqs = [sequences] if isinstance(sequences, str) else list(sequences)
-    CAPABILITIES.validate([Protein(s) for s in seqs])
+    seqs = list(sequences)
     (chain_ids,) = expand_chain_ids([(None, len(seqs))])
     if shape.multimer:
         if isinstance(msas, ChainAlignments) or (isinstance(msas, Sequence) and msas and isinstance(msas[0], str)):

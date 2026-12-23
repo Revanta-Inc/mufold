@@ -210,9 +210,8 @@ def test_non_protein_chain_takes_no_msa():
         msa_features(np.zeros(2), np.arange(2), np.full(2, 2), {0: np.array([23, 25])}, {0: m})
 
 
-def test_msa_of_another_sequence_is_refused():
-    m = ChainMSA.from_rows([(None, "ACD"), (None, "AC-")])
-    for res_types, message in (([2, 6, 6], "first row"), ([2, 6], "2 residues but its MSA has 3 columns")):
-        n = len(res_types)
-        with pytest.raises(ValueError, match=message):
-            msa_features(np.zeros(n), np.arange(n), np.zeros(n), {0: np.array(res_types)}, {0: m})
+@pytest.mark.parametrize("res_types", [[2, 6, 6], [2, 6]])
+def test_msa_of_another_sequence_is_refused(res_types):
+    msa, n = ChainMSA.from_rows([(None, "ACD")]), len(res_types)
+    with pytest.raises(ValueError, match="is not its sequence"):
+        msa_features(np.zeros(n), np.arange(n), np.zeros(n), {0: np.array(res_types)}, {0: msa})
