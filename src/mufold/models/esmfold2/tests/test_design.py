@@ -286,6 +286,9 @@ def test_invalid_options_binders_and_modified_target_support(templates, features
         ({"plddt_token_atom": "token"}, "plddt_token_atom"),
         ({"lm_input": "argmax"}, "lm_input"),
         ({"lm_dropout": 1.0}, "lm_dropout"),
+        ({"lm_grad_scale": -0.1}, "lm_grad_scale"),
+        ({"lm_grad_scale": float("nan")}, "lm_grad_scale"),
+        ({"lm_grad_scale": True}, "lm_grad_scale"),
         ({"target_rows": np.arange(3, 8)}, "disjoint"),
     ):
         with pytest.raises(ValueError, match=msg):
@@ -435,3 +438,64 @@ def test_released_experimental_checkpoint_gives_a_gradient_and_apgm_descends(wei
     assert min(losses[1:]) < losses[0]
     assert losses[-1] < losses[0]
     assert best.shape == x.shape
+
+
+def test_esmc_straight_through_grad_scale_fp32_compute_and_default_dropout(features, on_cpu):
+    exp = design_model("experimental")
+    assert ESMFold2DesignLoss(exp, features, output_loss=PLDDTLoss(), kernel="xla").lm_dropout is None
+
+    kw: dict[str, Any] = {
+        "output_loss": BinderTargetContact() + WithinBinderContact(),
+        "lm_dropout": 0.0,
+        "kernel": "xla",
+    }
+    p_soft = soft_probabilities("WARCK")
+    p_hard = _oh("WARCK")
+    keys = jax.random.split(jax.random.key(5), 1)
+
+    loss_hard = ESMFold2DesignLoss(exp, features, lm_input="hard", **kw)
+    loss_soft = ESMFold2DesignLoss(exp, features, lm_input="soft", **kw)
+    loss_st = ESMFold2DesignLoss(exp, features, lm_input="straight_through", **kw)
+    loss_st_0 = ESMFold2DesignLoss(exp, features, lm_input="straight_through", lm_grad_scale=0.0, **kw)
+    loss_st_01 = ESMFold2DesignLoss(exp, features, lm_input="straight_through", lm_grad_scale=0.1, **kw)
+
+    # Straight-through keeps ESM-C's forward pass on-manifold (identical to hard) even for soft inputs.
+    (v_hard, _), g_hard = batch_value_and_grad(loss_hard, p_soft[None], keys)
+    (v_st, _), g_st = batch_value_and_grad(loss_st, p_soft[None], keys)
+    (v_st_0, _), g_st_0 = batch_value_and_grad(loss_st_0, p_soft[None], keys)
+    (v_st_01, _), g_st_01 = batch_value_and_grad(loss_st_01, p_soft[None], keys)
+    np.testing.assert_allclose(v_st, v_hard, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(v_st_0, v_hard, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(v_st_01, v_hard, rtol=1e-6, atol=1e-6)
+
+    # lm_grad_scale linearly scales only the ESM-C gradient component.
+    np.testing.assert_allclose(g_st_0, g_hard, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(g_st_01, g_hard + 0.1 * (g_st - g_hard), rtol=1e-5, atol=1e-6)
+    assert float(jnp.linalg.norm(g_st - g_hard)) > 0.1 * float(jnp.linalg.norm(g_st))
+
+    # At an exact one-hot sequence, straight_through and soft produce identical gradients.
+    (_, _), g_soft_oh = batch_value_and_grad(loss_soft, p_hard[None], keys)
+    (_, _), g_st_oh = batch_value_and_grad(loss_st, p_hard[None], keys)
+    np.testing.assert_allclose(g_st_oh, g_soft_oh, rtol=1e-5, atol=1e-6)
+
+    # Explicit precision="fp32" runs bf16 ESM-C weights in fp32 compute on all backends.
+    bf = jax.tree.map(lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x, exp.esmc)
+    bf_as_fp32 = jax.tree.map(lambda x: x.astype(jnp.float32) if eqx.is_inexact_array(x) else x, bf)
+    fp32_from_bf = lm_hidden_states(
+        bf,
+        features.lm_input_ids,
+        features.lm_sequence_id,
+        features.token_lm_index,
+        soft_tokens=features.lm_tokens(p_soft),
+        precision="fp32",
+    )
+    assert fp32_from_bf.dtype == jnp.float32
+    fp32_ref = lm_hidden_states(
+        bf_as_fp32,
+        features.lm_input_ids,
+        features.lm_sequence_id,
+        features.token_lm_index,
+        soft_tokens=features.lm_tokens(p_soft),
+        precision="fp32",
+    )
+    np.testing.assert_allclose(np.asarray(fp32_from_bf), np.asarray(fp32_ref), rtol=1e-5, atol=1e-5)

@@ -25,6 +25,7 @@ from mufold.soft import (
     inject_soft_sequence,
     straight_through_inputs,
 )
+from mufold.soft import straight_through as straight_through_probs
 
 __all__ = [
     "AA_RES_TYPES",
@@ -97,14 +98,21 @@ def soft_lm_tokens(
     probabilities: jax.Array | np.ndarray,
     *,
     soft: bool = True,
+    straight_through: bool = False,
 ) -> jax.Array:
-    """Build pure-JAX ESM-C inputs: hard token ids ``[Lm]`` or soft token weights ``[Lm, ESMC_VOCAB]``."""
+    """Build pure-JAX ESM-C inputs: hard token ids ``[Lm]`` or soft token weights ``[Lm, ESMC_VOCAB]``.
+
+    With ``soft=True, straight_through=True``, ESM-C sees rounded one-hot tokens in the forward pass while
+    retaining the straight-through gradient with respect to ``probabilities``.
+    """
     ids_in = jnp.asarray(lm_input_ids, dtype=jnp.int32)
     pos = jnp.asarray(lm_positions, dtype=jnp.int32)
     probs = jnp.asarray(probabilities)
     if not soft:
         ids = jnp.asarray(ESM_IDS, jnp.int32)[jax.lax.stop_gradient(probs.argmax(-1))]
         return ids_in.at[pos].set(ids)
+    if straight_through:
+        probs = straight_through_probs(probs)
     base = jax.nn.one_hot(ids_in, ESMC_VOCAB, dtype=probs.dtype)
     return base.at[pos].set(amino_acid_probabilities(probs))
 
@@ -308,10 +316,16 @@ class ESMFold2DesignFeatures(eqx.Module):
         f["intra_token_idx"] = self.intra_token_idx
         return f
 
-    def lm_tokens(self, probabilities: jax.Array, *, soft: bool = True) -> jax.Array:
+    def lm_tokens(self, probabilities: jax.Array, *, soft: bool = True, straight_through: bool = False) -> jax.Array:
         """The ESM-C input: ids `[Lm]` of the rounded sequence, or weights `[Lm, vocab]` with the binder soft."""
         self._check(probabilities)
-        return soft_lm_tokens(self.lm_input_ids, self.lm_binder_positions, probabilities, soft=soft)
+        return soft_lm_tokens(
+            self.lm_input_ids,
+            self.lm_binder_positions,
+            probabilities,
+            soft=soft,
+            straight_through=straight_through,
+        )
 
 
 def binder_rows_of_chain(job: JobFeatures, chain_id: str) -> np.ndarray:
