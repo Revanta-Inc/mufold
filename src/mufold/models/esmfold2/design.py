@@ -41,8 +41,18 @@ __all__ = [
 ]
 
 type Model = ESMFold2Experimental | ESMFold2
+type DesignLmInput = Literal["soft", "hard", "straight_through"]
 
 DESIGN_DEFAULTS = EvaluationOptions(recycling_steps=1, sampling_steps=20, num_samples=1)
+
+
+def _scale_gradient(x: jax.Array, scale: float) -> jax.Array:
+    """Identity in the forward pass; multiplies the backward cotangent by ``scale``."""
+    if scale == 1.0:
+        return x
+    if scale == 0.0:
+        return jax.lax.stop_gradient(x)
+    return scale * x + (1.0 - scale) * jax.lax.stop_gradient(x)
 
 
 def soft_alignment(model: Model) -> bool:
@@ -63,7 +73,8 @@ class ESMFold2DesignLoss(StructureDesignLoss):
     distogram_bins: jax.Array
     distogram_boundaries: jax.Array
     lm_dropout: float | None = eqx.field(static=True)
-    lm_input: Literal["soft", "hard"] = eqx.field(static=True)
+    lm_input: DesignLmInput = eqx.field(static=True)
+    lm_grad_scale: float = eqx.field(static=True)
     plddt_token_atom: Literal["ca", "contact"] = eqx.field(static=True)
     kernel: TriangleKernel = eqx.field(static=True)
     trunk_precision: Precision = eqx.field(static=True)
@@ -85,8 +96,9 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         plddt_token_atom: Literal["ca", "contact"] = "ca",
         kernel: TriangleKernel = "auto",
         trunk_precision: Precision | None = None,
-        lm_dropout: float | None = 0.5,
-        lm_input: Literal["soft", "hard"] = "hard",
+        lm_dropout: float | None = None,
+        lm_input: DesignLmInput = "hard",
+        lm_grad_scale: float = 1.0,
         evaluation: EvaluationOptions | None = None,
         gradients: GradientPolicy | None = None,
     ) -> None:
@@ -101,15 +113,18 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
         if plddt_token_atom not in ("ca", "contact"):
             raise ValueError("invalid plddt_token_atom")
-        if lm_input not in ("soft", "hard"):
-            raise ValueError("lm_input must be 'soft' or 'hard'")
+        if lm_input not in ("soft", "hard", "straight_through"):
+            raise ValueError("lm_input must be 'soft', 'hard', or 'straight_through'")
         if lm_dropout is not None and not 0.0 <= lm_dropout < 1.0:
             raise ValueError("lm_dropout must be None or in [0, 1)")
-        self.kernel, self.plddt_token_atom, self.lm_input, self.lm_dropout = (
+        if isinstance(lm_grad_scale, bool) or not np.isfinite(lm_grad_scale) or lm_grad_scale < 0.0:
+            raise ValueError("lm_grad_scale must be finite and nonnegative")
+        self.kernel, self.plddt_token_atom, self.lm_input, self.lm_dropout, self.lm_grad_scale = (
             kernel,
             plddt_token_atom,
             lm_input,
             lm_dropout,
+            float(lm_grad_scale),
         )
         self.trunk_precision = trunk_precision
         self.evaluation = evaluation_options(
@@ -197,19 +212,32 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         return f
 
     def language_model_states(self, sequence: jax.Array) -> jax.Array:
-        """ESM-C hidden states ``[n, layers + 1, d_model]`` of the design (soft tokens, or the rounded ids)."""
+        """ESM-C hidden states ``[n, layers + 1, d_model]`` of the design (hard ids, soft, or straight-through)."""
         assert self.model.esmc is not None
         feats = self.features
-        soft = self.lm_input == "soft"
-        return lm_hidden_states(
+        differentiable = self.lm_input != "hard"
+        if not differentiable:
+            return lm_hidden_states(
+                self.model.esmc,
+                feats.lm_tokens(sequence, soft=False),
+                feats.lm_sequence_id,
+                feats.token_lm_index,
+                remat=False,
+                soft_tokens=None,
+                precision=self.trunk_precision,
+            )
+        # Differentiating through 80-layer ESM-C in bf16 amplifies soft-input cotangents by >16x;
+        # run ESM-C compute in fp32 (weights stay bf16) when backpropagating through it.
+        states = lm_hidden_states(
             self.model.esmc,
-            feats.lm_input_ids if soft else feats.lm_tokens(sequence, soft=False),
+            feats.lm_input_ids,
             feats.lm_sequence_id,
             feats.token_lm_index,
-            remat=self.remat and soft,
-            soft_tokens=feats.lm_tokens(sequence) if soft else None,
-            precision=self.trunk_precision,
+            remat=self.remat,
+            soft_tokens=feats.lm_tokens(sequence, soft=True, straight_through=(self.lm_input == "straight_through")),
+            precision="fp32",
         )
+        return _scale_gradient(states, self.lm_grad_scale)
 
     def trunk_draws(self, key: jax.Array) -> TrunkDraws:
         """The trunk's random draws for one design (the LM dropout mask, the release recurrence's initial state)."""

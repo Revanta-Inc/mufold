@@ -25,15 +25,20 @@ def lm_hidden_states(
         table = esmc.embed.weight
         embeds = jnp.matmul(
             soft_tokens.astype(jnp.float32), table.astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
-        ).astype(table.dtype)
+        )
+        if precision != "fp32":
+            embeds = embeds.astype(table.dtype)
         input_ids, inputs_embeds = None, embeds[None]
+    esmc_precision: Precision | None = (
+        "fp32" if precision == "fp32" else (precision if default_precision(non_mlx="fp32") == "bf16" else None)
+    )
     out = esmc(
         input_ids=input_ids,
         inputs_embeds=inputs_embeds,
         sequence_id=lm_sequence_id[None],
         output_hidden_states=True,
         remat=remat,
-        precision=precision if default_precision(non_mlx="fp32") == "bf16" else None,
+        precision=esmc_precision,
     )
     assert isinstance(out, EsmcOutput)
     assert out.hidden_states is not None
