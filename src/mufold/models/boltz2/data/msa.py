@@ -203,15 +203,9 @@ def _chain_alignment(
     if msa is None:
         return dummy
     query = msa.residues[0].astype(np.int64)
-    if len(query) != len(residue_types):
-        raise ValueError(f"chain {asym_id} has {len(residue_types)} residues but its MSA has {len(query)} columns")
-    mismatch = residue_types != query
-    if (mismatch & (residue_types != _UNK) & (query != _UNK)).any():
+    if len(query) != len(residue_types) or np.any((residue_types != query) & (residue_types != _UNK) & (query != _UNK)):
         raise ValueError(f"the first row of chain {asym_id}'s MSA is not its sequence")
-    residues = msa.residues
-    if mismatch.any():
-        residues = residues.copy()
-        residues[0] = residue_types
+    residues = np.concatenate([residue_types[None].astype(msa.residues.dtype), msa.residues[1:]])
     return residues, msa.deletions, msa.keys
 
 

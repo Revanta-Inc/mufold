@@ -2,6 +2,8 @@ import gzip
 from importlib import import_module
 from pathlib import Path
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -19,15 +21,19 @@ from mufold import (
 )
 from mufold import cif as pdbx
 from mufold.job import has_chain_break, resolved_chain_ids
+from mufold.models.alphafold2.config import model_config as af2_model_config
 from mufold.models.alphafold2.data.multimer import build_features as af2_build_features
 from mufold.models.alphafold2.data.multimer import chains_from_job as af2_chains_from_job
+from mufold.models.alphafold2.model.embeddings import RelativeEncoding as AF2RelativeEncoding
 from mufold.models.boltz2.data.features import features_for_job as boltz2_features
 from mufold.models.esmfold2.data import features_for_job as esmfold2_features
 from mufold.models.mol1.data import features_for_job as mol1_features
 from mufold.models.opendde.data import features_for_job as opendde_features
 from mufold.models.promera.data import features_for_job as promera_features
+from mufold.models.promera.model.encoders import RelativePositionEncoder as PromeraRelPE
 from mufold.msa import has_pairing_keys, integer_key, paired_row_keys, pairing_key
 from mufold.msa_server import ChainAlignments
+from mufold.nn.alphafold3.embedders import RelativePositionEncoding as AF3RelPE
 from mufold.pdb import write_pdb
 from mufold.requests import InputCapabilities
 from mufold.tests._helpers import (
@@ -42,9 +48,14 @@ _PROT_A = "ACDEFGH"
 _PROT_B = "IKLMNPQ"
 # Mol1 stands in for Protenix2: they share a featurizer, and only Mol1's conformers are hosted.
 _HOSTED_PORTS = ("boltz2", "mol1", "opendde", "promera", "esmfold2")
+_PORTS = ALL_ATOM_FEATURIZERS | {
+    name: import_module(f"mufold.models.{name}").features_for_job
+    for name in ("alphafold2", "bioemu2", "nesso1", "simplefold2")
+}
+_TEMPLATE_ATOMS = synthetic_backbone_atoms(_PROT_A, chain_id="T")
 
 
-def test_job_chain_ids_normalization_and_validation():
+def test_job_chain_ids_and_ligand_codes():
     job = Assembly(
         [
             Protein(_PROT_A, ids="P"),
@@ -52,117 +63,80 @@ def test_job_chain_ids_normalization_and_validation():
             DNA("ACGT"),
             RNA("ACGU"),
             Ligand("CCD_NAG_BMA"),
-            Ligand(smiles="CCO", seed=3),
+            Ligand(smiles="c1cc[nH:1]c1", seed=3),
         ],
         bonds=[Bond(("P", 2, "SG"), ("A", 1, "CB"))],
     )
     assert resolved_chain_ids(job) == [("P",), ("A", "B"), ("C",), ("D",), ("E",), ("F",)]
-    assert job.components[4].ccd_codes == ("NAG", "BMA")
-    assert job.components[4].residues == ("NAG", "BMA")
+    assert job.components[4].ccd_codes == job.components[4].residues == ("NAG", "BMA")
     assert Ligand(("CCD_NAG_BMA",)).ccd_codes == ("NAG", "BMA")
     assert job.components[5].ccd_codes == ()
+    assert job.components[5].smiles == "c1cc[nH]c1"
     assert not has_chain_break(job.components[0])
     assert has_chain_break(Protein("ACDE:FGHI"))
 
-    with pytest.raises(ValueError, match="at least one component"):
-        Assembly([])
-    with pytest.raises(TypeError, match="Protein, DNA, RNA, or Ligand"):
-        Assembly(["not_an_entry"])  # ty: ignore[invalid-argument-type]
-    with pytest.raises(TypeError, match="A3M text"):
-        Protein(_PROT_A, unpaired_msa=Path("a.a3m"))  # ty: ignore[invalid-argument-type]
-    with pytest.raises(TypeError, match="A3M text"):
-        RNA("ACGU", unpaired_msa=Path("r.a3m"))  # ty: ignore[invalid-argument-type]
-    with pytest.raises(TypeError, match="Modification objects"):
-        Protein(_PROT_A, modifications=[(1, "SEP")])  # ty: ignore[invalid-argument-type]
-    with pytest.raises(ValueError, match="duplicate modification"):
-        Protein(_PROT_A, modifications=[Modification(1, "SEP"), Modification(1, "TPO")])
-    with pytest.raises(ValueError, match="unknown chain"):
-        Assembly([Protein(_PROT_A, ids="A")], bonds=[Bond(("A", 1, "CA"), ("Z", 1, "CA"))])
-    with pytest.raises(ValueError, match="chainbreaks"):
-        Assembly([Protein("ACD:EFG", ids="A")], bonds=[Bond(("A", 1, "CA"), ("A", 2, "CA"))])
-    assert Ligand(smiles="c1cc[nH:1]c1").smiles == "c1cc[nH]c1"
-    with pytest.raises(ValueError, match="more than one atom"):
-        Ligand(smiles="[CH3:1][CH2:1]O")
-    cys = Protein("GCG", ids="A")
-    with pytest.raises(ValueError, match="not a SMILES ligand"):
-        Assembly([cys, Ligand("ATP", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 1))])
-    with pytest.raises(ValueError, match="has atom map 2"):
-        Assembly([cys, Ligand(smiles="[CH3:1]CO", ids="L")], bonds=[Bond(("A", 2, "SG"), ("L", 1, 2))])
-    with pytest.raises(ValueError, match="exactly one"):
-        Ligand()
-    with pytest.raises(ValueError, match="exactly one"):
-        Ligand("ATP", smiles="CCO")
-    with pytest.raises(ValueError, match="invalid ligand CCD"):
-        Ligand("C1=CC=CC=C1")
+
+@pytest.mark.parametrize(
+    ("build", "message"),
+    [
+        (lambda: Assembly([]), "at least one component"),
+        (lambda: Assembly(["not_an_entry"]), "Protein, DNA, RNA, or Ligand"),
+        (lambda: Protein(_PROT_A, unpaired_msa=Path("a.a3m")), "A3M text"),
+        (lambda: RNA("ACGU", unpaired_msa=Path("r.a3m")), "A3M text"),
+        (lambda: Protein(_PROT_A, modifications=[(1, "SEP")]), "Modification objects"),
+        (lambda: Protein("ACD", modifications=[Modification(1, "SEP"), Modification(1, "TPO")]), "duplicate modif"),
+        (lambda: Protein("AC", cyclic=True), "at least 3 residues"),
+        (lambda: Protein("ACDE:FGHI", cyclic=True), "chain breaks"),
+        (lambda: Protein("ACD", templates=[Template(_TEMPLATE_ATOMS, "T")]), "outside the query"),
+        (lambda: Template(_TEMPLATE_ATOMS, "T", force=True), "threshold"),
+        *(
+            (lambda t=t: Template(_TEMPLATE_ATOMS, "T", threshold=t), "positive finite")
+            for t in (0.0, -1.5, float("nan"), float("inf"), True)
+        ),
+        (lambda: Template.from_bytes(b"hello", "T", "xyz"), "unsupported template format"),
+        (lambda: Ligand(), "exactly one"),
+        (lambda: Ligand("ATP", smiles="CCO"), "exactly one"),
+        (lambda: Ligand("C1=CC=CC=C1"), "invalid ligand CCD"),
+        (lambda: Ligand(smiles="[CH3:1][CH2:1]O"), "more than one atom"),
+        (lambda: _bonded(Ligand("ATP", ids="L"), ("L", 1, 1)), "not a SMILES ligand"),
+        (lambda: _bonded(Ligand(smiles="[CH3:1]CO", ids="L"), ("L", 1, 2)), "has atom map 2"),
+        (lambda: _bonded(Ligand("ATP", ids="L"), ("Z", 1, "CA")), "unknown chain"),
+        (lambda: Assembly([Protein("ACD:EFG", ids="A")], [Bond(("A", 1, "CA"), ("A", 2, "CA"))]), "chainbreaks"),
+    ],
+)
+def test_malformed_jobs_are_refused(build, message):
+    with pytest.raises((TypeError, ValueError), match=message):
+        build()
 
 
-def test_template_from_file_supports_pdb_cif_bcif_and_gzip(tmp_path: Path):
-    atoms = synthetic_backbone_atoms(_PROT_A, chain_id="T")
+def _bonded(ligand: Ligand, atom: tuple[str, int, str | int]) -> Assembly:
+    return Assembly([Protein("GCG", ids="A"), ligand], bonds=[Bond(("A", 2, "SG"), atom)])
 
-    pdb_path = tmp_path / "tmpl.pdb"
-    write_pdb(atoms, pdb_path)
 
-    cif_path = tmp_path / "tmpl.cif"
-    cif_file = pdbx.CIFFile()
-    pdbx.set_structure(cif_file, atoms)
-    cif_file.write(cif_path)
+def test_template_files_and_bytes_in_every_format(tmp_path: Path):
+    write_pdb(_TEMPLATE_ATOMS, tmp_path / "tmpl.pdb")
+    formats = {"pdb": ("pdb",)}
+    for suffix, file, aliases in (("cif", pdbx.CIFFile(), ("mmcif",)), ("bcif", pdbx.BinaryCIFFile(), ())):
+        pdbx.set_structure(file, _TEMPLATE_ATOMS)
+        file.write(tmp_path / f"tmpl.{suffix}")
+        packed = gzip.compress((tmp_path / f"tmpl.{suffix}").read_bytes())
+        for name in (suffix, *aliases):
+            (tmp_path / f"tmpl.{name}.gz").write_bytes(packed)
+            formats[f"{name}.gz"] = (f"{name}.gz", name)
+        formats[suffix] = (suffix, *aliases)
 
-    cif_gz_path = tmp_path / "tmpl.cif.gz"
-    with gzip.open(cif_gz_path, "wt") as handle:
-        handle.write(str(cif_file))
+    for suffix, names in formats.items():
+        path = tmp_path / f"tmpl.{suffix}"
+        loaded = [Template.from_bytes(path.read_bytes(), "T", fmt, name="tmpl") for fmt in names]
+        for template in (Template.from_file(path, "T"), *loaded):
+            assert (template.chain_id, template.name, len(template.atoms)) == ("T", "tmpl", len(_TEMPLATE_ATOMS))
+            np.testing.assert_allclose(template.atoms.coord, _TEMPLATE_ATOMS.coord, atol=1e-3)
 
-    mmcif_gz_path = tmp_path / "tmpl.mmcif.gz"
-    with gzip.open(mmcif_gz_path, "wt") as handle:
-        handle.write(str(cif_file))
 
-    bcif_path = tmp_path / "tmpl.bcif"
-    bcif_file = pdbx.BinaryCIFFile()
-    pdbx.set_structure(bcif_file, atoms)
-    bcif_file.write(bcif_path)
-
-    bcif_gz_path = tmp_path / "tmpl.bcif.gz"
-    with gzip.open(bcif_gz_path, "wb") as handle:
-        handle.write(bcif_path.read_bytes())
-
-    for path in (pdb_path, cif_path, cif_gz_path, mmcif_gz_path, bcif_path, bcif_gz_path):
-        tmpl = Template.from_file(path, "T")
-        assert tmpl.chain_id == "T"
-        assert tmpl.name == "tmpl"
-        assert len(tmpl.atoms) == len(atoms)
-        np.testing.assert_allclose(tmpl.atoms.coord, atoms.coord, atol=1e-3)
-
-    for path, fmt in (
-        (pdb_path, "pdb"),
-        (cif_path, "cif"),
-        (cif_path, "mmcif"),
-        (cif_gz_path, "cif.gz"),
-        (cif_gz_path, "cif"),
-        (mmcif_gz_path, "mmcif.gz"),
-        (bcif_path, "bcif"),
-        (bcif_gz_path, "bcif.gz"),
-        (bcif_gz_path, "bcif"),
-    ):
-        tmpl = Template.from_bytes(path.read_bytes(), "T", fmt, name="mem")
-        assert tmpl.chain_id == "T"
-        assert tmpl.name == "mem"
-        assert len(tmpl.atoms) == len(atoms)
-        np.testing.assert_allclose(tmpl.atoms.coord, atoms.coord, atol=1e-3)
-
-    with pytest.raises(ValueError, match="unsupported template format"):
-        Template.from_bytes(b"hello", "T", "xyz")  # ty: ignore[invalid-argument-type]
-
-    mapped = Template(atoms, "T", residue_map={1: 1, 2: 2})
-    assert mapped.residue_map is not None
+def test_template_residue_map_is_read_only():
+    template = Template(_TEMPLATE_ATOMS, "T", residue_map={1: 1, 2: 2})
     with pytest.raises(TypeError):
-        mapped.residue_map[3] = 2  # ty: ignore[invalid-assignment]
-
-    with pytest.raises(ValueError, match="threshold"):
-        Template(atoms, "T", force=True)
-    for bad in (0.0, -1.5, float("nan"), float("inf"), True):
-        with pytest.raises(ValueError, match="positive finite"):
-            Template(atoms, "T", threshold=bad)
-    with pytest.raises(ValueError, match="outside the query"):
-        Protein("ACD", templates=[Template(atoms, "T")])
+        template.residue_map[3] = 2  # ty: ignore[invalid-assignment]
 
 
 def test_fetch_msas_fills_missing_proteins_preserves_explicit_empty_and_refuses_breaks(monkeypatch):
@@ -270,118 +244,52 @@ def test_single_mixed_job_featurizes_across_all_atom_ports():
         assert "XET" in set(prepared.atom_array.res_name.tolist()), name
 
 
+def _residue_rows(job: Assembly) -> dict[str, np.ndarray]:
+    """[row, token] per port: whether the paired alignment has a residue there, not a gap."""
+    chains, mode = af2_chains_from_job(job)
+    split = {"msa_pair_as_unpair": False}
+    return {
+        "boltz2": boltz2_features(job, seed=0, augment=False).features["msa_paired"] != 0,
+        "promera": promera_features(job, rng=np.random.RandomState(0)).features["msa_paired"] != 0,
+        "mol1": mol1_features(job, ref_pos_augment=False, **split).features["msa"] != 31,
+        "opendde": opendde_features(job, rng=np.random.default_rng(0), **split).features["msa"].argmax(-1) != 31,
+        "esmfold2": esmfold2_features(job).features["msa"] != 1,
+        "alphafold2": af2_build_features(chains, pairing=mode)["msa"] != 21,
+    }
+
+
 @pytest.mark.parametrize(
-    ("header_a", "header_b"),
+    ("queries", "hits"),
     [
-        ("UniRef100_A1_1/", "UniRef100_B1_1/"),
-        ("hitA key=7", "hitB key=7"),
-        ("hitA key=0", "hitB key=0"),
-        ("tr|P00001|P1_HUMAN", "tr|P00002|P2_HUMAN"),
-        ("raw_hit_a", "raw_hit_b"),
+        (("q", "q"), ("UniRef100_A1_1/", "UniRef100_B1_1/")),
+        (("q", "q"), ("hitA key=7", "hitB key=7")),
+        (("q", "q"), ("hitA key=0", "hitB key=0")),
+        (("q", "q"), ("tr|P00001|P1_HUMAN", "tr|P00002|P2_HUMAN")),
+        (("q", "q"), ("raw_hit_a", "raw_hit_b")),
+        (("sp|P00001|QA_HUMAN", "sp|P00002|QB_HUMAN"), ("tr|P00011|H1_ECOLI", "tr|P00012|H2_ECOLI")),
+        (("q", "q", "q"), ("UniRef100_A1_1/", "UniRef100_B1_1/", "UniRef100_C1_1/")),
+        (("sp|P1|A_HUMAN", "sp|P2|B_HUMAN", "q"), [f"UniRef100_{c}_99999999999/" for c in "ABC"]),
     ],
 )
-def test_paired_msa_formats_pair_across_ports(header_a: str, header_b: str):
-    hit_a = "ACDEFGK"
-    hit_b = "IKLMNPE"
-    paired_a = f">query\n{_PROT_A}\n>{header_a}\n{hit_a}\n"
-    paired_b = f">query\n{_PROT_B}\n>{header_b}\n{hit_b}\n"
+def test_paired_hits_share_a_row_in_every_port(queries, hits):
+    chains = [(_PROT_A, "ACDEFGK"), (_PROT_B, "IKLMNPE"), ("RSTVWYA", "-------")]
     job = Assembly(
         [
-            Protein(_PROT_A, ids="A", paired_msa=paired_a),
-            Protein(_PROT_B, ids="B", paired_msa=paired_b),
-        ],
+            Protein(own, paired_msa=f">{query}\n{own}\n>{hit}\n{row}\n")
+            for (own, row), query, hit in zip(chains, queries, hits, strict=False)
+        ]
     )
-
-    boltz = boltz2_features(job, seed=0, augment=False)
-    assert boltz.features["msa_paired"].shape[0] >= 2
-    assert bool(boltz.features["msa_paired"][1, 0])
-    assert bool(boltz.features["msa_paired"][1, len(_PROT_A)])
-
-    mol1 = mol1_features(job, ref_pos_augment=False, msa_pair_as_unpair=False)
-    assert mol1.features["msa"].shape[0] == 2
-    assert int(mol1.features["msa"][1, len(_PROT_A) - 1]) != 31
-    assert int(mol1.features["msa"][1, len(_PROT_A) + len(_PROT_B) - 1]) != 31
-
-    opendde = opendde_features(job, rng=np.random.default_rng(0), msa_pair_as_unpair=False)
-    assert opendde.features["msa"].shape[0] == 2
-    assert int(np.argmax(opendde.features["msa"][1, len(_PROT_A) - 1])) != 31
-    assert int(np.argmax(opendde.features["msa"][1, len(_PROT_A) + len(_PROT_B) - 1])) != 31
-
-    promera = promera_features(job, rng=np.random.RandomState(0))
-    assert promera.features["msa_paired"].shape[0] >= 2
-    assert bool(promera.features["msa_paired"][1, 0])
-    assert bool(promera.features["msa_paired"][1, len(_PROT_A)])
-
-    esmfold2 = esmfold2_features(job)
-    assert esmfold2.features["msa"].shape[0] == 2
-    assert int(esmfold2.features["msa"][1, 0]) != 1
-    assert int(esmfold2.features["msa"][1, len(_PROT_A)]) != 1
-
-    af2_chains, af2_pairing = af2_chains_from_job(job)
-    af2_feats = af2_build_features(af2_chains, pairing=af2_pairing)
-    assert int(af2_feats["msa"][1, len(_PROT_A) - 1]) != 21
-    assert int(af2_feats["msa"][1, len(_PROT_A) + len(_PROT_B) - 1]) != 21
+    for port, rows in _residue_rows(job).items():
+        assert rows[1, ::7].tolist() == [True, True, False][: len(hits)], port
+        assert port not in ("mol1", "opendde", "esmfold2") or len(rows) == 2, port
 
 
-def test_three_chain_gap_rows_query_species_large_keys_and_empty_a3ms():
-    seq_c = "RSTVWYA"
-    paired_a = f">sp|P00001|QA_HUMAN\n{_PROT_A}\n>UniRef100_A1_99999999999/\nACDEFGK\n>tr|P00001|P1_HUMAN\nACDEFGR\n"
-    paired_b = f">sp|P00002|QB_HUMAN\n{_PROT_B}\n>UniRef100_B1_99999999999/\nIKLMNPE\n>tr|P00002|P2_HUMAN\nIKLMNPR\n"
-    paired_c = f">query\n{seq_c}\n>UniRef100_C1_99999999999/\n-------\n>UniRef100_C2_2/\n-------\n"
+def test_blank_msas_count_as_none():
     job = Assembly(
-        [
-            Protein(_PROT_A, ids="A", paired_msa=paired_a),
-            Protein(_PROT_B, ids="B", paired_msa=paired_b),
-            Protein(seq_c, ids="C", paired_msa=paired_c),
-        ],
+        [Protein(_PROT_A, paired_msa=""), Protein(_PROT_B, unpaired_msa="  \n"), RNA("ACGU", unpaired_msa=" \n")]
     )
-    boltz = boltz2_features(job, seed=0, augment=False)
-    assert boltz.features["msa_paired"].shape[0] >= 3
-    mol1 = mol1_features(job, ref_pos_augment=False, msa_pair_as_unpair=False)
-    assert mol1.features["msa"].shape[0] == 3
-    opendde = opendde_features(job, rng=np.random.default_rng(0), msa_pair_as_unpair=False)
-    assert opendde.features["msa"].shape[0] == 3
-    promera = promera_features(job, rng=np.random.RandomState(0))
-    c_start = len(_PROT_A) + len(_PROT_B)
-    assert bool(promera.features["msa_paired"][1, 0])
-    assert bool(promera.features["msa_paired"][1, len(_PROT_A)])
-    assert not bool(promera.features["msa_paired"][1, c_start])
-    esm = esmfold2_features(job)
-    assert esm.features["msa"].shape[0] >= 3
-
-    af2_gap_job = Assembly(
-        [
-            Protein(_PROT_A, ids="A", paired_msa=f">query\n{_PROT_A}\n>UniRef100_A1_1/\nACDEFGK\n"),
-            Protein(_PROT_B, ids="B", paired_msa=f">query\n{_PROT_B}\n>UniRef100_B1_1/\nIKLMNPE\n"),
-            Protein(seq_c, ids="C", paired_msa=f">query\n{seq_c}\n>UniRef100_C1_1/\n-------\n"),
-        ],
-    )
-    chains, mode = af2_chains_from_job(af2_gap_job)
-    af2_out = af2_build_features(chains, pairing=mode)
-    assert int(af2_out["msa"][1, 0]) != 21
-    assert int(af2_out["msa"][1, len(_PROT_A)]) != 21
-
-    af2_query_species = Assembly(
-        [
-            Protein(_PROT_A, ids="A", paired_msa=f">sp|P00001|QA_HUMAN\n{_PROT_A}\n>tr|P00011|H1_ECOLI\nACDEFGK\n"),
-            Protein(_PROT_B, ids="B", paired_msa=f">sp|P00002|QB_HUMAN\n{_PROT_B}\n>tr|P00012|H2_ECOLI\nIKLMNPE\n"),
-        ],
-    )
-    chains_sp, mode_sp = af2_chains_from_job(af2_query_species)
-    assert mode_sp == "species"
-    af2_sp_out = af2_build_features(chains_sp, pairing=mode_sp)
-    assert int(af2_sp_out["msa"][1, 0]) != 21
-    assert int(af2_sp_out["msa"][1, len(_PROT_A)]) != 21
-
-    empty_a3m_job = Assembly(
-        [
-            Protein(_PROT_A, ids="A", paired_msa=""),
-            Protein(_PROT_B, ids="B", unpaired_msa="   \n"),
-            RNA("ACGU", ids="R", unpaired_msa="  \n"),
-        ],
-    )
-    assert promera_features(empty_a3m_job, rng=np.random.RandomState(0)).n_token == len(_PROT_A) + len(_PROT_B) + 4
-    assert boltz2_features(empty_a3m_job, seed=0, augment=False).n_token == len(_PROT_A) + len(_PROT_B) + 4
+    for name, prepared in featurize_all_atom_ports(job, ports=_HOSTED_PORTS).items():
+        assert prepared.n_token == 18, name
 
 
 def test_boltz2_templates_and_identical_sequence_polymers_and_promera_np_epitopes():
@@ -437,99 +345,54 @@ def test_single_template_job_featurizes_across_template_ports():
     assert bool(af2_feats["template_all_atom_mask"].any())
 
 
+_FOREIGN_MSA = Protein(_PROT_A, unpaired_msa=f">q\n{_PROT_B}\n")
+
+
 @pytest.mark.parametrize(
-    ("entry", "message"),
+    ("entry", "ports", "message"),
     [
-        (Protein("mkt"), "unsupported letters 'kmt'"),
-        (Protein("MKUB"), "unsupported letters 'BU'"),
-        (DNA("ACGU"), "unsupported letters 'U'"),
-        (RNA("ACGT"), "unsupported letters 'T'"),
-        (Protein("MKT", unpaired_msa="query.a3m"), "not its path"),
-        (Protein("MKT", unpaired_msa=">q\nMKT\n>h\nMK\n"), "MSA row 2 has 2 columns but the sequence has 3"),
-        (Protein("MKT", paired_msa=">q\nMWT\n"), "1 of 3 positions differ .position 2: 'W' in the MSA, 'K' in"),
-        (Protein("MKT", unpaired_msa=">q\nM-T\n"), "position 2: '-'"),
-        (RNA("ACGU", unpaired_msa=">q\nACGA\n"), "position 4"),
+        (_FOREIGN_MSA, _PORTS.keys() - {"nesso1"}, "MSA's first row .* residue 1 is 'I', not 'A'"),
+        (_FOREIGN_MSA, ("nesso1",), "MSA inputs are not supported"),
+        (Protein("MKT", paired_msa=">q\nM-T\n"), ("mol1",), "residue 2 is '-', not 'K'"),
+        (Protein("MKT", unpaired_msa=">q\nMKT\n>h\nMK\n"), ("mol1",), r"rows of \[2\] columns"),
+        (Protein("MKT", unpaired_msa="query.a3m"), ("mol1",), "not its path"),
+        (RNA("ACGU", unpaired_msa=">q\nACGU\n"), ("boltz2", "esmfold2"), "RNA MSA"),
+        (Protein("mkU"), _PORTS, "unsupported letters 'Ukm'"),
+        (RNA("ACGT"), ("boltz2", "mol1"), "unsupported letters 'T'"),
+        (Protein("ACDE:FGHI"), _PORTS.keys() - {"esmfold2"}, "chain breaks"),
+        (Protein(_PROT_A, templates=[synthetic_backbone_template(_PROT_A)]), ("promera", "esmfold2"), "template"),
+        (Protein(_PROT_A, modifications=[Modification(1, "MSE")]), ("alphafold2",), "modifications"),
+        (Ligand("ATP"), ("alphafold2",), "ligand"),
+        (DNA("ACGT"), ("alphafold2",), "dna"),
     ],
 )
-def test_unreadable_sequences_and_foreign_msas_are_refused(entry, message):
-    with pytest.raises(ValueError, match=message):
-        InputCapabilities(rna_msa=True).validate([entry])
+def test_unsupported_input_is_refused(entry, ports, message):
+    for port in ports:
+        with pytest.raises(ValueError, match=message):
+            _PORTS[port](Assembly([entry]))
 
 
-def test_msa_query_may_use_unknown_letters_insertions_and_t_for_u():
+def test_alphafold2_refuses_bonds():
+    chains = [Protein(_PROT_A, ids="A"), Protein(_PROT_B, ids="B")]
+    with pytest.raises(ValueError, match="covalent bonds"):
+        af2_chains_from_job(Assembly(chains, bonds=[Bond(("A", 1, "CA"), ("B", 1, "CA"))]))
+
+
+def test_msa_query_may_differ_at_unknown_letters():
     InputCapabilities(rna_msa=True, chain_breaks=True).validate(
-        [
-            Protein("MXTC", unpaired_msa=">q\nMKTU\n>h\nMaaK.T-\n", paired_msa=" \n"),
-            Protein("MK:T", unpaired_msa=">q\nMK-T\n"),
-            RNA("ACGU", unpaired_msa=">q\nACGT\n"),
-        ]
+        [Protein("MX:C", unpaired_msa=">q\nMK-U\n>h\nMaaK.-T\n"), RNA("ACGU", unpaired_msa=">q\nACGT\n")]
     )
 
 
-@pytest.mark.parametrize("port", [*ALL_ATOM_FEATURIZERS, "alphafold2", "simplefold2", "bioemu2", "nesso1"])
-def test_every_port_checks_its_msa(port):
-    featurize = ALL_ATOM_FEATURIZERS.get(port) or import_module(f"mufold.models.{port}").features_for_job
-    job = Assembly([Protein(_PROT_A, unpaired_msa=f">q\n{_PROT_B}\n"), *([Ligand("ATP")] * (port == "nesso1"))])
-    with pytest.raises(ValueError, match="MSA inputs are not supported" if port == "nesso1" else "MSA's first row"):
-        featurize(job)
-
-
-def test_capability_rejections_across_ports():
-    tmpl_job = Assembly([Protein(_PROT_A, ids="A", templates=[synthetic_backbone_template(_PROT_A)])])
-    for port in ("promera", "esmfold2"):
-        with pytest.raises(ValueError, match="template"):
-            ALL_ATOM_FEATURIZERS[port](tmpl_job)
-
-    rna_msa_job = Assembly([RNA("ACGU", ids="R", unpaired_msa=">q\nACGU\n>h1\nACGA\n")])
-    for port in ("boltz2", "esmfold2"):
-        with pytest.raises(ValueError, match="RNA MSA"):
-            ALL_ATOM_FEATURIZERS[port](rna_msa_job)
-
-    cb_job = Assembly([Protein("ACDE:FGHI", ids="A")])
-    assert ALL_ATOM_FEATURIZERS["esmfold2"](cb_job).n_token == 8
-    for fn in (
-        *(ALL_ATOM_FEATURIZERS[p] for p in ("boltz2", "protenix2", "mol1", "opendde", "promera")),
-        af2_chains_from_job,
-    ):
-        with pytest.raises(ValueError, match="chain breaks"):
-            fn(cb_job)
-
-    with pytest.raises(ValueError, match="ligand"):
-        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A"), Ligand("ATP", ids="B")]))
-    with pytest.raises(ValueError, match="dna"):
-        af2_chains_from_job(Assembly([DNA("ACGT", ids="A")]))
-    with pytest.raises(ValueError, match="modifications"):
-        af2_chains_from_job(Assembly([Protein(_PROT_A, ids="A", modifications=[Modification(1, "MSE")])]))
-    with pytest.raises(ValueError, match="covalent bonds"):
-        af2_chains_from_job(
-            Assembly(
-                [Protein(_PROT_A, ids="A"), Protein(_PROT_B, ids="B")],
-                bonds=[Bond(("A", 1, "CA"), ("B", 1, "CA"))],
-            )
-        )
-
-
 def test_cyclic_polymers_across_all_ports():
-    import jax
-    import jax.numpy as jnp
-
     from mufold.models.alphafold2.colabfold.config import model_config as cf_model_config
     from mufold.models.alphafold2.colabfold.features import ColabFoldChain
     from mufold.models.alphafold2.colabfold.features import monomer_features as cf_monomer_features
     from mufold.models.alphafold2.colabfold.features import process_multimer_features as cf_multimer_features
-    from mufold.models.alphafold2.config import model_config as af2_model_config
     from mufold.models.alphafold2.inference import features_for_job as af2_features_for_job
-    from mufold.models.alphafold2.model.embeddings import RelativeEncoding as AF2RelativeEncoding
     from mufold.models.opendde.data.features import pad_features as opendde_pad
     from mufold.models.promera.data.features import pad_features as promera_pad
-    from mufold.models.promera.model.encoders import RelativePositionEncoder as PromeraRelPE
     from mufold.models.protenix2.data.features import pad_features as protenix_pad
-    from mufold.nn.alphafold3.embedders import RelativePositionEncoding as AF3RelPE
-
-    with pytest.raises(ValueError, match="at least 3 residues"):
-        Protein("AC", cyclic=True)
-    with pytest.raises(ValueError, match="chain breaks"):
-        Protein("ACDE:FGHI", cyclic=True)
 
     seq = "ACDEFGH"
     n = len(seq)
@@ -632,53 +495,32 @@ def test_cyclic_polymers_across_all_ports():
     assert dna_by_port["promera"].features["token_bonds"][0, 3] == 1
     assert dna_by_port["esmfold2"].features["token_bonds"][0, 3, 0] == 1.0
 
-    # Model-level circular rel_pos wrapping: chain A (cyclic) wraps (1, n) -> +1, chain B (linear) stays unwrapped.
+
+def test_relative_positions_wrap_around_cyclic_chains():
+    n = 7
+    pair = np.repeat([0, 1], n)
+    linear = {
+        "asym_id": pair,
+        "entity_id": pair,
+        "residue_index": np.tile(np.arange(1, n + 1), 2),
+        "token_index": np.arange(2 * n),
+        "sym_id": np.zeros(2 * n, np.int32),
+    }
+    linear = {k: jnp.asarray(v) for k, v in linear.items()}
+    cyclic = linear | {"cyclic_period": jnp.asarray(np.repeat([n, 0], n))}
     key = jax.random.key(0)
-    asym = jnp.array([0] * n + [1] * n)
-    res_idx = jnp.array(list(range(1, n + 1)) + list(range(1, n + 1)))
-    ent = jnp.array([0] * n + [1] * n)
-    tok = jnp.arange(2 * n)
-    sym = jnp.zeros(2 * n, dtype=jnp.int32)
-    cyc = jnp.array([n] * n + [0] * n, dtype=jnp.int32)
-    zeros = jnp.zeros(2 * n, dtype=jnp.int32)
-    base_batch = {"asym_id": asym, "residue_index": res_idx, "entity_id": ent, "token_index": tok, "sym_id": sym}
+    af2_config = af2_model_config("model_1_multimer_v3").model.embeddings_and_evoformer
+    af3, af2 = AF3RelPE(key=key, c_z=8), AF2RelativeEncoding(af2_config, key=key)
+    encoders = {"af3": af3.from_batch, "promera": PromeraRelPE(8, key=key), "af2": lambda b: af2(b, jnp.float32)}
+    for name, encode in encoders.items():
+        out = encode(cyclic)
+        np.testing.assert_allclose(out[0, n - 1], out[1, 0], atol=1e-5, err_msg=name)  # 1 - n wraps to +1
+        assert not np.allclose(out[n, 2 * n - 1], out[n + 1, n], atol=1e-5), name
+        zero_period = linear | {"cyclic_period": jnp.zeros(2 * n, jnp.int32)}
+        np.testing.assert_array_equal(encode(zero_period), encode(linear), err_msg=name)
 
-    af3_relpe = AF3RelPE(key=key, c_z=8)
-    out_cyc = af3_relpe.from_batch(base_batch | {"cyclic_period": cyc})
-    out_feat = af3_relpe(af3_relpe.features(base_batch | {"cyclic_period": cyc}))
-    np.testing.assert_allclose(out_cyc, out_feat, atol=1e-5)
-    # Row-slabbed from_ids matches full from_batch slice.
-    slab = af3_relpe.from_ids(
-        asym,
-        res_idx,
-        ent,
-        tok,
-        sym,
-        cyclic_period=cyc,
-        row_asym_id=asym[:4],
-        row_residue_index=res_idx[:4],
-        row_entity_id=ent[:4],
-        row_token_index=tok[:4],
-        row_sym_id=sym[:4],
-        row_cyclic_period=cyc[:4],
-    )
-    np.testing.assert_allclose(slab, out_cyc[:4], atol=1e-5)
-    np.testing.assert_allclose(out_cyc[0, n - 1], out_cyc[1, 0], atol=1e-5)  # cyclic wrap: 1 - n == +1
-    assert not np.allclose(out_cyc[n, 2 * n - 1], out_cyc[n + 1, n], atol=1e-5)  # linear chain unwrapped
-    np.testing.assert_array_equal(
-        af3_relpe.from_batch(base_batch | {"cyclic_period": zeros}), af3_relpe.from_batch(base_batch)
-    )
-
-    pm_relpe = PromeraRelPE(8, key=key)
-    pm_out = pm_relpe(base_batch | {"cyclic_period": cyc})
-    np.testing.assert_allclose(pm_out[0, n - 1], pm_out[1, 0], atol=1e-5)
-    assert not np.allclose(pm_out[n, 2 * n - 1], pm_out[n + 1, n], atol=1e-5)
-    np.testing.assert_array_equal(pm_relpe(base_batch | {"cyclic_period": zeros}), pm_relpe(base_batch))
-
-    af2_relpe = AF2RelativeEncoding(af2_model_config("model_1_multimer_v3").model.embeddings_and_evoformer, key=key)
-    af2_out = af2_relpe(base_batch | {"cyclic_period": cyc}, jnp.float32)
-    np.testing.assert_allclose(af2_out[0, n - 1], af2_out[1, 0], atol=1e-5)
-    assert not np.allclose(af2_out[n, 2 * n - 1], af2_out[n + 1, n], atol=1e-5)
-    np.testing.assert_array_equal(
-        af2_relpe(base_batch | {"cyclic_period": zeros}, jnp.float32), af2_relpe(base_batch, jnp.float32)
-    )
+    full = af3.from_batch(cyclic)
+    np.testing.assert_allclose(af3(af3.features(cyclic)), full, atol=1e-5)
+    ids = ("asym_id", "residue_index", "entity_id", "token_index", "sym_id", "cyclic_period")
+    rows = af3.from_ids(**{k: cyclic[k] for k in ids}, **{f"row_{k}": cyclic[k][:4] for k in ids})
+    np.testing.assert_allclose(rows, full[:4], atol=1e-5)

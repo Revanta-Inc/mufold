@@ -15,7 +15,7 @@ AREA = "lm"
 N_STATES, WIDTH = 3, 4
 FEATURES = ("input_ids", "asym_id", "residue_index", "mol_type", "token_attention_mask")
 
-pytestmark = fx_.needs(AREA)
+pytestmark = [fx_.needs(AREA), pytest.mark.usefixtures("any_letters")]
 
 CASES = fx_.names(AREA)
 
