@@ -1,5 +1,6 @@
 """Regression tests for shared chunking, pair-bias projection, and large-N pair scaling."""
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -55,6 +56,33 @@ def test_project_pair_bias_chunked_matches_unchunked():
     ref = project_pair_bias(z, norm_z, lin_z, heads_first=True)
     got = project_pair_bias(z, norm_z, lin_z, heads_first=True, row_chunk=4)
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=1e-5, rtol=1e-5)
+
+
+def test_pair_bias_gradient_in_a_block_scan_stacks_no_pair_residuals():
+    n, c_z, n_blocks = 9, 16, 3
+    norm_z = LayerNorm(c_z)
+    weights = jax.random.normal(jax.random.key(5), (n_blocks, 4, c_z))
+    lin_z = linear(c_z, 4, jax.random.key(4))
+
+    def loss(z):
+        def block(a, weight):
+            bias = project_pair_bias(z, norm_z, eqx.tree_at(lambda m: m.weight, lin_z, weight))
+            return jnp.tanh(a + bias.mean()), None
+
+        return jax.lax.scan(block, jnp.float32(0.0), weights)[0]
+
+    def scans(jaxpr):
+        for eqn in jaxpr.eqns:
+            if eqn.primitive.name == "scan":
+                yield eqn
+            for sub in jax.tree.leaves(list(eqn.params.values()), is_leaf=lambda p: hasattr(p, "jaxpr")):
+                if hasattr(sub, "jaxpr"):
+                    yield from scans(sub.jaxpr)
+
+    z = jax.random.normal(jax.random.key(3), (n, n, c_z))
+    found = list(scans(jax.make_jaxpr(jax.grad(loss))(z).jaxpr))
+    assert found
+    assert (n_blocks, n, n, c_z) not in {var.aval.shape for eqn in found for var in eqn.outvars}
 
 
 def test_outer_product_mean_add_to_matches_out_of_place():

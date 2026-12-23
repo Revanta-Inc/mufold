@@ -254,27 +254,34 @@ def project_pair_bias(
     eff_dtype = (
         out_dtype if out_dtype is not None else (compute_dtype() or jnp.result_type(z.dtype, lin_z.weight.dtype))
     )
-    if (
-        z.ndim >= 3
-        and norm_z.weight is not None
-        and lin_z.bias is None
-        and lin_z.precision is None
-        and jax.config.jax_default_matmul_precision is None
-    ):
-        return hpf_jax.pair_bias_projection(
-            z,
-            norm_z.weight,
-            norm_z.bias,
-            lin_z.weight,
-            eps=norm_z.eps,
-            out_dtype=eff_dtype,
-            heads_first=heads_first,
-            row_chunk=row_chunk,
-        )
-    out = lin_z(norm_z(z))
-    if out_dtype is not None and out.dtype != out_dtype:
-        out = out.astype(out_dtype)
-    return jnp.moveaxis(out, -1, -3) if heads_first else out
+
+    def project(z: Array) -> Array:
+        if (
+            z.ndim >= 3
+            and norm_z.weight is not None
+            and lin_z.bias is None
+            and lin_z.precision is None
+            and jax.config.jax_default_matmul_precision is None
+        ):
+            return hpf_jax.pair_bias_projection(
+                z,
+                norm_z.weight,
+                norm_z.bias,
+                lin_z.weight,
+                eps=norm_z.eps,
+                out_dtype=eff_dtype,
+                heads_first=heads_first,
+                row_chunk=row_chunk,
+            )
+        out = lin_z(norm_z(z))
+        if out_dtype is not None and out.dtype != out_dtype:
+            out = out.astype(out_dtype)
+        return jnp.moveaxis(out, -1, -3) if heads_first else out
+
+    if hpf_jax.is_differentiating():
+        # Inside a block scan, JAX 0.12.2 stacks the norm's pair-sized residuals once per block. Keep only `z`.
+        return jax.checkpoint(project, prevent_cse=False)(z)
+    return project(z)
 
 
 class AttentionPairBias(eqx.Module):
