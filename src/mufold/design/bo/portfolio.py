@@ -33,6 +33,7 @@ __all__ = [
     "raw_chem_dist",
     "sample_pareto_slot_weights",
     "seq_hash_pair",
+    "utopia_distance",
 ]
 
 
@@ -152,6 +153,11 @@ def compute_objective_scales(objs: np.ndarray) -> tuple[np.ndarray, np.ndarray, 
 def normalize_objectives(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.ndarray:
     """Map objectives into normalized ``[0, 1]`` coordinates relative to ``(lo, ref)``."""
     return (np.asarray(objs, dtype=np.float64) - lo[None, :]) / np.maximum(ref - lo, 1e-12)[None, :]
+
+
+def utopia_distance(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Distance of each row from the ideal point, unchanged when any objective is rescaled."""
+    return np.linalg.norm(normalize_objectives(objs, lo, ref), axis=1)
 
 
 def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
@@ -523,12 +529,14 @@ class IncumbentTracker:
     """Three-layer noise-robust incumbent tracker (``UCB_inc`` + CRN replication + final tournament).
 
     A design is feasible while every evaluation of it has been. Rankings put feasible designs first, then the rest by
-    violation in units of ``constraint_scale``.
+    violation in units of ``constraint_scale``. Within each group they go by loss, or with ``bounds = (lo, ref)`` by
+    :func:`utopia_distance`; noise and spread are given in those units too.
     """
 
     def __init__(self, L: int, L_pad: int) -> None:
         self.L, self.L_pad = L, L_pad
         self.constraint_scale: np.ndarray = np.ones(0)
+        self.bounds: tuple[np.ndarray, np.ndarray] | None = None
         self.by_hash: dict[tuple[int, int], dict[str, Any]] = {}
         self.pending_verify_seq: np.ndarray | None = None
         self.pending_verify_hash: tuple[int, int] | None = None
@@ -542,10 +550,9 @@ class IncumbentTracker:
         iqr_y: float,
         enable_layer2: bool = True,
         constraints: tuple[np.ndarray, np.ndarray] | None = None,  # (raw, upper), each [len(ys), K]
+        objs: np.ndarray | None = None,  # [len(ys), M]
     ) -> None:
-        best_new_y = min(
-            (float(np.mean(v["ys"])) for v in self.by_hash.values() if self._violation(v) == 0.0), default=float("inf")
-        )
+        best_new_y = min((self._score(v) for v in self.by_hash.values() if self._violation(v) == 0.0), default=np.inf)
         best_new_seq: np.ndarray | None = None
         best_new_hash: tuple[int, int] | None = None
         y_ref = max(iqr_y, sigma_obs, 1e-12)
@@ -556,10 +563,13 @@ class IncumbentTracker:
             margin = raw - upper
             if h not in self.by_hash:
                 self.by_hash[h] = {"seq": seq, "ys": [y], "indices": [start_idx + b]}
-                self.by_hash[h] |= {"margin": margin, "raw": np.array(raw)}
-                if y < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref) and np.all(margin <= 0.0):
-                    best_new_y, best_new_seq, best_new_hash = y, seq, h
+                self.by_hash[h] |= {"margin": margin, "raw": np.array(raw), "objs": [] if objs is None else [objs[b]]}
+                score = self._score(self.by_hash[h])
+                if score < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref) and np.all(margin <= 0.0):
+                    best_new_y, best_new_seq, best_new_hash = score, seq, h
             else:
+                if objs is not None:
+                    self.by_hash[h]["objs"].append(objs[b])
                 self.by_hash[h]["raw"] = np.where(margin > self.by_hash[h]["margin"], raw, self.by_hash[h]["raw"])
                 self.by_hash[h]["margin"] = np.maximum(self.by_hash[h]["margin"], margin)
                 self.by_hash[h]["ys"].append(y)
@@ -591,13 +601,16 @@ class IncumbentTracker:
         """Normalized constraint violation of an evaluated design; zero when it is feasible."""
         return self._violation(self.by_hash[seq_hash_pair(seq_pad, self.L)])
 
+    def _values(self, info: dict[str, Any]) -> np.ndarray:
+        """What each evaluation of a design is ranked by."""
+        return np.asarray(info["ys"]) if self.bounds is None else utopia_distance(np.stack(info["objs"]), *self.bounds)
+
+    def _score(self, info: dict[str, Any]) -> float:
+        return float(np.mean(self._values(info)))
+
     def empirical_noise(self) -> float | None:
-        sq_errs = [
-            (float(v) - float(np.mean(info["ys"]))) ** 2
-            for info in self.by_hash.values()
-            if len(info["ys"]) >= 2
-            for v in info["ys"]
-        ]
+        repeats = [self._values(info) for info in self.by_hash.values() if len(info["ys"]) >= 2]
+        sq_errs = [(float(v) - float(np.mean(values))) ** 2 for values in repeats for v in values]
         if not sq_errs:
             return None
         n_rep = sum(1 for info in self.by_hash.values() if len(info["ys"]) >= 2)
@@ -630,11 +643,16 @@ class IncumbentTracker:
                 np.mean(pred_std_train_raw[idxs])
             )
             rows.append((ucb, y_bar, n_u, h, info["seq"]))
-        rows.sort(key=lambda r: (self._violation(self.by_hash[r[3]]), r[0]))
+        rows.sort(
+            key=lambda r: (
+                self._violation(self.by_hash[r[3]]),
+                r[0] if self.bounds is None else self._score(self.by_hash[r[3]]),
+            )
+        )
         return rows
 
     def _raw_rank(self, info: dict[str, Any]) -> tuple[float, float]:
-        return self._violation(info), float(np.mean(info["ys"]))
+        return self._violation(info), self._score(info)
 
     def best_raw(self) -> tuple[float, tuple[int, int], np.ndarray]:
         best_h = min(self.by_hash, key=lambda h: self._raw_rank(self.by_hash[h]))

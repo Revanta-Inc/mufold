@@ -64,6 +64,7 @@ from .portfolio import (
     pareto_front_indices,
     sample_pareto_slot_weights,
     seq_hash_pair,
+    utopia_distance,
 )
 from .scalar_gp import (
     GramBlocks,
@@ -323,6 +324,7 @@ class _StepSurrogate:
     ell_scout: float
     h_ch_mean: list[np.ndarray] = field(default_factory=list)
     sigma_obs_iface: float | None = None
+    sigma_obs_ch: np.ndarray = field(default_factory=lambda: np.zeros(0))  # noise of each objective
     # Draws [S, N] of each additive part at a query, with the objective it belongs to (None: shared by all of them).
     parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = field(default_factory=list)
 
@@ -343,7 +345,8 @@ class _Judgement:
 
     feasible: np.ndarray  # bool[T]
     violation: np.ndarray  # float64[T], normalized
-    merit: np.ndarray  # float64[T] loss, with infeasible designs behind every feasible one
+    loss: np.ndarray  # float64[T] what designs are ranked by: the total, or a scale-free distance to the ideal point
+    merit: np.ndarray  # float64[T] that loss, with infeasible designs behind every feasible one
 
 
 def _compute_elite_contacts(
@@ -690,25 +693,36 @@ class _Runner:
         return raw, upper
 
     def _judge(self) -> _Judgement:
-        y = self.y_tot_hist[: self.T]
+        loss = self.y_tot_hist[: self.T]
+        if self.active_mode == "pareto" and self.cfg.pareto_select == "knee":
+            loss = utopia_distance(self.objs_hist[: self.T, : self.n_objs], *self._objective_bounds())
         if not self.n_constraints:
-            return _Judgement(np.ones(self.T, dtype=bool), np.zeros(self.T), y)
+            return _Judgement(np.ones(self.T, dtype=bool), np.zeros(self.T), loss, loss)
         self.tracker.constraint_scale = constraint_scales(
             self.constraint_raw_hist[: self.T] - self.constraint_upper_hist[: self.T]
         )
         violation = np.array([self.tracker.violation(seq) for seq in self.seqs_hist_pad[: self.T]])
-        return _Judgement(violation == 0.0, violation, constrained_merit(y[:, None], violation)[:, 0])
+        return _Judgement(violation == 0.0, violation, loss, constrained_merit(loss[:, None], violation)[:, 0])
+
+    def _objective_bounds(self) -> tuple[np.ndarray, np.ndarray]:
+        lo, _, ref = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
+        return lo, ref
+
+    def _ranking_noise(self, surr: _StepSurrogate) -> float:
+        """Observation noise in the units of :attr:`_Judgement.loss`."""
+        if self.active_mode != "pareto" or self.cfg.pareto_select != "knee":
+            return surr.sigma_obs_tot
+        lo, ref = self._objective_bounds()
+        return float(np.linalg.norm(surr.sigma_obs_ch / np.maximum(ref - lo, 1e-300)) / np.sqrt(self.n_objs))
 
     def _merit_objs(self, judged: _Judgement) -> np.ndarray:
         return constrained_merit(self.objs_hist[: self.T, : self.n_objs], judged.violation)
 
     def _sync_pareto(self, judged: _Judgement, step: int) -> tuple[np.ndarray, np.ndarray]:
         """Refresh the frontier and its basins; returns ``(front rows, their merits)``."""
-        objs, merits = self.objs_hist[: self.T, : self.n_objs], self._merit_objs(judged)
-        lo, _, ref = compute_objective_scales(objs)
-        front, _, _ = self.portfolio.sync_pareto_from_history(
-            self.seqs_hist_pad[: self.T], merits, step, bounds=(lo, ref) if self.n_constraints else None
-        )
+        merits = self._merit_objs(judged)
+        bounds = self._objective_bounds() if self.n_constraints else None
+        front, _, _ = self.portfolio.sync_pareto_from_history(self.seqs_hist_pad[: self.T], merits, step, bounds=bounds)
         return front, merits[front].copy()
 
     def _compact_history(self, n_rec: int) -> None:
@@ -1072,6 +1086,7 @@ class _Runner:
         j_all = jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32)
         pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
         sig_sq, sig_if, ell_sc, got_ell = 0.0, None, 1.0, False
+        sig_ch_sq = np.zeros(n_ch)
         h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
         g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
@@ -1157,6 +1172,7 @@ class _Runner:
             if c == (1 if self.pareto_has_fold else 0):
                 sig_if = sig_c
             sig_sq += sig_c * sig_c
+            sig_ch_sq[c] = sig_c * sig_c
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
         def _accum_scalar(ex: ScalarGPPosterior, w_b: jax.Array | None = None) -> None:
@@ -1199,6 +1215,7 @@ class _Runner:
                 h_ch_mean[c] = h_ch_mean[c] + np.asarray(ex_c.H_slots[0], dtype=np.float32)
                 w_b = None if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
                 parts.append((c, self._scalar_part(ex_c)))
+                sig_ch_sq[c] += ex_c.obs_noise_raw**2
                 _accum_scalar(ex_c, w_b)
                 if c == if_c_idx:
                     sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
@@ -1218,7 +1235,8 @@ class _Runner:
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
-        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if, parts)
+        sig_ch = np.sqrt(sig_ch_sq)
+        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if, sig_ch, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
@@ -1266,7 +1284,12 @@ class _Runner:
         return ConstraintPosterior(np.stack(means), np.stack(covs), np.array(noise), np.array(upper, dtype=np.float64))
 
     def _steer_to_feasible(
-        self, surr: _StepSurrogate, slot_anchors: np.ndarray, loss_scale: np.ndarray, any_feasible: bool
+        self,
+        surr: _StepSurrogate,
+        slot_anchors: np.ndarray,
+        loss_scale: np.ndarray,  # [B] spread of each slot's scalarized loss
+        channel_scales: np.ndarray,  # [M] spread of each objective
+        any_feasible: bool,
     ) -> None:
         """Pull each slot's Potts field down its constraint draws, as hard as its anchor is likely to violate them."""
         if not self.constraint_gps:
@@ -1284,14 +1307,14 @@ class _Runner:
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B) % 2 == 0, 2.0, 1.0)
             w = jnp.asarray(pull * loss_scale / gp.scale, jnp.float32)
-            field_k = gp.H_slots * w[:, None, None]
-            surr.h_all = surr.h_all + field_k
+            surr.h_all = surr.h_all + gp.H_slots * w[:, None, None]
             surr.alpha_g_all = jnp.concatenate([surr.alpha_g_all, (gp.alpha_mat_slots * w[:, None])[:, None]], axis=1)
             surr.inv_ell2_all = jnp.concatenate([surr.inv_ell2_all, gp.inv_ell2[None]])
             surr.rff_w_all = jnp.concatenate([surr.rff_w_all, gp.rff_w_aa_slots[:, None]], axis=1)
             surr.rff_b_all = jnp.concatenate([surr.rff_b_all, gp.rff_b_slots[:, None]], axis=1)
             surr.rff_c_all = jnp.concatenate([surr.rff_c_all, (gp.rff_coef_slots * w[:, None])[:, None]], axis=1)
-            surr.h_ch_mean = [h + np.asarray(field_k[0]) / max(len(surr.h_ch_mean), 1) for h in surr.h_ch_mean]
+            mean_pull = np.asarray(gp.H_slots[0], dtype=np.float64) * (pull[0] / gp.scale)
+            surr.h_ch_mean = [h + scale * mean_pull for h, scale in zip(surr.h_ch_mean, channel_scales, strict=False)]
 
     def _generate_candidates(self, surr: _StepSurrogate) -> tuple[np.ndarray, np.ndarray]:
         """Every Potts-Gibbs chain from every basin, then the scouts: ``(sequences, basin of each or -1)``."""
@@ -1457,9 +1480,10 @@ class _Runner:
         last_grad_r_loo_ch: list[float | None] = [None] * max(self.n_objs, 2)
         prev_front_objs = np.empty((0, self.n_objs), dtype=np.float64)
         last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
-        last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
+        last_best_y, prev_disc_min, last_sigma_obs, last_noise, last_sigma_iface, y_scale_cur = (
             float("inf"),
             float("inf"),
+            0.0,
             0.0,
             None,
             1.0,
@@ -1638,30 +1662,38 @@ class _Runner:
                 m_row = (self.key_ids_hist[:T_next] == self.key_ids_hist[i_new]).astype(np.float32)
                 self.crn_mat_np[i_new, :T_next] = self.crn_mat_np[:T_next, i_new] = m_row
 
+            self.T = T_next
+            knee = self.active_mode == "pareto" and cfg.pareto_select == "knee"
+            if knee:
+                self.tracker.bounds = self._objective_bounds()
+                losses = utopia_distance(self.objs_hist[:T_next, : self.n_objs], *self.tracker.bounds)
+            else:
+                losses = self.y_tot_hist[:T_next]
             iqr_y = (
-                float(np.subtract(*np.percentile(self.y_tot_hist[:T_next], [75, 25])))
+                float(np.subtract(*np.percentile(losses, [75, 25])))
                 if T_next >= 4
-                else (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0)
+                else (float(np.ptp(losses)) if T_next >= 2 else 0.0)
             )
             y_scale_cur = max(
                 iqr_y,
-                float(np.std(self.y_tot_hist[:T_next])) if T_next >= 2 else float(np.std(tot_y)),
-                0.25 * (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0),
+                float(np.std(losses)) if T_next >= 2 else float(np.std(tot_y)),
+                0.25 * (float(np.ptp(losses)) if T_next >= 2 else 0.0),
                 1e-12,
             )
             self.tracker.record(
                 rec_seqs_pad,
                 tot_y_rec,
                 start_idx=T,
-                sigma_obs=last_sigma_obs,
+                sigma_obs=last_noise,
                 iqr_y=max(iqr_y, y_scale_cur),
                 enable_layer2=(not self.in_soft_phase)
                 and cfg.enable_layer2_verify
                 and step >= 2
                 and step < n_steps - 1,
                 constraints=constraints_rec,
+                objs=self.objs_hist[T:T_next, : self.n_objs].copy() if knee else None,
             )
-            self.T = T = T_next
+            T = T_next
             judged = self._judge()
             cur_min = float(np.min(self.y_tot_hist[:T][judged.feasible], initial=float("inf")))
             merit_min = float(np.min(judged.merit))
@@ -2086,6 +2118,7 @@ class _Runner:
                 surr.pred_tot_raw_tr += mpnn_r.pred_mean_train
                 surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + mpnn_r.pred_std_train**2)
                 surr.sigma_obs_tot = float(np.sqrt(surr.sigma_obs_tot**2 + mpnn_r.obs_noise_tot**2))
+                surr.sigma_obs_ch[0] = np.hypot(surr.sigma_obs_ch[0], mpnn_r.obs_noise_tot)
 
             for c, posterior in prior_parts:
                 if posterior is not None:
@@ -2101,10 +2134,12 @@ class _Runner:
                 surr,
                 np.stack([basin_ancs[b] for b in slot_bmap]),
                 np.where(loss_scale > 0.0, loss_scale, 1.0),
+                pareto_scales,
                 bool(np.any(judged.feasible)),
             )
 
             last_sigma_obs, last_sigma_iface = surr.sigma_obs_tot, surr.sigma_obs_iface
+            last_noise = self._ranking_noise(surr)
             ranked_ucb = self.tracker.rank_ucb_inc(
                 surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs, active_seqs_pad=self.seqs_hist_pad[:T]
             )
@@ -2113,7 +2148,7 @@ class _Runner:
 
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
-            noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
+            noise_l3 = (last_noise > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
             if cfg.enable_layer3_tournament and noise_l3 and step == n_steps - 1 and step >= 3:
                 pol_anc = (
                     self.portfolio.basins[0].anchor
@@ -2203,9 +2238,8 @@ class _Runner:
                 for i in ff
             )
             if cfg.pareto_select == "knee" and np.any(judged.feasible):
-                lo_f, _, ref_f = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
                 front_objs = np.array([pt.objectives for pt in pareto_front], dtype=np.float64)
-                knee_idx = int(np.argmin(np.linalg.norm(normalize_objectives(front_objs, lo_f, ref_f), axis=1)))
+                knee_idx = int(np.argmin(utopia_distance(front_objs, *self._objective_bounds())))
                 best_tokens = pareto_front[knee_idx].tokens.copy()
                 best_loss = pareto_front[knee_idx].total
 

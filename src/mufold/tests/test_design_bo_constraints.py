@@ -275,6 +275,39 @@ def test_proposals_do_not_depend_on_units(n_objectives):
         np.testing.assert_array_equal(best, runs[0][1])
 
 
+@pytest.mark.parametrize("n_objectives", [2, 3])
+def test_knee_selection_ignores_the_units_of_each_objective(n_objectives):
+    # Noise keeps re-verification and the final tournament busy, which must not fall back on the weighted total.
+    def run(units):
+        seen, repeats = [], []
+
+        def noisy(x, *, key):
+            tokens = np.asarray(x).argmax(-1)
+            repeats.extend(any((t == s).all() for s in seen) for t in tokens)
+            seen.extend(tokens)
+            noise = 0.1 * np.asarray(jax.vmap(lambda k: jax.random.normal(k, (n_objectives,)))(key), dtype=np.float64)
+            y = (np.stack([_distance(x, k) for k in range(n_objectives)], 1) + noise) * units
+            state = {"interface_total": y[:, 1]} if n_objectives == 2 else {"state_interfaces": y[:, 1:]}
+            return TelemetryBatch(
+                total=y.sum(1),
+                fold_total=y[:, 0],
+                constraint_values=_distance(x, 3)[:, None] * units[0],
+                constraint_upper=np.array([0.95 * units[0]]),
+                **state,
+            )
+
+        config = _fast(pareto_select="knee", enable_layer3_tournament=True)
+        result = bayesian_optimize(noisy, length=L, n_steps=10, key=jax.random.key(1), config=config)
+        return np.stack(seen), result.best_tokens, sum(repeats)
+
+    seen, best, repeats = run(np.ones(n_objectives))
+    assert repeats > 1
+    for units in (np.geomspace(1e2, 1e-2, n_objectives), np.geomspace(1e-3, 7.0, n_objectives)):
+        rescaled = run(units)
+        np.testing.assert_array_equal(rescaled[0], seen)
+        np.testing.assert_array_equal(rescaled[1], best)
+
+
 def test_compaction_keeps_constraints_in_step_and_the_best_feasible_design():
     problem = Problem(2, (0.8,))
     runner = bo_optimizer._Runner(
