@@ -153,6 +153,6 @@ def test_sample_flows_alignment_gradient(on_cpu) -> None:
         ctx: Any = SimpleNamespace(n_atoms=12, index=index, target=t)
         return jnp.sum(sample(diff, ctx, CFG, num_samples=1, num_steps=2, key=jax.random.key(0)) * probe)
 
-    eps = 1e-3
+    eps = 0.1  # smaller steps drown in float32 noise: the coordinates reach ~900
     fd = float((loss(target + eps * d) - loss(target - eps * d)) / (2 * eps))
     np.testing.assert_allclose(float(jnp.sum(jax.grad(loss)(target) * d)), fd, rtol=2e-2, atol=2e-2)
