@@ -391,10 +391,10 @@ def pad_features(
     return out
 
 
-def to_model_dtypes(feats: dict[str, Any]) -> dict[str, np.ndarray]:
+def to_model_dtypes(feats: Mapping[str, Any], *, keys: Sequence[str] = MODEL_KEYS) -> dict[str, np.ndarray]:
     """collate's casts: floats to float32, ints to int32 (int64 in torch)."""
     out = {}
-    for key in MODEL_KEYS:
+    for key in keys:
         if key not in feats:  # training-only labels such as atom_supervise
             continue
         v = np.asarray(feats[key])

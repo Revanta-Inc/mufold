@@ -399,3 +399,55 @@ def test_bioemu2_diffusion_token_transformer_mlx_jaxpr_audit() -> None:
     assert cost is not None
     assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
     assert plan.release_after
+
+
+@requires_mlx
+def test_promera2_pairformer_mlx_jaxpr_audit() -> None:
+    from mufold.models.promera2.model.trunk import PairformerModule
+
+    n = 128
+    scans = _audit_bf16_scans(
+        eqx.filter_eval_shape(PairformerModule, token_z=128, cfg=2, key=jax.random.key(0)),
+        (
+            jax.ShapeDtypeStruct((n, n, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n, n), jnp.float32),
+        ),
+        lambda mod, z, pm: mod(z, pm, kernel="auto"),
+    )
+    _assert_trunk_scan(scans, exact={"hpf_mlx_trimul_": 2, "hpf_mlx_swiglu_": 1})
+
+
+@requires_mlx
+def test_promera2_diffusion_transformer_mlx_jaxpr_audit() -> None:
+    from mufold.models.promera2.model.transformers import DiffusionTransformer, RoPEPair
+
+    n = 64
+    scans = _audit_bf16_scans(
+        eqx.filter_eval_shape(
+            DiffusionTransformer,
+            depth=2,
+            heads=16,
+            dim=768,
+            dim_single_cond=768,
+            dim_pairwise=128,
+            packed_projection=True,
+            key=jax.random.key(0),
+        ),
+        (
+            jax.ShapeDtypeStruct((1, n, 768), jnp.float32),
+            jax.ShapeDtypeStruct((1, n, 768), jnp.float32),
+            jax.ShapeDtypeStruct((2, 16, n, n), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n,), jnp.float32),
+            jax.ShapeDtypeStruct((1, n, 24), jnp.float32),
+            jax.ShapeDtypeStruct((1, n, 24), jnp.float32),
+        ),
+        lambda mod, a, s, biases, mask, cos, sin: mod(
+            a, s, biases, mask, RoPEPair(cos, sin, cos, sin), bias_includes_mask=True
+        ),
+    )
+    matched = [e for e in scans if e[0] == 2]
+    assert len(matched) == 1
+    _, cost, handlers, plan = matched[0]
+    assert cost is not None
+    assert sum(h.startswith("hpf_mlx_biased_attn_") for h in handlers) == 1
+    assert plan.release_after

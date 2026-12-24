@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 import jax.numpy as jnp
 import numpy as np
@@ -7,15 +7,25 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.geometry import augment_coordinates, random_rotations, weighted_rigid_align
 from mufold.models.promera.config import DiffusionConfig
-from mufold.models.promera.model.diffusion import AtomDiffusion, ScoreContext
 from mufold.sampling import SamplerDraws, StepDraws, StepInfo, edm_schedule, hoisted_draws, integrate
 
 __all__ = [
+    "Denoiser",
     "noise_schedule",
     "random_rotations",
     "sample_diffusion",
     "weighted_rigid_align",
 ]
+
+
+class Denoiser[C](Protocol):
+    def denoise(
+        self,
+        feats: dict[str, Array],
+        ctx: C,
+        noised_atom_coords: Float[Array, "S N 3"],
+        sigma: Float[Array, " S"],
+    ) -> Float[Array, "S N 3"]: ...
 
 
 def noise_schedule(cfg: DiffusionConfig, num_steps: int) -> np.ndarray:
@@ -27,10 +37,10 @@ def noise_schedule(cfg: DiffusionConfig, num_steps: int) -> np.ndarray:
     return (sigma_min ** (1 / p) + (1 - t) * (sigma_max ** (1 / p) - sigma_min ** (1 / p))) ** p
 
 
-def sample_diffusion(
-    diffusion: AtomDiffusion,
+def sample_diffusion[C](
+    diffusion: Denoiser[C],
     feats: dict[str, Array],
-    ctx: ScoreContext,
+    ctx: C,
     cfg: DiffusionConfig,
     *,
     num_samples: int,

@@ -636,6 +636,7 @@ def test_opendde_steering_adapter_forwards_msa_options_and_determinism():
 def test_model_steering_adapters_report_determinism():
     from mufold.models.boltz2.steering import SteeringAdapter as Boltz2Adapter
     from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
+    from mufold.models.promera2.steering import SteeringAdapter as Promera2Adapter
     from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
 
     dist = DistanceDistribution(jnp.zeros((3, 3, 2), jnp.float32))
@@ -644,6 +645,12 @@ def test_model_steering_adapters_report_determinism():
     promera_model = _stub(msas_per_trunk_iter=4)
     assert PromeraAdapter(promera_model, {"msa": jnp.zeros((4, 3), jnp.int8)}, dist, "xla", "fp32", False).deterministic
     assert not PromeraAdapter(
+        promera_model, {"msa": jnp.zeros((5, 3), jnp.int8)}, dist, "xla", "fp32", False
+    ).deterministic
+    assert Promera2Adapter(
+        promera_model, {"msa": jnp.zeros((4, 3), jnp.int8)}, dist, "xla", "fp32", False
+    ).deterministic
+    assert not Promera2Adapter(
         promera_model, {"msa": jnp.zeros((5, 3), jnp.int8)}, dist, "xla", "fp32", False
     ).deterministic
 
@@ -661,6 +668,9 @@ def test_steering_adapters_forward_precomputed_embeddings():
     from mufold.models.promera.model import TrunkOutputs as PromeraTrunkOutputs
     from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
     from mufold.models.promera.steering import embed_from_trunk
+    from mufold.models.promera2.model import TrunkOutputs as Promera2TrunkOutputs
+    from mufold.models.promera2.steering import SteeringAdapter as Promera2Adapter
+    from mufold.models.promera2.steering import embed_from_trunk as promera2_embed_from_trunk
     from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
     from mufold.models.protenix2.steering import embed_inputs as protenix2_embed_inputs
     from mufold.nn.recycling import EmbeddedInputs
@@ -670,7 +680,7 @@ def test_steering_adapters_forward_precomputed_embeddings():
     key = jax.random.key(0)
     ones_s, ones_z = jnp.ones((3, 2), jnp.float32), jnp.ones((3, 3, 2), jnp.float32)
     zeros_z = jnp.zeros((3, 3, 2), jnp.float32)
-    seen: dict[str, dict[str, Any]] = {name: {} for name in ("boltz2", "opendde", "promera", "protenix2")}
+    seen: dict[str, dict[str, Any]] = {name: {} for name in ("boltz2", "opendde", "promera", "promera2", "protenix2")}
 
     def record(name: str, result: Any):
         def _fn(*_args, **kw):
@@ -784,6 +794,28 @@ def test_steering_adapters_forward_precomputed_embeddings():
     ).advance(carry, key=key)
     assert seen["promera"]["embedded"] is emb_pr_bf16
     assert seen["promera"]["compute_distogram"] is False
+
+    # Promera-2: pair-only embed_from_trunk dtype restoration + adapter forwarding.
+    pair_carry = RecyclingState(None, carry.z)
+    widened_p2 = Promera2TrunkOutputs(s_inputs=ones_s, z_init=ones_z, relpos=ones_z, z=carry.z)
+    emb_p2_bf16 = promera2_embed_from_trunk(widened_p2, "bf16", has_distogram_emb=False)
+    assert emb_p2_bf16.s_inputs.dtype == jnp.float32
+    assert emb_p2_bf16.s_init is None
+    assert emb_p2_bf16.z_init.dtype == jnp.bfloat16
+    assert emb_p2_bf16.relpos is not None
+    assert emb_p2_bf16.relpos.dtype == jnp.bfloat16
+    assert promera2_embed_from_trunk(widened_p2, "bf16", has_distogram_emb=True).z_init.dtype == jnp.float32
+
+    fake_p2 = _stub(
+        msas_per_trunk_iter=4,
+        pairformer_forward=record("promera2", widened_p2),
+        distogram_module=lambda z: z,
+    )
+    Promera2Adapter(
+        fake_p2, {"msa": jnp.zeros((1, 3), jnp.int8)}, dist, "xla", "bf16", False, embedded=emb_p2_bf16
+    ).advance(pair_carry, key=key)
+    assert seen["promera2"]["embedded"] is emb_p2_bf16
+    assert seen["promera2"]["compute_distogram"] is False
 
 
 def test_global_rms_preserves_sparse_pair_step_hierarchy():

@@ -128,12 +128,11 @@ def swiglu_weights(tr: Any) -> hpf_jax.SwiGluWeights:
         w12 = tr.ffn.w12.weight
         h = w12.shape[-2] // 2
         return hpf_jax.SwiGluWeights(w12[..., :h, :], w12[..., h:, :], tr.ffn.w3.weight, tr.norm.weight, tr.norm.bias)
-    if isinstance(tr, PackedTransition):
+    if isinstance(tr, PackedTransition) or hasattr(tr, "fc12"):
         assert tr.norm is not None
         h = int(tr.fc3.weight.shape[-1])
-        return hpf_jax.SwiGluWeights(
-            tr.fc12_weight[..., :h, :], tr.fc12_weight[..., h:, :], tr.fc3.weight, tr.norm.weight, tr.norm.bias
-        )
+        w12 = tr.fc12_weight if isinstance(tr, PackedTransition) else tr.fc12.weight
+        return hpf_jax.SwiGluWeights(w12[..., :h, :], w12[..., h:, :], tr.fc3.weight, tr.norm.weight, tr.norm.bias)
     if isinstance(tr, Transition):
         assert tr.norm is not None
         return hpf_jax.SwiGluWeights(tr.fc1.weight, tr.fc2.weight, tr.fc3.weight, tr.norm.weight, tr.norm.bias)
@@ -214,8 +213,10 @@ def _swiglu_ok(tr: Any) -> tuple[bool, int | None, float]:
         if tr.norm.weight is None or tr.norm.bias is None:
             return False, None, 1e-5
         return True, int(tr.ffn.w3.in_features), tr.norm.eps
-    if isinstance(tr, (Transition, PackedTransition)):
+    if isinstance(tr, (Transition, PackedTransition)) or hasattr(tr, "fc12"):
         if tr.norm is None or tr.norm.weight is None or tr.norm.bias is None:
+            return False, None, 1e-5
+        if hasattr(tr, "fc12") and (tr.fc12.precision is not None or tr.fc3.precision is not None):
             return False, None, 1e-5
         return True, int(tr.fc3.in_features), tr.norm.eps
     ok = (

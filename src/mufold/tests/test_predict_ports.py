@@ -19,7 +19,7 @@ from tensorferry import Pending, exists
 
 from mufold import Assembly, Ligand, PadTo, Protein, RoundedResidue, SoftInputs, SoftSequence
 from mufold import cif as pdbx
-from mufold.models import bioemu2, boltz2, esmfold2, mol1, opendde, promera, protenix2, simplefold2
+from mufold.models import bioemu2, boltz2, esmfold2, mol1, opendde, promera, promera2, protenix2, simplefold2
 from mufold.models.bioemu2 import config as bioemu2_config
 from mufold.models.bioemu2 import data as bioemu2_data
 from mufold.models.bioemu2.predict import compilation_cache as bioemu2_cache
@@ -27,6 +27,7 @@ from mufold.models.boltz2.tests import _tiny as boltz2_tiny
 from mufold.models.esmfold2.tests import _fixtures as esmfold2_fx
 from mufold.models.opendde.tests import _tiny as opendde_tiny
 from mufold.models.promera.tests import _tiny as promera_tiny
+from mufold.models.promera2.tests import _tiny as promera2_tiny
 from mufold.models.protenix2.tests import _tiny as protenix2_tiny
 from mufold.models.simplefold2.inference import prepare as sf2_prepare
 from mufold.models.simplefold2.tests import _tiny as sf2_tiny
@@ -62,6 +63,7 @@ def _available(name: str) -> bool:
         "mol1": lambda: weight("mol1", "conformers.npz"),
         "opendde": opendde_tiny.store_available,
         "promera": promera_tiny.store_available,
+        "promera2": promera2_tiny.store_available,
         "esmfold2": ef_default_ccd,
         "esmfold2_experimental": ef_default_ccd,
         "simplefold2": lambda: True,
@@ -130,6 +132,11 @@ def _n_token(target: Any, featurize: Callable[[Assembly], Any]) -> int:
 def _esmfold2_opts(target: Any) -> dict[str, Any]:
     n = _n_token(target, lambda j: esmfold2.features_for_job(j, ccd=esmfold2_fx.CCD_STORE))
     return {"lm_dropout": 0.0, "lm_hidden_states": esmfold2_fx.random_lm_states(n)}
+
+
+def _promera2_opts(target: Any) -> dict[str, Any]:
+    n = _n_token(target, ALL_ATOM_FEATURIZERS["promera2"])
+    return {"lm_hidden_states": promera2_tiny.random_lm_states(n)}
 
 
 def _sf2_opts(target: Any, *, with_conf: bool = True) -> dict[str, Any]:
@@ -246,6 +253,17 @@ PORTS: tuple[Port, ...] = (
         prepared_reject={"epitopes": {"A": [1]}},
     ),
     Port(
+        "promera2",
+        promera2,
+        lambda: promera2_tiny.tiny_model(esmc=False),
+        ALL_ATOM_FEATURIZERS["promera2"],
+        extra_options=_promera2_opts,
+        prepared_reject={"epitopes": {"A": [1]}},
+        soft_model=lambda: promera2_tiny.tiny_model(esmc=True),
+        soft_options=lambda _: {},
+        has_soft_lm=True,
+    ),
+    Port(
         "esmfold2",
         esmfold2,
         lambda: esmfold2_fx.tiny_model("release"),
@@ -308,6 +326,11 @@ def _assert_written_chem_comp(prediction: Any, out_dir: Path, expected_code: str
         dict(zip(chem_comp["id"].as_array(), chem_comp["formula"].as_array(), strict=True))[expected_code]
         == expected_formula
     )
+    if samples[0].plddt_atom is None and manifest.samples[0].confidence is not None:
+        with np.load(manifest.samples[0].confidence) as arrays:
+            assert "pae" in arrays.files
+            assert "plddt_token" not in arrays.files
+            assert "plddt_atom" not in arrays.files
 
 
 def test_unified_pad_to_validation() -> None:
@@ -398,6 +421,7 @@ def test_samples_expose_native_coordinates_and_confidences(port: Port) -> None:
     assert conf is not None
     assert conf.plddt_logits is None
     assert conf.pae is not None
+    has_plddt = port.name != "promera2"
     expected_coords = _repaired_coords(port.name, result)
     scores = [s.ranking_score for s in samples]
     assert all(sc is not None and np.isfinite(sc) for sc in scores)
@@ -405,15 +429,21 @@ def test_samples_expose_native_coordinates_and_confidences(port: Port) -> None:
     for s in samples:
         assert (s.n_atom, s.n_token) == (result.job.n_atom, result.job.n_token)
         np.testing.assert_array_equal(s.atoms.coord, expected_coords[s.index])
-        assert s.plddt_atom is not None
-        assert s.plddt_token is not None
-        assert (s.plddt_atom >= 0.0).all()
-        assert (s.plddt_atom <= 1.0).all()
-        np.testing.assert_allclose(s.atoms.b_factor, 100.0 * s.plddt_atom, rtol=1e-5)
-        if conf.plddt_atom is not None:
-            np.testing.assert_allclose(s.plddt_atom, conf.plddt_atom[s.index], rtol=1e-6)
-        if conf.plddt_token is not None:
-            np.testing.assert_allclose(s.plddt_token, conf.plddt_token[s.index], rtol=1e-6)
+        if has_plddt:
+            assert s.plddt_atom is not None
+            assert s.plddt_token is not None
+            assert (s.plddt_atom >= 0.0).all()
+            assert (s.plddt_atom <= 1.0).all()
+            np.testing.assert_allclose(s.atoms.b_factor, 100.0 * s.plddt_atom, rtol=1e-5)
+            if conf.plddt_atom is not None:
+                np.testing.assert_allclose(s.plddt_atom, conf.plddt_atom[s.index], rtol=1e-6)
+            if conf.plddt_token is not None:
+                np.testing.assert_allclose(s.plddt_token, conf.plddt_token[s.index], rtol=1e-6)
+        else:
+            assert s.plddt_atom is None
+            assert s.plddt_token is None
+            assert conf.pde is None
+            assert "b_factor" not in s.atoms.get_annotation_categories()
         np.testing.assert_array_equal(s.pae, conf.pae[s.index])
         if conf.ptm is not None:
             assert s.ptm == pytest.approx(float(conf.ptm[s.index]))
@@ -515,7 +545,7 @@ def test_pair_steering(port: Port) -> None:
     port.require()
     assert port.steered_predict is not None
     job = Assembly([Protein("ACDE", ids="A")])
-    target = job if port.name in ("boltz2", "promera") else port.featurize(job)
+    target = job if port.name in ("boltz2", "promera", "promera2") else port.featurize(job)
     opts = port.opts(target)
     if port.steer_pad is not None:
         opts["pad_to"] = port.steer_pad(port.featurize(job) if isinstance(target, Assembly) else target)

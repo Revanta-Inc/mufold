@@ -26,6 +26,8 @@ class LmInputs:
         if size < len(self.lm_input_ids):
             raise ValueError(f"cannot pad the {len(self.lm_input_ids)} positions of the ESM-C input down to {size}")
         extra = size - len(self.lm_input_ids)
+        if extra == 0:
+            return self
         return LmInputs(
             np.concatenate([self.lm_input_ids, np.full(extra, PAD_ID, np.int64)]),
             np.concatenate([self.lm_sequence_id, np.full(extra, -1, np.int64)]),
