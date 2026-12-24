@@ -459,7 +459,7 @@ def _solve_single_chain(
     return x, _eval_full_energy_exact(x, H_eff, J_adj, adj_idx, adj_mask, g, valid_mask)
 
 
-@functools.partial(jax.jit, static_argnames=("n_restarts", "n_sweeps"))
+@functools.partial(jax.jit, static_argnames=("n_restarts", "n_sweeps", "all_restarts"))
 def solve_potts_batch(
     anchor_seqs: jax.Array,  # int32[B_w, L_pad]
     H_batch: jax.Array,  # [B_w, L_pad, 20]
@@ -485,8 +485,12 @@ def solve_potts_batch(
     *,
     n_restarts: int = 4,
     n_sweeps: int = 5,
+    all_restarts: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Solve ``B_w`` slots x ``n_restarts`` chains in parallel, returning the best feasible sequence per slot."""
+    """Solve ``B_w`` slots x ``n_restarts`` chains in parallel.
+
+    Returns the lowest-energy sequence per slot, or every chain ``[B_w, n_restarts, L_pad]`` with ``all_restarts``.
+    """
     B_w = anchor_seqs.shape[0]
     keys = jax.random.split(key, B_w * n_restarts).reshape(B_w, n_restarts, *key.shape)
 
@@ -524,6 +528,8 @@ def solve_potts_batch(
                 n_sweeps=n_sweeps,
             )
         )(slot_keys)
+        if all_restarts:
+            return xs, es
         best_r = jnp.argmin(es)
         return xs[best_r], es[best_r]
 

@@ -21,6 +21,7 @@ __all__ = [
     "BLOSUM62",
     "PHYS_6",
     "AABasis",
+    "apply_asinh_warp",
     "asinh_warp",
     "build_aa_basis",
     "inv_asinh_deriv",
@@ -249,9 +250,13 @@ def asinh_warp(y: np.ndarray, kappa: float = 1.5) -> tuple[np.ndarray, float, fl
     y = np.asarray(y, dtype=np.float64)
     q25, q50, q75 = np.quantile(y, [0.25, 0.50, 0.75])
     scale = max(float(q75 - q25), float(np.std(y)) * 0.25, 1e-12)
-    u = (y - q50) / scale
-    warped = np.where(u <= 0.0, u, kappa * np.arcsinh(u / kappa))
-    return warped.astype(np.float64), float(q50), float(scale)
+    return apply_asinh_warp(y, float(q50), scale, kappa), float(q50), float(scale)
+
+
+def apply_asinh_warp(y: np.ndarray | float, q50: float, scale: float, kappa: float = 1.5) -> np.ndarray:
+    """Warp values with the ``(q50, scale)`` that :func:`asinh_warp` fitted."""
+    u = (np.asarray(y, dtype=np.float64) - q50) / scale
+    return np.where(u <= 0.0, u, kappa * np.arcsinh(u / kappa))
 
 
 def invert_asinh_warp(z: np.ndarray, q50: float, scale: float, kappa: float = 1.5) -> np.ndarray:

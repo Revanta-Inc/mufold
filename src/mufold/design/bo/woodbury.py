@@ -18,6 +18,7 @@ from .basis import matern52_from_sqdist
 
 __all__ = [
     "build_phi_base",
+    "channel_totals",
     "compute_d2_tables",
     "compute_g0_base",
     "fit_sfp_lml_analytical",
@@ -347,3 +348,26 @@ def local_prior_proj(Phi_base: jax.Array, w_prior: jax.Array, col_scales: jax.Ar
 def local_mean_proj(Phi_base: jax.Array, w_mean: jax.Array, col_scales: jax.Array) -> jax.Array:
     """Compute local posterior mean projections ``[L_pad, T_max]`` on device."""
     return jnp.einsum("ltp,lp->lt", Phi_base, w_mean * col_scales[None, :])
+
+
+@jax.jit
+def channel_totals(
+    Phi_query: jax.Array,  # [L_pad, N, p]
+    w_draws: jax.Array,  # [S, L_pad, p]
+    col_scales: jax.Array,  # [p]
+    global_draws: jax.Array,  # [S, N]
+    site_mean: jax.Array,  # [L_pad]
+    site_mask: jax.Array,  # bool[L_pad]
+    q50: jax.Array,
+    scale: jax.Array,
+    kappa: jax.Array,
+) -> jax.Array:
+    """Pathwise draws ``[S, N]`` of a channel's sum over sites, unwarped residue by residue."""
+
+    def one_draw(draw: tuple[jax.Array, jax.Array]) -> jax.Array:
+        w, g = draw
+        z = site_mean[:, None] + jnp.einsum("lnp,lp->ln", Phi_query, w * col_scales) + g
+        u = jnp.where(z <= 0.0, z, kappa * jnp.sinh(jnp.clip(z / kappa, -5.5, 5.5)))
+        return jnp.sum(jnp.where(site_mask[:, None], q50 + scale * u, 0.0), axis=0)
+
+    return jax.lax.map(one_draw, (w_draws, global_draws), batch_size=8)
