@@ -21,7 +21,6 @@ __all__ = [
     "BLOSUM62",
     "PHYS_6",
     "AABasis",
-    "apply_asinh_warp",
     "asinh_warp",
     "build_aa_basis",
     "inv_asinh_deriv",
@@ -253,13 +252,6 @@ def asinh_warp(y: np.ndarray, kappa: float = 1.5) -> tuple[np.ndarray, float, fl
     u = (y - q50) / scale
     warped = np.where(u <= 0.0, u, kappa * np.arcsinh(u / kappa))
     return warped.astype(np.float64), float(q50), float(scale)
-
-
-def apply_asinh_warp(y: np.ndarray, q50: float, scale: float, kappa: float = 1.5) -> np.ndarray:
-    """Apply an existing asymmetric asinh warp ``(q50, scale, kappa)`` to ``y``."""
-    y = np.asarray(y, dtype=np.float64)
-    u = (y - q50) / max(scale, 1e-12)
-    return np.where(u <= 0.0, u, kappa * np.arcsinh(u / kappa))
 
 
 def invert_asinh_warp(z: np.ndarray, q50: float, scale: float, kappa: float = 1.5) -> np.ndarray:

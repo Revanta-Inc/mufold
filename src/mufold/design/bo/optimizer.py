@@ -28,7 +28,6 @@ from mufold.design.optimizers import validate_sequence_inputs
 from .basis import AABasis, asinh_warp, build_aa_basis, invert_asinh_warp, pad_length_bucket, sample_matern52_rff
 from .gibbs import GraphLayout, build_contact_graph_and_layout, collapse_weights_to_potts, solve_potts_batch
 from .grad import (
-    BasinGradFit,
     GradFieldResult,
     SoftSimplexContinuation,
     fit_and_sample_grad_field,
@@ -49,7 +48,7 @@ from .portfolio import (
     propose_scout,
     sample_pareto_slot_weights,
 )
-from .scalar_gp import fit_and_sample_scalar_gp, unpack_scalar_theta
+from .scalar_gp import ScalarGPPosterior, fit_and_sample_scalar_gp, unpack_scalar_theta
 from .telemetry import (
     ObjectiveStructure,
     PooledTelemetryAdapter,
@@ -393,25 +392,6 @@ def _pareto_grad_weights(B: int, M: int, step: int) -> tuple[np.ndarray, np.ndar
     return w_mat, ch_ids
 
 
-def _grad_prior_std(fit: BasinGradFit, grads_sub: np.ndarray, seqs_L: np.ndarray) -> np.ndarray:
-    N, L = seqs_L.shape
-    if fit.beta <= 1e-6 or N == 0:
-        return np.zeros(N, dtype=np.float64)
-    act = np.flatnonzero(fit.alpha_cal > 1e-4)
-    act = act if len(act) > 0 else np.array([int(np.argmax(fit.alpha_cal))], dtype=np.int32)
-    i_idx = np.arange(L)[None, :]
-    g_act = grads_sub[act].astype(np.float64)
-    g_cal_sum = np.sum(fit.g_bar_cal[i_idx, seqs_L].astype(np.float64), axis=1)
-    sqrt_a = np.sqrt(fit.alpha_cal[act])
-    out = np.zeros(N, dtype=np.float64)
-    for start in range(0, N, 64):
-        end = min(start + 64, N)
-        diff = np.sum(g_act[:, i_idx, seqs_L[start:end]], axis=2).T - g_cal_sum[start:end, None]
-        z = (fit.beta * diff) * sqrt_a[None, :]
-        out[start:end] = np.sqrt(np.maximum(np.sum(z * z, axis=1), 1e-18))
-    return out
-
-
 def _resolve_static_mode(
     pareto: bool, struct: ObjectiveStructure
 ) -> tuple[Literal["pareto", "structured", "scalar"], int, bool]:
@@ -612,10 +592,12 @@ class _Runner:
         keep_cap = max(self.T_max - n_rec, 1)
         if keep_cap >= self.T:
             return
-        keep_set: set[int] = set()
+        keep_set: set[int] = {int(np.argmin(self.y_tot_hist[: self.T]))}
         if self.active_mode == "pareto":
             front = pareto_front_indices(self.objs_hist[: self.T, : self.n_objs])
             for idx in front[: max(keep_cap // 2, 1)]:
+                if len(keep_set) >= max(keep_cap // 2, 1):
+                    break
                 keep_set.add(int(idx))
         elite_target = max(keep_cap // 2, len(keep_set))
         for idx in np.argsort(self.y_tot_hist[: self.T]):
@@ -778,7 +760,7 @@ class _Runner:
 
         R_rhs = np.zeros((B_m, self.L_pad, self.T_max), dtype=np.float32)
         R_rhs[:, : self.L, : self.T] = R_c_np[None, : self.L, : self.T] - Y0[:, : self.L, : self.T]
-        _, w_mean, ag_mean, w_samp, ag_samp, *_ = woodbury_posterior_and_matheron(
+        w_mean, ag_mean, w_samp, ag_samp = woodbury_posterior_and_matheron(
             theta,
             Phi_base_j,
             G0_unit_j,
@@ -833,6 +815,34 @@ class _Runner:
             "s_gkey": s_gkey,
         }
 
+    def _fit_scalar(
+        self,
+        theta_init: jax.Array,
+        y_raw: np.ndarray,
+        seqs_pad_j: jax.Array,
+        d2_global_j: jax.Array,
+        crn_j: jax.Array,
+        lml_steps: int,
+    ) -> ScalarGPPosterior:
+        return fit_and_sample_scalar_gp(
+            theta_init=theta_init,
+            seqs_pad=seqs_pad_j,
+            y_raw_valid=y_raw,
+            T=self.T,
+            L_pad=self.L_pad,
+            basis=self.basis,
+            d2_global=d2_global_j,
+            crn_mat=crn_j,
+            free_mask=self.free_mask_j,
+            valid_mask=self.valid_mask_j,
+            B=self.B,
+            n_rff=self.cfg.n_rff,
+            rng=self.rng,
+            asinh_kappa=self.cfg.asinh_kappa,
+            lml_steps=lml_steps,
+            lml_lr=self.cfg.lml_lr,
+        )
+
     def _fit_surrogate(
         self,
         seqs_pad_j: jax.Array,
@@ -850,24 +860,7 @@ class _Runner:
         T, L, B, cfg = self.T, self.L, self.B, self.cfg
         if self.active_mode == "scalar":
             lml_s = (cfg.lml_init_steps + 6 if step <= 2 else cfg.lml_steps + 4) if cfg.fit_lml else 0
-            gp = fit_and_sample_scalar_gp(
-                theta_init=self.state.theta_scalar,
-                seqs_pad=seqs_pad_j,
-                y_raw_valid=y_tot_fit,
-                T=T,
-                L_pad=self.L_pad,
-                basis=self.basis,
-                d2_global=d2_global_j,
-                crn_mat=crn_j,
-                free_mask=self.free_mask_j,
-                valid_mask=self.valid_mask_j,
-                B=B,
-                n_rff=cfg.n_rff,
-                rng=self.rng,
-                asinh_kappa=cfg.asinh_kappa,
-                lml_steps=lml_s,
-                lml_lr=cfg.lml_lr,
-            )
+            gp = self._fit_scalar(self.state.theta_scalar, y_tot_fit, seqs_pad_j, d2_global_j, crn_j, lml_s)
             self.state.theta_scalar = gp.theta
             gp_g = _pack_global_terms(
                 [(gp.alpha_mat_slots, gp.inv_ell2, gp.rff_w_aa_slots, gp.rff_b_slots, gp.rff_coef_slots)],
@@ -999,6 +992,28 @@ class _Runner:
             sig_sq += sig_c * sig_c
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
+        def _accum_scalar(ex: ScalarGPPosterior, w_b: jax.Array | None = None) -> None:
+            nonlocal h_all, pred_tot, pred_var, sig_sq, ell_sc, got_ell
+            if w_b is None:
+                h_all = h_all + ex.H_slots
+                g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
+            else:
+                h_all = h_all + ex.H_slots * w_b[:, None, None]
+                g_parts.append(
+                    (
+                        ex.alpha_mat_slots * w_b[:, None],
+                        ex.inv_ell2,
+                        ex.rff_w_aa_slots,
+                        ex.rff_b_slots,
+                        ex.rff_coef_slots * w_b[:, None],
+                    )
+                )
+            pred_tot += ex.pred_mean_train_raw
+            pred_var += ex.pred_std_train_raw**2
+            sig_sq += ex.obs_noise_raw**2
+            if not got_ell:
+                ell_sc, got_ell = float(unpack_scalar_theta(ex.theta)[3]), True
+
         lml_extra = 8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0
         if self.active_mode == "pareto":
             objs_cur = self.objs_hist[:T, :n_ch] if objs_fit is None else objs_fit[:, :n_ch]
@@ -1010,44 +1025,15 @@ class _Runner:
                 extra_c = objs_cur[:, c] - dec_c
                 if float(np.std(extra_c)) <= 1e-4 * max(float(np.std(objs_cur[:, c])), 1e-12):
                     continue
-                ex_c = fit_and_sample_scalar_gp(
-                    theta_init=self.state.thetas_extra_ch[c],
-                    seqs_pad=seqs_pad_j,
-                    y_raw_valid=extra_c,
-                    T=T,
-                    L_pad=self.L_pad,
-                    basis=self.basis,
-                    d2_global=d2_global_j,
-                    crn_mat=crn_j,
-                    free_mask=self.free_mask_j,
-                    valid_mask=self.valid_mask_j,
-                    B=B,
-                    n_rff=cfg.n_rff,
-                    rng=self.rng,
-                    asinh_kappa=cfg.asinh_kappa,
-                    lml_steps=lml_extra,
-                    lml_lr=cfg.lml_lr,
+                ex_c = self._fit_scalar(
+                    self.state.thetas_extra_ch[c], extra_c, seqs_pad_j, d2_global_j, crn_j, lml_extra
                 )
                 self.state.thetas_extra_ch[c] = ex_c.theta
-                w_b = jnp.ones((B,), jnp.float32) if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
                 h_ch_mean[c] = h_ch_mean[c] + np.asarray(ex_c.H_slots[0], dtype=np.float32)
-                h_all = h_all + ex_c.H_slots * w_b[:, None, None]
-                pred_tot += ex_c.pred_mean_train_raw
-                pred_var += ex_c.pred_std_train_raw**2
-                sig_sq += ex_c.obs_noise_raw**2
+                w_b = None if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
+                _accum_scalar(ex_c, w_b)
                 if c == if_c_idx:
                     sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
-                if not got_ell:
-                    ell_sc, got_ell = float(unpack_scalar_theta(ex_c.theta)[3]), True
-                g_parts.append(
-                    (
-                        ex_c.alpha_mat_slots * w_b[:, None],
-                        ex_c.inv_ell2,
-                        ex_c.rff_w_aa_slots,
-                        ex_c.rff_b_slots,
-                        ex_c.rff_coef_slots * w_b[:, None],
-                    )
-                )
             extra = y_tot_fit - np.sum(objs_cur, axis=1)
         else:
             decomp = sum((agg(yc, axis=1) for yc in y_ch_fit), np.zeros(T, np.float64))
@@ -1056,32 +1042,9 @@ class _Runner:
             extra = y_tot_fit - decomp
 
         if float(np.std(extra)) > 1e-4 * max(float(np.std(y_tot_fit)), 1e-12):
-            ex = fit_and_sample_scalar_gp(
-                theta_init=self.state.theta_scalar,
-                seqs_pad=seqs_pad_j,
-                y_raw_valid=extra,
-                T=T,
-                L_pad=self.L_pad,
-                basis=self.basis,
-                d2_global=d2_global_j,
-                crn_mat=crn_j,
-                free_mask=self.free_mask_j,
-                valid_mask=self.valid_mask_j,
-                B=B,
-                n_rff=cfg.n_rff,
-                rng=self.rng,
-                asinh_kappa=cfg.asinh_kappa,
-                lml_steps=lml_extra,
-                lml_lr=cfg.lml_lr,
-            )
+            ex = self._fit_scalar(self.state.theta_scalar, extra, seqs_pad_j, d2_global_j, crn_j, lml_extra)
             self.state.theta_scalar = ex.theta
-            h_all = h_all + ex.H_slots
-            pred_tot += ex.pred_mean_train_raw
-            pred_var += ex.pred_std_train_raw**2
-            sig_sq += ex.obs_noise_raw**2
-            if not got_ell:
-                ell_sc, got_ell = float(unpack_scalar_theta(ex.theta)[3]), True
-            g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
+            _accum_scalar(ex)
 
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
@@ -1226,6 +1189,7 @@ class _Runner:
         last_grad_beta_ch: list[float | None] = [None] * max(self.n_objs, 2)
         last_grad_r_loo_ch: list[float | None] = [None] * max(self.n_objs, 2)
         last_front_idx = np.empty((0,), dtype=np.int32)
+        prev_front_objs = np.empty((0, self.n_objs), dtype=np.float64)
         last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
         last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
             float("inf"),
@@ -1252,21 +1216,18 @@ class _Runner:
             else:
                 evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
                 rec_seqs_pad, disc_slots, n_rec = self.cur_seqs_pad, slice(0, B), B
-                if not cfg.use_gradients or final_tournament_done:
+                if not cfg.use_gradients or final_tournament_done or step >= n_steps:
                     do_grad_step = False
                 elif cfg.grad_every is not None:
-                    do_grad_step = step == 0 or (
-                        step < n_steps
-                        and (
-                            step == phase2_start
-                            or (phase2_start == 0 and step == 1)
-                            or ((step - phase2_start) % cfg.grad_every) == 0
-                        )
+                    do_grad_step = (
+                        step == 0
+                        or step == phase2_start
+                        or (phase2_start == 0 and step == 1)
+                        or ((step - phase2_start) % cfg.grad_every) == 0
                     )
                 else:
-                    do_grad_step = step == 0 or (
-                        step < n_steps
-                        and (step == phase2_start or (phase2_start == 0 and step == 1) or adaptive_next_grad)
+                    do_grad_step = (
+                        step == 0 or step == phase2_start or (phase2_start == 0 and step == 1) or adaptive_next_grad
                     )
                 use_ch_grad = do_grad_step and self.active_mode == "pareto" and self.can_split_grad
 
@@ -1498,6 +1459,7 @@ class _Runner:
                     last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
                         self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                     )
+                    prev_front_objs = self.objs_hist[last_front_idx, : self.n_objs].copy()
                 else:
                     self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], self.y_tot_hist[:T])
                 next_seqs: np.ndarray | None = None
@@ -1552,6 +1514,7 @@ class _Runner:
                     last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
                         self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                     )
+                    prev_front_objs = self.objs_hist[last_front_idx, : self.n_objs].copy()
                 else:
                     self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], self.y_tot_hist[:T])
 
@@ -1561,10 +1524,7 @@ class _Runner:
                 else (np.zeros(1), np.ones(1), np.ones(1))
             )
             if self.active_mode == "pareto":
-                valid_lf = last_front_idx[last_front_idx < T]
-                prev_f = (
-                    self.objs_hist[valid_lf, : self.n_objs].copy() if len(valid_lf) > 0 else np.empty((0, self.n_objs))
-                )
+                prev_f = prev_front_objs if prev_front_objs.shape[1] == self.n_objs else np.empty((0, self.n_objs))
                 if has_prev_step:
                     for bi in sorted(set(last_slot_basins)):
                         if 0 <= bi < len(self.portfolio.basins):
@@ -1584,6 +1544,7 @@ class _Runner:
                 last_front_idx, pareto_lo, pareto_ref = self.portfolio.sync_pareto_from_history(
                     self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                 )
+                prev_front_objs = self.objs_hist[last_front_idx, : self.n_objs].copy()
             elif has_prev_step:
                 for bi in sorted(set(last_slot_basins)):
                     if 0 <= bi < len(self.portfolio.basins):
@@ -1672,7 +1633,7 @@ class _Runner:
             grad_prior_tot, grad_prior_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
             use_uk, grad_reliable = False, False
             grad_idx = np.flatnonzero(self.has_grad_mask[:T])
-            i_idx_L, pr_scale = np.arange(L)[None], (float(L) if cfg.loss_is_mean else 1.0)
+            seqs_eval_L = self.seqs_hist_pad[:T, :L]
             g_kw = {
                 "basin_anchors": basin_ancs,
                 "slot_to_basin": slot_bmap,
@@ -1686,6 +1647,7 @@ class _Runner:
                 "beta_prior": cfg.grad_beta_prior,
                 "beta_max": cfg.grad_beta_max,
                 "ts_scale": cfg.grad_ts_scale,
+                "eval_seqs": seqs_eval_L,
             }
 
             if (
@@ -1717,15 +1679,12 @@ class _Runner:
                     if any(b > 1e-6 for b in gr_c.betas):
                         grad_ch_res[c] = gr_c
                     if gr_c.primary_fit.beta > 1e-6:
-                        p0 = gr_c.primary_fit
-                        g0 = p0.g_bar_loc.astype(np.float64)[i_idx_L, self.seqs_hist_pad[:T, :L]]
-                        gp_c = p0.beta * np.sum(g0, axis=1)
                         if float(np.std(y_ch_fit[c])) >= 1e-12:
-                            y_ch_fit[c] = y_ch_fit[c] - (p0.beta * pr_scale) * g0
+                            y_ch_fit[c] = y_ch_fit[c] - gr_c.prior_per_res_train
                         if objs_fit is not None:
-                            objs_fit[:, c] = objs_fit[:, c] - gp_c
-                        grad_prior_tot += gp_c
-                        grad_prior_var += _grad_prior_std(p0, self.grads_hist[ic], self.seqs_hist_pad[:T, :L]) ** 2
+                            objs_fit[:, c] = objs_fit[:, c] - gr_c.prior_tot_train
+                        grad_prior_tot += gr_c.prior_tot_train
+                        grad_prior_var += gr_c.pred_std_train**2
                         use_uk = True
                 y_tot_fit = self.y_tot_hist[:T] - grad_prior_tot
                 grad_reliable = any(b is not None and b > 0.15 for b in last_grad_beta_ch) and any(
@@ -1752,14 +1711,10 @@ class _Runner:
                 grad_reliable = max(grad_res.betas) > 0.15 and max(grad_res.r_loos) > 0.05
                 use_uk = (grad_res.primary_fit.beta > 1e-6) and (self.active_mode != "pareto")
                 if use_uk:
-                    p0 = grad_res.primary_fit
-                    g0 = p0.g_bar_loc.astype(np.float64)[i_idx_L, self.seqs_hist_pad[:T, :L]]
-                    grad_prior_tot = p0.beta * np.sum(g0, axis=1)
-                    grad_prior_var = _grad_prior_std(p0, self.grads_hist[grad_idx], self.seqs_hist_pad[:T, :L]) ** 2
-                    y_tot_fit, y_res_fit = (
-                        self.y_tot_hist[:T] - grad_prior_tot,
-                        self.y_res_hist[:T] - (p0.beta * pr_scale) * g0,
-                    )
+                    grad_prior_tot = grad_res.prior_tot_train
+                    grad_prior_var = grad_res.pred_std_train**2
+                    y_tot_fit = self.y_tot_hist[:T] - grad_prior_tot
+                    y_res_fit = self.y_res_hist[:T] - grad_res.prior_per_res_train
 
             surr = self._fit_surrogate(
                 seqs_pad_j,
@@ -1938,14 +1893,8 @@ class _Runner:
 
             next_seqs, slot_basins = self._propose_batch(surr, scout_pad, step)
             next_s = step + 1
-            if not cfg.use_gradients or next_s >= n_steps:
+            if not cfg.use_gradients or next_s >= n_steps or cfg.grad_every is not None:
                 adaptive_next_grad = False
-            elif cfg.grad_every is not None:
-                adaptive_next_grad = (
-                    next_s == phase2_start
-                    or (phase2_start == 0 and next_s == 1)
-                    or ((next_s - phase2_start) % cfg.grad_every) == 0
-                )
             else:
                 since = next_s - last_grad_step
                 cur_b = ranked_ucb[0][4] if (ranked_ucb and noise_l3) else self.tracker.best_raw()[2]

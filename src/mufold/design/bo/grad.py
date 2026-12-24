@@ -43,7 +43,6 @@ class BasinGradFit:
     r_loo: float
     t_eff: float
     sigma_res: float
-    seen_mask: np.ndarray  # bool[L, 20]
 
 
 @dataclass
@@ -108,12 +107,7 @@ def _fit_single_basin_grad(
     alpha_loc, _ = _basin_weights(seqs_hist, y_struct_hist, anchor_L, basis.dist_aa, free_mask_L, ell_b=ell_loc)
     g_bar_cal = np.tensordot(alpha_cal, grads_clean, axes=(0, 0))
     g_bar_loc = np.tensordot(alpha_loc, grads_clean, axes=(0, 0))
-
-    seen_mask = np.zeros((L, 20), dtype=bool)
-    in_basin = np.flatnonzero(alpha_cal >= 0.25 / max(T, 1))
-    in_basin = in_basin if len(in_basin) > 0 else np.array([int(np.argmax(alpha_cal))], dtype=np.int32)
     i_idx = np.arange(L)[None, :]
-    seen_mask[i_idx, seqs_hist[in_basin]] = True
 
     if not np.any(free_mask_L) or float(np.linalg.norm(g_bar_cal[free_mask_L])) < 1e-15:
         return BasinGradFit(
@@ -125,7 +119,6 @@ def _fit_single_basin_grad(
             0.0,
             t_eff,
             max(float(np.std(y_struct_hist)), 1e-12),
-            seen_mask,
         )
 
     r_loo, beta = 0.0, float(np.clip(beta_prior, 0.0, beta_max))
@@ -171,7 +164,6 @@ def _fit_single_basin_grad(
         r_loo,
         t_eff,
         sigma_res,
-        seen_mask,
     )
 
 
@@ -192,10 +184,13 @@ def fit_and_sample_grad_field(
     beta_prior: float = 0.65,
     beta_max: float = 1.5,
     ts_scale: float = 0.65,
+    eval_seqs: np.ndarray | None = None,
 ) -> GradFieldResult:
     """Fit per-basin Hermite-calibrated gradient fields and emit Potts 1-body fields + UK prior."""
     T, L = seqs_hist.shape
     B = len(slot_to_basin)
+    seqs_eval = seqs_hist if eval_seqs is None else eval_seqs
+    N_eval = seqs_eval.shape[0]
     grads_clean = _clip_grad_spikes(grads_hist)
 
     fits = [
@@ -238,20 +233,20 @@ def fit_and_sample_grad_field(
         H_grad[b, :L, :] = h_site.astype(np.float32)
 
     i_idx = np.arange(L)[None, :]
-    g0_obs = p0.g_bar_loc.astype(np.float64)[i_idx, seqs_hist]
+    g0_obs = p0.g_bar_loc.astype(np.float64)[i_idx, seqs_eval]
     prior_per_res = (p0.beta * (float(L) if loss_is_mean else 1.0)) * g0_obs
     prior_tot = p0.beta * np.sum(g0_obs, axis=1)
 
-    pred_std = np.zeros(T, dtype=np.float64)
-    if p0.beta > 1e-6 and T > 0:
+    pred_std = np.zeros(N_eval, dtype=np.float64)
+    if p0.beta > 1e-6 and N_eval > 0:
         act = np.flatnonzero(p0.alpha_cal > 1e-4)
         act = act if len(act) > 0 else np.array([int(np.argmax(p0.alpha_cal))], dtype=np.int32)
         g_act = grads_clean[act]
-        g_cal_sum = np.sum(p0.g_bar_cal[i_idx, seqs_hist].astype(np.float64), axis=1)
+        g_cal_sum = np.sum(p0.g_bar_cal[i_idx, seqs_eval].astype(np.float64), axis=1)
         sqrt_a = np.sqrt(p0.alpha_cal[act])
-        for start in range(0, T, 64):
-            end = min(start + 64, T)
-            diff = np.sum(g_act[:, i_idx, seqs_hist[start:end]], axis=2).T - g_cal_sum[start:end, None]
+        for start in range(0, N_eval, 64):
+            end = min(start + 64, N_eval)
+            diff = np.sum(g_act[:, i_idx, seqs_eval[start:end]], axis=2).T - g_cal_sum[start:end, None]
             z = (p0.beta * diff) * sqrt_a[None, :]
             pred_std[start:end] = np.sqrt(np.maximum(np.sum(z * z, axis=1), 1e-18))
 
@@ -296,7 +291,7 @@ def propose_grad_step0(
     for slot in range(B):
         if slot_srcs is not None:
             src = int(slot_srcs[slot])
-            g_src = grads_step0[slot] if (slot < len(norms) and norms[slot] > 1e-15) else grads_step0[src]
+            g_src = grads_step0[src]
         else:
             src = int(order[1]) if (slot == 2 and len(order) >= 2 and B >= 3) else best_b
             g_src = grads_step0[src]

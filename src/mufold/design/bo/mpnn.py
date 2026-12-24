@@ -53,7 +53,6 @@ class MPNNFieldResult:
     pred_mean_train: np.ndarray  # float64[T]
     pred_std_train: np.ndarray  # float64[T]
     obs_noise_tot: float
-    elite_t_bar: np.ndarray  # float32[L, 20]
     betas: list[float]
     beta_logps: list[float]
     primary_fit: BasinMPNNFit
@@ -205,7 +204,6 @@ def fit_and_sample_mpnn_field(
             np.zeros(T, dtype=np.float64),
             np.zeros(T, dtype=np.float64),
             0.0,
-            empty_T,
             [0.0],
             [0.0],
             dummy,
@@ -287,23 +285,11 @@ def fit_and_sample_mpnn_field(
         z = ((-w_if * inv_L) * diff) * sqrt_a[None, :]
         ep_var[start:end] = np.maximum(np.sum(z * z, axis=1), 1e-18)
 
-    el_idx = np.argsort(y_tot_hist)[: min(12, T)]
-    y_el = y_tot_hist[el_idx]
-    y_iqr = float(np.subtract(*np.percentile(y_tot_hist, [75, 25]))) if T >= 4 else 0.0
-    w_el = np.exp(
-        -(y_el - float(np.min(y_el)))
-        / max(float(np.std(y_el)), 0.15 * max(y_iqr, float(np.std(y_tot_hist)), 1e-12), 1e-12)
-    )
-    elite_T_bar = np.tensordot(
-        w_el / max(float(np.sum(w_el)), 1e-12), mpnn_targets_hist[el_idx].astype(np.float64), axes=(0, 0)
-    ).astype(np.float32)
-
     return MPNNFieldResult(
         H_if_slots=H_if,
         pred_mean_train=pred_tr,
         pred_std_train=np.sqrt(ep_var),
         obs_noise_tot=float(p0.sigma_res / np.sqrt(max(L, 1))),
-        elite_t_bar=elite_T_bar,
         betas=[f.beta for f in fits],
         beta_logps=[f.beta_logp for f in fits],
         primary_fit=p0,

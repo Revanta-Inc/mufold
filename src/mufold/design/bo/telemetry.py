@@ -1,11 +1,11 @@
-"""Single-pass telemetry extraction for ``StructureDesignLoss`` and black-box ``BatchLoss`` objectives."""
+"""Single-pass telemetry extraction for ``StructureDesignLoss``, ``PooledDistogramLoss``, and ``BatchLoss``."""
 
 from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, NamedTuple, Protocol, cast, runtime_checkable
 
 import equinox as eqx
 import jax
@@ -38,10 +38,19 @@ __all__ = [
     "infer_objective_structure",
 ]
 
+_ADDITIVE_TELEM_KEYS = (
+    "per_residue",
+    "fold_per_residue",
+    "interface_per_residue",
+    "fold_total",
+    "interface_total",
+    "scalar_total",
+)
+
 
 @dataclass(frozen=True)
 class ObjectiveStructure:
-    """Statically declared channel structure of a ``StructureDesignLoss`` or ``Combination``."""
+    """Statically declared channel structure of a structure/pooled loss or ``Combination``."""
 
     has_per_residue: bool
     has_fold: bool
@@ -103,8 +112,7 @@ def _is_pair_restraint(term: OutputLoss) -> bool:
     """True for ``PairContacts`` / ``PairDistanceRange`` whose ``__call__`` is not overridden by a subclass."""
     if not isinstance(term, _PairRestraint):
         return False
-    mro = type(term).__mro__
-    call_cls = next((c for c in mro if "__call__" in c.__dict__), OutputLoss)
+    call_cls = next((c for c in type(term).__mro__ if "__call__" in c.__dict__), OutputLoss)
     return call_cls in (PairContacts, PairDistanceRange)
 
 
@@ -129,6 +137,26 @@ def _extract_contacts(output: StructureOutput) -> jax.Array:
     return jnp.zeros((L, L), dtype=jnp.float32)
 
 
+def _split_samples_telemetry(raw: Any, mean_fn: Callable[[Any], Any]) -> tuple[Any, dict[str, Any]]:
+    if isinstance(raw, dict) and "samples" in raw and "telemetry" not in raw:
+        return {"samples": raw["samples"]["aux"]}, {k: mean_fn(v) for k, v in raw["samples"]["telemetry"].items()}
+    return raw["aux"], raw["telemetry"]
+
+
+class _TreeResult(NamedTuple):
+    val: jax.Array
+    aux: dict[str, Any]
+    fold_pr: jax.Array
+    iface_pr: jax.Array
+    mpnn_pr: jax.Array
+    fold_val: jax.Array
+    iface_val: jax.Array
+    scalar_val: jax.Array
+    mpnn_t: jax.Array | None
+    mpnn_lp: jax.Array | None
+    mpnn_w: jax.Array
+
+
 class _TelemetryOutputLoss(OutputLoss):
     """Wraps an ``OutputLoss`` tree to return exact loss + ``aux`` alongside per-residue telemetry."""
 
@@ -146,79 +174,84 @@ class _TelemetryOutputLoss(OutputLoss):
         output: StructureOutput,
         key: jax.Array,
         weight: jax.Array,
-    ) -> tuple[
-        jax.Array,
-        dict[str, Any],
-        jax.Array,
-        jax.Array,
-        jax.Array,
-        jax.Array,
-        jax.Array,
-        jax.Array,
-        jax.Array | None,
-        jax.Array | None,
-        jax.Array,
-    ]:
+    ) -> _TreeResult:
         L = output.binder_rows.size
         zeros_L = jnp.zeros((L,), dtype=jnp.float32)
         zero_s = jnp.asarray(0.0, dtype=jnp.float32)
 
-        def _combine_mpnn(
-            t_sum: jax.Array | None,
-            lp_sum: jax.Array | None,
-            w_sum: jax.Array,
-            c_mt: jax.Array | None,
-            c_mlp: jax.Array | None,
-            c_mw: jax.Array,
-        ) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
-            if c_mt is None or c_mlp is None:
-                return t_sum, lp_sum, w_sum
-            return (
-                c_mw * c_mt if t_sum is None else t_sum + c_mw * c_mt,
-                c_mw * c_mlp if lp_sum is None else lp_sum + c_mw * c_mlp,
-                w_sum + c_mw,
-            )
-
-        def _finalize_mpnn(
-            t_sum: jax.Array | None, lp_sum: jax.Array | None, w_sum: jax.Array
-        ) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
-            if t_sum is None or lp_sum is None:
-                return t_sum, lp_sum, w_sum
-            pos_w = w_sum > 0.0
-            safe_w = jnp.where(pos_w, w_sum, 1.0)
-            return (
-                jnp.where(pos_w, t_sum / safe_w, 0.0),
-                jnp.where(pos_w, lp_sum / safe_w, 0.0),
-                jnp.where(pos_w, w_sum, 0.0),
-            )
-
-        if isinstance(term, OutputCombination):
+        if isinstance(term, (OutputCombination, _RoutedLoss, _MemberLoss)):
             total, aux = zero_s, {}
-            fold_acc, iface_acc, mpnn_acc = zeros_L, zeros_L, zeros_L
+            fold_pr, iface_pr, mpnn_pr = zeros_L, zeros_L, zeros_L
             fold_val, iface_val, scalar_val = zero_s, zero_s, zero_s
             mpnn_t_sum: jax.Array | None = None
             mpnn_lp_sum: jax.Array | None = None
             mpnn_w_sum = zero_s
-            cur_key = key
-            for i, (child, child_w) in enumerate(zip(term.terms, term.weights, strict=True)):
-                c_val, c_aux, c_fold, c_iface, c_mpnn, c_fv, c_iv, c_sv, c_mt, c_mlp, c_mw = self._eval_tree(
-                    child, sequence, output, cur_key, weight * child_w
+
+            children: list[
+                tuple[OutputLoss, jax.Array | float, jax.Array, Callable[[jax.Array, dict[str, Any]], None]]
+            ] = []
+            if isinstance(term, OutputCombination):
+                cur_key = key
+                for i, (child, child_w) in enumerate(zip(term.terms, term.weights, strict=True)):
+
+                    def _rec_comb(v: jax.Array, a: dict[str, Any], idx: int = i, ch: OutputLoss = child) -> None:
+                        aux[str(idx)] = a if isinstance(ch, OutputCombination) else with_loss(a, v)
+
+                    children.append((child, child_w, cur_key, _rec_comb))
+                    cur_key = jax.random.fold_in(cur_key, 1)
+            elif isinstance(term, _RoutedLoss):
+                for child, child_w, path in zip(term.terms, term.weights, term.paths, strict=True):
+                    term_key = key
+                    for _ in range(sum(path)):
+                        term_key = jax.random.fold_in(term_key, 1)
+
+                    def _rec_routed(v: jax.Array, a: dict[str, Any], p: tuple[int, ...] = path) -> None:
+                        parent = aux
+                        for index in p[:-1]:
+                            parent = parent.setdefault(str(index), {})
+                        parent[str(p[-1])] = with_loss(a, v)
+
+                    children.append((child, child_w, term_key, _rec_routed))
+            else:
+                for child, stream in zip((term.routed, term.explicit), jax.random.split(key), strict=True):
+
+                    def _rec_member(v: jax.Array, a: dict[str, Any], ch: OutputLoss = child) -> None:
+                        parts = (
+                            list(a.values())
+                            if isinstance(ch, OutputCombination)
+                            else [a if isinstance(ch, _CompositeOutputLoss) else with_loss(a, v)]
+                        )
+                        aux.update((str(idx), m) for idx, m in enumerate(parts, start=len(aux)))
+
+                    children.append((child, 1.0, stream, _rec_member))
+
+            for child, child_w, child_key, record_aux in children:
+                r = self._eval_tree(child, sequence, output, child_key, weight * child_w)
+                total = total + child_w * r.val
+                record_aux(r.val, r.aux)
+                fold_pr, iface_pr, mpnn_pr = fold_pr + r.fold_pr, iface_pr + r.iface_pr, mpnn_pr + r.mpnn_pr
+                fold_val, iface_val, scalar_val = (
+                    fold_val + r.fold_val,
+                    iface_val + r.iface_val,
+                    scalar_val + r.scalar_val,
                 )
-                total = total + child_w * c_val
-                aux[str(i)] = c_aux if isinstance(child, OutputCombination) else with_loss(c_aux, c_val)
-                fold_acc, iface_acc, mpnn_acc = fold_acc + c_fold, iface_acc + c_iface, mpnn_acc + c_mpnn
-                fold_val, iface_val, scalar_val = fold_val + c_fv, iface_val + c_iv, scalar_val + c_sv
-                mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _combine_mpnn(
-                    mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum, c_mt, c_mlp, c_mw
-                )
-                cur_key = jax.random.fold_in(cur_key, 1)
-            mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _finalize_mpnn(mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum)
-            return (
+                if r.mpnn_t is not None and r.mpnn_lp is not None:
+                    mpnn_t_sum = r.mpnn_w * r.mpnn_t if mpnn_t_sum is None else mpnn_t_sum + r.mpnn_w * r.mpnn_t
+                    mpnn_lp_sum = r.mpnn_w * r.mpnn_lp if mpnn_lp_sum is None else mpnn_lp_sum + r.mpnn_w * r.mpnn_lp
+                    mpnn_w_sum = mpnn_w_sum + r.mpnn_w
+
+            if mpnn_t_sum is not None and mpnn_lp_sum is not None:
+                pos_w = mpnn_w_sum > 0.0
+                safe_w = jnp.where(pos_w, mpnn_w_sum, 1.0)
+                mpnn_t_sum = jnp.where(pos_w, mpnn_t_sum / safe_w, 0.0)
+                mpnn_lp_sum = jnp.where(pos_w, mpnn_lp_sum / safe_w, 0.0)
+                mpnn_w_sum = jnp.where(pos_w, mpnn_w_sum, 0.0)
+            return _TreeResult(
                 total,
                 aux,
-                fold_acc,
-                iface_acc,
-                mpnn_acc,
+                fold_pr,
+                iface_pr,
+                mpnn_pr,
                 fold_val,
                 iface_val,
                 scalar_val,
@@ -227,86 +260,10 @@ class _TelemetryOutputLoss(OutputLoss):
                 mpnn_w_sum,
             )
 
-        if isinstance(term, _RoutedLoss):
-            total, aux = zero_s, {}
-            fold_acc, iface_acc, mpnn_acc = zeros_L, zeros_L, zeros_L
-            fold_val, iface_val, scalar_val = zero_s, zero_s, zero_s
-            mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = None, None, zero_s
-            for child, child_w, path in zip(term.terms, term.weights, term.paths, strict=True):
-                term_key = key
-                for _ in range(sum(path)):
-                    term_key = jax.random.fold_in(term_key, 1)
-                c_val, c_aux, c_fold, c_iface, c_mpnn, c_fv, c_iv, c_sv, c_mt, c_mlp, c_mw = self._eval_tree(
-                    child, sequence, output, term_key, weight * child_w
-                )
-                total = total + child_w * c_val
-                parent = aux
-                for index in path[:-1]:
-                    parent = parent.setdefault(str(index), {})
-                parent[str(path[-1])] = with_loss(c_aux, c_val)
-                fold_acc, iface_acc, mpnn_acc = fold_acc + c_fold, iface_acc + c_iface, mpnn_acc + c_mpnn
-                fold_val, iface_val, scalar_val = fold_val + c_fv, iface_val + c_iv, scalar_val + c_sv
-                mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _combine_mpnn(
-                    mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum, c_mt, c_mlp, c_mw
-                )
-            mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _finalize_mpnn(mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum)
-            return (
-                total,
-                aux,
-                fold_acc,
-                iface_acc,
-                mpnn_acc,
-                fold_val,
-                iface_val,
-                scalar_val,
-                mpnn_t_sum,
-                mpnn_lp_sum,
-                mpnn_w_sum,
-            )
-
-        if isinstance(term, _MemberLoss):
-            total, aux = zero_s, {}
-            fold_acc, iface_acc, mpnn_acc = zeros_L, zeros_L, zeros_L
-            fold_val, iface_val, scalar_val = zero_s, zero_s, zero_s
-            mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = None, None, zero_s
-            for child, stream in zip((term.routed, term.explicit), jax.random.split(key), strict=True):
-                c_val, c_aux, c_fold, c_iface, c_mpnn, c_fv, c_iv, c_sv, c_mt, c_mlp, c_mw = self._eval_tree(
-                    child, sequence, output, stream, weight
-                )
-                total = total + c_val
-                parts = (
-                    list(c_aux.values())
-                    if isinstance(child, OutputCombination)
-                    else [c_aux if isinstance(child, _CompositeOutputLoss) else with_loss(c_aux, c_val)]
-                )
-                aux.update((str(index), metric) for index, metric in enumerate(parts, start=len(aux)))
-                fold_acc, iface_acc, mpnn_acc = fold_acc + c_fold, iface_acc + c_iface, mpnn_acc + c_mpnn
-                fold_val, iface_val, scalar_val = fold_val + c_fv, iface_val + c_iv, scalar_val + c_sv
-                mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _combine_mpnn(
-                    mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum, c_mt, c_mlp, c_mw
-                )
-            mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum = _finalize_mpnn(mpnn_t_sum, mpnn_lp_sum, mpnn_w_sum)
-            return (
-                total,
-                aux,
-                fold_acc,
-                iface_acc,
-                mpnn_acc,
-                fold_val,
-                iface_val,
-                scalar_val,
-                mpnn_t_sum,
-                mpnn_lp_sum,
-                mpnn_w_sum,
-            )
-
-        mpnn_t: jax.Array | None = None
-        mpnn_lp: jax.Array | None = None
-        mpnn_w = zero_s
         if _is_pair_restraint(term):
             val, metrics = term(sequence, output, key=key)
             f_pr, i_pr, f_v, i_v = cast(_PairRestraint, term).split_pair_telemetry(output, metrics["pair_loss"])
-            return (
+            return _TreeResult(
                 val,
                 metrics,
                 (weight * f_pr).astype(jnp.float32),
@@ -319,6 +276,10 @@ class _TelemetryOutputLoss(OutputLoss):
                 None,
                 zero_s,
             )
+
+        mpnn_t: jax.Array | None = None
+        mpnn_lp: jax.Array | None = None
+        mpnn_w = zero_s
         if _is_mpnn_recovery(term):
             target, log_probs = cast(Any, term).recovery_target_and_log_probs(output, key=key)
             per_res_rec = (target * sequence).sum(-1)
@@ -336,7 +297,7 @@ class _TelemetryOutputLoss(OutputLoss):
 
         w_val = (weight * val).astype(jnp.float32)
         w_pr = zeros_L if per_res is None else (weight * per_res).astype(jnp.float32)
-        return (
+        return _TreeResult(
             val,
             metrics,
             w_pr if channel == "fold" else zeros_L,
@@ -353,9 +314,7 @@ class _TelemetryOutputLoss(OutputLoss):
     def __call__(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
     ) -> tuple[jax.Array, dict[str, Any]]:
-        total, aux, fold_pr, iface_pr, mpnn_pr, fold_val, iface_val, scalar_val, mpnn_t, mpnn_lp, mpnn_w = (
-            self._eval_tree(self.base, sequence, output, key, jnp.asarray(1.0, dtype=jnp.float32))
-        )
+        r = self._eval_tree(self.base, sequence, output, key, jnp.asarray(1.0, dtype=jnp.float32))
         L = output.binder_rows.size
         plddt = (
             output.plddt_token[output.binder_rows].astype(jnp.float32)
@@ -363,154 +322,143 @@ class _TelemetryOutputLoss(OutputLoss):
             else jnp.ones((L,), dtype=jnp.float32)
         )
         telem: dict[str, Any] = {
-            "per_residue": (fold_pr + iface_pr + mpnn_pr).astype(jnp.float32),
-            "fold_per_residue": (fold_pr + mpnn_pr).astype(jnp.float32),
-            "interface_per_residue": iface_pr.astype(jnp.float32),
-            "fold_total": fold_val.astype(jnp.float32),
-            "interface_total": iface_val.astype(jnp.float32),
-            "scalar_total": scalar_val.astype(jnp.float32),
+            "per_residue": (r.fold_pr + r.iface_pr + r.mpnn_pr).astype(jnp.float32),
+            "fold_per_residue": (r.fold_pr + r.mpnn_pr).astype(jnp.float32),
+            "interface_per_residue": r.iface_pr.astype(jnp.float32),
+            "fold_total": r.fold_val.astype(jnp.float32),
+            "interface_total": r.iface_val.astype(jnp.float32),
+            "scalar_total": r.scalar_val.astype(jnp.float32),
             "contacts": _extract_contacts(output),
             "plddt": plddt,
         }
-        if mpnn_t is not None and mpnn_lp is not None:
-            telem["mpnn_target"] = mpnn_t
-            telem["mpnn_log_probs"] = mpnn_lp
-            telem["mpnn_weight"] = mpnn_w
-        return total, {"aux": aux, "telemetry": telem}
+        if r.mpnn_t is not None and r.mpnn_lp is not None:
+            telem["mpnn_target"] = r.mpnn_t
+            telem["mpnn_log_probs"] = r.mpnn_lp
+            telem["mpnn_weight"] = r.mpnn_w
+        return r.val, {"aux": r.aux, "telemetry": telem}
 
 
-def _eval_one_structure(
-    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss, sequence: jax.Array, k: jax.Array
+class _PoolTelemetryCollector:
+    """Accumulates telemetry across ``PooledDistogramLoss`` routing groups without leaking BO keys into ``pooling``."""
+
+    def __init__(self) -> None:
+        self.acc: dict[str, jax.Array] = {}
+        self.plddt_w_sum: float = 0.0
+
+    def init(self, sequence: jax.Array, pooled: StructureOutput, key: jax.Array) -> None:
+        empty = self.wrap(OutputCombination((), ()), OutputRequirements())
+        self.acc = dict(empty(sequence, pooled, key=key)[1]["telemetry"])
+
+    def wrap(self, term: OutputLoss, extra: OutputRequirements) -> _TelemetryOutputLoss:
+        return _TelemetryOutputLoss(base=term, extra_requirements=extra)
+
+    def add(self, part: dict[str, jax.Array], weight: float = 1.0, *, take_plddt: bool = False) -> None:
+        for k in _ADDITIVE_TELEM_KEYS:
+            if k in part:
+                self.acc[k] = self.acc[k] + weight * part[k]
+        if take_plddt and "plddt" in part:
+            self.acc["plddt"] = (
+                weight * part["plddt"] if self.plddt_w_sum == 0.0 else self.acc["plddt"] + weight * part["plddt"]
+            )
+            self.plddt_w_sum += weight
+        if "mpnn_target" in part and "mpnn_log_probs" in part and "mpnn_weight" in part:
+            eff_w = weight * part["mpnn_weight"]
+            if "mpnn_target" not in self.acc:
+                self.acc["mpnn_target"] = part["mpnn_target"]
+                self.acc["mpnn_log_probs"] = part["mpnn_log_probs"]
+                self.acc["mpnn_weight"] = eff_w
+            else:
+                old_w = self.acc["mpnn_weight"]
+                new_w = old_w + eff_w
+                safe_w = jnp.where(new_w > 0.0, new_w, 1.0)
+                self.acc["mpnn_target"] = jnp.where(
+                    new_w > 0.0, (old_w * self.acc["mpnn_target"] + eff_w * part["mpnn_target"]) / safe_w, 0.0
+                )
+                self.acc["mpnn_log_probs"] = jnp.where(
+                    new_w > 0.0, (old_w * self.acc["mpnn_log_probs"] + eff_w * part["mpnn_log_probs"]) / safe_w, 0.0
+                )
+                self.acc["mpnn_weight"] = new_w
+
+    def consume(self, raw: Any, weight: float = 1.0, *, take_plddt: bool = False) -> Any:
+        aux, telem = _split_samples_telemetry(raw, lambda a: jnp.mean(a, axis=0))
+        self.add(telem, weight, take_plddt=take_plddt)
+        return aux
+
+    def finish(self) -> dict[str, jax.Array]:
+        if self.plddt_w_sum > 0.0:
+            self.acc["plddt"] = self.acc["plddt"] / self.plddt_w_sum
+        return self.acc
+
+
+def _eval_one(
+    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss | None, sequence: jax.Array, k: jax.Array
 ) -> tuple[jax.Array, Any]:
-    required = wrapped.requirements
     with matmul_precision_scope(loss.evaluation):
+        if isinstance(loss, PooledDistogramLoss):
+            return loss._evaluate_pool(sequence, k, telemetry=_PoolTelemetryCollector())
+        assert wrapped is not None
         feature_key, sample_key, loss_key = loss.evaluation.keys(k)
         with jax.named_scope("design_trunk"):
             state = loss.trunk(sequence, key=feature_key)
-        return loss._score(sequence, state, required, sample_key, loss_key, None, terms=wrapped)
+        return loss._score(sequence, state, wrapped.requirements, sample_key, loss_key, None, terms=wrapped)
+
+
+def _validate_for_eval(loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss | None, *, require_grad: bool) -> None:
+    if isinstance(loss, PooledDistogramLoss):
+        loss.validate_requirements()
+    else:
+        assert wrapped is not None
+        if require_grad:
+            loss.validate_requirements(wrapped.requirements)
+        else:
+            loss.capabilities.validate(wrapped.requirements)
 
 
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_structure_with_telemetry(
-    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss, x: jax.Array, keys: jax.Array
+def _eval_with_telemetry(
+    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss | None, x: jax.Array, keys: jax.Array
 ) -> tuple[jax.Array, Any]:
-    loss.capabilities.validate(wrapped.requirements)
-    return loss._map_designs(lambda inp: _eval_one_structure(loss, wrapped, *inp), x, keys)
+    _validate_for_eval(loss, wrapped, require_grad=False)
+    return loss._map_designs(lambda inp: _eval_one(loss, wrapped, *inp), x, keys)
 
 
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_structure_value_and_grad_with_telemetry(
-    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss, x: jax.Array, keys: jax.Array
+def _eval_value_and_grad_with_telemetry(
+    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss | None, x: jax.Array, keys: jax.Array
 ) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    loss.capabilities.validate(wrapped.requirements)
+    _validate_for_eval(loss, wrapped, require_grad=True)
     if loss.evaluation.gradient_batching == "joint":
 
         def objective(p: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-            values, aux = loss._map_designs(lambda inp: _eval_one_structure(loss, wrapped, *inp), p, keys)
+            values, aux = loss._map_designs(lambda inp: _eval_one(loss, wrapped, *inp), p, keys)
             return values.sum(), (values, aux)
 
         (_, (values, aux)), grad = jax.value_and_grad(objective, has_aux=True)(x)
         return (values, aux), grad
 
     return loss._map_designs(
-        lambda inp: jax.value_and_grad(lambda p: _eval_one_structure(loss, wrapped, p, inp[1]), has_aux=True)(inp[0]),
+        lambda inp: jax.value_and_grad(lambda p: _eval_one(loss, wrapped, p, inp[1]), has_aux=True)(inp[0]),
         x,
         keys,
     )
 
 
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_structure_channel_value_and_grad_with_telemetry(
+def _eval_channel_value_and_grad_with_telemetry(
     loss: StructureDesignLoss,
-    wrapped: _TelemetryOutputLoss,
+    wrapped: _TelemetryOutputLoss | None,
     x: jax.Array,
     keys: jax.Array,
     channel_weights: jax.Array,  # float32[B, 2]
 ) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    """Differentiate per-slot ``w_fold * fold_total + w_iface * interface_total`` in one backward pass."""
-    loss.capabilities.validate(wrapped.requirements)
+    """Differentiate per-slot ``w_fold * (fold + scalar) + w_iface * interface`` in one backward pass."""
+    _validate_for_eval(loss, wrapped, require_grad=True)
 
     def eval_weighted(sequence: jax.Array, k: jax.Array, w_ch: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-        total, raw = _eval_one_structure(loss, wrapped, sequence, k)
+        total, raw = _eval_one(loss, wrapped, sequence, k)
         telem = raw["samples"]["telemetry"] if ("samples" in raw and "telemetry" not in raw) else raw["telemetry"]
-        w_sc = jnp.where(w_ch[0] > 0.0, w_ch[0], jnp.max(w_ch))
-        weighted = (
-            w_ch[0] * jnp.mean(telem["fold_total"])
-            + w_ch[1] * jnp.mean(telem["interface_total"])
-            + w_sc * jnp.mean(telem["scalar_total"])
-        )
-        return weighted, (total, raw)
-
-    def _map(fn: Callable[..., Any], xs: tuple[jax.Array, ...]) -> Any:
-        return jax.vmap(fn)(xs) if loss.batch_size is None else jax.lax.map(fn, xs, batch_size=loss.batch_size)
-
-    if loss.evaluation.gradient_batching == "joint":
-
-        def objective(p: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-            weighted, (values, raw) = _map(lambda inp: eval_weighted(*inp), (p, keys, channel_weights))
-            return weighted.sum(), (values, raw)
-
-        (_, (values, raw)), grad = jax.value_and_grad(objective, has_aux=True)(x)
-        return (values, raw), grad
-
-    def single(inp: tuple[jax.Array, jax.Array, jax.Array]) -> tuple[tuple[jax.Array, Any], jax.Array]:
-        seq, k, w_ch = inp
-        (_, (total, raw)), grad = jax.value_and_grad(lambda p: eval_weighted(p, k, w_ch), has_aux=True)(seq)
-        return (total, raw), grad
-
-    return _map(single, (x, keys, channel_weights))
-
-
-def _eval_one_pooled(loss: PooledDistogramLoss, sequence: jax.Array, k: jax.Array) -> tuple[jax.Array, Any]:
-    loss.validate_requirements()
-    with matmul_precision_scope(loss.evaluation):
-        return loss._evaluate_pool(
-            sequence,
-            k,
-            telemetry_wrap=lambda term, extra: _TelemetryOutputLoss(base=term, extra_requirements=extra),
-        )
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_pooled_with_telemetry(loss: PooledDistogramLoss, x: jax.Array, keys: jax.Array) -> tuple[jax.Array, Any]:
-    return loss._map_designs(lambda inp: _eval_one_pooled(loss, *inp), x, keys)
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_pooled_value_and_grad_with_telemetry(
-    loss: PooledDistogramLoss, x: jax.Array, keys: jax.Array
-) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    if loss.evaluation.gradient_batching == "joint":
-
-        def objective(p: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-            values, aux = loss._map_designs(lambda inp: _eval_one_pooled(loss, *inp), p, keys)
-            return values.sum(), (values, aux)
-
-        (_, (values, aux)), grad = jax.value_and_grad(objective, has_aux=True)(x)
-        return (values, aux), grad
-
-    return loss._map_designs(
-        lambda inp: jax.value_and_grad(lambda p: _eval_one_pooled(loss, p, inp[1]), has_aux=True)(inp[0]),
-        x,
-        keys,
-    )
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_pooled_channel_value_and_grad_with_telemetry(
-    loss: PooledDistogramLoss,
-    x: jax.Array,
-    keys: jax.Array,
-    channel_weights: jax.Array,  # float32[B, 2]
-) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    def eval_weighted(sequence: jax.Array, k: jax.Array, w_ch: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-        total, raw = _eval_one_pooled(loss, sequence, k)
-        telem = raw["telemetry"]
-        w_sc = jnp.where(w_ch[0] > 0.0, w_ch[0], jnp.max(w_ch))
-        weighted = (
-            w_ch[0] * jnp.mean(telem["fold_total"])
-            + w_ch[1] * jnp.mean(telem["interface_total"])
-            + w_sc * jnp.mean(telem["scalar_total"])
+        weighted = w_ch[0] * jnp.mean(telem["fold_total"] + telem["scalar_total"]) + w_ch[1] * jnp.mean(
+            telem["interface_total"]
         )
         return weighted, (total, raw)
 
@@ -552,33 +500,56 @@ def _structure_from_leaves(leaves: list[OutputLoss]) -> tuple[bool, ObjectiveStr
     )
 
 
-def _unpack_structure_telemetry(
-    values_np: np.ndarray, raw_np: Any, grad_np: np.ndarray | None, *, has_per_residue: bool
-) -> TelemetryBatch:
-    if isinstance(raw_np, dict) and "samples" in raw_np and "telemetry" not in raw_np:
-        aux = {"samples": raw_np["samples"]["aux"]}
-        telem = {k: np.mean(np.asarray(v), axis=1) for k, v in raw_np["samples"]["telemetry"].items()}
-    else:
-        aux = raw_np["aux"]
-        telem = {k: np.asarray(v) for k, v in raw_np["telemetry"].items()}
-    return TelemetryBatch(
-        total=values_np,
-        per_residue=telem["per_residue"].astype(np.float64) if has_per_residue else None,
-        contacts=telem["contacts"].astype(np.float32),
-        fold_per_residue=telem["fold_per_residue"].astype(np.float64) if has_per_residue else None,
-        interface_per_residue=telem["interface_per_residue"].astype(np.float64) if has_per_residue else None,
-        fold_total=telem["fold_total"].astype(np.float64) if "fold_total" in telem else None,
-        interface_total=telem["interface_total"].astype(np.float64) if "interface_total" in telem else None,
-        plddt=telem["plddt"].astype(np.float32),
-        mpnn_target=telem["mpnn_target"].astype(np.float32) if "mpnn_target" in telem else None,
-        mpnn_log_probs=telem["mpnn_log_probs"].astype(np.float32) if "mpnn_log_probs" in telem else None,
-        mpnn_weight=float(np.mean(telem["mpnn_weight"])) if "mpnn_weight" in telem else 0.0,
-        grad=grad_np,
-        aux=aux,
-    )
+class _BaseStructureTelemetryAdapter:
+    """Shared single-pass evaluator for :class:`StructureTelemetryAdapter` and :class:`PooledTelemetryAdapter`."""
+
+    loss: StructureDesignLoss
+    with_grad: bool
+    wrapped_terms: _TelemetryOutputLoss | None
+    has_per_residue: bool
+    structure: ObjectiveStructure | None
+
+    def __call__(
+        self,
+        x: jax.Array,
+        *,
+        key: jax.Array,
+        channel_weights: jax.Array | None = None,
+        compute_grad: bool | None = None,
+    ) -> TelemetryBatch:
+        want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
+        if want_grad and channel_weights is not None:
+            (values, raw), grad = _eval_channel_value_and_grad_with_telemetry(
+                self.loss, self.wrapped_terms, x, key, jnp.asarray(channel_weights, dtype=jnp.float32)
+            )
+            grad_np: np.ndarray | None = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
+        elif want_grad:
+            (values, raw), grad = _eval_value_and_grad_with_telemetry(self.loss, self.wrapped_terms, x, key)
+            grad_np = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
+        else:
+            values, raw = _eval_with_telemetry(self.loss, self.wrapped_terms, x, key)
+            grad_np = None
+
+        aux, telem = _split_samples_telemetry(hpf_jax.to_numpy(raw), lambda v: np.mean(np.asarray(v), axis=1))
+        telem = {k: np.asarray(v) for k, v in telem.items()}
+        return TelemetryBatch(
+            total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
+            per_residue=telem["per_residue"].astype(np.float64) if self.has_per_residue else None,
+            contacts=telem["contacts"].astype(np.float32),
+            fold_per_residue=telem["fold_per_residue"].astype(np.float64) if self.has_per_residue else None,
+            interface_per_residue=telem["interface_per_residue"].astype(np.float64) if self.has_per_residue else None,
+            fold_total=telem["fold_total"].astype(np.float64) if "fold_total" in telem else None,
+            interface_total=telem["interface_total"].astype(np.float64) if "interface_total" in telem else None,
+            plddt=telem["plddt"].astype(np.float32),
+            mpnn_target=telem["mpnn_target"].astype(np.float32) if "mpnn_target" in telem else None,
+            mpnn_log_probs=telem["mpnn_log_probs"].astype(np.float32) if "mpnn_log_probs" in telem else None,
+            mpnn_weight=float(np.mean(telem["mpnn_weight"])) if "mpnn_weight" in telem else 0.0,
+            grad=grad_np,
+            aux=aux,
+        )
 
 
-class StructureTelemetryAdapter:
+class StructureTelemetryAdapter(_BaseStructureTelemetryAdapter):
     """Single-forward-pass telemetry extractor wrapping any :class:`StructureDesignLoss`."""
 
     def __init__(self, loss: StructureDesignLoss, *, with_grad: bool = False) -> None:
@@ -593,72 +564,21 @@ class StructureTelemetryAdapter:
         self.wrapped_terms = _TelemetryOutputLoss(base=loss.terms, extra_requirements=extra)
         self.has_per_residue, self.structure = _structure_from_leaves(_leaf_terms(loss.terms))
 
-    def __call__(
-        self,
-        x: jax.Array,
-        *,
-        key: jax.Array,
-        channel_weights: jax.Array | None = None,
-        compute_grad: bool | None = None,
-    ) -> TelemetryBatch:
-        want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
-        if want_grad and channel_weights is not None:
-            (values, raw), grad = _eval_structure_channel_value_and_grad_with_telemetry(
-                self.loss, self.wrapped_terms, x, key, jnp.asarray(channel_weights, dtype=jnp.float32)
-            )
-            grad_np: np.ndarray | None = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
-        elif want_grad:
-            (values, raw), grad = _eval_structure_value_and_grad_with_telemetry(self.loss, self.wrapped_terms, x, key)
-            grad_np = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
-        else:
-            values, raw = _eval_structure_with_telemetry(self.loss, self.wrapped_terms, x, key)
-            grad_np = None
-        return _unpack_structure_telemetry(
-            np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-            hpf_jax.to_numpy(raw),
-            grad_np,
-            has_per_residue=self.has_per_residue,
-        )
 
-
-class PooledTelemetryAdapter:
+class PooledTelemetryAdapter(_BaseStructureTelemetryAdapter):
     """Single-pass telemetry extractor wrapping :class:`PooledDistogramLoss`."""
 
     def __init__(self, loss: PooledDistogramLoss, *, with_grad: bool = False) -> None:
         self.loss = loss
         self.with_grad = with_grad
-        leaves: list[OutputLoss] = []
-        for group in (loss.pooled_loss, loss.sequence_loss, loss.member_terms):
-            if group is not None:
-                leaves.extend(_leaf_terms(group))
+        self.wrapped_terms = None
+        leaves = [
+            leaf
+            for group in (loss.pooled_loss, loss.sequence_loss, loss.member_terms)
+            if group is not None
+            for leaf in _leaf_terms(group)
+        ]
         self.has_per_residue, self.structure = _structure_from_leaves(leaves)
-
-    def __call__(
-        self,
-        x: jax.Array,
-        *,
-        key: jax.Array,
-        channel_weights: jax.Array | None = None,
-        compute_grad: bool | None = None,
-    ) -> TelemetryBatch:
-        want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
-        if want_grad and channel_weights is not None:
-            (values, raw), grad = _eval_pooled_channel_value_and_grad_with_telemetry(
-                self.loss, x, key, jnp.asarray(channel_weights, dtype=jnp.float32)
-            )
-            grad_np: np.ndarray | None = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
-        elif want_grad:
-            (values, raw), grad = _eval_pooled_value_and_grad_with_telemetry(self.loss, x, key)
-            grad_np = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
-        else:
-            values, raw = _eval_pooled_with_telemetry(self.loss, x, key)
-            grad_np = None
-        return _unpack_structure_telemetry(
-            np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-            hpf_jax.to_numpy(raw),
-            grad_np,
-            has_per_residue=self.has_per_residue,
-        )
 
 
 class ScalarLossAdapter:
@@ -716,11 +636,7 @@ class _CombinedTelemetryAdapter:
         self.with_grad = with_grad
         self.weights = [float(w) for w in combo.weights]
         self.adapters = [adapt_objective(term, with_grad=with_grad) for term in combo.terms]
-        struct_adapters = [
-            a
-            for a in self.adapters
-            if isinstance(a, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter))
-        ]
+        struct_adapters = [a for a in self.adapters if isinstance(a, _STRUCT_ADAPTERS)]
         if any(a.structure is None for a in struct_adapters):
             self.structure: ObjectiveStructure | None = None
         else:
@@ -754,18 +670,16 @@ class _CombinedTelemetryAdapter:
 
         for i, (adapter, w) in enumerate(zip(self.adapters, self.weights, strict=True)):
             sub_keys = jax.vmap(lambda k, idx=i: jax.random.fold_in(k, idx))(key)
-            is_struct = isinstance(
-                adapter, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)
-            )
+            is_struct = isinstance(adapter, _STRUCT_ADAPTERS)
             sub_struct: ObjectiveStructure | None = adapter.structure if is_struct else None
-            if isinstance(adapter, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)):
+            if isinstance(adapter, _STRUCT_ADAPTERS):
                 n_sub_if = sub_struct.n_interface_states if sub_struct is not None else 1
                 cw = channel_weights
                 if cw is not None:
                     w_fold = cw[:, 0] if self_has_fold else jnp.zeros((B,), dtype=jnp.float32)
                     if n_sub_if == 0:
                         cw_sub = jnp.stack([w_fold, jnp.zeros((B,), dtype=jnp.float32)], axis=1)
-                    elif isinstance(adapter, (StructureTelemetryAdapter, PooledTelemetryAdapter)):
+                    elif isinstance(adapter, _BaseStructureTelemetryAdapter):
                         idx_if = min(fold_offset + state_pos, cw.shape[-1] - 1)
                         cw_sub = jnp.stack([w_fold, cw[:, idx_if]], axis=1)
                     else:
@@ -776,7 +690,6 @@ class _CombinedTelemetryAdapter:
                 else:
                     cw_sub = None
                 batch = adapter(x, key=sub_keys, channel_weights=cw_sub, compute_grad=want_grad)
-                state_pos += n_sub_if
             elif isinstance(adapter, ScalarLossAdapter):
                 batch = adapter(x, key=sub_keys, compute_grad=want_grad)
             else:
@@ -804,6 +717,8 @@ class _CombinedTelemetryAdapter:
                     )
                 )
             )
+            if is_struct:
+                state_pos += sub_struct.n_interface_states if sub_struct is not None else (1 if has_sub_if else 0)
             if has_sub_if:
                 if batch.state_interfaces is not None:
                     for s_k in range(batch.state_interfaces.shape[1]):
@@ -858,7 +773,14 @@ class _CombinedTelemetryAdapter:
         )
 
 
+_STRUCT_ADAPTERS = (_BaseStructureTelemetryAdapter, _CombinedTelemetryAdapter)
+
+
 def _supports_structure_telemetry(loss: Any) -> bool:
+    if isinstance(loss, StraightThrough):
+        return _supports_structure_telemetry(loss.loss)
+    if isinstance(loss, Combination):
+        return any(_supports_structure_telemetry(t) for t in loss.terms)
     return isinstance(loss, PooledDistogramLoss) or (
         isinstance(loss, StructureDesignLoss) and (type(loss).evaluate_one is StructureDesignLoss.evaluate_one)
     )
@@ -875,15 +797,18 @@ def adapt_objective(loss: Any, *, with_grad: bool = False) -> TelemetryEvaluator
     if isinstance(loss, _CombinedTelemetryAdapter):
         return loss if loss.with_grad == with_grad else _CombinedTelemetryAdapter(loss.combo, with_grad=with_grad)
     if isinstance(loss, StraightThrough):
+        # Unwrap StraightThrough so discrete BO evaluates one-hot directly and soft continuation isn't rounded.
         return adapt_objective(loss.loss, with_grad=with_grad)
     if isinstance(loss, PooledDistogramLoss):
         return PooledTelemetryAdapter(loss, with_grad=with_grad)
-    if _supports_structure_telemetry(loss):
+    if isinstance(loss, StructureDesignLoss) and type(loss).evaluate_one is StructureDesignLoss.evaluate_one:
         return StructureTelemetryAdapter(loss, with_grad=with_grad)
     if isinstance(loss, Combination):
-        if any(_supports_structure_telemetry(t.loss if isinstance(t, StraightThrough) else t) for t in loss.terms):
-            return _CombinedTelemetryAdapter(loss, with_grad=with_grad)
-        return ScalarLossAdapter(loss, with_grad=with_grad)
+        return (
+            _CombinedTelemetryAdapter(loss, with_grad=with_grad)
+            if _supports_structure_telemetry(loss)
+            else ScalarLossAdapter(loss, with_grad=with_grad)
+        )
     if callable(loss):
         return ScalarLossAdapter(loss, with_grad=with_grad)
     raise TypeError(f"unsupported objective type {type(loss).__name__!r}")
@@ -891,15 +816,15 @@ def adapt_objective(loss: Any, *, with_grad: bool = False) -> TelemetryEvaluator
 
 def infer_objective_structure(adapter: Any) -> ObjectiveStructure | None:
     """Return statically declared channel structure for structure/pooled adapters and combinations, else ``None``."""
-    if isinstance(adapter, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)):
-        return adapter.structure
-    return None
+    return adapter.structure if isinstance(adapter, _STRUCT_ADAPTERS) else None
 
 
 def infer_design_length(loss: Any) -> int | None:
     """Infer ``design_length`` from a ``StructureDesignLoss`` (or combination containing one), else ``None``."""
-    if isinstance(loss, (StructureTelemetryAdapter, PooledTelemetryAdapter)):
+    if isinstance(loss, _BaseStructureTelemetryAdapter):
         return loss.loss.design_length
+    if isinstance(loss, _CombinedTelemetryAdapter):
+        return infer_design_length(loss.combo)
     if isinstance(loss, StraightThrough):
         return infer_design_length(loss.loss)
     if isinstance(loss, StructureDesignLoss):

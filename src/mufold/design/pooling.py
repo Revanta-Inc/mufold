@@ -582,7 +582,7 @@ class PooledDistogramLoss(StructureDesignLoss):
         sequence: jax.Array,
         key: jax.Array,
         *,
-        telemetry_wrap: Callable[[OutputLoss, OutputRequirements], OutputLoss] | None = None,
+        telemetry: Any = None,
     ) -> tuple:
         states, outputs, logs, keys = [], [], [], []
         for index, member in enumerate(self.members):
@@ -601,61 +601,17 @@ class PooledDistogramLoss(StructureDesignLoss):
         pooled_loss, sequence_loss, member_terms = self.pooled_loss, self.sequence_loss, self.member_terms
         value, aux = jnp.zeros((), sequence.dtype), {}
         members: dict[str, dict[str, Any]] = {name: {} for name in self.names}
-        telem_acc: dict[str, jax.Array] | None = None
-        has_plddt = False
-        if telemetry_wrap is not None:
-            empty_wrap = telemetry_wrap(OutputCombination((), ()), OutputRequirements())
-            telem_acc = dict(empty_wrap(sequence, pooled, key=pooled_key)[1]["telemetry"])
-
-        def _add_telem(part: dict[str, jax.Array], weight: float = 1.0, *, take_plddt: bool = False) -> None:
-            nonlocal telem_acc, has_plddt
-            assert telem_acc is not None
-            for k in (
-                "per_residue",
-                "fold_per_residue",
-                "interface_per_residue",
-                "fold_total",
-                "interface_total",
-                "scalar_total",
-            ):
-                if k in part:
-                    telem_acc[k] = telem_acc[k] + weight * part[k]
-            if take_plddt and "plddt" in part:
-                telem_acc["plddt"] = (
-                    weight * part["plddt"] if not has_plddt else telem_acc["plddt"] + weight * part["plddt"]
-                )
-                has_plddt = True
-            if "mpnn_target" in part and "mpnn_log_probs" in part and "mpnn_weight" in part:
-                eff_w = weight * part["mpnn_weight"]
-                if "mpnn_target" not in telem_acc:
-                    telem_acc["mpnn_target"] = part["mpnn_target"]
-                    telem_acc["mpnn_log_probs"] = part["mpnn_log_probs"]
-                    telem_acc["mpnn_weight"] = eff_w
-                else:
-                    old_w = telem_acc["mpnn_weight"]
-                    new_w = old_w + eff_w
-                    safe_w = jnp.where(new_w > 0.0, new_w, 1.0)
-                    telem_acc["mpnn_target"] = jnp.where(
-                        new_w > 0.0, (old_w * telem_acc["mpnn_target"] + eff_w * part["mpnn_target"]) / safe_w, 0.0
-                    )
-                    telem_acc["mpnn_log_probs"] = jnp.where(
-                        new_w > 0.0,
-                        (old_w * telem_acc["mpnn_log_probs"] + eff_w * part["mpnn_log_probs"]) / safe_w,
-                        0.0,
-                    )
-                    telem_acc["mpnn_weight"] = new_w
+        if telemetry is not None:
+            telemetry.init(sequence, pooled, pooled_key)
 
         if pooled_loss is not None:
             grouped = _is_grouped(pooled_loss)
-            w_pooled = pooled_loss if telemetry_wrap is None else telemetry_wrap(pooled_loss, OutputRequirements())
+            w_pooled = pooled_loss if telemetry is None else telemetry.wrap(pooled_loss, OutputRequirements())
 
             def score_grid(target_output: StructureOutput) -> tuple:
                 term_value, raw = w_pooled(sequence, target_output, key=pooled_key)
                 _check_scalar(term_value)
-                if telemetry_wrap is not None:
-                    term_metrics, term_telem = raw["aux"], raw["telemetry"]
-                else:
-                    term_metrics, term_telem = raw, None
+                term_metrics, term_telem = (raw["aux"], raw["telemetry"]) if telemetry is not None else (raw, None)
                 return term_value, (term_metrics if grouped else with_loss(term_metrics, term_value)), term_telem
 
             scored_full = [
@@ -665,53 +621,40 @@ class PooledDistogramLoss(StructureDesignLoss):
             scored = [(v, m) for v, m, _ in scored_full]
             if self.mode == "distribution":
                 value, aux, pooled_telem = score_grid(pooled)
-                if telemetry_wrap is not None and pooled_telem is not None:
-                    _add_telem(pooled_telem, 1.0)
+                if telemetry is not None and pooled_telem is not None:
+                    telemetry.add(pooled_telem, 1.0)
             else:
                 value, aux = _weighted(scored, self.weights)
-                if telemetry_wrap is not None:
+                if telemetry is not None:
                     for w_m, (_, _, t_m) in zip(self.weights, scored_full, strict=True):
                         if t_m is not None:
-                            _add_telem(t_m, w_m)
+                            telemetry.add(t_m, w_m)
             for name, (_, metrics) in zip(self.names, scored, strict=True):
                 members[name]["distogram"] = metrics
         if sequence_loss is not None:
-            w_seq = sequence_loss if telemetry_wrap is None else telemetry_wrap(sequence_loss, OutputRequirements())
+            w_seq = sequence_loss if telemetry is None else telemetry.wrap(sequence_loss, OutputRequirements())
             sequence_value, raw_seq = w_seq(sequence, pooled, key=pooled_key)
             _check_scalar(sequence_value)
-            if telemetry_wrap is not None:
-                sequence_aux = raw_seq["aux"]
-                _add_telem(raw_seq["telemetry"], 1.0)
-            else:
-                sequence_aux = raw_seq
+            sequence_aux = telemetry.consume(raw_seq, 1.0) if telemetry is not None else raw_seq
             if not _is_grouped(sequence_loss):
                 sequence_aux = with_loss(sequence_aux, sequence_value)
             value = value + sequence_value
             aux = _merge_aux(aux, {"sequence": sequence_aux})
         if member_terms is not None:
             structure = []
-            member_telems: list[tuple[float, dict[str, jax.Array], bool]] = []
             for w_m, member, state, (sample_key, loss_key) in zip(
                 self.weights, self.members, states, keys, strict=True
             ):
-                if telemetry_wrap is not None:
+                if telemetry is not None:
                     want_plddt = member_terms.requirements.structure and member.capabilities.outputs.plddt_token
-                    w_mem = telemetry_wrap(member_terms, OutputRequirements(plddt_token=want_plddt))
+                    w_mem = telemetry.wrap(member_terms, OutputRequirements(plddt_token=want_plddt))
                     req_m = w_mem.requirements
                 else:
                     w_mem, req_m, want_plddt = member_terms, member_terms.requirements, False
                 with matmul_precision_scope(member.evaluation):
                     m_val, m_raw = member._score(sequence, state, req_m, sample_key, loss_key, None, w_mem)
-                if telemetry_wrap is not None:
-                    if isinstance(m_raw, dict) and "samples" in m_raw and "telemetry" not in m_raw:
-                        m_aux = {"samples": m_raw["samples"]["aux"]}
-                        m_telem = jax.tree.map(lambda a: jnp.mean(a, axis=0), m_raw["samples"]["telemetry"])
-                    else:
-                        m_aux, m_telem = m_raw["aux"], m_raw["telemetry"]
-                    structure.append((m_val, m_aux))
-                    member_telems.append((w_m, m_telem, want_plddt))
-                else:
-                    structure.append((m_val, m_raw))
+                m_aux = telemetry.consume(m_raw, w_m, take_plddt=want_plddt) if telemetry is not None else m_raw
+                structure.append((m_val, m_aux))
             value = value + sum(w * v for w, (v, _) in zip(self.weights, structure, strict=True))
             grouped = _is_grouped(member_terms)
             designs = []
@@ -721,12 +664,9 @@ class PooledDistogramLoss(StructureDesignLoss):
             aux = _merge_aux(aux, {"structure": _weighted(designs, self.weights)})
             for name, design in zip(self.names, designs, strict=True):
                 members[name]["structure"] = design
-            for w_m, m_telem, want_plddt in member_telems:
-                _add_telem(m_telem, w_m, take_plddt=want_plddt)
         final_aux = _merge_aux(aux, {"pool": {"members": members, **self._disagreement(disagreement)}})
-        if telemetry_wrap is not None:
-            assert telem_acc is not None
-            return value, {"aux": final_aux, "telemetry": telem_acc}
+        if telemetry is not None:
+            return value, {"aux": final_aux, "telemetry": telemetry.finish()}
         return value, final_aux
 
     def _disagreement(self, disagreement: jax.Array) -> dict[str, jax.Array]:

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 import jax
@@ -10,6 +11,8 @@ from mufold.design import (
     BinderTargetContact,
     BOConfig,
     BOResult,
+    OutputCapabilities,
+    OutputRequirements,
     PLDDTLoss,
     StraightThrough,
     TelemetryBatch,
@@ -61,6 +64,44 @@ def _fast_config(**overrides: Any) -> BOConfig:
     }
     defaults.update(overrides)
     return BOConfig(**defaults)
+
+
+class _TinyPaeAdapter(TinyAdapter):
+    @property
+    def capabilities(self):
+        return OutputCapabilities(
+            OutputRequirements(
+                distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
+            )
+        )
+
+    def output(self, state, coordinates, *, requirements):
+        out = super().output(state, coordinates, requirements=requirements)
+        _, s = state
+        pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
+        pae_bins = jnp.linspace(0.5, 31.5, 8)
+        pae = (jax.nn.softmax(pae_logits, axis=-1) * pae_bins).sum(-1)
+        return replace(out, pae=pae, pae_logits=pae_logits, pae_bins=pae_bins)
+
+
+class _TinyBoundsAdapter(TinyAdapter):
+    def output(self, state, coordinates, *, requirements):
+        out = super().output(state, coordinates, requirements=requirements)
+        return replace(out, distogram_boundaries=jnp.array([4.0, 10.0, 22.0]))
+
+
+def _mock_mpnn_term(monkeypatch: pytest.MonkeyPatch) -> mpnn_design.InverseFoldingSequenceRecovery:
+    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
+    monkeypatch.setattr(
+        mpnn_design,
+        "decode_parallel",
+        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
+            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
+        ),
+    )
+    return mpnn_design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
+    )
 
 
 def test_aa_basis_sinkhorn_centering_unit_norm_and_letter_mask():
@@ -272,17 +313,7 @@ def test_mpnn_field_uses_dense_log_softmax_to_rank_zero_hard_residues():
 
 
 def test_structure_telemetry_adapter_matches_loss_and_runs_bo(monkeypatch):
-    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
-    monkeypatch.setattr(
-        mpnn_design,
-        "decode_parallel",
-        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
-            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
-        ),
-    )
-    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
-        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
-    )
+    mpnn_term = _mock_mpnn_term(monkeypatch)
     terms = PLDDTLoss() + BinderTargetContact() + WithinBinderContact() + 0.5 * mpnn_term
     loss = TinyAdapter(terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
     x, keys = inputs(batch=2)
@@ -446,17 +477,7 @@ def test_bayesian_optimize_validation_early_stop_and_nonfinite():
 
 
 def test_structure_telemetry_adapter_with_grad_matches_value_and_grad_and_strips_mpnn(monkeypatch):
-    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
-    monkeypatch.setattr(
-        mpnn_design,
-        "decode_parallel",
-        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
-            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
-        ),
-    )
-    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
-        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
-    )
+    mpnn_term = _mock_mpnn_term(monkeypatch)
     struct_terms = PLDDTLoss() + BinderTargetContact() + WithinBinderContact()
     full_terms = struct_terms + 0.5 * mpnn_term
     loss_full = TinyAdapter(full_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
@@ -650,17 +671,7 @@ def test_pareto_frontier_hypervolume_scale_invariance_and_monomer_immunity():
 
 
 def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
-    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
-    monkeypatch.setattr(
-        mpnn_design,
-        "decode_parallel",
-        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
-            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
-        ),
-    )
-    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
-        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
-    )
+    mpnn_term = _mock_mpnn_term(monkeypatch)
     fold_terms = PLDDTLoss() + WithinBinderContact()
     iface_terms = BinderTargetContact()
     full_terms = fold_terms + iface_terms + 0.5 * mpnn_term
@@ -1527,6 +1538,24 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
     assert not (prop[0, 0] == 0 and prop[0, 1] == 0)
     assert prop[0, 4] == 12
 
+    # 1b) With slot_srcs, each slot applies grads_step0[src] (never grads_step0[slot]) onto seqs_step0[src].
+    grads_split = np.zeros((B, L, 20), dtype=np.float32)
+    grads_split[0, 2, 7] = -3.0  # slot 0's own grad favors aa 7 at site 2
+    grads_split[2, 5, 11] = -3.0  # src 2's grad favors aa 11 at site 5
+    prop_src = propose_grad_step0(
+        grads_step0=grads_split,
+        seqs_step0=seqs,
+        ys_step0=ys,
+        basis=basis,
+        free_mask_L=free,
+        B=B,
+        rng=rng,
+        slot_srcs=[2, 2, 2, 2],
+    )
+    assert prop_src is not None
+    assert prop_src[0, 5] == 11
+    assert prop_src[0, 2] == 5
+
     # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True skips soft phase from step 0.
     binder_loss = TinyAdapter(
         PLDDTLoss() + BinderTargetContact(),
@@ -1604,26 +1633,7 @@ def test_review_fix_constant_objective_pareto_scaling_and_interface_only():
 
 
 def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
-    from dataclasses import replace
-
-    from mufold.design import OffTargetIPTM, OutputCapabilities, OutputRequirements
-
-    class _TinyPaeAdapter(TinyAdapter):
-        @property
-        def capabilities(self):
-            return OutputCapabilities(
-                OutputRequirements(
-                    distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
-                )
-            )
-
-        def output(self, state, coordinates, *, requirements):
-            out = super().output(state, coordinates, requirements=requirements)
-            _, s = state
-            pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
-            pae_bins = jnp.linspace(0.5, 31.5, 8)
-            pae = (jax.nn.softmax(pae_logits, axis=-1) * pae_bins).sum(-1)
-            return replace(out, pae=pae, pae_logits=pae_logits, pae_bins=pae_bins)
+    from mufold.design import OffTargetIPTM
 
     # 1) OffTargetIPTM(ceiling=0.99) starts at exact 0.0 on step 0, yet static channel introspection
     #    must still select 3-objective Pareto (Fold, On-target, Off-target).
@@ -1760,32 +1770,7 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
 
 
 def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
-    from dataclasses import replace
-
-    from mufold.design import (
-        IPSAE,
-        BinderPTMLoss,
-        IPTMLoss,
-        OutputCapabilities,
-        OutputRequirements,
-    )
-
-    class _TinyPaeAdapter(TinyAdapter):
-        @property
-        def capabilities(self):
-            return OutputCapabilities(
-                OutputRequirements(
-                    distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
-                )
-            )
-
-        def output(self, state, coordinates, *, requirements):
-            out = super().output(state, coordinates, requirements=requirements)
-            _, s = state
-            pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
-            pae_bins = jnp.linspace(0.5, 31.5, 8)
-            pae = (jax.nn.softmax(pae_logits, axis=-1) * pae_bins).sum(-1)
-            return replace(out, pae=pae, pae_logits=pae_logits, pae_bins=pae_bins)
+    from mufold.design import IPSAE, BinderPTMLoss, IPTMLoss
 
     # 1) Pure-scalar Pareto (BinderPTMLoss + IPSAE): has_per_residue=False, still resolves to "pareto"
     #    and runs independent per-channel scalar GPs cleanly.
@@ -1863,8 +1848,6 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
 
 
 def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_scalar_grad():
-    from dataclasses import replace
-
     from mufold.design import (
         BigramExcess,
         DistogramCE,
@@ -1898,11 +1881,6 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
     assert AcidOnLoss.channel == "interface"
 
     # 2) PairContacts & PairDistanceRange split intra-binder -> fold, binder-target -> interface, and mixed -> both.
-    class _TinyBoundsAdapter(TinyAdapter):
-        def output(self, state, coordinates, *, requirements):
-            out = super().output(state, coordinates, requirements=requirements)
-            return replace(out, distogram_boundaries=jnp.array([4.0, 10.0, 22.0]))
-
     # binder_rows = [2, 0], target_rows = [1, 3]
     x, keys = inputs(batch=2)
     intra_pc = _TinyBoundsAdapter(
@@ -1982,19 +1960,21 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
         assert tb.grad is not None
         assert float(np.max(np.abs(tb.grad))) > 1e-6
 
+    # Interface-only slot [0, 1] must NOT leak custom scalar gradients into the interface channel.
+    w_iface = jnp.array([[0.0, 1.0], [0.0, 1.0]], dtype=jnp.float32)
+    ad_custom = StructureTelemetryAdapter(
+        TinyAdapter(CustomScalarLoss(), evaluation=EvaluationOptions(num_samples=1, batch_size=None)), with_grad=True
+    )
+    tb_iface = ad_custom(x, key=keys, channel_weights=w_iface)
+    assert tb_iface.grad is not None
+    np.testing.assert_allclose(tb_iface.grad, 0.0, atol=1e-6)
+
 
 def test_pooled_distogram_and_confidence_scored_telemetry():
-    from dataclasses import replace
-
     from mufold.design import ConfidenceScoredDesignLoss, PooledDistogramLoss, StructureDesignLoss
     from mufold.design.bo.telemetry import PooledTelemetryAdapter, adapt_objective, infer_design_length
 
-    class _TinyPoolMember(TinyAdapter):
-        def output(self, state, coordinates, *, requirements):
-            out = super().output(state, coordinates, requirements=requirements)
-            return replace(out, distogram_boundaries=jnp.array([4.0, 10.0, 22.0]))
-
-    base = _TinyPoolMember(
+    base = _TinyBoundsAdapter(
         PLDDTLoss() + BinderTargetContact(), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
     )
 

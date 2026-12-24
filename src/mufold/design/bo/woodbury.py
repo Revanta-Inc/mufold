@@ -113,7 +113,7 @@ def woodbury_factorize(
     inv_d: jax.Array,  # [L_pad, T_max]
     valid_mask: jax.Array,  # bool[T_max]
     site_mask: jax.Array,  # bool[L_pad]
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Two-level Woodbury-Schur factorization using a single ``V_flat^T @ V_flat`` GEMM."""
     L_pad, T_max, p = Phi_base.shape
     dtype = Phi_base.dtype
@@ -140,7 +140,7 @@ def woodbury_factorize(
     logdet_D = -jnp.sum(jnp.where(active_it, jnp.log(jnp.where(active_it, inv_d, 1.0)), 0.0))
     logdet_A = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diagonal(L_A, axis1=-2, axis2=-1), 1e-30)))
     logdet_M = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diag(L_M), 1e-30)))
-    return L_A, V_all, L_g, L_M, P_sum, logdet_D + logdet_A + logdet_M
+    return V_all, L_g, L_M, logdet_D + logdet_A + logdet_M
 
 
 def woodbury_apply_batch(
@@ -189,7 +189,7 @@ def sylvester_nll(
     K_mat = matern52_from_sqdist(d2_global / (ell_g * ell_g))
     K_glob_raw = (s_g * s_g) * K_mat + (s_gind * s_gind) * jnp.eye(T_max, dtype=dtype) + (s_gkey * s_gkey) * crn_mat
 
-    _, V_all, L_g, L_M, _, logdet = woodbury_factorize(
+    V_all, L_g, L_M, logdet = woodbury_factorize(
         Phi_base, G0_base_unit / s_loc2, col_scales, K_glob_raw, inv_d, valid_mask, site_mask
     )
     alpha = woodbury_apply_batch(R_res[None, :, :], V_all, L_g, L_M, inv_d)[0]
@@ -288,8 +288,8 @@ def woodbury_posterior_and_matheron(
     d_max: int,
     re: int,
     site_het: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Single batched Woodbury pass returning posterior mean, Matheron draws, and cached factors."""
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single batched Woodbury pass returning posterior mean and Matheron draws."""
     L_pad, T_max, _ = Phi_base.shape
     dtype = Phi_base.dtype
     s1, s_ctx, s2, s_g, ell_g, s_loc, s_gind, s_gkey = unpack_sfp_theta(theta)
@@ -303,7 +303,7 @@ def woodbury_posterior_and_matheron(
     K_mat = matern52_from_sqdist(d2_global / (ell_g * ell_g))
     K_glob_raw = (s_g * s_g) * K_mat + (s_gind * s_gind) * jnp.eye(T_max, dtype=dtype) + (s_gkey * s_gkey) * crn_mat
 
-    _, V_all, L_g, L_M, _, _ = woodbury_factorize(
+    V_all, L_g, L_M, _ = woodbury_factorize(
         Phi_base, G0_base_unit / (s_loc * s_loc), col_scales, K_glob_raw, inv_d, valid_mask, site_mask
     )
     alphas = woodbury_apply_batch(jnp.concatenate([R_res[None, :, :], R_math_rhs], axis=0), V_all, L_g, L_M, inv_d)
@@ -312,17 +312,7 @@ def woodbury_posterior_and_matheron(
     w_mean = col_scales[None, :] * jnp.einsum("ltp,lt->lp", Phi_base, alpha_mean)
     w_samp = w_prior + col_scales[None, None, :] * jnp.einsum("ltp,klt->klp", Phi_base, alpha_samp)
     sg2 = s_g * s_g
-    return (
-        alpha_mean,
-        w_mean,
-        sg2 * jnp.sum(alpha_mean, axis=0),
-        w_samp,
-        sg2 * jnp.sum(alpha_samp, axis=1),
-        V_all,
-        L_g,
-        L_M,
-        inv_d,
-    )
+    return w_mean, sg2 * jnp.sum(alpha_mean, axis=0), w_samp, sg2 * jnp.sum(alpha_samp, axis=1)
 
 
 @jax.jit
