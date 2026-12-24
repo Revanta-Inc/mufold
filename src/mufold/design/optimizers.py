@@ -214,6 +214,65 @@ def _backtrack_accept(
     return is_finite, trials, fraction, next_x, accepted, jnp.all(accepted)
 
 
+def validate_sequence_inputs(
+    x: jax.Array | np.ndarray,
+    *,
+    fixed_mask: jax.Array | np.ndarray | None = None,
+    letter_mask: jax.Array | np.ndarray | None = None,
+    require_shared_fixed_mask: bool = False,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    """Validate and project ``(x[B, L, 20], fixed_mask, letter_mask)`` for APGM and BO.
+
+    ``letter_mask`` restricts only free positions, so fixed scaffold residues (e.g. conserved VHH
+    framework cysteines) may hold letters that are forbidden at designed positions.
+    """
+    x_j = jnp.asarray(x, dtype=jnp.float32)
+    if x_j.ndim != 3 or x_j.shape[-1] != 20 or min(x_j.shape[:2]) < 1:
+        raise ValueError("x must have shape [B,L,20] with nonempty B and L")
+    x_np = np.asarray(x_j)
+    if not np.isfinite(x_np).all():
+        raise ValueError("initial sequence is not finite")
+    if not bool(jnp.all(x_j >= 0) & jnp.all(jnp.abs(x_j.sum(-1) - 1.0) <= 5e-7)):
+        x_j = projection_simplex(x_j)
+        x_np = np.asarray(x_j)
+
+    fm_j: jax.Array | None = None
+    if fixed_mask is not None:
+        fm_j = jnp.asarray(fixed_mask)
+        if fm_j.dtype != jnp.bool_ or fm_j.shape not in (x_j.shape[1:2], x_j.shape[:2]):
+            raise ValueError("fixed_mask must be bool [L] or [B,L]")
+        fm_np = np.asarray(fm_j)
+        if require_shared_fixed_mask and fm_np.ndim == 2 and not np.all(fm_np == fm_np[0:1]):
+            raise ValueError("fixed_mask rows must match across the batch for Bayesian optimization")
+        fm_j = jnp.broadcast_to(fm_j, x_j.shape[:2])
+        fm_np = np.asarray(fm_j)
+        fixed_rows = x_np[fm_np]
+        if not (np.all(fixed_rows.max(-1) == 1) and np.all((fixed_rows == 0).sum(-1) == 19)):
+            raise ValueError("fixed positions must start as one-hot identities")
+        if require_shared_fixed_mask and np.any(fm_np[0]):
+            fixed_tokens = x_np[:, fm_np[0], :].argmax(-1)
+            if not np.all(fixed_tokens == fixed_tokens[0:1]):
+                raise ValueError("fixed positions must carry the same residue identity across the batch")
+
+    lm_j: jax.Array | None = None
+    if letter_mask is not None:
+        lm_j = jnp.asarray(letter_mask)
+        if lm_j.dtype != jnp.bool_ or lm_j.shape != (20,):
+            raise ValueError("letter_mask must be bool [20]")
+        if np.asarray(lm_j).all():
+            raise ValueError("letter_mask must leave at least one letter allowed")
+        free_has_forbid = (
+            bool(jnp.any(x_j[..., lm_j] != 0))
+            if fm_j is None
+            else bool(jnp.any(jnp.where(fm_j[..., None], False, x_j[..., lm_j] != 0)))
+        )
+        if free_has_forbid:
+            projected = projection_simplex(x_j, lm_j)
+            x_j = projected if fm_j is None else jnp.where(fm_j[..., None], x_j, projected)
+
+    return x_j, fm_j, lm_j
+
+
 def batched_simplex_APGM(  # noqa: N802
     *,
     loss_function: Any,
@@ -239,37 +298,12 @@ def batched_simplex_APGM(  # noqa: N802
         raise ValueError("backtracking_steps must be a nonnegative integer")
     if backtracking_steps and momentum != 0:
         raise ValueError("backtracking requires momentum=0")
-    x = jnp.asarray(x, dtype=jnp.float32)
-    if x.ndim != 3 or x.shape[-1] != 20 or min(x.shape[:2]) < 1:
-        raise ValueError("x must have shape [B,L,20] with nonempty B and L")
     if n_steps < 0 or stepsize <= 0 or scale <= 0 or not 0 <= momentum < 1:
         raise ValueError("require n_steps >= 0, stepsize/scale > 0, and 0 <= momentum < 1")
-    if not np.isfinite(np.asarray(x)).all():
-        raise ValueError("initial sequence is not finite")
+    x, fixed_mask, letter_mask = validate_sequence_inputs(x, fixed_mask=fixed_mask, letter_mask=letter_mask)
     max_gradient_norm = float(np.sqrt(x.shape[1])) if max_gradient_norm is None else max_gradient_norm
     if max_gradient_norm <= 0:
         raise ValueError("max_gradient_norm must be positive")
-    if not bool(jnp.all(x >= 0) & jnp.all(jnp.abs(x.sum(-1) - 1.0) <= 5e-7)):
-        x = projection_simplex(x)
-    if fixed_mask is not None:
-        fixed_mask = jnp.asarray(fixed_mask)
-        if fixed_mask.dtype != jnp.bool_ or fixed_mask.shape not in (x.shape[1:2], x.shape[:2]):
-            raise ValueError("fixed_mask must be bool [L] or [B,L]")
-        fixed_mask = jnp.broadcast_to(fixed_mask, x.shape[:2])
-        fixed_rows = np.asarray(x)[np.asarray(fixed_mask)]
-        if not (np.all(fixed_rows.max(-1) == 1) and np.all((fixed_rows == 0).sum(-1) == 19)):
-            raise ValueError("fixed positions must start as one-hot identities")
-    if letter_mask is not None:
-        letter_mask = jnp.asarray(letter_mask)
-        if letter_mask.dtype != jnp.bool_ or letter_mask.shape != (20,):
-            raise ValueError("letter_mask must be bool [20]")
-        forbidden = np.asarray(letter_mask)
-        if forbidden.all():
-            raise ValueError("letter_mask must leave at least one letter allowed")
-        if fixed_mask is not None and forbidden[np.asarray(x).argmax(-1)][np.asarray(fixed_mask)].any():
-            raise ValueError("fixed positions must not hold a forbidden letter")
-        if bool(jnp.any(x[..., letter_mask] != 0)):
-            x = projection_simplex(x, letter_mask)
     fixed = x
     if backtracking_steps:
         return _backtracked_simplex(

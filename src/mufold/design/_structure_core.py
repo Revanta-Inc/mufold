@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -236,6 +236,8 @@ class StructureOutput(eqx.Module):
 class OutputLoss(eqx.Module):
     """Scalar loss on a shared output. Compose these *inside* the model adapter."""
 
+    channel: ClassVar[str] = "scalar"
+
     @property
     def requires_structure(self) -> bool:
         return False
@@ -270,6 +272,13 @@ class OutputLoss(eqx.Module):
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         raise NotImplementedError
+
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
+        """Evaluate ``(value, metrics, per_residue[L] | None)`` in one pass."""
+        value, metrics = self(sequence, output, key=key)
+        return value, metrics, None
 
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
         """Boolean JAX scalar if this objective defines a stopping margin, or None if unbounded."""

@@ -1,0 +1,1892 @@
+"""Gaussian Bayesian optimization for discrete protein sequence design.
+
+Unified architecture under one entry point (:func:`bayesian_optimize`), with optional
+self-calibrating gradient conditioning and adaptive Soft-to-Hard continuation (``use_gradients=True``):
+
+  - ``"pareto"``: Scale-invariant M-objective Pareto BO over N-channel Woodbury-Schur GPs +
+    Chromatic Primal-Dual Potts-Gibbs + DenseMPNN counterfactual GP (``M = 2`` binders or
+    ``M = 1 + S`` multi-state cross-species / on+off-target ``Combination`` designs).
+  - ``"sfp"``: 1-channel structured monomer BO (special case of the same Woodbury-Schur engine).
+  - ``"scalar"``: Universal zero-telemetry warped 1-body + Matérn-5/2 GP for black-box callables.
+"""
+
+from __future__ import annotations
+
+import inspect
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import Any, Literal
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from mufold.alphabet import AMINO_ACIDS
+from mufold.design.optimizers import validate_sequence_inputs
+
+from .basis import AABasis, asinh_warp, build_aa_basis, invert_asinh_warp, pad_length_bucket, sample_matern52_rff
+from .gibbs import GraphLayout, build_contact_graph_and_layout, collapse_weights_to_potts, solve_potts_batch
+from .grad import (
+    BasinGradFit,
+    GradFieldResult,
+    SoftSimplexContinuation,
+    fit_and_sample_grad_field,
+    preprocess_struct_grad,
+    propose_grad_step0,
+)
+from .mpnn import fit_and_sample_mpnn_field
+from .portfolio import (
+    IncumbentTracker,
+    ParetoPoint,
+    Portfolio,
+    compute_objective_scales,
+    deduplicate_batch,
+    hypervolume_2d,
+    norm_chem_dist,
+    normalize_objectives,
+    pareto_front_indices,
+    propose_scout,
+    sample_pareto_slot_weights,
+)
+from .scalar_gp import fit_and_sample_scalar_gp, unpack_scalar_theta
+from .telemetry import (
+    StructureTelemetryAdapter,
+    TelemetryBatch,
+    _CombinedTelemetryAdapter,
+    adapt_objective,
+    infer_design_length,
+)
+from .woodbury import (
+    build_phi_base,
+    compute_d2_tables,
+    compute_g0_base,
+    fit_sfp_lml_analytical,
+    local_mean_proj,
+    local_prior_proj,
+    unpack_sfp_theta,
+    woodbury_posterior_and_matheron,
+)
+
+__all__ = ["BOConfig", "BOMode", "BOResult", "bayesian_optimize"]
+
+type BOMode = Literal["auto", "pareto", "sfp", "scalar"]
+
+
+@dataclass(frozen=True)
+class BOConfig:
+    """Configuration for Gaussian Bayesian sequence optimization."""
+
+    # Biophysical AA RKHS basis & loss warp
+    d_max: int = 8
+    r_epistasis: int = 4
+    iso_floor: float = 0.25
+    gamma_phys: float = 0.35
+    sinkhorn_unit_norm: bool = True
+    asinh_kappa: float = 1.5
+
+    # Structured contact graph & LML optimization
+    use_3d_contacts: bool = True
+    crn_pairs: bool = True
+    fit_lml: bool = True
+    lml_steps: int = 2
+    lml_init_steps: int = 6
+    lml_lr: float = 0.08
+    fit_every: int = 2
+    graph_rebuild_every: int = 4
+    max_mismatch_mult: float = 2.5
+    het_strength: float = 0.65
+
+    # Potts-Gibbs acquisition solver
+    n_rff: int = 64
+    n_restarts: int = 4
+    n_gibbs_sweeps: int = 5
+    D_adj: int = 16
+    C_max: int = 16
+    T_max: int = 384
+    loss_is_mean: bool = True
+
+    # Noise-robust CRN incumbent selection
+    enable_layer2_verify: bool = True
+    enable_layer3_tournament: bool = True
+
+    # Pure-BO MPNN counterfactual-field GP channel
+    use_mpnn_field: bool = True
+    mpnn_ell_b: float = 0.60
+    mpnn_beta_min: float = 0.20
+    mpnn_ts_scale: float = 0.75
+
+    # Self-calibrating gradient GP & adaptive Soft-to-Hard continuation
+    use_gradients: bool = False
+    grad_every: int | None = None
+    grad_channel_split: bool = False
+    soft_frac: float | None = None
+    soft_max_frac: float = 0.45
+    soft_stepsize: float = 0.12
+    soft_sharpen_stepsize: float = 0.40
+    soft_sharpen_scale: float = 1.12
+    soft_sharpen_frac: float = 0.38
+    grad_ell_cal: float = 0.60
+    grad_ell_loc: float = 0.35
+    grad_beta_prior: float = 0.65
+    grad_beta_max: float = 1.5
+    grad_ts_scale: float = 0.65
+
+    def __post_init__(self) -> None:
+        for name in (
+            "d_max",
+            "r_epistasis",
+            "lml_steps",
+            "lml_init_steps",
+            "fit_every",
+            "graph_rebuild_every",
+            "n_restarts",
+            "n_gibbs_sweeps",
+            "D_adj",
+            "C_max",
+            "T_max",
+        ):
+            v = getattr(self, name)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.grad_every is not None and (
+            not isinstance(self.grad_every, int) or isinstance(self.grad_every, bool) or self.grad_every < 1
+        ):
+            raise ValueError("grad_every must be a positive integer or None")
+        if not isinstance(self.n_rff, int) or isinstance(self.n_rff, bool) or self.n_rff < 0:
+            raise ValueError("n_rff must be a nonnegative integer")
+        for name in (
+            "iso_floor",
+            "gamma_phys",
+            "asinh_kappa",
+            "lml_lr",
+            "max_mismatch_mult",
+            "het_strength",
+            "mpnn_ell_b",
+            "mpnn_beta_min",
+            "mpnn_ts_scale",
+            "soft_max_frac",
+            "soft_stepsize",
+            "soft_sharpen_stepsize",
+            "soft_sharpen_scale",
+            "soft_sharpen_frac",
+            "grad_ell_cal",
+            "grad_ell_loc",
+            "grad_beta_prior",
+            "grad_beta_max",
+            "grad_ts_scale",
+        ):
+            v = getattr(self, name)
+            if isinstance(v, bool) or not np.isfinite(v):
+                raise ValueError(f"{name} must be finite")
+        if self.soft_frac is not None and (
+            isinstance(self.soft_frac, bool) or not np.isfinite(self.soft_frac) or not 0.0 <= self.soft_frac <= 0.85
+        ):
+            raise ValueError("soft_frac must be in [0.0, 0.85] or None")
+        if (
+            not 0.0 <= self.iso_floor <= 1.0
+            or not 0.0 <= self.gamma_phys <= 1.0
+            or self.asinh_kappa <= 0.0
+            or self.lml_lr <= 0.0
+            or self.max_mismatch_mult < 1.0
+            or self.het_strength < 0.0
+            or self.mpnn_ell_b <= 0.0
+            or self.mpnn_beta_min < 0.0
+            or self.mpnn_ts_scale < 0.0
+            or not 0.0 <= self.soft_max_frac <= 0.85
+            or self.soft_stepsize <= 0.0
+            or self.soft_sharpen_stepsize <= 0.0
+            or self.soft_sharpen_scale < 1.0
+            or not 0.0 <= self.soft_sharpen_frac <= 1.0
+            or self.grad_ell_cal <= 0.0
+            or self.grad_ell_loc <= 0.0
+            or self.grad_beta_prior < 0.0
+            or self.grad_beta_max < 0.0
+            or self.grad_ts_scale < 0.0
+        ):
+            raise ValueError("invalid BOConfig hyperparameter range")
+
+
+@dataclass(frozen=True)
+class BOResult:
+    """Result of Gaussian Bayesian sequence optimization."""
+
+    best_one_hot: jax.Array
+    best_tokens: np.ndarray
+    best_sequence: str
+    best_loss: float
+    final_batch: jax.Array
+    history_best: tuple[float, ...]
+    history_wall_s: tuple[float, ...]
+    eval_time_s: float
+    bo_overhead_s: float
+    n_steps_completed: int
+    n_evals: int
+    mode: Literal["pareto", "sfp", "scalar"]
+    trajectory: tuple[Any, ...] = ()
+    pareto_front: tuple[ParetoPoint, ...] = ()
+
+
+@dataclass
+class _SurrogateState:
+    thetas_ch: list[jax.Array] = field(default_factory=list)
+    m_adams_ch: list[jax.Array] = field(default_factory=list)
+    v_adams_ch: list[jax.Array] = field(default_factory=list)
+    adam_steps_ch: list[jax.Array] = field(default_factory=list)
+    theta_scalar: jax.Array = field(
+        default_factory=lambda: jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32)
+    )
+
+    def ensure_channels(self, n_channels: int) -> None:
+        th = jnp.array([0.0, -0.7, -0.8, 0.0, 0.3, -0.8, -1.5, -1.2], dtype=jnp.float32)
+        z, zero_s = jnp.zeros_like(th), jnp.asarray(0.0, dtype=jnp.float32)
+        while len(self.thetas_ch) < n_channels:
+            self.thetas_ch.append(th)
+            self.m_adams_ch.append(z)
+            self.v_adams_ch.append(z)
+            self.adam_steps_ch.append(zero_s)
+
+
+@dataclass
+class _StepSurrogate:
+    h_all: jax.Array
+    j_adj_all: jax.Array
+    alpha_g_all: jax.Array
+    inv_ell2_all: jax.Array
+    rff_w_all: jax.Array
+    rff_b_all: jax.Array
+    rff_c_all: jax.Array
+    pred_tot_raw_tr: np.ndarray
+    pred_std_raw_tr: np.ndarray
+    sigma_obs_tot: float
+    ell_scout: float
+    h_ch_mean: list[np.ndarray] = field(default_factory=list)
+    sigma_obs_iface: float | None = None
+
+
+def _compute_elite_contacts(
+    contacts_hist: np.ndarray, y_tot_hist: np.ndarray, T: int, max_mismatch_mult: float
+) -> tuple[np.ndarray, float, np.ndarray]:
+    el_idx = np.argsort(y_tot_hist[:T])[: min(12, T)]
+    y_el = y_tot_hist[el_idx]
+    y_iqr = float(np.subtract(*np.percentile(y_tot_hist[:T], [75, 25]))) if T >= 4 else 0.0
+    tau = max(float(np.std(y_el)), 0.15 * max(y_iqr, float(np.std(y_tot_hist[:T])), 1e-12), 1e-12)
+    w = np.exp(-(y_el - np.min(y_el)) / tau)
+    w /= max(float(np.sum(w)), 1e-12)
+
+    c_el = contacts_hist[el_idx].astype(np.float64)
+    c_raw = np.tensordot(w, c_el, axes=(0, 0))
+    c_bar = 0.5 * (c_raw + c_raw.T)
+    np.fill_diagonal(c_bar, 0.0)
+    num = float(np.sum(w[:, None, None] * ((c_el - c_bar[None]) ** 2)))
+    den = float(np.sum(w[:, None, None] * (c_el**2))) + 1e-8
+    gamma_c = float(np.clip(1.0 - num / den, 0.0, 1.0))
+
+    diffs = np.sum((contacts_hist[:T].astype(np.float64) - c_bar[None]) ** 2, axis=(1, 2))
+    worse = (y_tot_hist[:T] > float(np.max(y_el))).astype(np.float64)
+    mm = np.minimum(
+        1.0 + 0.5 * (gamma_c**2) * worse * np.minimum(diffs / (float(np.median(diffs)) + 1e-4), 3.0), max_mismatch_mult
+    )
+    return c_bar.astype(np.float32), gamma_c, mm.astype(np.float32)
+
+
+def _validate_and_init_sequences(
+    x: jax.Array | np.ndarray | None,
+    *,
+    length: int | None,
+    batch_size: int,
+    fixed_mask: jax.Array | np.ndarray | None,
+    letter_mask: jax.Array | np.ndarray | None,
+    basis: AABasis,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    allowed_idx = np.flatnonzero(basis.allowed_mask)
+    pi_a = basis.pi0[allowed_idx].astype(np.float64)
+    pi_a /= max(pi_a.sum(), 1e-12)
+
+    if x is None:
+        if length is None or isinstance(length, bool) or not isinstance(length, int) or length < 1:
+            raise ValueError("either x or a positive integer length (or StructureDesignLoss) must be provided")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+        if fixed_mask is not None:
+            fm_raw = np.asarray(fixed_mask)
+            if fm_raw.dtype != np.bool_ or fm_raw.shape not in ((length,), (batch_size, length)):
+                raise ValueError("fixed_mask must be bool [L] or [B,L]")
+            if np.any(fm_raw):
+                raise ValueError("fixed_mask requires an initial x carrying the fixed one-hot identities")
+        return (
+            rng.choice(allowed_idx, size=(batch_size, length), p=pi_a).astype(np.int32),
+            np.ones(length, dtype=bool),
+            None,
+        )
+
+    x_val, fm_j, _ = validate_sequence_inputs(
+        x, fixed_mask=fixed_mask, letter_mask=letter_mask, require_shared_fixed_mask=True
+    )
+    x_np = np.asarray(x_val, dtype=np.float64)
+    B, L, _ = x_np.shape
+    if length is not None and length != L:
+        raise ValueError(f"x has length {L}, which contradicts expected length {length}")
+
+    fixed_L = np.asarray(fm_j[0], dtype=bool).copy() if fm_j is not None else np.zeros(L, dtype=bool)
+    free_mask_L, forbidden = ~fixed_L, ~basis.allowed_mask
+    seqs = np.zeros((B, L), dtype=np.int32)
+    for b in range(B):
+        for i in range(L):
+            row = x_np[b, i]
+            if fixed_L[i]:
+                seqs[b, i] = int(np.argmax(row))
+            else:
+                av = np.where(forbidden, -np.inf, row)
+                if float(np.max(av)) >= 0.999 and float(np.sum(np.maximum(row, 0.0))) <= 1.001:
+                    seqs[b, i] = int(np.argmax(av))
+                else:
+                    p_sub = np.maximum(row[allowed_idx], 0.0)
+                    p_sum = float(np.sum(p_sub))
+                    use_pi = p_sum <= 1e-12 or float(np.max(p_sub) - np.min(p_sub)) < 1e-4
+                    seqs[b, i] = int(rng.choice(allowed_idx, p=pi_a if use_pi else p_sub / p_sum))
+    init_soft_x = x_np.copy() if (np.any(free_mask_L) and float(np.max(x_np[:, free_mask_L, :])) < 0.999) else None
+    return seqs, free_mask_L, init_soft_x
+
+
+def _pack_global_terms(
+    components: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]],
+    B: int,
+    L_pad: int,
+    T_max: int,
+    F: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    if not components:
+        return (
+            jnp.zeros((B, 1, T_max), jnp.float32),
+            jnp.ones((1,), jnp.float32),
+            jnp.zeros((B, 1, L_pad, 20, F), jnp.float32),
+            jnp.zeros((B, 1, F), jnp.float32),
+            jnp.zeros((B, 1, F), jnp.float32),
+        )
+    return (
+        jnp.stack([c[0] for c in components], axis=1),
+        jnp.stack([c[1] for c in components], axis=0),
+        jnp.stack([c[2] for c in components], axis=1),
+        jnp.stack([c[3] for c in components], axis=1),
+        jnp.stack([c[4] for c in components], axis=1),
+    )
+
+
+def _pareto_grad_weights(B: int, M: int, step: int) -> tuple[np.ndarray, np.ndarray]:
+    if M == 2 and B >= 4:
+        base = [0, 1, 1, 0] if (step % 2 == 0) else [1, 1, 0, 0]
+        ch_ids = np.array([base[b] if b < 4 else (b + step) % 2 for b in range(B)], dtype=np.int32)
+    else:
+        ch_ids = np.array([(b + step) % M for b in range(B)], dtype=np.int32)
+    w_mat = np.zeros((B, M), dtype=np.float32)
+    w_mat[np.arange(B), ch_ids] = 1.0
+    return w_mat, ch_ids
+
+
+def _grad_prior_std(fit: BasinGradFit, grads_sub: np.ndarray, seqs_L: np.ndarray) -> np.ndarray:
+    N, L = seqs_L.shape
+    if fit.beta <= 1e-6 or N == 0:
+        return np.zeros(N, dtype=np.float64)
+    act = np.flatnonzero(fit.alpha_cal > 1e-4)
+    act = act if len(act) > 0 else np.array([int(np.argmax(fit.alpha_cal))], dtype=np.int32)
+    i_idx = np.arange(L)[None, :]
+    g_act = grads_sub[act].astype(np.float64)
+    g_cal_sum = np.sum(fit.g_bar_cal[i_idx, seqs_L].astype(np.float64), axis=1)
+    sqrt_a = np.sqrt(fit.alpha_cal[act])
+    out = np.zeros(N, dtype=np.float64)
+    for start in range(0, N, 64):
+        end = min(start + 64, N)
+        diff = np.sum(g_act[:, i_idx, seqs_L[start:end]], axis=2).T - g_cal_sum[start:end, None]
+        z = (fit.beta * diff) * sqrt_a[None, :]
+        out[start:end] = np.sqrt(np.maximum(np.sum(z * z, axis=1), 1e-18))
+    return out
+
+
+def _resolve_step0_mode(mode: BOMode, batch: TelemetryBatch) -> tuple[Literal["pareto", "sfp", "scalar"], int, bool]:
+    has_struct = batch.per_residue is not None or batch.fold_per_residue is not None
+    has_states = (
+        batch.state_interfaces is not None
+        and batch.state_interfaces.shape[1] >= 2
+        and sum(
+            float(np.max(np.abs(batch.state_interfaces[:, s]))) >= 1e-12 for s in range(batch.state_interfaces.shape[1])
+        )
+        >= 2
+    )
+    has_iface = (batch.fold_per_residue is not None) and (
+        has_states
+        or (batch.interface_per_residue is not None and float(np.max(np.abs(batch.interface_per_residue))) >= 1e-12)
+        or (batch.interface_total is not None and float(np.max(np.abs(batch.interface_total))) >= 1e-12)
+    )
+    if mode == "scalar":
+        return "scalar", 1, False
+    if mode == "sfp":
+        return ("sfp" if has_struct else "scalar"), 1, False
+    if has_iface:
+        n_obj = (1 + batch.state_interfaces.shape[1]) if (has_states and batch.state_interfaces is not None) else 2
+        return "pareto", n_obj, False
+    return ("sfp" if has_struct else "scalar"), 1, (mode == "pareto")
+
+
+class _Runner:
+    """Stateful engine executing one ``bayesian_optimize`` run without parameter-threading bloat."""
+
+    def __init__(
+        self,
+        loss: Any,
+        x: jax.Array | np.ndarray | None,
+        *,
+        n_steps: int,
+        key: jax.Array,
+        length: int | None,
+        batch_size: int,
+        fixed_mask: jax.Array | np.ndarray | None,
+        letter_mask: jax.Array | np.ndarray | None,
+        cfg: BOConfig,
+        mode: BOMode,
+    ) -> None:
+        self.cfg, self.mode, self.n_steps = cfg, mode, n_steps
+        self.evaluator = adapt_objective(loss, with_grad=cfg.use_gradients)
+        try:
+            ev_p = inspect.signature(self.evaluator).parameters
+            self.ev_supports_cg = ("compute_grad" in ev_p) or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in ev_p.values()
+            )
+        except (TypeError, ValueError):
+            self.ev_supports_cg = False
+
+        if letter_mask is not None:
+            lm_arr = np.asarray(letter_mask)
+            if lm_arr.dtype != np.bool_ or lm_arr.shape != (20,) or lm_arr.all():
+                raise ValueError("letter_mask must be bool[20] leaving at least one allowed letter")
+
+        self.basis = build_aa_basis(
+            letter_mask=letter_mask,
+            iso_floor=cfg.iso_floor,
+            gamma_phys=cfg.gamma_phys,
+            r_epistasis=cfg.r_epistasis,
+            sinkhorn_unit_norm=cfg.sinkhorn_unit_norm,
+        )
+        self.rng = np.random.default_rng(int(jax.random.bits(key, dtype=jnp.uint32)))
+        self.jax_key = key
+
+        init_L, self.free_mask_L, init_soft_x = _validate_and_init_sequences(
+            x,
+            length=infer_design_length(loss) if length is None else length,
+            batch_size=batch_size,
+            fixed_mask=fixed_mask,
+            letter_mask=letter_mask,
+            basis=self.basis,
+            rng=self.rng,
+        )
+        self.B, self.L = init_L.shape
+        self.L_pad = pad_length_bucket(self.L)
+        raw_t = max(cfg.T_max, (n_steps + 2) * self.B)
+        self.T_max = next(
+            (cap for cap in (128, 256, 384, 512, 768, 1024) if raw_t <= cap), int(512 * ((raw_t + 511) // 512))
+        )
+        self.scale_factor = (1.0 / max(self.L, 1)) if cfg.loss_is_mean else 1.0
+
+        self.free_mask_pad = np.zeros(self.L_pad, dtype=bool)
+        self.free_mask_pad[: self.L] = self.free_mask_L
+        site_mask_pad = np.zeros(self.L_pad, dtype=bool)
+        site_mask_pad[: self.L] = True
+        self.free_idx = np.flatnonzero(self.free_mask_pad)
+        self.template_pad = np.zeros(self.L_pad, dtype=np.int32)
+        self.template_pad[: self.L] = init_L[0]
+        self.cur_seqs_pad = np.broadcast_to(self.template_pad[None], (self.B, self.L_pad)).copy()
+        self.cur_seqs_pad[:, : self.L] = init_L
+
+        # Static JAX tensors.
+        self.phi1_j = jnp.asarray(self.basis.phi1, jnp.float32)
+        self.phie_j = jnp.asarray(self.basis.phie, jnp.float32)
+        self.dist_aa_j = jnp.asarray(self.basis.dist_aa, jnp.float32)
+        self.free_mask_j = jnp.asarray(self.free_mask_pad, jnp.bool_)
+        self.site_mask_j = jnp.asarray(site_mask_pad, jnp.bool_)
+        self.allowed_mask_j = jnp.asarray(self.basis.allowed_mask, jnp.bool_)
+        self.site_weights_j = self.free_mask_j.astype(jnp.float32)
+
+        # History buffers.
+        self.T, self.n_objs = 0, 2
+        self.seqs_hist_pad = np.zeros((self.T_max, self.L_pad), dtype=np.int32)
+        self.y_tot_hist = np.zeros(self.T_max, dtype=np.float64)
+        self.y_res_hist = np.zeros((self.T_max, self.L), dtype=np.float64)
+        self.y_ch_hist = [np.zeros((self.T_max, self.L), dtype=np.float64) for _ in range(2)]
+        self.y_if_res_hist = np.zeros((self.T_max, self.L), dtype=np.float64)
+        self.contacts_hist = np.zeros((self.T_max, self.L, self.L), dtype=np.float32)
+        self.plddt_hist = np.ones((self.T_max, self.L), dtype=np.float32)
+        self.objs_hist = np.zeros((self.T_max, 2), dtype=np.float64)
+        self.mpnn_targets_hist: np.ndarray | None = None
+        self.mpnn_logp_hist: np.ndarray | None = None
+        self.mpnn_w_if = 0.0
+        self.grads_hist: np.ndarray | None = None
+        self.has_grad_mask = np.zeros(self.T_max, dtype=bool)
+        self.grad_ch_id_hist = np.full(self.T_max, -1, dtype=np.int32)
+        self.key_ids_hist = np.zeros(self.T_max, dtype=np.int32)
+        self.crn_mat_np = np.zeros((self.T_max, self.T_max), dtype=np.float32)
+
+        # Surrogate, portfolio, and Phase-1 continuation state.
+        self.state = _SurrogateState()
+        self.state.ensure_channels(2)
+        self.portfolio = Portfolio(
+            L=self.L,
+            L_pad=self.L_pad,
+            free_mask=self.free_mask_L,
+            dist_aa=self.basis.dist_aa,
+            K_max=min(3, max(self.B, 2)),
+        )
+        self.tracker = IncumbentTracker(L=self.L, L_pad=self.L_pad)
+        self.layout: GraphLayout | None = None
+        self.layout_j: tuple[jax.Array, ...] = ()
+        self.d2_table_j = jnp.zeros((self.L_pad, 20, self.T_max), jnp.float32)
+        self.valid_mask_j = jnp.zeros((self.T_max,), jnp.bool_)
+
+        self.adaptive_soft = cfg.soft_frac is None
+        self.can_split_grad = cfg.grad_channel_split and isinstance(
+            self.evaluator, (StructureTelemetryAdapter, _CombinedTelemetryAdapter)
+        )
+        eff_cap = (
+            0.0
+            if (mode == "pareto" and self.adaptive_soft and not self.can_split_grad)
+            else (cfg.soft_max_frac if cfg.soft_frac is None else float(cfg.soft_frac))
+        )
+        self.soft_steps = (
+            min(max(round(eff_cap * n_steps), 0), max(n_steps - 3, 0))
+            if (cfg.use_gradients and eff_cap > 0.0 and self.B >= 2 and n_steps >= 6 and np.any(self.free_mask_L))
+            else 0
+        )
+        self.soft_cont: SoftSimplexContinuation | None = (
+            SoftSimplexContinuation(
+                init_L,
+                init_soft_x,
+                self.free_mask_L,
+                self.basis,
+                n_soft_slots=self.B - 1,
+                n_soft_steps=self.soft_steps,
+                adaptive=self.adaptive_soft,
+                soft_stepsize=cfg.soft_stepsize,
+                sharpen_stepsize=cfg.soft_sharpen_stepsize,
+                sharpen_scale=cfg.soft_sharpen_scale,
+                sharpen_frac=cfg.soft_sharpen_frac,
+                rng=self.rng,
+            )
+            if self.soft_steps > 0
+            else None
+        )
+        self.in_soft_phase = self.soft_cont is not None
+        self.active_mode: Literal["pareto", "sfp", "scalar"] = (
+            "scalar" if mode == "scalar" else ("sfp" if mode == "sfp" else "pareto")
+        )
+        self.next_key_id = self.B
+        self.cur_key_ids = np.arange(self.B, dtype=np.int32)
+        self.jax_key, k0 = jax.random.split(self.jax_key)
+        self.cur_eval_keys = jax.random.split(k0, self.B)
+
+    def _next_keys(self, crn_pairs: bool) -> None:
+        self.jax_key, k_b = jax.random.split(self.jax_key)
+        if crn_pairs and self.B >= 2:
+            raw = jax.random.split(k_b, self.B - 1)
+            self.cur_eval_keys = jnp.concatenate([raw[0:1], raw[0:1], raw[1:]], axis=0)
+            self.cur_key_ids = np.array(
+                [self.next_key_id, self.next_key_id, *range(self.next_key_id + 1, self.next_key_id + self.B - 1)],
+                dtype=np.int32,
+            )
+            self.next_key_id += self.B - 1
+        else:
+            self.cur_eval_keys = jax.random.split(k_b, self.B)
+            self.cur_key_ids = np.arange(self.next_key_id, self.next_key_id + self.B, dtype=np.int32)
+            self.next_key_id += self.B
+
+    def _run_potts(
+        self,
+        surr: _StepSurrogate,
+        slot_idx: jax.Array,
+        anchors: jax.Array,
+        rhos: jax.Array,
+        H_rep: jax.Array | None = None,
+    ) -> tuple[jax.Array, jax.Array]:
+        n_req = int(slot_idx.shape[0])
+        hr = jnp.zeros((n_req, self.L_pad, 20), jnp.float32) if H_rep is None else H_rep
+        if n_req < self.B:
+            pad = self.B - n_req
+            slot_idx = jnp.concatenate([slot_idx, jnp.repeat(slot_idx[:1], pad, axis=0)], axis=0)
+            anchors = jnp.concatenate([anchors, jnp.repeat(anchors[:1], pad, axis=0)], axis=0)
+            hr = jnp.concatenate([hr, jnp.repeat(hr[:1], pad, axis=0)], axis=0)
+            rhos = jnp.concatenate([rhos, jnp.repeat(rhos[:1], pad, axis=0)], axis=0)
+        self.jax_key, k_g = jax.random.split(self.jax_key)
+        out_s, out_e = solve_potts_batch(
+            anchors,
+            surr.h_all[slot_idx],
+            surr.j_adj_all[slot_idx],
+            hr,
+            self.d2_table_j,
+            surr.alpha_g_all[slot_idx],
+            surr.inv_ell2_all,
+            surr.rff_w_all[slot_idx],
+            surr.rff_b_all[slot_idx],
+            surr.rff_c_all[slot_idx],
+            *self.layout_j,
+            self.dist_aa_j,
+            self.site_weights_j,
+            self.free_mask_j,
+            self.allowed_mask_j,
+            self.valid_mask_j,
+            rhos,
+            k_g,
+            n_restarts=self.cfg.n_restarts,
+            n_sweeps=self.cfg.n_gibbs_sweeps,
+        )
+        return out_s[:n_req], out_e[:n_req]
+
+    def _sample_channel(
+        self,
+        theta: jax.Array,
+        Phi_base_j: jax.Array,
+        G0_unit_j: jax.Array,
+        R_c_np: np.ndarray,
+        d2_global_j: jax.Array,
+        d2_global_np: np.ndarray,
+        crn_j: jax.Array,
+        mm_j: jax.Array,
+        mm_valid: np.ndarray,
+        U_tr_f: np.ndarray,
+        nb_j: jax.Array,
+        nbw_j: jax.Array,
+        energy_scale: float,
+        site_het_j: jax.Array | None,
+        het_pad: np.ndarray | None,
+    ) -> dict[str, Any]:
+        assert self.layout is not None
+        r1, re, d_max = self.basis.r1, self.basis.re, self.cfg.d_max
+        p_dim, B_m, L_free = r1 + d_max * re + d_max * re * re, max(self.B - 1, 1), max(len(self.free_idx), 1)
+        s1, s_ctx, s2, s_g, ell_g, s_loc, s_gind, s_gkey = (float(v) for v in unpack_sfp_theta(theta))
+        cs_j = jnp.concatenate(
+            [
+                jnp.full((r1,), s1, jnp.float32),
+                jnp.full((d_max * re,), s_ctx, jnp.float32),
+                jnp.full((d_max * re * re,), s2, jnp.float32),
+            ]
+        )
+
+        w_prior_np = self.rng.standard_normal((B_m, self.L_pad, p_dim)).astype(np.float32)
+        w_prior_np[:, ~self.free_mask_pad, :] = 0.0
+        w_prior_j = jnp.asarray(w_prior_np)
+        y_loc_np = np.asarray(local_prior_proj(Phi_base_j, w_prior_j, cs_j), dtype=np.float32)[:, : self.L, : self.T]
+
+        Y0 = np.zeros((B_m, self.L_pad, self.T_max), dtype=np.float32)
+        rff_W = np.zeros((self.B, self.L_pad, 20, self.cfg.n_rff), dtype=np.float32)
+        rff_b = np.zeros((self.B, self.cfg.n_rff), dtype=np.float32)
+        rff_c = np.zeros((self.B, self.cfg.n_rff), dtype=np.float32)
+        crn_sub = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
+        L_Rg = np.linalg.cholesky((s_gind**2) * np.eye(self.T) + (s_gkey**2) * crn_sub + 1e-8 * np.eye(self.T))
+        het_sqrt = np.ones((self.L, 1), dtype=np.float32) if het_pad is None else np.sqrt(het_pad[: self.L])[:, None]
+
+        for m in range(B_m):
+            if self.cfg.n_rff > 0 and L_free * r1 > 0:
+                W_rff, b_rff = sample_matern52_rff(self.rng, L_free * r1, self.cfg.n_rff, ell_g * np.sqrt(L_free))
+                W_full = np.zeros((self.L_pad, r1, self.cfg.n_rff), dtype=np.float32)
+                W_full[self.free_idx] = W_rff.reshape(L_free, r1, self.cfg.n_rff)
+                c_rff = (s_g * np.sqrt(2.0 / self.cfg.n_rff) * self.rng.standard_normal(self.cfg.n_rff)).astype(
+                    np.float32
+                )
+                phase = np.einsum("tlr,lrf->tf", U_tr_f, W_full[self.free_idx]) + b_rff[None, :]
+                g0_tr = (np.cos(phase) @ c_rff).astype(np.float32)
+                if m + 1 < self.B:
+                    rff_W[m + 1] = np.einsum("ar,lrf->laf", self.basis.phi1, W_full)
+                    rff_b[m + 1], rff_c[m + 1] = b_rff, c_rff * float(self.L * energy_scale)
+            else:
+                g0_tr = np.zeros(self.T, dtype=np.float32)
+            eps_loc = (
+                self.rng.standard_normal((self.L, self.T)) * (s_loc * het_sqrt * np.sqrt(mm_valid)[None])
+            ).astype(np.float32)
+            eps_g = (L_Rg @ self.rng.standard_normal(self.T)).astype(np.float32)
+            Y0[m, : self.L, : self.T] = y_loc_np[m] + g0_tr[None] + eps_loc + eps_g[None]
+
+        R_rhs = np.zeros((B_m, self.L_pad, self.T_max), dtype=np.float32)
+        R_rhs[:, : self.L, : self.T] = R_c_np[None, : self.L, : self.T] - Y0[:, : self.L, : self.T]
+        _, w_mean, ag_mean, w_samp, ag_samp, *_ = woodbury_posterior_and_matheron(
+            theta,
+            Phi_base_j,
+            G0_unit_j,
+            jnp.asarray(R_c_np, jnp.float32),
+            d2_global_j,
+            crn_j,
+            mm_j,
+            self.valid_mask_j,
+            self.site_mask_j,
+            jnp.asarray(R_rhs),
+            w_prior_j,
+            r1=r1,
+            d_max=d_max,
+            re=re,
+            site_het=site_het_j,
+        )
+        w_all = jnp.concatenate([w_mean[None], w_samp[: max(self.B - 1, 0)]], axis=0) if self.B > 1 else w_mean[None]
+        ag_cat = (
+            jnp.concatenate([ag_mean[None], ag_samp[: max(self.B - 1, 0)]], axis=0) if self.B > 1 else ag_mean[None]
+        )
+        H_j, J_j = collapse_weights_to_potts(
+            w_all,
+            cs_j,
+            self.phi1_j,
+            self.phie_j,
+            nb_j,
+            nbw_j,
+            jnp.asarray(self.layout.dir_to_adj_fwd, jnp.int32),
+            jnp.asarray(self.layout.dir_to_adj_rev, jnp.int32),
+            self.site_mask_j,
+            jnp.asarray(energy_scale, jnp.float32),
+            r1=r1,
+            d_max=d_max,
+            re=re,
+            D_adj=self.cfg.D_adj,
+        )
+        r_tt = np.sqrt(np.maximum(d2_global_np, 0.0)) / max(ell_g, 1e-4)
+        K_tt = (1.0 + np.sqrt(5.0) * r_tt + (5.0 / 3.0) * (r_tt**2)) * np.exp(-np.sqrt(5.0) * r_tt)
+        return {
+            "H": H_j,
+            "J": J_j,
+            "ag_all": ag_cat * float(self.L * energy_scale),
+            "rff_W": rff_W,
+            "rff_b": rff_b,
+            "rff_c": rff_c,
+            "mu_loc_tr": np.asarray(local_mean_proj(Phi_base_j, w_mean, cs_j), dtype=np.float64)[: self.L, : self.T],
+            "mu_g_tr": (K_tt @ np.asarray(ag_mean, dtype=np.float32)[: self.T]).astype(np.float64),
+            "K_tt": K_tt,
+            "ell_g": ell_g,
+            "s_loc": s_loc,
+            "s_gind": s_gind,
+            "s_gkey": s_gkey,
+        }
+
+    def _fit_surrogate(
+        self,
+        seqs_pad_j: jax.Array,
+        d2_global_j: jax.Array,
+        d2_global_np: np.ndarray,
+        crn_j: jax.Array,
+        mm_valid: np.ndarray,
+        y_tot_fit: np.ndarray,
+        y_ch_fit: list[np.ndarray],
+        y_if_valid: np.ndarray | None,
+        slot_ch_w: np.ndarray | None,
+        step: int,
+    ) -> _StepSurrogate:
+        T, L, B, cfg = self.T, self.L, self.B, self.cfg
+        if self.active_mode == "scalar":
+            lml_s = (cfg.lml_init_steps + 6 if step <= 2 else cfg.lml_steps + 4) if cfg.fit_lml else 0
+            gp = fit_and_sample_scalar_gp(
+                theta_init=self.state.theta_scalar,
+                seqs_pad=seqs_pad_j,
+                y_raw_valid=y_tot_fit,
+                T=T,
+                L_pad=self.L_pad,
+                basis=self.basis,
+                d2_global=d2_global_j,
+                crn_mat=crn_j,
+                free_mask=self.free_mask_j,
+                valid_mask=self.valid_mask_j,
+                B=B,
+                n_rff=cfg.n_rff,
+                rng=self.rng,
+                asinh_kappa=cfg.asinh_kappa,
+                lml_steps=lml_s,
+                lml_lr=cfg.lml_lr,
+            )
+            self.state.theta_scalar = gp.theta
+            gp_g = _pack_global_terms(
+                [(gp.alpha_mat_slots, gp.inv_ell2, gp.rff_w_aa_slots, gp.rff_b_slots, gp.rff_coef_slots)],
+                B,
+                self.L_pad,
+                self.T_max,
+                cfg.n_rff,
+            )
+            return _StepSurrogate(
+                gp.H_slots,
+                jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32),
+                *gp_g,
+                gp.pred_mean_train_raw,
+                gp.pred_std_train_raw,
+                gp.obs_noise_raw,
+                float(unpack_scalar_theta(gp.theta)[3]),
+            )
+
+        assert self.layout is not None
+        n_ch = len(y_ch_fit)
+        self.state.ensure_channels(n_ch)
+        mm_full = np.ones(self.T_max, dtype=np.float32)
+        mm_full[:T] = mm_valid
+        mm_j = jnp.asarray(mm_full, jnp.float32)
+
+        site_het_j, het_pad = None, None
+        if n_ch >= 2 and cfg.het_strength > 0.0:
+            el = np.argsort(self.y_tot_hist[:T])[: min(12, T)]
+            flex = 1.0 - np.clip(np.mean(self.plddt_hist[el], axis=0), 0.0, 1.0)
+            het_pad = np.ones(self.L_pad, dtype=np.float32)
+            het_pad[:L] = np.clip(np.exp(cfg.het_strength * (flex - np.mean(flex))), 0.5, 2.5).astype(np.float32)
+            site_het_j = jnp.asarray(het_pad, jnp.float32)
+
+        nb_j, nbw_j = jnp.asarray(self.layout.neighbors, jnp.int32), jnp.asarray(self.layout.nb_weights, jnp.float32)
+        Phi_base_j = build_phi_base(
+            seqs_pad_j, self.phi1_j, self.phie_j, nb_j, nbw_j, self.free_mask_j, self.valid_mask_j
+        )
+        G0_unit_j = compute_g0_base(
+            Phi_base_j, mm_j, self.valid_mask_j, self.site_mask_j, None if site_het_j is None else (1.0 / site_het_j)
+        )
+
+        agg = np.mean if cfg.loss_is_mean else np.sum
+        decomp = sum((agg(yc, axis=1) for yc in y_ch_fit), np.zeros(T, np.float64))
+        if y_if_valid is not None:
+            decomp = decomp + np.mean(y_if_valid, axis=1)
+        extra = y_tot_fit - decomp
+        has_extra = float(np.std(extra)) > 1e-4 * max(float(np.std(y_tot_fit)), 1e-12)
+
+        U_tr_f = self.basis.phi1[self.seqs_hist_pad[:T]][:, self.free_idx, :]
+        h_all = jnp.zeros((B, self.L_pad, 20), jnp.float32)
+        j_all = jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32)
+        pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
+        sig_sq, sig_if, ell_sc, got_ell = 0.0, None, 1.0, False
+        h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
+        g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
+
+        for c, yc in enumerate(y_ch_fit):
+            if float(np.std(yc)) < 1e-12:
+                continue
+            w_b = jnp.ones((B,), jnp.float32) if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
+            yc_w_flat, q50_c, scale_c = asinh_warp(yc.reshape(-1), kappa=cfg.asinh_kappa)
+            yc_w = yc_w_flat.reshape(T, L)
+            mu_site = np.mean(yc_w, axis=0)
+            R_c = np.zeros((self.L_pad, self.T_max), dtype=np.float32)
+            R_c[:L, :T] = (yc_w - mu_site[None]).T.astype(np.float32)
+
+            if cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0):
+                st = self.state
+                st.thetas_ch[c], st.m_adams_ch[c], st.v_adams_ch[c], st.adam_steps_ch[c], _ = fit_sfp_lml_analytical(
+                    st.thetas_ch[c],
+                    st.m_adams_ch[c],
+                    st.v_adams_ch[c],
+                    st.adam_steps_ch[c],
+                    Phi_base_j,
+                    G0_unit_j,
+                    jnp.asarray(R_c),
+                    d2_global_j,
+                    crn_j,
+                    mm_j,
+                    self.valid_mask_j,
+                    self.site_mask_j,
+                    cfg.lml_lr,
+                    r1=self.basis.r1,
+                    d_max=cfg.d_max,
+                    re=self.basis.re,
+                    n_steps=cfg.lml_init_steps if step <= 2 else cfg.lml_steps,
+                    site_het=site_het_j,
+                )
+
+            ch = self._sample_channel(
+                self.state.thetas_ch[c],
+                Phi_base_j,
+                G0_unit_j,
+                R_c,
+                d2_global_j,
+                d2_global_np,
+                crn_j,
+                mm_j,
+                mm_valid,
+                U_tr_f,
+                nb_j,
+                nbw_j,
+                float(self.scale_factor * scale_c),
+                site_het_j,
+                het_pad,
+            )
+            h_ch_mean[c] = np.asarray(ch["H"][0], dtype=np.float32)
+            h_all = h_all + ch["H"] * w_b[:, None, None]
+            j_all = j_all + ch["J"] * w_b[:, None, None, None, None]
+            rff_cw = (
+                ch["rff_c"] if slot_ch_w is None else ch["rff_c"] * np.asarray(slot_ch_w[:, c], np.float32)[:, None]
+            )
+            g_parts.append(
+                (
+                    ch["ag_all"] * w_b[:, None],
+                    jnp.asarray(1.0 / (ch["ell_g"] ** 2), jnp.float32),
+                    jnp.asarray(ch["rff_W"]),
+                    jnp.asarray(ch["rff_b"]),
+                    jnp.asarray(rff_cw),
+                )
+            )
+            if not got_ell:
+                ell_sc, got_ell = ch["ell_g"], True
+
+            mu_w = mu_site[:, None] + ch["mu_loc_tr"] + ch["mu_g_tr"][None]
+            pred_tot += agg(invert_asinh_warp(mu_w, q50_c, scale_c, cfg.asinh_kappa), axis=0)
+            sig_c = (
+                scale_c
+                * float(np.sqrt(ch["s_gind"] ** 2 + ch["s_gkey"] ** 2 + (ch["s_loc"] ** 2) / max(L, 1)))
+                * (1.0 if cfg.loss_is_mean else L)
+            )
+            if c == 1:
+                sig_if = sig_c
+            sig_sq += sig_c * sig_c
+            pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
+
+        pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
+        sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
+
+        if has_extra:
+            ex = fit_and_sample_scalar_gp(
+                theta_init=self.state.theta_scalar,
+                seqs_pad=seqs_pad_j,
+                y_raw_valid=extra,
+                T=T,
+                L_pad=self.L_pad,
+                basis=self.basis,
+                d2_global=d2_global_j,
+                crn_mat=crn_j,
+                free_mask=self.free_mask_j,
+                valid_mask=self.valid_mask_j,
+                B=B,
+                n_rff=cfg.n_rff,
+                rng=self.rng,
+                asinh_kappa=cfg.asinh_kappa,
+                lml_steps=8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0,
+                lml_lr=cfg.lml_lr,
+            )
+            self.state.theta_scalar = ex.theta
+            h_all = h_all + ex.H_slots
+            pred_tot += ex.pred_mean_train_raw
+            pred_std = np.sqrt(pred_std**2 + ex.pred_std_train_raw**2)
+            sig_tot = float(np.sqrt(sig_tot**2 + ex.obs_noise_raw**2))
+            g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
+
+        g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
+        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if)
+
+    def _propose_batch(
+        self, surr: _StepSurrogate, scout_seq_pad: np.ndarray | None, step: int
+    ) -> tuple[np.ndarray, list[int]]:
+        B, basins = self.B, self.portfolio.basins
+        next_seqs = np.zeros((B, self.L_pad), dtype=np.int32)
+        slot_basins, allow_dup = [-1] * B, set()
+        scout_slot = (
+            (3 if B >= 4 else (2 if (B == 3 and step % 2 == 1) else (1 if (B == 2 and step % 3 == 2) else -1)))
+            if scout_seq_pad is not None
+            else -1
+        )
+
+        if self.active_mode == "pareto":
+            g_slots, g_ancs, g_rhos = [], [], []
+            for s in range(B):
+                if s == scout_slot and scout_seq_pad is not None:
+                    next_seqs[s] = scout_seq_pad
+                    continue
+                bi = (
+                    0
+                    if s == 0
+                    else (
+                        min(1, len(basins) - 1) if s == 1 else (min(2, len(basins) - 1) if s == 2 else s % len(basins))
+                    )
+                )
+                g_slots.append(s)
+                g_ancs.append(basins[bi].anchor)
+                g_rhos.append(basins[bi].rho)
+                slot_basins[s] = bi
+            if g_slots:
+                g_out, _ = self._run_potts(
+                    surr,
+                    jnp.asarray(g_slots, jnp.int32),
+                    jnp.asarray(np.stack(g_ancs), jnp.int32),
+                    jnp.asarray(g_rhos, jnp.float32),
+                )
+                for p_w, s_idx in enumerate(g_slots):
+                    next_seqs[s_idx] = np.asarray(g_out[p_w], dtype=np.int32)
+            return deduplicate_batch(next_seqs, self.tracker, self.basis, self.free_mask_L, self.rng), slot_basins
+
+        verify = (self.tracker.pending_verify_seq is not None) and (B >= 2)
+        b0, b2 = basins[0], (basins[1] if len(basins) >= 2 else basins[0])
+        r2 = b2.rho if len(basins) >= 2 else min(2.2 * b0.rho, self.portfolio.rho_max)
+        anc_0 = (
+            self.tracker.pending_verify_seq if (verify and self.tracker.pending_verify_seq is not None) else b0.anchor
+        )
+        rho_0 = max(self.portfolio.rho_min, 0.5 * b0.rho) if verify else b0.rho
+
+        w1_slots, w1_ancs, w1_rhos = [0], [anc_0], [rho_0]
+        slot_basins[0] = 0
+        if B == 2 and (not verify) and (step % 3 == 1 or (step % 3 == 2 and scout_seq_pad is None)):
+            w1_slots.append(1)
+            w1_ancs.append(b2.anchor)
+            w1_rhos.append(r2)
+            slot_basins[1] = 1 if len(basins) >= 2 else 0
+        if B >= 3 and scout_slot != 2:
+            w1_slots.append(2)
+            w1_ancs.append(b2.anchor)
+            w1_rhos.append(r2)
+            slot_basins[2] = 1 if len(basins) >= 2 else 0
+        for s in range(4, B):
+            bi = s % len(basins)
+            w1_slots.append(s)
+            w1_ancs.append(basins[bi].anchor)
+            w1_rhos.append(basins[bi].rho * (1.4 if s % 2 else 0.7))
+            slot_basins[s] = bi
+
+        w1_out, _ = self._run_potts(
+            surr,
+            jnp.asarray(w1_slots, jnp.int32),
+            jnp.asarray(np.stack(w1_ancs), jnp.int32),
+            jnp.asarray(w1_rhos, jnp.float32),
+        )
+        for p_w, s_idx in enumerate(w1_slots):
+            next_seqs[s_idx] = np.asarray(w1_out[p_w], dtype=np.int32)
+
+        if B >= 2:
+            if verify and self.tracker.pending_verify_seq is not None:
+                next_seqs[1], slot_basins[1] = self.tracker.pending_verify_seq.copy(), 0
+                allow_dup.add(1)
+            elif B == 2 and scout_slot == 1 and scout_seq_pad is not None:
+                next_seqs[1], slot_basins[1] = scout_seq_pad, -1
+            elif 1 not in w1_slots:
+                slot_basins[1] = 0
+                H_rep = np.zeros((1, self.L_pad, 20), dtype=np.float32)
+                mut_i = np.flatnonzero(self.free_mask_L & (next_seqs[0, : self.L] != b0.anchor[: self.L]))
+                H_rep[0, mut_i, next_seqs[0, mut_i]] = 0.8
+                w2_out, _ = self._run_potts(
+                    surr,
+                    jnp.asarray([1], jnp.int32),
+                    jnp.asarray(b0.anchor[None], jnp.int32),
+                    jnp.asarray([max(self.portfolio.rho_min, 0.5 * b0.rho)], jnp.float32),
+                    jnp.asarray(H_rep),
+                )
+                next_seqs[1] = np.asarray(w2_out[0], dtype=np.int32)
+        if scout_slot >= 2 and scout_seq_pad is not None:
+            next_seqs[scout_slot], slot_basins[scout_slot] = scout_seq_pad, -1
+
+        return (
+            deduplicate_batch(
+                next_seqs, self.tracker, self.basis, self.free_mask_L, self.rng, allow_duplicate_slots=allow_dup
+            ),
+            slot_basins,
+        )
+
+    def run(
+        self,
+        *,
+        trajectory_fn: Callable[[dict[str, Any], jax.Array], Any] | None,
+        stop_fn: Callable[[dict[str, Any], jax.Array], bool] | None,
+        max_wall_s: float | None,
+    ) -> BOResult:
+        B, L, cfg, n_steps = self.B, self.L, self.cfg, self.n_steps
+        t_start, eval_time_s, bo_overhead_s = time.perf_counter(), 0.0, 0.0
+        history_best: list[float] = []
+        history_wall_s: list[float] = []
+        trajectory: list[Any] = []
+        n_steps_completed = total_evals = n_grad_steps_run = fwd_stall = phase2_start = 0
+        last_grad_step, last_graph_step = -1, -999
+        last_grad_anchor: np.ndarray | None = None
+        last_grad_beta: float | None = None
+        last_grad_r_loo: float | None = None
+        last_grad_beta_ch: list[float | None] = [None, None]
+        last_grad_r_loo_ch: list[float | None] = [None, None]
+        last_front_idx = np.empty((0,), dtype=np.int32)
+        last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
+        last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
+            float("inf"),
+            float("inf"),
+            0.0,
+            None,
+            1.0,
+        )
+        final_evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
+
+        for step in range(n_steps + 1):
+            # 1) Build & evaluate batch.
+            if self.in_soft_phase and self.soft_cont is not None:
+                ex_np, disc_pad = self.soft_cont.build_batch(
+                    step, template_pad=self.template_pad, has_seen_fn=self.tracker.has_seen, rng=self.rng
+                )
+                evaluated, rec_seqs_pad, disc_slots, n_rec = (
+                    jnp.asarray(ex_np, jnp.float32),
+                    disc_pad[None],
+                    slice(B - 1, B),
+                    1,
+                )
+                do_grad_step, use_ch_grad = True, False
+            else:
+                evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
+                rec_seqs_pad, disc_slots, n_rec = self.cur_seqs_pad, slice(0, B), B
+                if not cfg.use_gradients or final_tournament_done:
+                    do_grad_step = False
+                elif cfg.grad_every is not None:
+                    do_grad_step = step == 0 or (
+                        step < n_steps
+                        and (
+                            step == phase2_start
+                            or (phase2_start == 0 and step == 1)
+                            or ((step - phase2_start) % cfg.grad_every) == 0
+                        )
+                    )
+                else:
+                    do_grad_step = step == 0 or (
+                        step < n_steps
+                        and (step == phase2_start or (phase2_start == 0 and step == 1) or adaptive_next_grad)
+                    )
+                use_ch_grad = do_grad_step and self.active_mode == "pareto" and self.can_split_grad
+
+            final_evaluated = evaluated
+            te0 = time.perf_counter()
+            cur_ch_ids: np.ndarray | None = None
+            ev_any: Any = self.evaluator
+            if use_ch_grad:
+                w_ch, cur_ch_ids = _pareto_grad_weights(B, self.n_objs, step)
+                kw = {
+                    "channel_weights": jnp.asarray(w_ch, jnp.float32),
+                    **({"compute_grad": True} if self.ev_supports_cg else {}),
+                }
+                batch: TelemetryBatch = ev_any(evaluated, key=self.cur_eval_keys, **kw)
+            elif self.ev_supports_cg:
+                batch = ev_any(evaluated, key=self.cur_eval_keys, compute_grad=do_grad_step)
+            else:
+                batch = self.evaluator(evaluated, key=self.cur_eval_keys)
+            eval_time_s += time.perf_counter() - te0
+            total_evals += B
+
+            tot_y = np.asarray(batch.total, dtype=np.float64)
+            if tot_y.shape != (B,):
+                raise ValueError(f"objective must return shape ({B},), got {tot_y.shape}")
+            if not np.isfinite(tot_y).all():
+                raise FloatingPointError(f"nonfinite loss at step {step}")
+
+            step0_pareto_fallback = False
+            if step == 0:
+                self.active_mode, self.n_objs, step0_pareto_fallback = _resolve_step0_mode(self.mode, batch)
+                if self.active_mode == "pareto" and self.n_objs > self.objs_hist.shape[1]:
+                    self.objs_hist = np.zeros((self.T_max, self.n_objs), dtype=np.float64)
+                    self.y_ch_hist = [np.zeros((self.T_max, L), dtype=np.float64) for _ in range(self.n_objs)]
+                    last_grad_beta_ch, last_grad_r_loo_ch = [None] * self.n_objs, [None] * self.n_objs
+                    self.state.ensure_channels(self.n_objs)
+                if (
+                    self.active_mode == "pareto"
+                    and self.in_soft_phase
+                    and self.adaptive_soft
+                    and not self.can_split_grad
+                ):
+                    self.in_soft_phase, self.soft_cont = False, None
+
+            if self.T_max < self.T + n_rec:
+                break
+
+            # 2) Record strictly discrete telemetry, CRN graph, and incumbent history.
+            T = self.T
+            tot_y_rec = tot_y[disc_slots]
+            self.seqs_hist_pad[T : T + n_rec], self.y_tot_hist[T : T + n_rec] = rec_seqs_pad, tot_y_rec
+            has_mpnn = (batch.mpnn_target is not None) and (batch.mpnn_weight > 0.0)
+            use_mpnn = has_mpnn and cfg.use_mpnn_field
+            y_if_obs, mpnn_t_rec = None, None
+            if has_mpnn and batch.mpnn_target is not None:
+                self.mpnn_w_if = float(batch.mpnn_weight)
+                mpnn_t_rec = batch.mpnn_target[disc_slots]
+                y_if_obs = (-self.mpnn_w_if) * mpnn_t_rec[
+                    np.arange(n_rec)[:, None], np.arange(L)[None], rec_seqs_pad[:, :L]
+                ]
+                if use_mpnn:
+                    if self.mpnn_targets_hist is None:
+                        self.mpnn_targets_hist = np.zeros((self.T_max, L, 20), dtype=np.float32)
+                    self.mpnn_targets_hist[T : T + n_rec] = mpnn_t_rec
+                    if batch.mpnn_log_probs is not None:
+                        if self.mpnn_logp_hist is None:
+                            self.mpnn_logp_hist = np.zeros((self.T_max, L, 20), dtype=np.float32)
+                        self.mpnn_logp_hist[T : T + n_rec] = batch.mpnn_log_probs[disc_slots]
+                    self.y_if_res_hist[T : T + n_rec] = y_if_obs.astype(np.float64)
+            y_if_b = y_if_obs if use_mpnn else None
+
+            if batch.per_residue is not None:
+                pr = batch.per_residue[disc_slots]
+                self.y_res_hist[T : T + n_rec] = pr - y_if_b if y_if_b is not None else pr
+            if batch.fold_per_residue is not None:
+                fpr = batch.fold_per_residue[disc_slots]
+                self.y_ch_hist[0][T : T + n_rec] = fpr - y_if_b if y_if_b is not None else fpr
+                self.objs_hist[T : T + n_rec, 0] = (
+                    batch.fold_total[disc_slots] + (np.mean(y_if_obs, axis=1) if y_if_obs is not None else 0.0)
+                    if batch.fold_total is not None
+                    else (np.mean(fpr, axis=1) if cfg.loss_is_mean else np.sum(fpr, axis=1))
+                )
+            if self.active_mode == "pareto" and self.n_objs >= 3 and batch.state_interfaces is not None:
+                st_if = batch.state_interfaces[disc_slots]
+                st_pr = (
+                    None if batch.state_interface_per_residue is None else batch.state_interface_per_residue[disc_slots]
+                )
+                for s_k in range(self.n_objs - 1):
+                    self.objs_hist[T : T + n_rec, 1 + s_k] = st_if[:, s_k]
+                    if st_pr is not None:
+                        self.y_ch_hist[1 + s_k][T : T + n_rec] = st_pr[:, s_k]
+            elif batch.interface_per_residue is not None:
+                ipr = batch.interface_per_residue[disc_slots]
+                self.y_ch_hist[1][T : T + n_rec] = ipr
+                self.objs_hist[T : T + n_rec, 1] = (
+                    batch.interface_total[disc_slots]
+                    if batch.interface_total is not None
+                    else (np.mean(ipr, axis=1) if cfg.loss_is_mean else np.sum(ipr, axis=1))
+                )
+            if batch.contacts is not None:
+                self.contacts_hist[T : T + n_rec] = batch.contacts[disc_slots]
+            if batch.plddt is not None:
+                self.plddt_hist[T : T + n_rec] = batch.plddt[disc_slots]
+
+            grad_b_full: np.ndarray | None = None
+            if do_grad_step and batch.grad is not None:
+                grad_b_full = np.asarray(batch.grad, dtype=np.float32)
+                if grad_b_full.shape != (B, L, 20):
+                    raise ValueError(f"gradient must have shape ({B}, {L}, 20), got {grad_b_full.shape}")
+                if not np.isfinite(grad_b_full).all():
+                    raise FloatingPointError(f"nonfinite gradient at step {step}")
+                if not step0_pareto_fallback:
+                    if self.grads_hist is None:
+                        self.grads_hist = np.zeros((self.T_max, L, 20), dtype=np.float32)
+                    strip = use_mpnn and not (use_ch_grad and cur_ch_ids is not None)
+                    self.grads_hist[T : T + n_rec] = preprocess_struct_grad(
+                        grad_b_full[disc_slots],
+                        self.basis,
+                        self.free_mask_L,
+                        mpnn_target=mpnn_t_rec if strip else None,
+                        mpnn_weight=self.mpnn_w_if if strip else 0.0,
+                    )
+                    self.has_grad_mask[T : T + n_rec] = True
+                    last_grad_step, n_grad_steps_run = step, n_grad_steps_run + 1
+                    if not self.in_soft_phase:
+                        last_grad_anchor, fwd_stall = rec_seqs_pad[int(np.argmin(tot_y_rec))].copy(), 0
+                        if use_ch_grad and cur_ch_ids is not None:
+                            self.grad_ch_id_hist[T : T + n_rec] = cur_ch_ids
+
+            self.key_ids_hist[T : T + n_rec] = self.cur_key_ids[disc_slots]
+            T_next = T + n_rec
+            for i_new in range(T, T_next):
+                m_row = (self.key_ids_hist[:T_next] == self.key_ids_hist[i_new]).astype(np.float32)
+                self.crn_mat_np[i_new, :T_next] = self.crn_mat_np[:T_next, i_new] = m_row
+
+            iqr_y = (
+                float(np.subtract(*np.percentile(self.y_tot_hist[:T_next], [75, 25])))
+                if T_next >= 4
+                else (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0)
+            )
+            y_scale_cur = max(
+                iqr_y,
+                float(np.std(self.y_tot_hist[:T_next])) if T_next >= 2 else float(np.std(tot_y)),
+                0.25 * (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0),
+                1e-12,
+            )
+            self.tracker.record(
+                rec_seqs_pad,
+                tot_y_rec,
+                start_idx=T,
+                sigma_obs=last_sigma_obs,
+                iqr_y=max(iqr_y, y_scale_cur),
+                enable_layer2=(not self.in_soft_phase)
+                and cfg.enable_layer2_verify
+                and step >= 2
+                and step < n_steps - 1,
+            )
+            self.T = T = T_next
+            cur_min = float(np.min(self.y_tot_hist[:T]))
+            if not self.in_soft_phase and not do_grad_step:
+                fwd_stall = 0 if cur_min < prev_disc_min - 0.01 * y_scale_cur else fwd_stall + 1
+            prev_disc_min = min(prev_disc_min, cur_min)
+            history_best.append(cur_min)
+            history_wall_s.append(time.perf_counter() - t_start)
+            n_steps_completed = step
+
+            # 3) Callbacks & stopping.
+            metrics: dict[str, Any] = {
+                "step": step,
+                "loss": jnp.asarray(tot_y, jnp.float32),
+                "best_loss": cur_min,
+                "mode": self.active_mode,
+                "phase": "soft" if self.in_soft_phase else "discrete",
+                "n_grad_steps": n_grad_steps_run,
+                "aux": batch.aux,
+            }
+            if self.in_soft_phase and self.soft_cont is not None:
+                metrics["soft_conc"] = float(np.max(self.soft_cont.track_concentrations()))
+                if np.isfinite(self.soft_cont.rounding_gap):
+                    metrics["soft_rounding_gap"] = float(self.soft_cont.rounding_gap)
+            if last_grad_beta is not None:
+                metrics["grad_beta"], metrics["grad_r_loo"] = last_grad_beta, last_grad_r_loo
+            if self.active_mode == "pareto":
+                cur_f = pareto_front_indices(self.objs_hist[:T])
+                metrics["pareto_size"] = len(cur_f)
+                if self.n_objs == 2:
+                    lo_m, _, ref_m = compute_objective_scales(self.objs_hist[:T])
+                    metrics["pareto_hv"] = hypervolume_2d(
+                        normalize_objectives(self.objs_hist[cur_f], lo_m, ref_m), np.ones(2)
+                    )
+                if last_grad_beta_ch[0] is not None:
+                    metrics["grad_beta_fold"], metrics["grad_r_loo_fold"] = last_grad_beta_ch[0], last_grad_r_loo_ch[0]
+                if last_grad_beta_ch[1] is not None:
+                    metrics["grad_beta_iface"], metrics["grad_r_loo_iface"] = (
+                        last_grad_beta_ch[1],
+                        last_grad_r_loo_ch[1],
+                    )
+
+            stop = bool(stop_fn(metrics, evaluated)) if stop_fn is not None else False
+            wall_hit = max_wall_s is not None and (time.perf_counter() - t_start) >= max_wall_s
+            if stop_fn is not None or wall_hit:
+                metrics["stopped_early"] = (stop or wall_hit) and step < n_steps
+            if trajectory_fn is not None:
+                trajectory.append(trajectory_fn(metrics, evaluated))
+            if stop or wall_hit or final_tournament_done or step >= n_steps:
+                break
+
+            t_bo0 = time.perf_counter()
+
+            # 4a) Phase 1 (Soft-to-Hard simplex continuation).
+            if self.in_soft_phase and self.soft_cont is not None:
+                keep = (
+                    grad_b_full is not None
+                    and not step0_pareto_fallback
+                    and self.soft_cont.update(
+                        step, tot_y[: self.soft_cont.K], grad_b_full[: self.soft_cont.K], y_disc=float(tot_y[B - 1])
+                    )
+                )
+                if (not keep) or (step + 1 >= self.soft_steps):
+                    self.in_soft_phase, phase2_start, adaptive_next_grad = False, step + 1, True
+                    hb = self.soft_cont.build_handoff_batch(self.template_pad, self.tracker.has_seen, self.rng)
+                    self.cur_seqs_pad = deduplicate_batch(hb, self.tracker, self.basis, self.free_mask_L, self.rng)
+                    self._next_keys(cfg.crn_pairs)
+                else:
+                    self._next_keys(False)
+                bo_overhead_s += time.perf_counter() - t_bo0
+                continue
+
+            # 4b) Step 0 warmup OR Phase-2 seeding OR TuRBO basin updates.
+            if step == 0:
+                if self.active_mode == "pareto":
+                    last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
+                        self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                    )
+                else:
+                    self.portfolio.seed_from_initial(self.cur_seqs_pad, tot_y)
+                next_seqs: np.ndarray | None = None
+                if cfg.use_gradients and self.grads_hist is not None:
+                    slot_srcs = None
+                    if self.active_mode == "pareto" and cur_ch_ids is not None:
+                        norms0 = (
+                            np.sqrt(np.sum(self.grads_hist[:B, self.free_idx, :] ** 2, axis=(1, 2)))
+                            if len(self.free_idx)
+                            else np.zeros(B)
+                        )
+                        best_ch = [
+                            min(
+                                [b for b in range(B) if cur_ch_ids[b] == c and norms0[b] > 1e-15],
+                                key=lambda b, ch_c=c: float(self.objs_hist[b, ch_c]),
+                                default=int(np.argmax(norms0)),
+                            )
+                            for c in range(self.n_objs)
+                        ]
+                        slot_srcs = [
+                            best_ch[0 if s == 0 else (1 + ((s - 1) % max(self.n_objs - 1, 1)))] for s in range(B)
+                        ]
+                    next_seqs = propose_grad_step0(
+                        grads_step0=self.grads_hist[:B],
+                        seqs_step0=self.cur_seqs_pad,
+                        ys_step0=tot_y,
+                        basis=self.basis,
+                        free_mask_L=self.free_mask_L,
+                        B=B,
+                        rng=self.rng,
+                        slot_srcs=slot_srcs,
+                    )
+                if next_seqs is None:
+                    allowed_idx = np.flatnonzero(self.basis.allowed_mask)
+                    pi_a = self.basis.pi0[allowed_idx].astype(np.float64)
+                    pi_a /= max(pi_a.sum(), 1e-12)
+                    next_seqs = np.zeros((B, self.L_pad), dtype=np.int32)
+                    n_mut = max(2, int(0.20 * len(self.free_idx))) if len(self.free_idx) > 0 else 0
+                    for b in range(B):
+                        anc = self.portfolio.basins[b % len(self.portfolio.basins)].anchor.copy()
+                        if n_mut > 0:
+                            ms = self.rng.choice(self.free_idx, size=min(n_mut, len(self.free_idx)), replace=False)
+                            anc[ms] = self.rng.choice(allowed_idx, size=len(ms), p=pi_a)
+                        next_seqs[b] = anc
+                self.cur_seqs_pad = deduplicate_batch(next_seqs, self.tracker, self.basis, self.free_mask_L, self.rng)
+                self._next_keys(False)
+                bo_overhead_s += time.perf_counter() - t_bo0
+                continue
+
+            if step == phase2_start and phase2_start > 0:
+                if self.active_mode == "pareto":
+                    last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
+                        self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                    )
+                else:
+                    self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], self.y_tot_hist[:T])
+
+            pareto_lo, pareto_scales, pareto_ref = (
+                compute_objective_scales(self.objs_hist[:T])
+                if self.active_mode == "pareto"
+                else (np.zeros(1), np.ones(1), np.ones(1))
+            )
+            if self.active_mode == "pareto":
+                prev_f = (
+                    self.objs_hist[last_front_idx].copy() if len(last_front_idx) > 0 else np.empty((0, self.n_objs))
+                )
+                if has_prev_step:
+                    for bi in sorted(set(last_slot_basins)):
+                        if 0 <= bi < len(self.portfolio.basins):
+                            si = [i for i, b_i in enumerate(last_slot_basins) if b_i == bi]
+                            self.portfolio.update_basin(
+                                bi,
+                                slot_seqs_pad=self.cur_seqs_pad[si],
+                                y_obs=tot_y[si],
+                                sigma_obs=last_sigma_obs,
+                                step=step,
+                                objs_obs=self.objs_hist[T - B : T][si],
+                                lo=pareto_lo,
+                                ref=pareto_ref,
+                                prev_front_objs=prev_f,
+                                sigma_obs_iface=last_sigma_iface,
+                            )
+                last_front_idx, pareto_lo, pareto_ref = self.portfolio.sync_pareto_from_history(
+                    self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                )
+            elif has_prev_step:
+                for bi in sorted(set(last_slot_basins)):
+                    if 0 <= bi < len(self.portfolio.basins):
+                        si = [i for i, b_i in enumerate(last_slot_basins) if b_i == bi]
+                        self.portfolio.update_basin(
+                            bi,
+                            slot_seqs_pad=self.cur_seqs_pad[si],
+                            y_obs=tot_y[si],
+                            sigma_obs=last_sigma_obs,
+                            step=step,
+                            y_scale=y_scale_cur,
+                        )
+                for s_idx, bi in enumerate(last_slot_basins):
+                    if bi == -1:
+                        self.portfolio.try_admit_basin(self.cur_seqs_pad[s_idx], float(tot_y[s_idx]), step)
+
+            # 5) Refresh contact graph & distance tables.
+            valid_np = np.zeros(self.T_max, dtype=bool)
+            valid_np[:T] = True
+            self.valid_mask_j = jnp.asarray(valid_np, jnp.bool_)
+            seqs_pad_j = jnp.asarray(self.seqs_hist_pad, jnp.int32)
+            crn_j = jnp.asarray(self.crn_mat_np, jnp.float32)
+            d2_global_j, self.d2_table_j = compute_d2_tables(
+                seqs_pad_j, self.phi1_j, self.dist_aa_j, self.free_mask_j, self.valid_mask_j
+            )
+            d2_global_np = np.asarray(d2_global_j, dtype=np.float32)[:T, :T]
+
+            use_c = cfg.use_3d_contacts and (self.active_mode != "scalar") and (batch.contacts is not None)
+            c_bar, gamma_c, mm_valid = (
+                _compute_elite_contacts(self.contacts_hist, self.y_tot_hist, T, cfg.max_mismatch_mult)
+                if use_c
+                else (None, 0.0, np.ones(T, dtype=np.float32))
+            )
+            if self.layout is None or (
+                use_c
+                and ((step - last_graph_step) >= cfg.graph_rebuild_every or cur_min < last_best_y - 0.08 * y_scale_cur)
+            ):
+                self.layout = build_contact_graph_and_layout(
+                    c_bar if use_c else None,
+                    L=L,
+                    L_pad=self.L_pad,
+                    free_mask=self.free_mask_pad,
+                    d_max=cfg.d_max,
+                    gamma_c_sq=gamma_c * gamma_c,
+                    D_adj=cfg.D_adj,
+                    C_max=cfg.C_max,
+                )
+                self.layout_j = (
+                    jnp.asarray(self.layout.adj_idx, jnp.int32),
+                    jnp.asarray(self.layout.adj_mask, jnp.bool_),
+                    jnp.asarray(self.layout.color_sites, jnp.int32),
+                    jnp.asarray(self.layout.color_mask, jnp.bool_),
+                )
+                last_graph_step, last_best_y = step, cur_min
+
+            # 6) Fit gradient GP, Woodbury/scalar surrogate, and DenseMPNN.
+            has_mpnn_ch = (self.mpnn_targets_hist is not None) and cfg.use_mpnn_field and (self.mpnn_w_if > 0.0)
+            basin_ancs = (
+                [b.anchor for b in self.portfolio.basins]
+                if self.portfolio.basins
+                else [self.seqs_hist_pad[int(np.argmin(self.y_tot_hist[:T]))]]
+            )
+            slot_bmap = (
+                [
+                    0
+                    if s == 0
+                    else (min(1, len(basin_ancs) - 1) if s == 1 else (min(2, len(basin_ancs) - 1) if s == 2 else 0))
+                    for s in range(B)
+                ]
+                if self.active_mode == "pareto"
+                else ([0, 0, 1 if len(basin_ancs) >= 2 else 0] + [0] * max(B - 3, 0))[:B]
+            )
+            pareto_raw_w, pareto_norm_w = (
+                sample_pareto_slot_weights(B, self.rng, scales=pareto_scales, step=step)
+                if self.active_mode == "pareto"
+                else (None, None)
+            )
+
+            grad_res: GradFieldResult | None = None
+            grad_ch_res: list[GradFieldResult | None] = [None] * self.n_objs
+            y_tot_fit, y_res_fit = self.y_tot_hist[:T], self.y_res_hist[:T]
+            y_ch_fit = [yc[:T] for yc in self.y_ch_hist[: self.n_objs]]
+            grad_prior_tot, grad_prior_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
+            use_uk, grad_reliable = False, False
+            grad_idx = np.flatnonzero(self.has_grad_mask[:T])
+            i_idx_L, pr_scale = np.arange(L)[None], (float(L) if cfg.loss_is_mean else 1.0)
+            g_kw = {
+                "basin_anchors": basin_ancs,
+                "slot_to_basin": slot_bmap,
+                "basis": self.basis,
+                "free_mask_L": self.free_mask_L,
+                "L_pad": self.L_pad,
+                "loss_is_mean": cfg.loss_is_mean,
+                "rng": self.rng,
+                "ell_cal": cfg.grad_ell_cal,
+                "ell_loc": cfg.grad_ell_loc,
+                "beta_prior": cfg.grad_beta_prior,
+                "beta_max": cfg.grad_beta_max,
+                "ts_scale": cfg.grad_ts_scale,
+            }
+
+            if (
+                self.active_mode == "pareto"
+                and cfg.use_gradients
+                and cfg.grad_channel_split
+                and self.grads_hist is not None
+                and np.any(self.grad_ch_id_hist[:T] >= 0)
+            ):
+                y_if_tot = np.mean(self.y_if_res_hist[:T], axis=1) if has_mpnn_ch else np.zeros(T)
+                ch_t = [self.objs_hist[:T, 0] - y_if_tot, *[self.objs_hist[:T, c] for c in range(1, self.n_objs)]]
+                y_ch_fit = [yc.copy() for yc in y_ch_fit]
+                for c in range(self.n_objs):
+                    ic = np.flatnonzero(self.grad_ch_id_hist[:T] == c)
+                    if len(ic) < 2:
+                        continue
+                    gr_c = fit_and_sample_grad_field(
+                        seqs_hist=self.seqs_hist_pad[ic, :L],
+                        grads_hist=self.grads_hist[ic],
+                        y_struct_hist=ch_t[c][ic],
+                        **g_kw,
+                    )
+                    br = 1 if (c >= 1 and len(gr_c.betas) >= 2) else 0
+                    last_grad_beta_ch[c], last_grad_r_loo_ch[c] = gr_c.betas[br], gr_c.r_loos[br]
+                    if any(b > 1e-6 for b in gr_c.betas):
+                        grad_ch_res[c] = gr_c
+                    if gr_c.primary_fit.beta > 1e-6:
+                        p0 = gr_c.primary_fit
+                        g0 = p0.g_bar_loc.astype(np.float64)[i_idx_L, self.seqs_hist_pad[:T, :L]]
+                        y_ch_fit[c] = y_ch_fit[c] - (p0.beta * pr_scale) * g0
+                        grad_prior_tot += p0.beta * np.sum(g0, axis=1)
+                        grad_prior_var += _grad_prior_std(p0, self.grads_hist[ic], self.seqs_hist_pad[:T, :L]) ** 2
+                        use_uk = True
+                y_tot_fit = self.y_tot_hist[:T] - grad_prior_tot
+                grad_reliable = any(b is not None and b > 0.15 for b in last_grad_beta_ch) and any(
+                    r is not None and r > 0.05 for r in last_grad_r_loo_ch
+                )
+            elif cfg.use_gradients and self.grads_hist is not None and len(grad_idx) >= 2:
+                y_st = (
+                    self.y_tot_hist[:T] - np.mean(self.y_if_res_hist[:T], axis=1)
+                    if has_mpnn_ch
+                    else self.y_tot_hist[:T]
+                )
+                grad_res = fit_and_sample_grad_field(
+                    seqs_hist=self.seqs_hist_pad[grad_idx, :L],
+                    grads_hist=self.grads_hist[grad_idx],
+                    y_struct_hist=y_st[grad_idx],
+                    **g_kw,
+                )
+                last_grad_beta, last_grad_r_loo = grad_res.betas[0], grad_res.r_loos[0]
+                if self.active_mode == "pareto":
+                    b1 = 1 if len(grad_res.betas) >= 2 else 0
+                    last_grad_beta_ch[0], last_grad_r_loo_ch[0] = grad_res.betas[0], grad_res.r_loos[0]
+                    for c in range(1, self.n_objs):
+                        last_grad_beta_ch[c], last_grad_r_loo_ch[c] = grad_res.betas[b1], grad_res.r_loos[b1]
+                grad_reliable = max(grad_res.betas) > 0.15 and max(grad_res.r_loos) > 0.05
+                use_uk = (grad_res.primary_fit.beta > 1e-6) and (self.active_mode != "pareto")
+                if use_uk:
+                    p0 = grad_res.primary_fit
+                    g0 = p0.g_bar_loc.astype(np.float64)[i_idx_L, self.seqs_hist_pad[:T, :L]]
+                    grad_prior_tot = p0.beta * np.sum(g0, axis=1)
+                    grad_prior_var = _grad_prior_std(p0, self.grads_hist[grad_idx], self.seqs_hist_pad[:T, :L]) ** 2
+                    y_tot_fit, y_res_fit = (
+                        self.y_tot_hist[:T] - grad_prior_tot,
+                        self.y_res_hist[:T] - (p0.beta * pr_scale) * g0,
+                    )
+
+            surr = self._fit_surrogate(
+                seqs_pad_j,
+                d2_global_j,
+                d2_global_np,
+                crn_j,
+                mm_valid,
+                y_tot_fit,
+                [y_res_fit] if self.active_mode == "sfp" else y_ch_fit,
+                self.y_if_res_hist[:T] if has_mpnn_ch else None,
+                pareto_raw_w if self.active_mode == "pareto" else None,
+                step,
+            )
+
+            if any(gr_c is not None for gr_c in grad_ch_res):
+                for c, gr_c in enumerate(grad_ch_res):
+                    if gr_c is not None:
+                        wc = (
+                            np.ones((B,), np.float32) if pareto_raw_w is None else pareto_raw_w[:, c].astype(np.float32)
+                        )
+                        surr.h_all = surr.h_all + jnp.asarray(gr_c.H_grad_slots) * wc[:, None, None]
+                        if c < len(surr.h_ch_mean):
+                            surr.h_ch_mean[c] = surr.h_ch_mean[c] + gr_c.H_grad_slots[0]
+            elif grad_res is not None and any(b > 1e-6 for b in grad_res.betas):
+                if self.active_mode == "pareto" and pareto_norm_w is not None:
+                    gw = np.array(
+                        [
+                            0.0
+                            if float(np.sum(pareto_norm_w[b, 1:])) > 0.70
+                            else min(2.0 * float(pareto_norm_w[b, 0]), 1.0)
+                            for b in range(B)
+                        ],
+                        np.float32,
+                    )
+                    surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots) * gw[:, None, None]
+                else:
+                    surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots)
+            if use_uk:
+                surr.pred_tot_raw_tr = surr.pred_tot_raw_tr + grad_prior_tot
+                surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + grad_prior_var)
+
+            if has_mpnn_ch and self.active_mode != "scalar" and self.mpnn_targets_hist is not None:
+                mat_g = float(step / (step + 6.0)) * float(np.clip(0.35 + 0.65 * gamma_c, 0.35, 1.0))
+                if self.active_mode == "pareto" and pareto_norm_w is not None:
+                    if_c = np.mean(self.objs_hist[:T, 1:], axis=1)
+                    if_p = float(
+                        np.clip(
+                            (float(np.median(if_c[: min(B, T)])) - float(np.min(if_c)))
+                            / (0.5 * max(float(np.mean(pareto_scales[1:])), 1e-12)),
+                            0.0,
+                            1.0,
+                        )
+                    )
+                    sgains = [
+                        mat_g * (0.45 + 0.55 * if_p) * max(0.35, min(2.0 * float(pareto_norm_w[b, 0]), 1.0))
+                        for b in range(B)
+                    ]
+                else:
+                    sgains = ([mat_g, 0.30 * mat_g, 0.85 * mat_g] + [0.50 * mat_g] * max(B - 3, 0))[:B]
+                h_s = np.asarray(surr.h_all, dtype=np.float64)[0, :L]
+                mpnn_r = fit_and_sample_mpnn_field(
+                    seqs_hist=self.seqs_hist_pad[:T, :L],
+                    mpnn_targets_hist=self.mpnn_targets_hist[:T],
+                    mpnn_logp_hist=None if self.mpnn_logp_hist is None else self.mpnn_logp_hist[:T],
+                    y_tot_hist=self.y_tot_hist[:T],
+                    basin_anchors=basin_ancs,
+                    slot_to_basin=slot_bmap,
+                    w_if=self.mpnn_w_if,
+                    basis=self.basis,
+                    free_mask_L=self.free_mask_L,
+                    L_pad=self.L_pad,
+                    rng=self.rng,
+                    ell_b=cfg.mpnn_ell_b,
+                    beta_min=cfg.mpnn_beta_min,
+                    ts_scale=cfg.mpnn_ts_scale,
+                    slot_gains=sgains,
+                    struct_h_std=max(float(np.std(h_s[self.free_mask_L])) if np.any(self.free_mask_L) else 0.0, 1e-12),
+                )
+                surr.h_all = surr.h_all + jnp.asarray(mpnn_r.H_if_slots)
+                surr.pred_tot_raw_tr += mpnn_r.pred_mean_train
+                surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + mpnn_r.pred_std_train**2)
+                surr.sigma_obs_tot = float(np.sqrt(surr.sigma_obs_tot**2 + mpnn_r.obs_noise_tot**2))
+
+            last_sigma_obs, last_sigma_iface = surr.sigma_obs_tot, surr.sigma_obs_iface
+            ranked_ucb = self.tracker.rank_ucb_inc(surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs)
+            if self.active_mode != "pareto" and ranked_ucb:
+                self.portfolio.sync_primary_anchor(ranked_ucb[0][4], ranked_ucb[0][1], step)
+
+            # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
+            emp_n = self.tracker.empirical_noise()
+            noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
+            if cfg.enable_layer3_tournament and noise_l3 and step == n_steps - 1 and step >= 3:
+                pol_anc = (
+                    self.portfolio.basins[0].anchor
+                    if (self.active_mode == "pareto" and self.portfolio.basins)
+                    else self.tracker.best_raw()[2]
+                )
+                pol_s, _ = self._run_potts(
+                    surr,
+                    jnp.asarray([0], jnp.int32),
+                    jnp.asarray(pol_anc[None], jnp.int32),
+                    jnp.asarray([self.portfolio.rho_min], jnp.float32),
+                )
+                self.cur_seqs_pad = self.tracker.build_final_tournament(
+                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
+                )
+                if self.active_mode == "pareto" and self.portfolio.basins and B >= 2:
+                    seen_fin, rpos = {tuple(self.cur_seqs_pad[0, :L].tolist())}, B - 1
+                    for pc in [b.anchor for b in self.portfolio.basins[:2]]:
+                        if tuple(pc[:L].tolist()) not in seen_fin and rpos >= 1:
+                            self.cur_seqs_pad[rpos] = pc.copy()
+                            seen_fin.add(tuple(pc[:L].tolist()))
+                            rpos -= 1
+                self.jax_key, k_fin = jax.random.split(self.jax_key)
+                self.cur_eval_keys = jnp.broadcast_to(k_fin[None], (B, *k_fin.shape))
+                self.cur_key_ids = np.full(B, self.next_key_id, dtype=np.int32)
+                self.next_key_id += 1
+                final_tournament_done = True
+                bo_overhead_s += time.perf_counter() - t_bo0
+                continue
+
+            sec_stalled = (self.active_mode != "pareto") and any(
+                b.n_fail >= 6 or (b.rho <= 1.1 * self.portfolio.rho_min and b.n_fail >= 4)
+                for b in self.portfolio.basins[1:]
+            )
+            need_scout = (B >= 4) or (B == 3 and step % 2 == 1) or (B == 2 and step % 3 == 2) or sec_stalled
+            scout_pad: np.ndarray | None = None
+            if need_scout:
+                beta_sc = 1.5 + 0.25 * min(self.portfolio.basins[0].n_fail if self.portfolio.basins else 0, 8)
+                if self.active_mode == "pareto":
+                    h_sc = (
+                        surr.h_ch_mean
+                        if len(surr.h_ch_mean) == self.n_objs
+                        else [np.asarray(surr.h_all[0], np.float32)] * self.n_objs
+                    )
+                    scout_pad, _, _ = propose_scout(
+                        portfolio=self.portfolio,
+                        h_fields=h_sc,
+                        train_seqs_pad=self.seqs_hist_pad[:T],
+                        train_y=self.objs_hist[:T],
+                        ell_g=surr.ell_scout,
+                        basis=self.basis,
+                        free_mask_L=self.free_mask_L,
+                        template_seq_pad=self.template_pad,
+                        seen_tracker=self.tracker,
+                        beta_scout=beta_sc,
+                        rng=self.rng,
+                        front_idx=last_front_idx,
+                        lo=pareto_lo,
+                        ref=pareto_ref,
+                    )
+                else:
+                    yn = (self.y_tot_hist[:T] - np.mean(self.y_tot_hist[:T])) / max(
+                        float(np.std(self.y_tot_hist[:T])), 1e-12
+                    )
+                    scout_pad, s_pool, s_lcb = propose_scout(
+                        portfolio=self.portfolio,
+                        h_fields=[np.asarray(surr.h_all[0], np.float32)],
+                        train_seqs_pad=self.seqs_hist_pad[:T],
+                        train_y=yn,
+                        ell_g=surr.ell_scout,
+                        basis=self.basis,
+                        free_mask_L=self.free_mask_L,
+                        template_seq_pad=self.template_pad,
+                        seen_tracker=self.tracker,
+                        beta_scout=beta_sc,
+                        rng=self.rng,
+                    )
+                    self.portfolio.maybe_restart_secondary(s_pool, s_lcb, step)
+
+            next_seqs, slot_basins = self._propose_batch(surr, scout_pad, step)
+            next_s = step + 1
+            if not cfg.use_gradients or next_s >= n_steps:
+                adaptive_next_grad = False
+            elif cfg.grad_every is not None:
+                adaptive_next_grad = (
+                    next_s == phase2_start
+                    or (phase2_start == 0 and next_s == 1)
+                    or ((next_s - phase2_start) % cfg.grad_every) == 0
+                )
+            else:
+                since = next_s - last_grad_step
+                cur_b = ranked_ucb[0][4] if (ranked_ucb and noise_l3) else self.tracker.best_raw()[2]
+                d_mov = (
+                    norm_chem_dist(cur_b, last_grad_anchor, self.basis.dist_aa, self.free_mask_L)
+                    if last_grad_anchor is not None
+                    else 1.0
+                )
+                adaptive_next_grad = (
+                    since >= 2 and (d_mov >= 0.10 or fwd_stall >= 3 or since >= min(6, max(3, n_steps // 12)))
+                    if grad_reliable
+                    else (since >= min(12, max(6, n_steps // 4)) and next_s < n_steps - 2)
+                )
+
+            self._next_keys(cfg.crn_pairs)
+            last_slot_basins, has_prev_step, self.cur_seqs_pad = slot_basins, True, next_seqs
+            bo_overhead_s += time.perf_counter() - t_bo0
+
+        if final_tournament_done:
+            best_tokens, best_loss = self.tracker.select_final_winner(
+                self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
+            )
+        else:
+            best_loss, _, best_pad = self.tracker.best_raw()
+            best_tokens = best_pad[:L].copy()
+
+        pareto_front: tuple[ParetoPoint, ...] = ()
+        if self.active_mode == "pareto" and self.T > 0:
+            ff = pareto_front_indices(self.objs_hist[: self.T])
+            ff = ff[np.argsort(self.objs_hist[ff, 1] if self.n_objs == 2 else np.mean(self.objs_hist[ff, 1:], axis=1))]
+            pareto_front = tuple(
+                ParetoPoint(
+                    tokens=self.seqs_hist_pad[int(i), :L].copy(),
+                    objectives=tuple(float(self.objs_hist[int(i), c]) for c in range(self.n_objs)),
+                    total=float(self.y_tot_hist[int(i)]),
+                    eval_idx=int(i),
+                )
+                for i in ff
+            )
+
+        return BOResult(
+            best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),
+            best_tokens=best_tokens,
+            best_sequence="".join(AMINO_ACIDS[int(i)] for i in best_tokens),
+            best_loss=float(best_loss),
+            final_batch=final_evaluated,
+            history_best=tuple(history_best),
+            history_wall_s=tuple(history_wall_s),
+            eval_time_s=eval_time_s,
+            bo_overhead_s=bo_overhead_s,
+            n_steps_completed=n_steps_completed,
+            n_evals=total_evals,
+            mode=self.active_mode,
+            trajectory=tuple(trajectory),
+            pareto_front=pareto_front,
+        )
+
+
+def bayesian_optimize(
+    loss: Any,
+    x: jax.Array | np.ndarray | None = None,
+    *,
+    n_steps: int,
+    key: jax.Array,
+    length: int | None = None,
+    batch_size: int = 4,
+    fixed_mask: jax.Array | np.ndarray | None = None,
+    letter_mask: jax.Array | np.ndarray | None = None,
+    config: BOConfig | None = None,
+    mode: BOMode = "auto",
+    use_gradients: bool | None = None,
+    trajectory_fn: Callable[[dict[str, Any], jax.Array], Any] | None = None,
+    stop_fn: Callable[[dict[str, Any], jax.Array], bool] | None = None,
+    max_wall_s: float | None = None,
+) -> BOResult:
+    """Optimize discrete protein sequences with Gaussian Bayesian optimization."""
+    if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 0:
+        raise ValueError("n_steps must be a nonnegative integer")
+    if mode not in ("auto", "pareto", "sfp", "scalar"):
+        raise ValueError(f"mode must be 'auto', 'pareto', 'sfp', or 'scalar', got {mode!r}")
+    if max_wall_s is not None and (not np.isfinite(max_wall_s) or max_wall_s <= 0.0):
+        raise ValueError("max_wall_s must be positive and finite, or None")
+
+    cfg = config or BOConfig()
+    if use_gradients is not None:
+        cfg = replace(cfg, use_gradients=use_gradients)
+    runner = _Runner(
+        loss,
+        x,
+        n_steps=n_steps,
+        key=key,
+        length=length,
+        batch_size=batch_size,
+        fixed_mask=fixed_mask,
+        letter_mask=letter_mask,
+        cfg=cfg,
+        mode=mode,
+    )
+    return runner.run(trajectory_fn=trajectory_fn, stop_fn=stop_fn, max_wall_s=max_wall_s)

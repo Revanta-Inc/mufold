@@ -1,0 +1,1505 @@
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from mufold.alphabet import AMINO_ACIDS
+from mufold.design import (
+    BinderTargetContact,
+    BOConfig,
+    BOResult,
+    PLDDTLoss,
+    StraightThrough,
+    TelemetryBatch,
+    WithinBinderContact,
+    bayesian_optimize,
+)
+from mufold.design.bo.basis import (
+    asinh_warp,
+    build_aa_basis,
+    inv_asinh_deriv,
+    invert_asinh_warp,
+    matern52_and_deriv_d2,
+    matern52_from_sqdist,
+)
+from mufold.design.bo.gibbs import build_contact_graph_and_layout, solve_potts_batch
+from mufold.design.bo.grad import fit_and_sample_grad_field, preprocess_struct_grad
+from mufold.design.bo.mpnn import fit_and_sample_mpnn_field
+from mufold.design.bo.portfolio import Portfolio, hypervolume_2d, pareto_front_indices
+from mufold.design.bo.telemetry import StructureTelemetryAdapter
+from mufold.design.bo.woodbury import (
+    build_phi_base,
+    compute_d2_tables,
+    compute_g0_base,
+    sylvester_nll_and_grad,
+)
+from mufold.design.evaluation import EvaluationOptions
+from mufold.design.losses import BatchLoss
+from mufold.models.mpnn import design as mpnn_design
+from mufold.models.mpnn.model import MPNN
+from mufold.tests._design import TinyAdapter, inputs
+
+CYS = AMINO_ACIDS.index("C")
+FORBID_CYS = np.zeros(20, dtype=bool)
+FORBID_CYS[CYS] = True
+
+
+def _fast_config(**overrides: Any) -> BOConfig:
+    defaults: dict[str, Any] = {
+        "d_max": 4,
+        "r_epistasis": 3,
+        "lml_steps": 1,
+        "lml_init_steps": 2,
+        "n_rff": 16,
+        "n_restarts": 2,
+        "n_gibbs_sweeps": 3,
+        "D_adj": 8,
+        "C_max": 8,
+        "T_max": 64,
+    }
+    defaults.update(overrides)
+    return BOConfig(**defaults)
+
+
+def test_aa_basis_sinkhorn_centering_unit_norm_and_letter_mask():
+    basis = build_aa_basis()
+    np.testing.assert_allclose(basis.pi0.sum(), 1.0, atol=1e-6)
+    np.testing.assert_allclose(basis.pi0 @ basis.phi1, 0.0, atol=1e-5)
+    np.testing.assert_allclose(np.linalg.norm(basis.phi1, axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(np.linalg.norm(basis.phie, axis=1), 1.0, atol=1e-5)
+    # Rarity debiased: C and W have identical prior variance to A/L/I.
+    np.testing.assert_allclose(np.diag(basis.k_aa), 1.0, atol=1e-5)
+
+    masked = build_aa_basis(letter_mask=FORBID_CYS)
+    assert not masked.allowed_mask[CYS]
+    assert masked.pi0[CYS] == 0.0
+    np.testing.assert_array_equal(masked.phi1[CYS], 0.0)
+    np.testing.assert_array_equal(masked.phie[CYS], 0.0)
+    allowed = np.flatnonzero(masked.allowed_mask)
+    np.testing.assert_allclose(np.linalg.norm(masked.phi1[allowed], axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(masked.pi0 @ masked.phi1, 0.0, atol=1e-5)
+
+
+def test_asinh_warp_roundtrip_and_matern52_derivatives():
+    y = np.array([-3.0, -1.0, 0.0, 0.5, 2.5, 10.0, 50.0])
+    w, q50, scale = asinh_warp(y, kappa=1.5)
+    np.testing.assert_allclose(invert_asinh_warp(w, q50, scale, kappa=1.5), y, rtol=1e-6, atol=1e-6)
+
+    z = np.array([-1.5, -0.2, 0.3, 2.0])
+    eps = 1e-6
+    fd = (invert_asinh_warp(z + eps, q50, scale, 1.5) - invert_asinh_warp(z - eps, q50, scale, 1.5)) / (2 * eps)
+    np.testing.assert_allclose(inv_asinh_deriv(z, scale, 1.5), fd, rtol=1e-5)
+
+    d2 = jnp.array([0.0, 1e-8, 0.25, 2.5])
+    val, dk = matern52_and_deriv_d2(d2)
+    ad_grad = jax.vmap(jax.grad(matern52_from_sqdist))(d2)
+    assert bool(jnp.all(jnp.isfinite(val)) & jnp.all(jnp.isfinite(ad_grad)))
+    np.testing.assert_allclose(ad_grad, dk, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("use_het", [False, True])
+def test_sylvester_analytical_gradient_matches_jax_grad_and_padding_invariance(use_het):
+    rng = np.random.default_rng(7)
+    L, T = 8, 6
+    basis = build_aa_basis(r_epistasis=3)
+    seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+    r_raw = rng.standard_normal((L, T)).astype(np.float32)
+    mm_raw = rng.uniform(1.0, 2.0, size=(T,)).astype(np.float32)
+    het_raw = rng.uniform(0.6, 1.8, size=(L,)).astype(np.float32) if use_het else None
+    crn_raw = np.eye(T, dtype=np.float32)
+    crn_raw[0, 1] = crn_raw[1, 0] = 1.0
+    theta = jnp.array([0.1, -0.4, -0.5, 0.2, 0.3, -0.6, -1.1, -0.9], dtype=jnp.float32)
+
+    def eval_at_pad(L_pad: int, T_max: int):
+        free_pad = np.zeros(L_pad, dtype=bool)
+        free_pad[:L] = True
+        site_pad = free_pad.copy()
+        valid_pad = np.zeros(T_max, dtype=bool)
+        valid_pad[:T] = True
+        layout = build_contact_graph_and_layout(None, L=L, L_pad=L_pad, free_mask=free_pad, d_max=3, D_adj=8, C_max=8)
+        seqs_p = np.zeros((T_max, L_pad), dtype=np.int32)
+        seqs_p[:T, :L] = seqs
+        r_p = np.zeros((L_pad, T_max), dtype=np.float32)
+        r_p[:L, :T] = r_raw
+        mm_p = np.ones(T_max, dtype=np.float32)
+        mm_p[:T] = mm_raw
+        crn_p = np.zeros((T_max, T_max), dtype=np.float32)
+        crn_p[:T, :T] = crn_raw
+        het_j = None
+        het_inv_j = None
+        if het_raw is not None:
+            het_p = np.ones(L_pad, dtype=np.float32)
+            het_p[:L] = het_raw
+            het_j = jnp.asarray(het_p)
+            het_inv_j = 1.0 / het_j
+
+        phi1_j = jnp.asarray(basis.phi1)
+        phie_j = jnp.asarray(basis.phie)
+        Phi_base = build_phi_base(
+            jnp.asarray(seqs_p),
+            phi1_j,
+            phie_j,
+            jnp.asarray(layout.neighbors),
+            jnp.asarray(layout.nb_weights),
+            jnp.asarray(free_pad),
+            jnp.asarray(valid_pad),
+        )
+        G0 = compute_g0_base(Phi_base, jnp.asarray(mm_p), jnp.asarray(valid_pad), jnp.asarray(site_pad), het_inv_j)
+        d2_g, _ = compute_d2_tables(
+            jnp.asarray(seqs_p), phi1_j, jnp.asarray(basis.dist_aa), jnp.asarray(free_pad), jnp.asarray(valid_pad)
+        )
+        args = (
+            Phi_base,
+            G0,
+            jnp.asarray(r_p),
+            d2_g,
+            jnp.asarray(crn_p),
+            jnp.asarray(mm_p),
+            jnp.asarray(valid_pad),
+            jnp.asarray(site_pad),
+            basis.r1,
+            3,
+            basis.re,
+        )
+        loss, g_ana = sylvester_nll_and_grad(theta, *args, site_het=het_j)
+        g_ad = jax.grad(lambda th: sylvester_nll_and_grad(th, *args, site_het=het_j)[0])(theta)
+        return loss, g_ana, g_ad
+
+    loss_small, g_ana_small, g_ad_small = eval_at_pad(L_pad=12, T_max=10)
+    loss_large, g_ana_large, _ = eval_at_pad(L_pad=20, T_max=16)
+
+    np.testing.assert_allclose(g_ana_small, g_ad_small, rtol=2e-4, atol=2e-4)
+    np.testing.assert_allclose(loss_small, loss_large, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(g_ana_small, g_ana_large, rtol=1e-5, atol=1e-5)
+
+
+def test_gibbs_respects_fixed_mask_letter_mask_trust_ball_and_scale_invariance():
+    L, L_pad, T_max = 12, 16, 16
+    basis = build_aa_basis(letter_mask=FORBID_CYS, r_epistasis=3)
+    free_pad = np.zeros(L_pad, dtype=bool)
+    free_pad[:L] = True
+    free_pad[0] = False
+    free_pad[5] = False
+    layout = build_contact_graph_and_layout(None, L=L, L_pad=L_pad, free_mask=free_pad, d_max=4, D_adj=8, C_max=8)
+
+    anchor = np.zeros((1, L_pad), dtype=np.int32)
+    anchor[0, :L] = np.array([2, 0, 1, 3, 5, 7, 8, 9, 10, 11, 12, 13], dtype=np.int32)
+
+    # Strong preference for Cys (forbidden!) and a valid alternative (A=0 or W=17).
+    H_base = np.zeros((1, L_pad, 20), dtype=np.float32)
+    H_base[0, :L, CYS] = -100.0
+    H_base[0, :L, 17] = -5.0
+    J_base = np.zeros((1, L_pad, 8, 20, 20), dtype=np.float32)
+    rho = 4.5
+
+    def solve_scaled(scale: float):
+        xs, es = solve_potts_batch(
+            jnp.asarray(anchor),
+            jnp.asarray(H_base * scale),
+            jnp.asarray(J_base * scale),
+            jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
+            jnp.zeros((L_pad, 20, T_max), dtype=jnp.float32),
+            jnp.zeros((1, 1, T_max), dtype=jnp.float32),
+            jnp.ones((1,), dtype=jnp.float32),
+            jnp.zeros((1, 1, L_pad, 20, 4), dtype=jnp.float32),
+            jnp.zeros((1, 1, 4), dtype=jnp.float32),
+            jnp.zeros((1, 1, 4), dtype=jnp.float32),
+            jnp.asarray(layout.adj_idx),
+            jnp.asarray(layout.adj_mask),
+            jnp.asarray(layout.color_sites),
+            jnp.asarray(layout.color_mask),
+            jnp.asarray(basis.dist_aa),
+            jnp.asarray(free_pad.astype(np.float32)),
+            jnp.asarray(free_pad),
+            jnp.asarray(basis.allowed_mask),
+            jnp.zeros((T_max,), dtype=jnp.bool_),
+            jnp.asarray([rho], dtype=jnp.float32),
+            jax.random.key(0),
+            n_restarts=2,
+            n_sweeps=4,
+        )
+        return np.asarray(xs[0]), float(es[0]) / scale
+
+    seq_lo, e_lo = solve_scaled(1e-3)
+    seq_hi, e_hi = solve_scaled(1e3)
+    for seq in (seq_lo, seq_hi):
+        assert seq[0] == anchor[0, 0]
+        assert seq[5] == anchor[0, 5]
+        assert CYS not in seq[:L]
+        realized = float(np.sum(basis.dist_aa[seq[:L], anchor[0, :L]][free_pad[:L]]))
+        assert realized <= rho + 1e-4
+    # Scale invariance: identical objective value (relative to scale) across 6 orders of magnitude.
+    np.testing.assert_allclose(e_lo, e_hi, rtol=1e-3, atol=1e-3)
+    assert e_lo < -5.0
+
+
+def test_mpnn_field_uses_dense_log_softmax_to_rank_zero_hard_residues():
+    rng = np.random.default_rng(11)
+    T, L, L_pad = 12, 8, 16
+    basis = build_aa_basis()
+    free_L = np.ones(L, dtype=bool)
+    seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+
+    # Hard target puts mass only on AA 0, while dense log_softmax distinguishes AA 1 (-0.5) vs CYS (-8.0).
+    targets = np.zeros((T, L, 20), dtype=np.float32)
+    targets[:, :, 0] = 1.0
+    logp = np.full((T, L, 20), -4.0, dtype=np.float32)
+    logp[:, :, 0] = -0.1
+    logp[:, :, 1] = -0.5
+    logp[:, :, CYS] = -8.0
+    y_tot = -np.mean(targets[np.arange(T)[:, None], np.arange(L)[None, :], seqs], axis=1)
+
+    res = fit_and_sample_mpnn_field(
+        seqs_hist=seqs,
+        mpnn_targets_hist=targets,
+        mpnn_logp_hist=logp,
+        y_tot_hist=y_tot,
+        basin_anchors=[seqs[0]],
+        slot_to_basin=[0, 0],
+        w_if=1.0,
+        basis=basis,
+        free_mask_L=free_L,
+        L_pad=L_pad,
+        rng=rng,
+    )
+    assert res.betas[0] >= 0.2
+    assert res.beta_logps[0] >= 0.12
+    # Slot 0 posterior mean ranks AA 0 best, AA 1 better than CYS (lower energy is better).
+    h0 = res.H_if_slots[0, :L]
+    assert float(h0[:, 0].mean()) < float(h0[:, 1].mean()) < float(h0[:, CYS].mean())
+
+
+def test_structure_telemetry_adapter_matches_loss_and_runs_bo(monkeypatch):
+    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
+    monkeypatch.setattr(
+        mpnn_design,
+        "decode_parallel",
+        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
+            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
+        ),
+    )
+    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
+    )
+    terms = PLDDTLoss() + BinderTargetContact() + WithinBinderContact() + 0.5 * mpnn_term
+    loss = TinyAdapter(terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    x, keys = inputs(batch=2)
+
+    ref_vals, ref_aux = loss(x, key=keys)
+    adapter = StructureTelemetryAdapter(loss)
+    telem = adapter(x, key=keys)
+    np.testing.assert_allclose(telem.total, np.asarray(ref_vals), rtol=1e-5, atol=1e-5)
+    assert telem.per_residue is not None
+    assert telem.per_residue.shape == (2, loss.design_length)
+    assert telem.contacts is not None
+    assert telem.contacts.shape == (2, loss.design_length, loss.design_length)
+    assert telem.mpnn_target is not None
+    assert telem.mpnn_log_probs is not None
+    assert telem.mpnn_weight == pytest.approx(0.5)
+    assert jax.tree.structure(telem.aux) == jax.tree.structure(ref_aux)
+
+    # StraightThrough wrapping a binder StructureDesignLoss auto-selects Pareto with full telemetry.
+    st_res = bayesian_optimize(
+        StraightThrough(loss),
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(0),
+        config=_fast_config(),
+    )
+    assert isinstance(st_res, BOResult)
+    assert st_res.mode == "pareto"
+    assert len(st_res.pareto_front) >= 1
+    assert st_res.best_one_hot.shape == (loss.design_length, 20)
+    assert len(st_res.best_sequence) == loss.design_length
+
+    # Explicit 1-channel SFP mode on the same StructureDesignLoss.
+    sfp_res = bayesian_optimize(
+        loss,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(1),
+        mode="sfp",
+        config=_fast_config(),
+    )
+    assert sfp_res.mode == "sfp"
+    assert np.isfinite(sfp_res.best_loss)
+
+
+def test_bayesian_optimize_improves_structured_and_blackbox_objectives_without_gradients():
+    L = 10
+    basis = build_aa_basis(letter_mask=FORBID_CYS)
+    target = np.arange(L, dtype=np.int32) % 20
+    target = np.where(target == CYS, 0, target)
+    dist2 = jnp.asarray(basis.dist_aa[target] ** 2, dtype=jnp.float32)  # [L, 20] smooth biophysical distance^2
+
+    class ZeroGradBatchLoss(BatchLoss):
+        def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+            per_res = (x * dist2[None]).sum(-1)
+            return per_res.mean(-1), {"mse": per_res.mean(-1)}
+
+        def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
+            raise AssertionError("pure BO must never call value_and_grad")
+
+    # 1) Pure black-box scalar BatchLoss -> auto selects PM-GP mode and lowers loss cleanly.
+    init_soft = jnp.full((4, L, 20), 0.05)
+    seen_batches: list[np.ndarray] = []
+    fixed = np.zeros(L, dtype=bool)
+    fixed[0] = True
+    init_fixed = init_soft.at[:, 0].set(jax.nn.one_hot(jnp.asarray(target[0]), 20))
+
+    res_pm = bayesian_optimize(
+        ZeroGradBatchLoss(),
+        init_fixed,
+        n_steps=10,
+        key=jax.random.key(42),
+        fixed_mask=fixed,
+        letter_mask=FORBID_CYS,
+        config=_fast_config(),
+        trajectory_fn=lambda metrics, evaluated: seen_batches.append(np.asarray(evaluated)),
+    )
+    assert res_pm.mode == "scalar"
+    assert res_pm.best_loss < 0.7 * res_pm.history_best[0]
+    assert len(res_pm.trajectory) == res_pm.n_steps_completed + 1
+    for evaluated in seen_batches:
+        assert (evaluated[..., CYS] == 0).all()
+        np.testing.assert_array_equal(evaluated[:, 0].argmax(-1), np.full(4, target[0]))
+    assert res_pm.best_tokens[0] == target[0]
+    assert CYS not in res_pm.best_tokens
+
+    # 2) Structured per-residue telemetry -> auto selects SFP mode and converges rapidly.
+    def structured_eval(x: jax.Array, *, key: jax.Array) -> TelemetryBatch:
+        del key
+        per_res = np.asarray((x * dist2[None]).sum(-1), dtype=np.float64)
+        contacts = np.zeros((x.shape[0], L, L), dtype=np.float32)
+        for i in range(L - 1):
+            contacts[:, i, i + 1] = contacts[:, i + 1, i] = 0.8
+        return TelemetryBatch(total=per_res.mean(-1), per_residue=per_res, contacts=contacts)
+
+    res_sfp = bayesian_optimize(
+        structured_eval,
+        length=L,
+        batch_size=4,
+        n_steps=10,
+        key=jax.random.key(7),
+        letter_mask=FORBID_CYS,
+        config=_fast_config(),
+    )
+    assert res_sfp.mode == "sfp"
+    assert res_sfp.best_loss < 0.5 * res_sfp.history_best[0]
+    assert CYS not in res_sfp.best_tokens
+
+
+def test_bayesian_optimize_validation_early_stop_and_nonfinite():
+    def simple(x: jax.Array, *, key: jax.Array):
+        del key
+        return ((x - 0.05) ** 2).sum((-2, -1)), {}
+
+    # Early stop respects stop_fn.
+    res = bayesian_optimize(
+        simple,
+        length=6,
+        batch_size=2,
+        n_steps=10,
+        key=jax.random.key(0),
+        config=_fast_config(),
+        stop_fn=lambda m, _: m["step"] == 2,
+        trajectory_fn=lambda m, _: m,
+    )
+    assert res.n_steps_completed == 2
+    assert res.trajectory[-1]["stopped_early"] is True
+
+    # Nonfinite loss raises FloatingPointError.
+    def nan_loss(x: jax.Array, *, key: jax.Array):
+        del key
+        return jnp.full((x.shape[0],), jnp.nan), {}
+
+    with pytest.raises(FloatingPointError, match="nonfinite"):
+        bayesian_optimize(nan_loss, length=4, batch_size=2, n_steps=2, key=jax.random.key(0), config=_fast_config())
+
+    # Validation checks mirror batched_simplex_APGM.
+    with pytest.raises(ValueError, match="n_steps"):
+        bayesian_optimize(simple, length=4, n_steps=-1, key=jax.random.key(0))
+    with pytest.raises(ValueError, match="letter_mask"):
+        bayesian_optimize(simple, length=4, n_steps=1, key=jax.random.key(0), letter_mask=np.ones(20, dtype=bool))
+    # Fixed scaffold positions (e.g. conserved VHH framework cysteines) may hold letters forbidden at free sites.
+    held = jnp.full((2, 4, 20), 0.05).at[:, 0].set(jax.nn.one_hot(CYS, 20))
+    for use_g in (False, True):
+        seen_vhh: list[np.ndarray] = []
+        r_vhh = bayesian_optimize(
+            simple,
+            held,
+            n_steps=3,
+            key=jax.random.key(0),
+            fixed_mask=np.array([True, False, False, False]),
+            letter_mask=FORBID_CYS,
+            use_gradients=use_g,
+            config=_fast_config(enable_layer3_tournament=False),
+            trajectory_fn=lambda _, ev, out=seen_vhh: out.append(np.asarray(ev)),
+        )
+        assert r_vhh.best_tokens[0] == CYS
+        assert CYS not in r_vhh.best_tokens[1:]
+        for ev in seen_vhh:
+            np.testing.assert_allclose(ev[:, 0, CYS], 1.0, atol=1e-6)
+            assert float(np.max(ev[:, 1:, CYS])) <= 1e-6
+
+
+def test_structure_telemetry_adapter_with_grad_matches_value_and_grad_and_strips_mpnn(monkeypatch):
+    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
+    monkeypatch.setattr(
+        mpnn_design,
+        "decode_parallel",
+        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
+            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
+        ),
+    )
+    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
+    )
+    struct_terms = PLDDTLoss() + BinderTargetContact() + WithinBinderContact()
+    full_terms = struct_terms + 0.5 * mpnn_term
+    loss_full = TinyAdapter(full_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    loss_struct = TinyAdapter(struct_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    x, keys = inputs(batch=2)
+
+    (ref_vals, _), ref_grad = loss_full.value_and_grad(x, key=keys)
+    (_, _), struct_grad = loss_struct.value_and_grad(x, key=keys)
+
+    adapter = StructureTelemetryAdapter(loss_full, with_grad=True)
+    telem = adapter(x, key=keys)
+    assert telem.grad is not None
+    np.testing.assert_allclose(telem.total, np.asarray(ref_vals), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(telem.grad, np.asarray(ref_grad), rtol=1e-5, atol=1e-5)
+
+    # Stripping the exact MPNN gradient recovers the pure structural tangent gradient with zero double-counting.
+    basis = build_aa_basis()
+    free_L = np.ones(loss_full.design_length, dtype=bool)
+    stripped = preprocess_struct_grad(
+        telem.grad, basis, free_L, mpnn_target=telem.mpnn_target, mpnn_weight=telem.mpnn_weight
+    )
+    expected = preprocess_struct_grad(np.asarray(struct_grad), basis, free_L)
+    np.testing.assert_allclose(stripped, expected, rtol=1e-5, atol=1e-5)
+
+    # End-to-end Grad-Pareto BO on TinyAdapter.
+    res_g = bayesian_optimize(
+        StraightThrough(loss_full),
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(0),
+        use_gradients=True,
+        config=_fast_config(),
+    )
+    assert res_g.mode == "pareto"
+    assert np.isfinite(res_g.best_loss)
+
+
+def test_grad_field_self_calibration_aligned_vs_misaligned():
+    rng = np.random.default_rng(19)
+    T, L, L_pad = 24, 10, 16
+    basis = build_aa_basis()
+    free_L = np.ones(L, dtype=bool)
+    seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+
+    # True linear + mild noise objective in total-loss units.
+    true_w = rng.standard_normal((L, 20)).astype(np.float32) * (1.0 / L)
+    y_true = np.sum(true_w[np.arange(L)[None, :], seqs], axis=1).astype(np.float64) + 0.02 * rng.standard_normal(T)
+
+    # 1) Aligned gradients -> high beta and strong positive LOO correlation.
+    g_good = np.broadcast_to(true_w[None, :, :], (T, L, 20)).copy() + 0.05 * (1.0 / L) * rng.standard_normal((T, L, 20))
+    g_good = preprocess_struct_grad(g_good, basis, free_L)
+    res_good = fit_and_sample_grad_field(
+        seqs_hist=seqs,
+        grads_hist=g_good,
+        y_struct_hist=y_true,
+        basin_anchors=[seqs[int(np.argmin(y_true))]],
+        slot_to_basin=[0, 0],
+        basis=basis,
+        free_mask_L=free_L,
+        L_pad=L_pad,
+        loss_is_mean=True,
+        rng=rng,
+    )
+    assert res_good.r_loos[0] > 0.7
+    assert res_good.betas[0] > 0.5
+
+    # 2) Anti-correlated gradients -> LOO Empirical Bayes shrinks beta toward 0.
+    g_bad = preprocess_struct_grad(-g_good, basis, free_L)
+    res_bad = fit_and_sample_grad_field(
+        seqs_hist=seqs,
+        grads_hist=g_bad,
+        y_struct_hist=y_true,
+        basin_anchors=[seqs[int(np.argmin(y_true))]],
+        slot_to_basin=[0, 0],
+        basis=basis,
+        free_mask_L=free_L,
+        L_pad=L_pad,
+        loss_is_mean=True,
+        rng=rng,
+    )
+    assert res_bad.r_loos[0] < -0.5
+    assert res_bad.betas[0] < 0.1
+
+
+def test_grad_sfp_bo_converges_self_calibrates_and_checks_nonfinite_grad():
+    L = 12
+    basis = build_aa_basis(letter_mask=FORBID_CYS)
+    target = np.arange(L, dtype=np.int32) % 20
+    target = np.where(target == CYS, 0, target)
+    dist2 = jnp.asarray(basis.dist_aa[target] ** 2, dtype=jnp.float32)
+
+    class SmoothBatchLoss(BatchLoss):
+        def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+            del key
+            per_res = (x * dist2[None]).sum(-1)
+            return per_res.mean(-1), {}
+
+    class AdversarialGradBatchLoss(BatchLoss):
+        def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+            del key
+            per_res = (x * dist2[None]).sum(-1)
+            return per_res.mean(-1), {}
+
+        def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
+            (vals, aux), grad = super().value_and_grad(x, key=key)
+            return (vals, aux), -grad  # flipped gradient!
+
+    class NanGradBatchLoss(BatchLoss):
+        def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple[jax.Array, dict[str, jax.Array]]:
+            del key
+            return jnp.zeros((x.shape[0],), dtype=jnp.float32), {}
+
+        def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
+            del key
+            return (jnp.zeros((x.shape[0],), dtype=jnp.float32), {}), jnp.full_like(x, jnp.nan)
+
+    # 1) Clean gradient -> rapid convergence and high learned beta.
+    betas_good: list[float] = []
+    res_good = bayesian_optimize(
+        SmoothBatchLoss(),
+        length=L,
+        batch_size=4,
+        n_steps=8,
+        key=jax.random.key(3),
+        letter_mask=FORBID_CYS,
+        use_gradients=True,
+        config=_fast_config(),
+        trajectory_fn=lambda m, _: betas_good.append(m["grad_beta"]) if "grad_beta" in m else None,
+    )
+    assert res_good.best_loss < 0.25 * res_good.history_best[0]
+    assert CYS not in res_good.best_tokens
+    assert betas_good
+    assert betas_good[-1] > 0.3
+
+    # 2) Flipped gradient -> self-calibration shrinks beta and still improves true loss.
+    betas_bad: list[float] = []
+    res_bad = bayesian_optimize(
+        AdversarialGradBatchLoss(),
+        length=L,
+        batch_size=4,
+        n_steps=10,
+        key=jax.random.key(5),
+        letter_mask=FORBID_CYS,
+        use_gradients=True,
+        config=_fast_config(),
+        trajectory_fn=lambda m, _: betas_bad.append(m["grad_beta"]) if "grad_beta" in m else None,
+    )
+    assert betas_bad
+    assert betas_bad[-1] < 0.15
+    assert res_bad.best_loss < 0.85 * res_bad.history_best[0]
+
+    # 3) Nonfinite gradient raises FloatingPointError.
+    with pytest.raises(FloatingPointError, match="nonfinite gradient"):
+        bayesian_optimize(
+            NanGradBatchLoss(),
+            length=4,
+            batch_size=2,
+            n_steps=2,
+            key=jax.random.key(0),
+            use_gradients=True,
+            config=_fast_config(),
+        )
+
+
+def test_pareto_frontier_hypervolume_scale_invariance_and_monomer_immunity():
+    # (Fold, Interface): point 0 = undocked monomer (-10, 9), point 1 = knee (-1, 1),
+    # point 2 = loosely docked (2, -2), point 3 = dominated (3, 3).
+    objs = np.array([[-10.0, 9.0], [-1.0, 1.0], [2.0, -2.0], [3.0, 3.0]], dtype=np.float64)
+    front = pareto_front_indices(objs)
+    np.testing.assert_array_equal(front, np.array([0, 1, 2], dtype=np.int32))
+
+    # Exact 2D hypervolume below ref = (5, 10):
+    # rect0: (5 - (-10))*(10 - 9) = 15, rect1: (5 - (-1))*(9 - 1) = 48, rect2: (5 - 2)*(1 - (-2)) = 9 -> total 72.
+    hv = hypervolume_2d(objs[front], np.array([5.0, 10.0]))
+    assert hv == pytest.approx(72.0, rel=1e-6)
+
+    # Scale invariance: multiplying Interface by 100x preserves exact frontier and basin anchors.
+    basis = build_aa_basis()
+    seqs = np.arange(4 * 8, dtype=np.int32).reshape(4, 8) % 20
+    free_L = np.ones(8, dtype=bool)
+    p1 = Portfolio(L=8, L_pad=8, free_mask=free_L, dist_aa=basis.dist_aa, K_max=3)
+    p2 = Portfolio(L=8, L_pad=8, free_mask=free_L, dist_aa=basis.dist_aa, K_max=3)
+    f1, _, _ = p1.sync_pareto_from_history(seqs, objs, step=0)
+    f2, _, _ = p2.sync_pareto_from_history(seqs, objs * np.array([[1.0, 100.0]]), step=0)
+    np.testing.assert_array_equal(f1, f2)
+    # Basin 0 = knee (point 1), Basin 1 = interface extreme (point 2) -- undocked monomer (point 0) cannot evict it!
+    np.testing.assert_array_equal(p1.basins[0].anchor, seqs[1])
+    np.testing.assert_array_equal(p1.basins[1].anchor, seqs[2])
+    np.testing.assert_array_equal(p2.basins[0].anchor, seqs[1])
+    np.testing.assert_array_equal(p2.basins[1].anchor, seqs[2])
+
+
+def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
+    monkeypatch.setattr(mpnn_design, "_encode", lambda *args: ())
+    monkeypatch.setattr(
+        mpnn_design,
+        "decode_parallel",
+        lambda params, encoded, sequence, *args: jax.nn.log_softmax(
+            jnp.arange(sequence.shape[-1], dtype=jnp.float32)[None, :].repeat(sequence.shape[0], axis=0), axis=-1
+        ),
+    )
+    mpnn_term = mpnn_design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=0.0, num_samples=2, jacobi_iterations=2
+    )
+    fold_terms = PLDDTLoss() + WithinBinderContact()
+    iface_terms = BinderTargetContact()
+    full_terms = fold_terms + iface_terms + 0.5 * mpnn_term
+
+    loss_full = TinyAdapter(full_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    loss_fold = TinyAdapter(fold_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    loss_iface = TinyAdapter(iface_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
+    x, keys = inputs(batch=2)
+
+    ref_full_vals, _ = loss_full(x, key=keys)
+    (_, _), ref_g_fold = loss_fold.value_and_grad(x, key=keys)
+    (_, _), ref_g_iface = loss_iface.value_and_grad(x, key=keys)
+
+    adapter = StructureTelemetryAdapter(loss_full, with_grad=True)
+    w_ch = jnp.array([[1.0, 0.0], [0.0, 1.0]], dtype=jnp.float32)
+    telem = adapter(x, key=keys, channel_weights=w_ch)
+    assert telem.grad is not None
+    np.testing.assert_allclose(telem.total, np.asarray(ref_full_vals), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(telem.grad[0], np.asarray(ref_g_fold[0]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(telem.grad[1], np.asarray(ref_g_iface[1]), rtol=1e-5, atol=1e-5)
+
+    # Pure Pareto BO (zero gradients) and Grad-Pareto BO (per-slot Fold/Interface gradients).
+    for use_g in (False, True):
+        traj: list[dict[str, Any]] = []
+        res = bayesian_optimize(
+            loss_full,
+            n_steps=4,
+            batch_size=4,
+            key=jax.random.key(11 if use_g else 7),
+            mode="pareto",
+            use_gradients=use_g,
+            config=_fast_config(),
+            trajectory_fn=lambda m, _, out=traj: out.append(m),
+        )
+        assert res.mode == "pareto"
+        assert len(res.pareto_front) >= 1
+        # Frontier is sorted by ascending Interface objective and strictly non-dominated.
+        ifaces = [pt.objectives[1] for pt in res.pareto_front]
+        assert ifaces == sorted(ifaces)
+        assert "pareto_hv" in traj[-1]
+        if use_g:
+            assert "grad_beta_fold" in traj[-1]
+            assert "grad_beta_iface" in traj[-1]
+
+
+def test_matern52_rff_matches_exact_kernel():
+    from mufold.design.bo.basis import sample_matern52_rff
+
+    rng = np.random.default_rng(123)
+    ell = 1.5
+    r = 1.0
+    w, _ = sample_matern52_rff(rng, dim=1, n_features=80_000, lengthscale=ell)
+    emp_k = float(np.mean(np.cos(w[0] * r)))
+    exact_k = float(matern52_from_sqdist(jnp.asarray((r / ell) ** 2, dtype=jnp.float32)))
+    np.testing.assert_allclose(emp_k, exact_k, atol=0.015)
+
+
+def test_gibbs_batched_global_delta_and_all_fixed_mask_is_finite():
+    from mufold.design.bo.gibbs import (
+        GlobalTerms,
+        _eval_global_energy_exact,
+        _linearized_global_delta,
+    )
+
+    rng = np.random.default_rng(5)
+    L, L_pad, T_max, G, F = 8, 16, 8, 3, 6
+    x = jnp.asarray(rng.integers(0, 20, size=(L_pad,), dtype=jnp.int32))
+    valid_mask = jnp.arange(T_max) < 5
+    g = GlobalTerms(
+        d2_table=jnp.asarray(rng.uniform(0.0, 0.05, size=(L_pad, 20, T_max)), dtype=jnp.float32),
+        alpha_g=jnp.asarray(rng.standard_normal((G, T_max)) * 0.2, dtype=jnp.float32),
+        inv_ell2=jnp.asarray([0.5, 1.0, 1.5], dtype=jnp.float32),
+        rff_w_aa=jnp.asarray(rng.standard_normal((G, L_pad, 20, F)) * 0.05, dtype=jnp.float32),
+        rff_b=jnp.asarray(rng.uniform(0.0, 2.0 * np.pi, size=(G, F)), dtype=jnp.float32),
+        rff_coef=jnp.asarray(rng.standard_normal((G, F)) * 0.1, dtype=jnp.float32),
+    )
+    e0, D2_v, rff_p = _eval_global_energy_exact(x, g, valid_mask)
+    sites = jnp.asarray([0, 3, 6], dtype=jnp.int32)
+    dE = np.asarray(_linearized_global_delta(sites, x, D2_v, rff_p, g, valid_mask))
+    for m, s in enumerate([0, 3, 6]):
+        for a in (0, 7, 19):
+            e_new, _, _ = _eval_global_energy_exact(x.at[s].set(a), g, valid_mask)
+            np.testing.assert_allclose(dE[m, a], float(e_new - e0), rtol=0.1, atol=0.05)
+
+    # All-fixed free_mask must produce finite energies and preserve anchor verbatim.
+    basis = build_aa_basis(r_epistasis=3)
+    free_none = np.zeros(L_pad, dtype=bool)
+    layout = build_contact_graph_and_layout(None, L=L, L_pad=L_pad, free_mask=free_none, d_max=4, D_adj=8, C_max=8)
+    anchor = jnp.asarray(rng.integers(0, 20, size=(1, L_pad), dtype=np.int32))
+    xs, es = solve_potts_batch(
+        anchor,
+        jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
+        jnp.zeros((1, L_pad, 8, 20, 20), dtype=jnp.float32),
+        jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
+        jnp.zeros((L_pad, 20, T_max), dtype=jnp.float32),
+        jnp.zeros((1, 1, T_max), dtype=jnp.float32),
+        jnp.ones((1,), dtype=jnp.float32),
+        jnp.zeros((1, 1, L_pad, 20, F), dtype=jnp.float32),
+        jnp.zeros((1, 1, F), dtype=jnp.float32),
+        jnp.zeros((1, 1, F), dtype=jnp.float32),
+        jnp.asarray(layout.adj_idx),
+        jnp.asarray(layout.adj_mask),
+        jnp.asarray(layout.color_sites),
+        jnp.asarray(layout.color_mask),
+        jnp.asarray(basis.dist_aa),
+        jnp.zeros((L_pad,), dtype=jnp.float32),
+        jnp.asarray(free_none),
+        jnp.asarray(basis.allowed_mask),
+        jnp.zeros((T_max,), dtype=jnp.bool_),
+        jnp.asarray([4.0], dtype=jnp.float32),
+        jax.random.key(0),
+        n_restarts=2,
+        n_sweeps=3,
+    )
+    assert bool(jnp.all(jnp.isfinite(es)))
+    np.testing.assert_array_equal(np.asarray(xs[0]), np.asarray(anchor[0]))
+
+
+def test_scalar_gp_predict_is_psd_and_consistent_with_interior_fixed_sites():
+    from mufold.design.bo.scalar_gp import fit_and_sample_scalar_gp, matern52_gp_predict
+
+    rng = np.random.default_rng(17)
+    L, L_pad, T, T_max = 10, 16, 12, 16
+    basis = build_aa_basis(r_epistasis=3)
+    free_pad = np.zeros(L_pad, dtype=bool)
+    free_pad[:L] = True
+    free_pad[4] = False  # interior fixed site
+    seqs_pad = np.zeros((T_max, L_pad), dtype=np.int32)
+    seqs_pad[:T, :L] = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+    seqs_pad[:T, 4] = 3
+    y_raw = rng.standard_normal(T).astype(np.float64)
+    valid = np.zeros(T_max, dtype=bool)
+    valid[:T] = True
+    crn = np.eye(T_max, dtype=np.float32)
+    d2_g, _ = compute_d2_tables(
+        jnp.asarray(seqs_pad),
+        jnp.asarray(basis.phi1),
+        jnp.asarray(basis.dist_aa),
+        jnp.asarray(free_pad),
+        jnp.asarray(valid),
+    )
+
+    gp = fit_and_sample_scalar_gp(
+        theta_init=jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32),
+        seqs_pad=jnp.asarray(seqs_pad),
+        y_raw_valid=y_raw,
+        T=T,
+        L_pad=L_pad,
+        basis=basis,
+        d2_global=d2_g,
+        crn_mat=jnp.asarray(crn),
+        free_mask=jnp.asarray(free_pad),
+        valid_mask=jnp.asarray(valid),
+        B=2,
+        n_rff=8,
+        rng=rng,
+        lml_steps=2,
+    )
+    assert np.all(np.isfinite(gp.pred_mean_train_raw))
+    assert np.all(gp.pred_std_train_raw > 0.0)
+    free_idx = np.flatnonzero(free_pad)
+    U_t = basis.phi1[seqs_pad[:T]][:, free_idx, :].reshape(T, -1).astype(np.float64)
+    mu_p, std_p = matern52_gp_predict(U_t, y_raw[:, None], U_t, L_free=len(free_idx), ell=1.5)
+    assert mu_p.shape == (T, 1)
+    assert std_p.shape == (T,)
+    assert np.all(np.isfinite(mu_p))
+    assert np.all(std_p > 0.0)
+
+
+def test_pareto_small_scale_invariance_and_incumbent_tracker_no_double_count():
+    from mufold.design.bo.portfolio import IncumbentTracker, compute_objective_scales, normalize_objectives
+
+    # Scale invariance down to 1e-4 magnitude (previously clipped at 0.15).
+    objs = np.array([[-1.0, 2.0], [0.0, 0.5], [1.0, -1.0], [2.0, 3.0]], dtype=np.float64)
+    lo1, _, ref1 = compute_objective_scales(objs)
+    lo2, _, ref2 = compute_objective_scales(objs * 1e-4)
+    np.testing.assert_allclose(normalize_objectives(objs, lo1, ref1), normalize_objectives(objs * 1e-4, lo2, ref2))
+
+    # IncumbentTracker.select_final_winner must not double-count the tournament observation.
+    tracker = IncumbentTracker(L=4, L_pad=4)
+    seq0 = np.array([[0, 1, 2, 3]], dtype=np.int32)
+    tracker.record(seq0, np.array([10.0]), start_idx=0, sigma_obs=1.0, iqr_y=2.0, enable_layer2=False)
+    # Record tournament observation yv = 13.0 (> 10.0 + 2 * 1.0 -> outlier gate returns yv=13.0, not 12.0!).
+    tracker.record(seq0, np.array([13.0]), start_idx=1, sigma_obs=1.0, iqr_y=2.0, enable_layer2=False)
+    _, score_out = tracker.select_final_winner(seq0, np.array([13.0]), sigma_obs_raw=1.0)
+    assert score_out == pytest.approx(13.0)
+
+    # Non-outlier observation yv = 11.0 averages (10.0 + 11.0) / 2 = 10.5 (not (10 + 11 + 11) / 3).
+    tracker2 = IncumbentTracker(L=4, L_pad=4)
+    tracker2.record(seq0, np.array([10.0]), start_idx=0, sigma_obs=1.0, iqr_y=2.0, enable_layer2=False)
+    tracker2.record(seq0, np.array([11.0]), start_idx=1, sigma_obs=1.0, iqr_y=2.0, enable_layer2=False)
+    _, score_ok = tracker2.select_final_winner(seq0, np.array([11.0]), sigma_obs_raw=1.0)
+    assert score_ok == pytest.approx(10.5)
+
+
+def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
+    from mufold.design import DistogramIPTMProxy, PooledDistogramLoss
+    from mufold.design.bo.telemetry import ScalarLossAdapter, adapt_objective
+
+    # 1) adapt_objective re-wraps pre-wrapped adapters when with_grad differs.
+    base_loss = TinyAdapter(
+        PLDDTLoss() + DistogramIPTMProxy(), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
+    )
+    pre = StructureTelemetryAdapter(base_loss, with_grad=False)
+    upgraded = adapt_objective(pre, with_grad=True)
+    assert isinstance(upgraded, StructureTelemetryAdapter)
+    assert upgraded.with_grad is True
+
+    # Scalar interface loss (DistogramIPTMProxy) populates interface_total even without per-residue interface terms.
+    x, keys = inputs(batch=2)
+    telem = pre(x, key=keys)
+    assert telem.interface_total is not None
+    assert float(np.max(np.abs(telem.interface_total))) > 0.0
+
+    # 2) PooledDistogramLoss (overrides evaluate_one) falls back to ScalarLossAdapter instead of crashing.
+    pooled = PooledDistogramLoss((base_loss, base_loss), names=("m0", "m1"), output_loss=WithinBinderContact())
+    adapted_pooled = adapt_objective(pooled, with_grad=False)
+    assert isinstance(adapted_pooled, ScalarLossAdapter)
+
+    # 3) Plain callable with with_grad=True is not double-evaluated on subsequent steps.
+    calls = 0
+
+    def plain_fn(seq: jax.Array, *, key: jax.Array):
+        nonlocal calls
+        del key
+        calls += 1
+        return (seq[:, :, 0]).mean(-1), {}
+
+    res_plain = bayesian_optimize(
+        plain_fn,
+        length=4,
+        batch_size=2,
+        n_steps=2,
+        key=jax.random.key(0),
+        use_gradients=True,
+        config=_fast_config(),
+    )
+    assert np.isfinite(res_plain.best_loss)
+    # Step 0 probes once + JIT traces value_and_grad once (= 2); Step 1 reuses compiled JIT (= 0);
+    # Step 2 (final step) runs forward-only without backprop (= +1 Python call for plain callable).
+    assert calls == 3
+
+    # 4) Monomer in mode="pareto", use_gradients=True falls back cleanly to "sfp" without NaN or grad pollution.
+    mono_loss = TinyAdapter(PLDDTLoss() + WithinBinderContact(), evaluation=EvaluationOptions(num_samples=1))
+    res_mono = bayesian_optimize(
+        mono_loss,
+        n_steps=3,
+        batch_size=4,
+        key=jax.random.key(2),
+        mode="pareto",
+        use_gradients=True,
+        config=_fast_config(),
+    )
+    assert res_mono.mode == "sfp"
+    assert np.isfinite(res_mono.best_loss)
+
+    # 5) Edge cases: B=1, B=6, n_steps=0, loss_is_mean=False, 1-allowed letter_mask.
+    one_allowed = np.ones(20, dtype=bool)
+    one_allowed[0] = False
+    for B_case, steps_case in ((1, 2), (6, 2), (2, 0)):
+        r = bayesian_optimize(
+            plain_fn,
+            length=5,
+            batch_size=B_case,
+            n_steps=steps_case,
+            key=jax.random.key(B_case),
+            letter_mask=one_allowed if B_case == 1 else None,
+            config=_fast_config(loss_is_mean=False),
+        )
+        assert np.isfinite(r.best_loss)
+        if B_case == 1:
+            assert set(r.best_tokens.tolist()) == {0}
+
+
+def test_hermite_grad_calibration_exact_on_quadratic_and_rejects_flipped():
+    from mufold.design.bo.grad import fit_and_sample_grad_field, preprocess_struct_grad
+
+    rng = np.random.default_rng(7)
+    L, L_pad, T = 12, 16, 20
+    basis = build_aa_basis(r_epistasis=3)
+    free_mask = np.ones(L, dtype=bool)
+    u_star = basis.phi1[rng.integers(0, 20, size=(L,))].astype(np.float64)
+
+    # Pure quadratic in phi1 coordinates: f(x) = 0.5 * sum_i ||phi1[x_i] - u_star[i]||^2
+    seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+    ys = np.zeros(T, dtype=np.float64)
+    grads = np.zeros((T, L, 20), dtype=np.float32)
+    phi1 = basis.phi1.astype(np.float64)
+    for t in range(T):
+        u_t = phi1[seqs[t]]  # [L, r1]
+        diff = u_t - u_star
+        ys[t] = 0.5 * float(np.sum(diff * diff))
+        # Exact continuous gradient w.r.t. one-hot x[i, a] via phi1[a] . (u_t[i] - u_star[i]).
+        grads[t] = (diff @ phi1.T).astype(np.float32)
+
+    grads_clean = preprocess_struct_grad(grads, basis, free_mask)
+    anchor = np.zeros(L_pad, dtype=np.int32)
+    anchor[:L] = seqs[int(np.argmin(ys))]
+
+    res_pos = fit_and_sample_grad_field(
+        seqs_hist=seqs,
+        grads_hist=grads_clean,
+        y_struct_hist=ys,
+        basin_anchors=[anchor],
+        slot_to_basin=[0, 0, 0, 0],
+        basis=basis,
+        free_mask_L=free_mask,
+        L_pad=L_pad,
+        loss_is_mean=False,
+        rng=rng,
+    )
+    # Pairwise Hermite directional integral is exact on any quadratic -> r_loo ~ 1.0, strong positive beta.
+    assert res_pos.r_loos[0] > 0.99
+    assert res_pos.betas[0] > 0.70
+
+    # Flipped gradients (-g) must be rejected cleanly with r_loo < -0.95 and beta == 0.0.
+    res_neg = fit_and_sample_grad_field(
+        seqs_hist=seqs,
+        grads_hist=-grads_clean,
+        y_struct_hist=ys,
+        basin_anchors=[anchor],
+        slot_to_basin=[0, 0, 0, 0],
+        basis=basis,
+        free_mask_L=free_mask,
+        L_pad=L_pad,
+        loss_is_mean=False,
+        rng=rng,
+    )
+    assert res_neg.r_loos[0] < -0.95
+    assert res_neg.betas[0] == pytest.approx(0.0)
+
+
+def test_sparse_grad_every_skips_backward_and_fixed_mc_prevents_shape_drift():
+    # 1) Fixed M_c across drastically different contact densities (eliminates solve_potts_batch recompiles).
+    L, L_pad = 30, 32
+    free_pad = np.zeros(L_pad, dtype=bool)
+    free_pad[:L] = True
+    rng = np.random.default_rng(3)
+    c_sparse = np.zeros((L, L), dtype=np.float32)
+    c_dense = rng.uniform(0.0, 1.0, size=(L, L)).astype(np.float32)
+    c_dense = 0.5 * (c_dense + c_dense.T)
+    np.fill_diagonal(c_dense, 0.0)
+    lay_empty = build_contact_graph_and_layout(None, L=L, L_pad=L_pad, free_mask=free_pad)
+    lay_sparse = build_contact_graph_and_layout(c_sparse, L=L, L_pad=L_pad, free_mask=free_pad)
+    lay_dense = build_contact_graph_and_layout(c_dense, L=L, L_pad=L_pad, free_mask=free_pad)
+    assert lay_empty.color_sites.shape == lay_sparse.color_sites.shape == lay_dense.color_sites.shape
+
+    # 2) grad_every=3 computes gradients ONLY on steps 0, 1, 3, 6 (4/9 steps), skipping forward-only & final steps.
+    grad_flags: list[bool] = []
+
+    class CountingGradAdapter:
+        def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+            del key
+            want = bool(compute_grad)
+            grad_flags.append(want)
+            x_np = np.asarray(x, dtype=np.float64)
+            # Linear + quadratic objective with exact gradient.
+            w = np.linspace(-1.0, 1.0, 20, dtype=np.float64)[None, None, :]
+            tot = np.mean(np.sum(x_np * w, axis=-1), axis=-1)
+            g = np.broadcast_to(w / x_np.shape[1], x_np.shape).astype(np.float32) if want else None
+            return TelemetryBatch(total=tot, grad=g)
+
+    res = bayesian_optimize(
+        CountingGradAdapter(),
+        length=8,
+        batch_size=4,
+        n_steps=8,
+        key=jax.random.key(9),
+        use_gradients=True,
+        config=_fast_config(grad_every=3, soft_frac=0.0, enable_layer3_tournament=False),
+    )
+    assert np.isfinite(res.best_loss)
+    # Steps 0..8 -> grad on {0, 1, 3, 6}, forward-only on {2, 4, 5, 7, 8}
+    assert grad_flags == [True, True, False, True, False, False, True, False, False]
+
+
+def test_latent_mirror_tracker_accelerates_clean_grad_and_disables_on_flipped():
+    # Smooth convex target over L=16 sites: Grad-BO with LatentMirrorTracker beats pure BO,
+    # while flipped (-grad) is automatically rejected without degrading below random/pure BO.
+    rng = np.random.default_rng(19)
+    L = 16
+    basis = build_aa_basis(r_epistasis=3)
+    target = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    u_star = basis.phi1[target].astype(np.float64)
+    phi1 = basis.phi1.astype(np.float64)
+
+    def make_adapter(sign: float):
+        class QuadAdapter:
+            def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+                del key
+                x_np = np.asarray(x, dtype=np.float64)
+                u = np.einsum("bla,ar->blr", x_np, phi1)
+                diff = u - u_star[None, :, :]
+                per_res = 0.5 * np.sum(diff * diff, axis=-1)
+                tot = np.mean(per_res, axis=-1)
+                g = None
+                if compute_grad:
+                    g = (sign * np.einsum("blr,ar->bla", diff, phi1) / L).astype(np.float32)
+                return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
+
+        return QuadAdapter()
+
+    x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(4, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
+    cfg_g = _fast_config(grad_every=2, enable_layer3_tournament=False)
+    res_pure = bayesian_optimize(
+        make_adapter(1.0), x=x0, n_steps=10, key=jax.random.key(5), use_gradients=False, config=cfg_g
+    )
+    res_grad = bayesian_optimize(
+        make_adapter(1.0), x=x0, n_steps=10, key=jax.random.key(5), use_gradients=True, config=cfg_g
+    )
+    traj_flip: list[dict[str, Any]] = []
+    res_flip = bayesian_optimize(
+        make_adapter(-1.0),
+        x=x0,
+        n_steps=10,
+        key=jax.random.key(5),
+        use_gradients=True,
+        config=cfg_g,
+        trajectory_fn=lambda m, _: traj_flip.append(m),
+    )
+    assert res_grad.best_loss < res_pure.best_loss
+    # Flipped gradient must have beta == 0 after step 1 and still improve substantially over initial loss.
+    betas_flip = [m["grad_beta"] for m in traj_flip if "grad_beta" in m]
+    assert betas_flip
+    assert all(b == pytest.approx(0.0) for b in betas_flip[-3:])
+    assert res_flip.best_loss < float(res_flip.history_best[0]) - 0.15
+
+
+def test_soft_to_hard_bo_improves_respects_masks_and_aborts_on_flipped_grad():
+    rng = np.random.default_rng(23)
+    L, B = 14, 4
+    basis = build_aa_basis(r_epistasis=3)
+    target = rng.integers(0, 19, size=(L,), dtype=np.int32)
+    u_star = basis.phi1[target].astype(np.float64)
+    phi1 = basis.phi1.astype(np.float64)
+
+    letter_mask = np.zeros(20, dtype=bool)
+    letter_mask[19] = True  # forbid AA 19
+    fixed_mask = np.zeros(L, dtype=bool)
+    fixed_mask[0] = True
+    fixed_mask[5] = True
+
+    def make_adapter(sign: float, log_evals: list[np.ndarray]):
+        class SoftQuadAdapter:
+            def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+                del key
+                x_np = np.asarray(x, dtype=np.float64)
+                log_evals.append(x_np.copy())
+                u = np.einsum("bla,ar->blr", x_np, phi1)
+                diff = u - u_star[None, :, :]
+                per_res = 0.5 * np.sum(diff * diff, axis=-1)
+                tot = np.mean(per_res, axis=-1)
+                g = (sign * np.einsum("blr,ar->bla", diff, phi1) / L).astype(np.float32) if compute_grad else None
+                return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
+
+        return SoftQuadAdapter()
+
+    init_toks = rng.integers(0, 19, size=(B, L), dtype=np.int32)
+    init_toks[:, 0] = 3
+    init_toks[:, 5] = 7
+    x0 = jax.nn.one_hot(jnp.asarray(init_toks, dtype=jnp.int32), 20, dtype=jnp.float32)
+
+    evals_pos: list[np.ndarray] = []
+    traj_pos: list[dict[str, Any]] = []
+    cfg_s2h = _fast_config(soft_frac=0.40, grad_every=3, enable_layer3_tournament=False)
+    res_s2h = bayesian_optimize(
+        make_adapter(1.0, evals_pos),
+        x=x0,
+        n_steps=12,
+        key=jax.random.key(31),
+        fixed_mask=fixed_mask,
+        letter_mask=letter_mask,
+        use_gradients=True,
+        config=cfg_s2h,
+        trajectory_fn=lambda m, _: traj_pos.append(m),
+    )
+    res_pure = bayesian_optimize(
+        make_adapter(1.0, []),
+        x=x0,
+        n_steps=12,
+        key=jax.random.key(31),
+        fixed_mask=fixed_mask,
+        letter_mask=letter_mask,
+        use_gradients=False,
+        config=cfg_s2h,
+    )
+    assert res_s2h.n_evals == 13 * B
+    # Every evaluated batch (soft and hard) must obey simplex, letter_mask, and fixed_mask!
+    for ev in evals_pos:
+        assert np.all(ev >= -1e-6)
+        np.testing.assert_allclose(ev.sum(axis=-1), 1.0, atol=1e-4)
+        assert float(np.max(ev[:, :, 19])) <= 1e-6
+        np.testing.assert_allclose(ev[:, 0, 3], 1.0, atol=1e-6)
+        np.testing.assert_allclose(ev[:, 5, 7], 1.0, atol=1e-6)
+    # Phase 1 runs soft slots + strictly one-hot Slot B-1; Phase 2 is strictly one-hot; final output is one-hot.
+    assert any(m.get("phase") == "soft" for m in traj_pos)
+    assert traj_pos[-1].get("phase") == "discrete"
+    assert float(np.max(np.abs(np.asarray(res_s2h.best_one_hot) - np.round(np.asarray(res_s2h.best_one_hot))))) == 0.0
+    assert res_s2h.best_loss < res_pure.best_loss
+
+    # Flipped gradients (-g) must auto-abort soft phase early (<= 4 soft steps) and still improve via discrete BO.
+    traj_flip: list[dict[str, Any]] = []
+    res_flip = bayesian_optimize(
+        make_adapter(-1.0, []),
+        x=x0,
+        n_steps=12,
+        key=jax.random.key(31),
+        fixed_mask=fixed_mask,
+        letter_mask=letter_mask,
+        use_gradients=True,
+        config=cfg_s2h,
+        trajectory_fn=lambda m, _: traj_flip.append(m),
+    )
+    n_soft_flip = sum(1 for m in traj_flip if m.get("phase") == "soft")
+    assert n_soft_flip <= 4
+    assert res_flip.best_loss < float(res_flip.history_best[0]) - 0.15
+
+
+def test_adaptive_sharpening_and_adaptive_voi_grad_every():
+    # Default BOConfig(use_gradients=True) uses soft_frac=None (adaptive sharpening/handoff)
+    # and grad_every=None (adaptive VoI backward scheduling).
+    rng = np.random.default_rng(41)
+    L, B = 12, 4
+    basis = build_aa_basis(r_epistasis=3)
+    target = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    u_star = basis.phi1[target].astype(np.float64)
+    phi1 = basis.phi1.astype(np.float64)
+
+    def run_adaptive(sign: float) -> tuple[Any, list[bool], list[dict[str, Any]]]:
+        flags: list[bool] = []
+        traj: list[dict[str, Any]] = []
+
+        class AdaptObj:
+            def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+                del key
+                want = bool(compute_grad)
+                flags.append(want)
+                x_np = np.asarray(x, dtype=np.float64)
+                u = np.einsum("bla,ar->blr", x_np, phi1)
+                diff = u - u_star[None, :, :]
+                per_res = 0.5 * np.sum(diff * diff, axis=-1)
+                tot = np.mean(per_res, axis=-1)
+                g = (sign * np.einsum("blr,ar->bla", diff, phi1) / L).astype(np.float32) if want else None
+                return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
+
+        x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(B, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
+        cfg = _fast_config(soft_frac=None, grad_every=None, enable_layer3_tournament=False)
+        res = bayesian_optimize(
+            AdaptObj(),
+            x=x0,
+            n_steps=18,
+            key=jax.random.key(55),
+            use_gradients=True,
+            config=cfg,
+            trajectory_fn=lambda m, _: traj.append(m),
+        )
+        return res, flags, traj
+
+    res_pos, flags_pos, traj_pos = run_adaptive(1.0)
+    res_neg, flags_neg, traj_neg = run_adaptive(-1.0)
+    # Clean grads: enters soft phase, hands off cleanly to discrete phase, skips redundant grads in Phase 2,
+    # and drives loss very close to 0.
+    assert any(m.get("phase") == "soft" for m in traj_pos)
+    assert traj_pos[-1].get("phase") == "discrete"
+    assert sum(flags_pos) < len(flags_pos)
+    assert res_pos.best_loss < 0.15
+
+    # Flipped grads: aborts soft phase early AND adaptive VoI throttles Phase-2 grads aggressively!
+    assert sum(1 for m in traj_neg if m.get("phase") == "soft") <= 4
+    assert sum(flags_neg) <= 8
+    assert res_neg.best_loss < float(res_neg.history_best[0]) - 0.15
+
+
+def test_scale_invariance_hermite_and_soft_to_hard_bo():
+    from mufold.design.bo.grad import fit_and_sample_grad_field, preprocess_struct_grad
+
+    rng = np.random.default_rng(71)
+    L, L_pad, T = 10, 16, 16
+    basis = build_aa_basis(r_epistasis=3)
+    free_mask = np.ones(L, dtype=bool)
+    u_star = basis.phi1[rng.integers(0, 20, size=(L,))].astype(np.float64)
+    phi1 = basis.phi1.astype(np.float64)
+    seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+    diff = phi1[seqs] - u_star[None, :, :]
+    ys = 0.5 * np.sum(diff * diff, axis=(1, 2))
+    grads = np.einsum("tlr,ar->tla", diff, phi1).astype(np.float32)
+
+    # 1) Exact Hermite calibration must remain invariant down to 1e-4x scale (no c^4 underflow).
+    for c in (1e-4, 1.0, 1e2):
+        g_clean = preprocess_struct_grad((c * grads).astype(np.float32), basis, free_mask)
+        anchor = np.zeros(L_pad, dtype=np.int32)
+        anchor[:L] = seqs[int(np.argmin(ys))]
+        res = fit_and_sample_grad_field(
+            seqs_hist=seqs,
+            grads_hist=g_clean,
+            y_struct_hist=c * ys,
+            basin_anchors=[anchor],
+            slot_to_basin=[0, 0, 0, 0],
+            basis=basis,
+            free_mask_L=free_mask,
+            L_pad=L_pad,
+            loss_is_mean=False,
+            rng=np.random.default_rng(0),
+        )
+        assert res.r_loos[0] > 0.99
+        assert res.betas[0] > 0.70
+
+    # 2) End-to-end Soft-to-Hard BO reaches matched normalized loss across 1e-2x, 1x, and 1e2x scales.
+    x0 = jax.nn.one_hot(jnp.asarray(seqs[:4], dtype=jnp.int32), 20, dtype=jnp.float32)
+    norm_losses: list[float] = []
+
+    class ScaledQuad:
+        def __init__(self, scale: float) -> None:
+            self.scale = scale
+
+        def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+            del key
+            x_np = np.asarray(x, dtype=np.float64)
+            d = np.einsum("bla,ar->blr", x_np, phi1) - u_star[None, :, :]
+            per_res = self.scale * 0.5 * np.sum(d * d, axis=-1)
+            tot = np.mean(per_res, axis=-1)
+            g = (self.scale * np.einsum("blr,ar->bla", d, phi1) / L).astype(np.float32) if compute_grad else None
+            return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
+
+    for c in (1e-2, 1.0, 1e2):
+        r = bayesian_optimize(
+            ScaledQuad(c),
+            x=x0,
+            n_steps=14,
+            key=jax.random.key(13),
+            use_gradients=True,
+            config=_fast_config(soft_frac=None, grad_every=None, enable_layer3_tournament=False),
+        )
+        norm_losses.append(r.best_loss / c)
+    assert max(norm_losses) < 0.20
+    assert max(norm_losses) / max(min(norm_losses), 1e-6) < 2.0
+
+
+def test_soft_phase_aborts_after_step0_dip_and_exits_soft_interior_decoy():
+    rng = np.random.default_rng(77)
+    L, B = 10, 4
+    basis = build_aa_basis(r_epistasis=3)
+    target = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    u_star = basis.phi1[target].astype(np.float64)
+    phi1 = basis.phi1.astype(np.float64)
+    x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(B, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
+
+    # 1) Step 0 dips, then gradients flip permanently -> sliding-window Hermite must abort early (no latch!).
+    class DelayedFlipAdapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+            del key
+            x_np = np.asarray(x, dtype=np.float64)
+            d = np.einsum("bla,ar->blr", x_np, phi1) - u_star[None, :, :]
+            per_res = 0.5 * np.sum(d * d, axis=-1)
+            tot = np.mean(per_res, axis=-1)
+            sign = 1.0 if self.calls == 0 else -1.0
+            self.calls += 1
+            g = (sign * np.einsum("blr,ar->bla", d, phi1) / L).astype(np.float32) if compute_grad else None
+            return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
+
+    traj_flip: list[dict[str, Any]] = []
+    bayesian_optimize(
+        DelayedFlipAdapter(),
+        x=x0,
+        n_steps=20,
+        key=jax.random.key(9),
+        use_gradients=True,
+        config=_fast_config(soft_frac=None, soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        trajectory_fn=lambda m, _: traj_flip.append(m),
+    )
+    assert sum(1 for m in traj_flip if m.get("phase") == "soft") <= 5
+
+    # 2) Soft-interior decoy: soft interior gets a huge bonus (-4.0 * entropy) while vertices are flat + noisy.
+    class SoftDecoyAdapter:
+        def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+            del key
+            x_np = np.asarray(x, dtype=np.float64)
+            d = np.einsum("bla,ar->blr", x_np, phi1) - u_star[None, :, :]
+            per_res = 0.5 * np.sum(d * d, axis=-1)
+            p_clip = np.clip(x_np, 1e-6, 1.0)
+            ent = -np.sum(p_clip * np.log(p_clip), axis=-1)  # 0 at vertices, ~3.0 in interior
+            per_res_tot = per_res - 3.0 * ent
+            tot = np.mean(per_res_tot, axis=-1)
+            g = None
+            if compute_grad:
+                g_quad = np.einsum("blr,ar->bla", d, phi1) / L
+                g_ent = (3.0 * (np.log(p_clip) + 1.0)) / L
+                g = (g_quad + g_ent).astype(np.float32)
+            return TelemetryBatch(total=tot, per_residue=per_res_tot, grad=g)
+
+    traj_decoy: list[dict[str, Any]] = []
+    bayesian_optimize(
+        SoftDecoyAdapter(),
+        x=x0,
+        n_steps=24,
+        key=jax.random.key(11),
+        use_gradients=True,
+        config=_fast_config(soft_frac=None, soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        trajectory_fn=lambda m, _: traj_decoy.append(m),
+    )
+    # Must exit soft decoy well before the 0.60 * 24 = 14 soft-step cap.
+    assert sum(1 for m in traj_decoy if m.get("phase") == "soft") < 12
+
+
+def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
+    rng = np.random.default_rng(83)
+    L, B = 10, 4
+    basis = build_aa_basis(r_epistasis=3)
+    phi1 = basis.phi1.astype(np.float64)
+    t_fold = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    t_iface = (t_fold + 7) % 20
+    u_f = phi1[t_fold]
+    u_i = phi1[t_iface]
+
+    class ImbalancedParetoAdapter:
+        def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
+            del key
+            x_np = np.asarray(x, dtype=np.float64)
+            u = np.einsum("bla,ar->blr", x_np, phi1)
+            df, di = u - u_f[None], u - u_i[None]
+            fold_pr = 2.0 * np.sum(df * df, axis=-1)  # 40x heavier than interface!
+            iface_pr = 0.05 * np.sum(di * di, axis=-1)
+            mpnn_t = np.full((x_np.shape[0], L, 20), 0.05, dtype=np.float32)
+            mpnn_t[:, np.arange(L), t_fold] = 0.8
+            mpnn_w = 0.5
+            y_if = -mpnn_w * np.mean(np.sum(x_np * mpnn_t, axis=-1), axis=-1)
+            fold_tot = np.mean(fold_pr, axis=-1)
+            iface_tot = np.mean(iface_pr, axis=-1)
+            tot = fold_tot + iface_tot + y_if
+            g = None
+            if compute_grad:
+                g = (
+                    (4.0 * np.einsum("blr,ar->bla", df, phi1) + 0.1 * np.einsum("blr,ar->bla", di, phi1)) / L
+                    - (mpnn_w / L) * mpnn_t
+                ).astype(np.float32)
+            return TelemetryBatch(
+                total=tot,
+                per_residue=fold_pr + iface_pr - mpnn_w * np.sum(x_np * mpnn_t, axis=-1),
+                fold_per_residue=fold_pr,
+                interface_per_residue=iface_pr,
+                fold_total=fold_tot,
+                interface_total=iface_tot,
+                mpnn_target=mpnn_t,
+                mpnn_weight=mpnn_w,
+                grad=g,
+            )
+
+    # 1) use_mpnn_field=False must still keep objs[0] + objs[1] == total (no silent MPNN drop!).
+    res = bayesian_optimize(
+        ImbalancedParetoAdapter(),
+        length=L,
+        batch_size=B,
+        n_steps=8,
+        key=jax.random.key(17),
+        mode="pareto",
+        use_gradients=True,
+        config=_fast_config(
+            use_mpnn_field=False, grad_channel_split=False, soft_frac=0.0, enable_layer3_tournament=False
+        ),
+    )
+    assert res.mode == "pareto"
+    assert len(res.pareto_front) >= 1
+    for pt in res.pareto_front:
+        assert pt.objectives[0] + pt.objectives[1] == pytest.approx(pt.total, rel=1e-4, abs=1e-4)
+    # 2) Unsplit total gradient (98% Fold) must not prevent Pareto Interface Slot 1 from reducing Interface!
+    best_iface = min(pt.objectives[1] for pt in res.pareto_front)
+    assert best_iface < 0.08
+
+
+def test_small_batch_b2_and_small_l_free_trust_radii():
+    basis = build_aa_basis(r_epistasis=3)
+    # Small L_free trust radii stay strictly within the sequence chemical diameter.
+    p_small = Portfolio(L=6, L_pad=8, free_mask=np.ones(6, dtype=bool), dist_aa=basis.dist_aa, K_max=2)
+    assert p_small.rho_min < p_small.rho_init < p_small.rho_max < 1.4 * 6
+
+    # B=2 retains multi-basin + scout diversity and converges cleanly on a smooth objective.
+    rng = np.random.default_rng(91)
+    L = 10
+    target = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    dist2 = jnp.asarray(basis.dist_aa[target] ** 2, dtype=jnp.float32)
+
+    def obj(x: jax.Array, *, key: jax.Array) -> TelemetryBatch:
+        del key
+        per_res = np.asarray((x * dist2[None]).sum(-1), dtype=np.float64)
+        return TelemetryBatch(total=per_res.mean(-1), per_residue=per_res)
+
+    res_b2 = bayesian_optimize(
+        obj,
+        length=L,
+        batch_size=2,
+        n_steps=16,
+        key=jax.random.key(5),
+        config=_fast_config(enable_layer3_tournament=False),
+    )
+    assert res_b2.best_loss < 0.65 * res_b2.history_best[0]
+
+
+def test_multistate_cross_species_and_off_target_pareto():
+    # 1) Cross-species Combination: human_loss + cyno_loss auto-selects 3D Pareto (Fold, Human_Iface, Cyno_Iface).
+    human = TinyAdapter(
+        PLDDTLoss() + WithinBinderContact() + BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    cyno = TinyAdapter(
+        PLDDTLoss() + BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    cross_res = bayesian_optimize(
+        human + cyno,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(19),
+        use_gradients=True,
+        config=_fast_config(grad_channel_split=True, soft_frac=0.0, enable_layer3_tournament=False),
+    )
+    assert cross_res.mode == "pareto"
+    assert len(cross_res.pareto_front) >= 1
+    for pt in cross_res.pareto_front:
+        assert len(pt.objectives) == 3
+        assert sum(pt.objectives) == pytest.approx(pt.total, rel=1e-4, abs=1e-4)
+
+    # 2) On-target + Off-target negative design: on_target - 0.5 * off_target auto-selects 3D Pareto.
+    off_target = TinyAdapter(
+        BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    neg_res = bayesian_optimize(
+        human - 0.5 * off_target,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(23),
+        use_gradients=False,
+        config=_fast_config(enable_layer3_tournament=False),
+    )
+    assert neg_res.mode == "pareto"
+    assert len(neg_res.pareto_front) >= 1
+    for pt in neg_res.pareto_front:
+        assert len(pt.objectives) == 3
+        assert sum(pt.objectives) == pytest.approx(pt.total, rel=1e-4, abs=1e-4)
