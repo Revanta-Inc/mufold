@@ -44,8 +44,6 @@ from mufold.models.mpnn import design as mpnn_design
 from mufold.models.mpnn.model import MPNN
 from mufold.tests._design import TinyAdapter, inputs
 
-pytestmark = pytest.mark.usefixtures("release_compiled_code")
-
 CYS = AMINO_ACIDS.index("C")
 FORBID_CYS = np.zeros(20, dtype=bool)
 FORBID_CYS[CYS] = True
