@@ -314,16 +314,16 @@ def test_structure_telemetry_adapter_matches_loss_and_runs_bo(monkeypatch):
     assert st_res.best_one_hot.shape == (loss.design_length, 20)
     assert len(st_res.best_sequence) == loss.design_length
 
-    # Explicit 1-channel SFP mode on the same StructureDesignLoss.
+    # Explicit 1-channel structured mode (pareto=False) on the same StructureDesignLoss.
     sfp_res = bayesian_optimize(
         loss,
         n_steps=4,
         batch_size=4,
         key=jax.random.key(1),
-        mode="sfp",
+        pareto=False,
         config=_fast_config(),
     )
-    assert sfp_res.mode == "sfp"
+    assert sfp_res.mode == "structured"
     assert np.isfinite(sfp_res.best_loss)
 
 
@@ -386,7 +386,7 @@ def test_bayesian_optimize_improves_structured_and_blackbox_objectives_without_g
         letter_mask=FORBID_CYS,
         config=_fast_config(),
     )
-    assert res_sfp.mode == "sfp"
+    assert res_sfp.mode == "structured"
     assert res_sfp.best_loss < 0.5 * res_sfp.history_best[0]
     assert CYS not in res_sfp.best_tokens
 
@@ -690,7 +690,7 @@ def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
             n_steps=4,
             batch_size=4,
             key=jax.random.key(11 if use_g else 7),
-            mode="pareto",
+            pareto=True,
             use_gradients=use_g,
             config=_fast_config(),
             trajectory_fn=lambda m, _, out=traj: out.append(m),
@@ -903,18 +903,18 @@ def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
     # Step 2 (final step) runs forward-only without backprop (= +1 Python call for plain callable).
     assert calls == 3
 
-    # 4) Monomer in mode="pareto", use_gradients=True falls back cleanly to "sfp" without NaN or grad pollution.
+    # 4) Monomer with pareto=True, use_gradients=True resolves cleanly to "structured" without NaN or grad pollution.
     mono_loss = TinyAdapter(PLDDTLoss() + WithinBinderContact(), evaluation=EvaluationOptions(num_samples=1))
     res_mono = bayesian_optimize(
         mono_loss,
         n_steps=3,
         batch_size=4,
         key=jax.random.key(2),
-        mode="pareto",
+        pareto=True,
         use_gradients=True,
         config=_fast_config(),
     )
-    assert res_mono.mode == "sfp"
+    assert res_mono.mode == "structured"
     assert np.isfinite(res_mono.best_loss)
 
     # 5) Edge cases: B=1, B=6, n_steps=0, loss_is_mean=False, 1-allowed letter_mask.
@@ -1418,7 +1418,7 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
         batch_size=B,
         n_steps=8,
         key=jax.random.key(17),
-        mode="pareto",
+        pareto=True,
         use_gradients=True,
         config=_fast_config(
             use_mpnn_field=False, grad_channel_split=False, soft_frac=0.0, enable_layer3_tournament=False
@@ -1503,3 +1503,254 @@ def test_multistate_cross_species_and_off_target_pareto():
     for pt in neg_res.pareto_front:
         assert len(pt.objectives) == 3
         assert sum(pt.objectives) == pytest.approx(pt.total, rel=1e-4, abs=1e-4)
+
+
+def test_review_fix_step0_binder_grad_and_monomer_split_grad():
+    from mufold.design.bo.grad import propose_grad_step0
+
+    # 1) propose_grad_step0 never selects an empty/zero-gradient row even when its loss is lowest.
+    rng = np.random.default_rng(7)
+    L, B = 8, 4
+    basis = build_aa_basis(r_epistasis=3)
+    free = np.ones(L, dtype=bool)
+    seqs = np.full((B, L), 5, dtype=np.int32)
+    grads = np.zeros((B, L, 20), dtype=np.float32)
+    grads[3] = 0.0
+    grads[3, 4, 12] = -2.0  # only row 3 has a real gradient favoring aa 12 at site 4
+    grads[3, 6, 9] = -1.5
+    ys = np.array([0.1, 0.2, 0.3, 10.0], dtype=np.float64)  # row 0 has lowest loss, but zero grad!
+    prop = propose_grad_step0(
+        grads_step0=grads, seqs_step0=seqs, ys_step0=ys, basis=basis, free_mask_L=free, B=B, rng=rng
+    )
+    assert prop is not None
+    # Must NOT fall back to mutating sites 0 and 1 to alanine (0).
+    assert not (prop[0, 0] == 0 and prop[0, 1] == 0)
+    assert prop[0, 4] == 12
+
+    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True skips soft phase from step 0.
+    binder_loss = TinyAdapter(
+        PLDDTLoss() + BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    traj_b: list[dict[str, Any]] = []
+    seen_step0: list[np.ndarray] = []
+    res_b = bayesian_optimize(
+        binder_loss,
+        n_steps=6,
+        batch_size=4,
+        key=jax.random.key(3),
+        use_gradients=True,
+        config=_fast_config(enable_layer3_tournament=False),
+        trajectory_fn=lambda m, ev: (traj_b.append(m), seen_step0.append(np.asarray(ev))),
+    )
+    assert res_b.mode == "pareto"
+    assert traj_b[0]["phase"] == "discrete"
+    # All 4 step-0 inputs are strictly one-hot (no wasted soft slots before cancelling).
+    np.testing.assert_allclose(np.max(seen_step0[0], axis=-1), 1.0)
+
+    # 3) Monomer with grad_channel_split=True, soft_frac=0.0 resolves statically to "structured" before step 0,
+    #    so step 0 never runs channel-split gradients (which would zero half the slots on a monomer).
+    mono_loss = TinyAdapter(
+        PLDDTLoss() + WithinBinderContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    res_m = bayesian_optimize(
+        mono_loss,
+        n_steps=2,
+        batch_size=4,
+        key=jax.random.key(5),
+        use_gradients=True,
+        config=_fast_config(grad_channel_split=True, soft_frac=0.0, enable_layer3_tournament=False),
+    )
+    assert res_m.mode == "structured"
+    assert np.isfinite(res_m.best_loss)
+
+
+def test_review_fix_constant_objective_pareto_scaling_and_interface_only():
+    from mufold.design.bo.portfolio import compute_objective_scales, sample_pareto_slot_weights
+
+    # Constant objective 0 (scale == 0 or tiny 1e-12) must NOT crush objective 1's weight via geometric mean.
+    for scales in (np.array([0.0, 1.0]), np.array([1e-12, 1.0]), np.array([0.0, 0.25])):
+        w, _ = sample_pareto_slot_weights(B=4, scales=scales, step=1, rng=np.random.default_rng(0))
+        np.testing.assert_allclose(w[:, 0], 0.0)
+        np.testing.assert_allclose(w[:, 1], 1.0)
+
+    # Two varying objectives preserve exact scale invariance across 6 decades.
+    objs = np.array([[0.0, 2.0], [1.0, 1.0], [2.0, 0.0], [0.5, 1.5]], dtype=np.float64)
+    _, s1, _ = compute_objective_scales(objs)
+    _, s2, _ = compute_objective_scales(objs * 1e-4)
+    w1, _ = sample_pareto_slot_weights(B=4, scales=s1, step=2, rng=np.random.default_rng(9))
+    w2, _ = sample_pareto_slot_weights(B=4, scales=s2, step=2, rng=np.random.default_rng(9))
+    np.testing.assert_allclose(w1, w2)
+    # Equal-scale active channels keep unit average weight (matching additive scalar/grad fields).
+    w_eq, _ = sample_pareto_slot_weights(B=4, scales=np.array([2.5, 2.5]), step=2, rng=np.random.default_rng(9))
+    np.testing.assert_allclose(w_eq[0], [1.0, 1.0])
+
+    # Interface-only StructureDesignLoss (no fold term) runs cleanly in "structured" mode.
+    iface_only = TinyAdapter(
+        BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    res_if = bayesian_optimize(
+        iface_only,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(11),
+        use_gradients=True,
+        config=_fast_config(enable_layer3_tournament=False),
+    )
+    assert res_if.mode == "structured"
+    assert np.isfinite(res_if.best_loss)
+
+
+def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
+    from dataclasses import replace
+
+    from mufold.design import OffTargetIPTM, OutputCapabilities, OutputRequirements
+
+    class _TinyPaeAdapter(TinyAdapter):
+        @property
+        def capabilities(self):
+            return OutputCapabilities(
+                OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt_token=True, pae_logits=True)
+            )
+
+        def output(self, state, coordinates, *, requirements):
+            out = super().output(state, coordinates, requirements=requirements)
+            _, s = state
+            pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
+            pae_bins = jnp.linspace(0.5, 31.5, 8)
+            return replace(out, pae_logits=pae_logits, pae_bins=pae_bins)
+
+    # 1) OffTargetIPTM(ceiling=0.99) starts at exact 0.0 on step 0, yet static channel introspection
+    #    must still select 3-objective Pareto (Fold, On-target, Off-target).
+    on_target = TinyAdapter(
+        PLDDTLoss() + BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    off_target = _TinyPaeAdapter(
+        OffTargetIPTM(ceiling=0.99),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    # Verify OffTargetIPTM really evaluates to 0.0 on step 0.
+    x0, k0 = inputs(batch=2)
+    off_vals, _ = off_target(x0, key=k0)
+    np.testing.assert_allclose(np.asarray(off_vals), 0.0)
+
+    res_off = bayesian_optimize(
+        on_target + off_target,
+        n_steps=3,
+        batch_size=4,
+        key=jax.random.key(13),
+        use_gradients=False,
+        config=_fast_config(enable_layer3_tournament=False),
+    )
+    assert res_off.mode == "pareto"
+    assert len(res_off.pareto_front) >= 1
+    assert all(len(pt.objectives) == 3 for pt in res_off.pareto_front)
+
+    # 2) Subclass of BinderTargetContact overriding ONLY __call__ must NOT be silently replaced by parent's
+    #    per_residue_score.
+    class ShiftedBinderContact(BinderTargetContact):
+        def __call__(self, sequence, output, *, key):
+            val, aux = super().__call__(sequence, output, key=key)
+            return val + 100.0, aux
+
+    shifted_loss = TinyAdapter(
+        ShiftedBinderContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    adapter = StructureTelemetryAdapter(shifted_loss, with_grad=False)
+    x, keys = inputs(batch=2)
+    telem = adapter(x, key=keys)
+    ref_vals, _ = shifted_loss(x, key=keys)
+    np.testing.assert_allclose(telem.total, np.asarray(ref_vals), rtol=1e-5, atol=1e-5)
+    assert float(np.min(telem.total)) > 90.0
+    assert telem.interface_total is not None
+    np.testing.assert_allclose(telem.interface_total, np.asarray(ref_vals), rtol=1e-5, atol=1e-5)
+
+
+def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
+    from mufold.design.bo.optimizer import _Runner
+
+    # 1) T_max acts as a hard cap: 6 steps * 4 evals + 4 init = 28 evals > T_max=16 completes all steps cleanly.
+    binder = TinyAdapter(
+        PLDDTLoss() + BinderTargetContact(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    res_cap = bayesian_optimize(
+        binder,
+        n_steps=6,
+        batch_size=4,
+        key=jax.random.key(31),
+        use_gradients=False,
+        config=_fast_config(T_max=16, enable_layer3_tournament=False),
+    )
+    assert res_cap.n_steps_completed == 6
+    assert res_cap.n_evals == 28
+    assert np.isfinite(res_cap.best_loss)
+
+    # 2) enable_layer2_verify places pending_verify_seq into the Pareto proposed batch without deduplicating it away.
+    cfg = _fast_config(use_gradients=False, enable_layer2_verify=True, enable_layer3_tournament=False)
+    runner = _Runner(
+        binder,
+        x=None,
+        n_steps=4,
+        key=jax.random.key(37),
+        pareto=True,
+        length=binder.design_length,
+        batch_size=4,
+        fixed_mask=None,
+        letter_mask=None,
+        cfg=cfg,
+    )
+    assert runner.active_mode == "pareto"
+    # Run one manual step-0 record so portfolio + layout + surrogate can propose.
+    evaluated = jax.nn.one_hot(jnp.asarray(runner.cur_seqs_pad[:, : runner.L], jnp.int32), 20, dtype=jnp.float32)
+    b0 = runner.evaluator(evaluated, key=runner.cur_eval_keys)
+    tot = np.asarray(b0.total, dtype=np.float64)
+    runner.seqs_hist_pad[:4] = runner.cur_seqs_pad
+    runner.y_tot_hist[:4] = tot
+    runner.objs_hist[:4, 0] = np.asarray(b0.fold_total, dtype=np.float64)
+    runner.objs_hist[:4, 1] = np.asarray(b0.interface_total, dtype=np.float64)
+    runner.T = 4
+    runner.tracker.record(runner.cur_seqs_pad, tot, start_idx=0, sigma_obs=0.1, iqr_y=0.5, enable_layer2=False)
+    runner.portfolio.sync_pareto_from_history(runner.seqs_hist_pad[:4], runner.objs_hist[:4, :2], step=0)
+    # Mark slot 0's already-seen sequence as pending Layer-2 re-verification.
+    verify_target = runner.cur_seqs_pad[0].copy()
+    runner.tracker.pending_verify_seq = verify_target.copy()
+    runner.layout = build_contact_graph_and_layout(
+        None,
+        L=runner.L,
+        L_pad=runner.L_pad,
+        free_mask=runner.free_mask_pad,
+        d_max=cfg.d_max,
+        D_adj=cfg.D_adj,
+        C_max=cfg.C_max,
+    )
+    runner.layout_j = (
+        jnp.asarray(runner.layout.adj_idx, jnp.int32),
+        jnp.asarray(runner.layout.adj_mask, jnp.bool_),
+        jnp.asarray(runner.layout.color_sites, jnp.int32),
+        jnp.asarray(runner.layout.color_mask, jnp.bool_),
+    )
+    runner.valid_mask_j = jnp.arange(runner.T_max) < 4
+    from mufold.design.bo.optimizer import _StepSurrogate
+
+    surr = _StepSurrogate(
+        h_all=jnp.zeros((4, runner.L_pad, 20), jnp.float32),
+        j_adj_all=jnp.zeros((4, runner.L_pad, cfg.D_adj, 20, 20), jnp.float32),
+        alpha_g_all=jnp.zeros((4, 1, runner.T_max), jnp.float32),
+        inv_ell2_all=jnp.ones((1,), jnp.float32),
+        rff_w_all=jnp.zeros((4, 1, runner.L_pad, 20, cfg.n_rff), jnp.float32),
+        rff_b_all=jnp.zeros((4, 1, cfg.n_rff), jnp.float32),
+        rff_c_all=jnp.zeros((4, 1, cfg.n_rff), jnp.float32),
+        pred_tot_raw_tr=tot,
+        pred_std_raw_tr=np.full(4, 0.1),
+        sigma_obs_tot=0.1,
+        ell_scout=1.0,
+        h_ch_mean=[np.zeros((runner.L_pad, 20), dtype=np.float32), np.zeros((runner.L_pad, 20), dtype=np.float32)],
+        sigma_obs_iface=0.1,
+    )
+    proposed, _ = runner._propose_batch(surr, scout_seq_pad=None, step=2)
+    np.testing.assert_array_equal(proposed[2, : runner.L], verify_target[: runner.L])

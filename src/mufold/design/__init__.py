@@ -1,7 +1,7 @@
 from mufold.alphabet import AMINO_ACIDS
 
 from .bias import ResidueProximityBias, SidechainProximityBias
-from .bo import BOConfig, BOMode, BOResult, ParetoPoint, TelemetryBatch, bayesian_optimize
+from .bo import BOConfig, BOResult, ParetoPoint, TelemetryBatch, bayesian_optimize
 from .confidence import ConfidenceScoredDesignLoss, ProteinAtomMapping, StructureAtomLayout
 from .evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss
 from .inverse_folding import InverseFolding, SequenceSampler
@@ -64,7 +64,6 @@ __all__ = [
     "IPSAE",
     "ActualRadiusOfGyration",
     "BOConfig",
-    "BOMode",
     "BOResult",
     "BatchLoss",
     "BeamSearchResult",

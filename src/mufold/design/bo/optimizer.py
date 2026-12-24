@@ -6,7 +6,7 @@ self-calibrating gradient conditioning and adaptive Soft-to-Hard continuation (`
   - ``"pareto"``: Scale-invariant M-objective Pareto BO over N-channel Woodbury-Schur GPs +
     Chromatic Primal-Dual Potts-Gibbs + DenseMPNN counterfactual GP (``M = 2`` binders or
     ``M = 1 + S`` multi-state cross-species / on+off-target ``Combination`` designs).
-  - ``"sfp"``: 1-channel structured monomer BO (special case of the same Woodbury-Schur engine).
+  - ``"structured"``: 1-channel structured monomer BO (special case of the same Woodbury-Schur engine).
   - ``"scalar"``: Universal zero-telemetry warped 1-body + Matérn-5/2 GP for black-box callables.
 """
 
@@ -51,11 +51,13 @@ from .portfolio import (
 )
 from .scalar_gp import fit_and_sample_scalar_gp, unpack_scalar_theta
 from .telemetry import (
+    ObjectiveStructure,
     StructureTelemetryAdapter,
     TelemetryBatch,
     _CombinedTelemetryAdapter,
     adapt_objective,
     infer_design_length,
+    infer_objective_structure,
 )
 from .woodbury import (
     build_phi_base,
@@ -68,9 +70,7 @@ from .woodbury import (
     woodbury_posterior_and_matheron,
 )
 
-__all__ = ["BOConfig", "BOMode", "BOResult", "bayesian_optimize"]
-
-type BOMode = Literal["auto", "pareto", "sfp", "scalar"]
+__all__ = ["BOConfig", "BOResult", "bayesian_optimize"]
 
 
 @dataclass(frozen=True)
@@ -222,7 +222,7 @@ class BOResult:
     bo_overhead_s: float
     n_steps_completed: int
     n_evals: int
-    mode: Literal["pareto", "sfp", "scalar"]
+    mode: Literal["pareto", "structured", "scalar"]
     trajectory: tuple[Any, ...] = ()
     pareto_front: tuple[ParetoPoint, ...] = ()
 
@@ -404,29 +404,41 @@ def _grad_prior_std(fit: BasinGradFit, grads_sub: np.ndarray, seqs_L: np.ndarray
     return out
 
 
-def _resolve_step0_mode(mode: BOMode, batch: TelemetryBatch) -> tuple[Literal["pareto", "sfp", "scalar"], int, bool]:
-    has_struct = batch.per_residue is not None or batch.fold_per_residue is not None
-    has_states = (
-        batch.state_interfaces is not None
-        and batch.state_interfaces.shape[1] >= 2
-        and sum(
-            float(np.max(np.abs(batch.state_interfaces[:, s]))) >= 1e-12 for s in range(batch.state_interfaces.shape[1])
-        )
-        >= 2
+def _resolve_static_mode(
+    pareto: bool, struct: ObjectiveStructure
+) -> tuple[Literal["pareto", "structured", "scalar"], int, bool]:
+    """Resolve ``(active_mode, n_objs, pareto_has_fold)`` statically from declared loss channels."""
+    if pareto and struct.n_channels >= 2:
+        return "pareto", struct.n_channels, struct.has_fold
+    if struct.has_per_residue:
+        return "structured", 1, struct.has_fold
+    return "scalar", 1, False
+
+
+def _resolve_step0_mode(
+    pareto: bool, batch: TelemetryBatch
+) -> tuple[Literal["pareto", "structured", "scalar"], int, bool]:
+    """Dynamic fallback mode resolution for custom ``TelemetryEvaluator`` callables."""
+    has_struct = (
+        batch.per_residue is not None or batch.fold_per_residue is not None or batch.interface_per_residue is not None
     )
-    has_iface = (batch.fold_per_residue is not None) and (
+    has_fold = (batch.fold_per_residue is not None and float(np.max(np.abs(batch.fold_per_residue))) >= 1e-12) or (
+        batch.fold_total is not None and float(np.max(np.abs(batch.fold_total))) >= 1e-12
+    )
+    has_states = batch.state_interfaces is not None and batch.state_interfaces.shape[1] >= 2
+    has_iface = (
         has_states
         or (batch.interface_per_residue is not None and float(np.max(np.abs(batch.interface_per_residue))) >= 1e-12)
         or (batch.interface_total is not None and float(np.max(np.abs(batch.interface_total))) >= 1e-12)
     )
-    if mode == "scalar":
-        return "scalar", 1, False
-    if mode == "sfp":
-        return ("sfp" if has_struct else "scalar"), 1, False
-    if has_iface:
+    if pareto and has_fold and has_iface:
         n_obj = (1 + batch.state_interfaces.shape[1]) if (has_states and batch.state_interfaces is not None) else 2
-        return "pareto", n_obj, False
-    return ("sfp" if has_struct else "scalar"), 1, (mode == "pareto")
+        return "pareto", n_obj, True
+    if pareto and has_states and batch.state_interfaces is not None:
+        return "pareto", batch.state_interfaces.shape[1], False
+    if has_struct:
+        return "structured", 1, has_fold
+    return "scalar", 1, False
 
 
 class _Runner:
@@ -444,10 +456,11 @@ class _Runner:
         fixed_mask: jax.Array | np.ndarray | None,
         letter_mask: jax.Array | np.ndarray | None,
         cfg: BOConfig,
-        mode: BOMode,
+        pareto: bool,
     ) -> None:
-        self.cfg, self.mode, self.n_steps = cfg, mode, n_steps
+        self.cfg, self.pareto, self.n_steps = cfg, pareto, n_steps
         self.evaluator = adapt_objective(loss, with_grad=cfg.use_gradients)
+        self.static_struct = infer_objective_structure(self.evaluator)
         try:
             ev_p = inspect.signature(self.evaluator).parameters
             self.ev_supports_cg = ("compute_grad" in ev_p) or any(
@@ -482,11 +495,16 @@ class _Runner:
         )
         self.B, self.L = init_L.shape
         self.L_pad = pad_length_bucket(self.L)
-        raw_t = max(cfg.T_max, (n_steps + 2) * self.B)
-        self.T_max = next(
-            (cap for cap in (128, 256, 384, 512, 768, 1024) if raw_t <= cap), int(512 * ((raw_t + 511) // 512))
-        )
+        raw_t = (n_steps + 2) * self.B
+        t_bucket = next((cap for cap in (64, 128, 256, 384, 512, 768, 1024) if raw_t <= cap), raw_t)
+        self.T_max = max(min(cfg.T_max, t_bucket), max(2 * self.B, 16))
         self.scale_factor = (1.0 / max(self.L, 1)) if cfg.loss_is_mean else 1.0
+
+        # Resolve mode statically before step 0 whenever declared channels are available.
+        if self.static_struct is not None:
+            self.active_mode, self.n_objs, self.pareto_has_fold = _resolve_static_mode(pareto, self.static_struct)
+        else:
+            self.active_mode, self.n_objs, self.pareto_has_fold = "scalar", 1, True
 
         self.free_mask_pad = np.zeros(self.L_pad, dtype=bool)
         self.free_mask_pad[: self.L] = self.free_mask_L
@@ -507,16 +525,17 @@ class _Runner:
         self.allowed_mask_j = jnp.asarray(self.basis.allowed_mask, jnp.bool_)
         self.site_weights_j = self.free_mask_j.astype(jnp.float32)
 
-        # History buffers.
-        self.T, self.n_objs = 0, 2
+        # History buffers (strictly capped at T_max via elite + recent compaction).
+        n_buf_ch = max(self.n_objs, 2)
+        self.T = 0
         self.seqs_hist_pad = np.zeros((self.T_max, self.L_pad), dtype=np.int32)
         self.y_tot_hist = np.zeros(self.T_max, dtype=np.float64)
         self.y_res_hist = np.zeros((self.T_max, self.L), dtype=np.float64)
-        self.y_ch_hist = [np.zeros((self.T_max, self.L), dtype=np.float64) for _ in range(2)]
+        self.y_ch_hist = [np.zeros((self.T_max, self.L), dtype=np.float64) for _ in range(n_buf_ch)]
         self.y_if_res_hist = np.zeros((self.T_max, self.L), dtype=np.float64)
         self.contacts_hist = np.zeros((self.T_max, self.L, self.L), dtype=np.float32)
         self.plddt_hist = np.ones((self.T_max, self.L), dtype=np.float32)
-        self.objs_hist = np.zeros((self.T_max, 2), dtype=np.float64)
+        self.objs_hist = np.zeros((self.T_max, n_buf_ch), dtype=np.float64)
         self.mpnn_targets_hist: np.ndarray | None = None
         self.mpnn_logp_hist: np.ndarray | None = None
         self.mpnn_w_if = 0.0
@@ -528,7 +547,7 @@ class _Runner:
 
         # Surrogate, portfolio, and Phase-1 continuation state.
         self.state = _SurrogateState()
-        self.state.ensure_channels(2)
+        self.state.ensure_channels(n_buf_ch)
         self.portfolio = Portfolio(
             L=self.L,
             L_pad=self.L_pad,
@@ -548,7 +567,7 @@ class _Runner:
         )
         eff_cap = (
             0.0
-            if (mode == "pareto" and self.adaptive_soft and not self.can_split_grad)
+            if (self.active_mode == "pareto" and self.adaptive_soft)
             else (cfg.soft_max_frac if cfg.soft_frac is None else float(cfg.soft_frac))
         )
         self.soft_steps = (
@@ -575,13 +594,59 @@ class _Runner:
             else None
         )
         self.in_soft_phase = self.soft_cont is not None
-        self.active_mode: Literal["pareto", "sfp", "scalar"] = (
-            "scalar" if mode == "scalar" else ("sfp" if mode == "sfp" else "pareto")
-        )
         self.next_key_id = self.B
         self.cur_key_ids = np.arange(self.B, dtype=np.int32)
         self.jax_key, k0 = jax.random.split(self.jax_key)
         self.cur_eval_keys = jax.random.split(k0, self.B)
+
+    def _compact_history(self, n_rec: int) -> None:
+        """Keep top elites (plus Pareto frontier) and most recent rows within the ``T_max`` cap."""
+        keep_cap = max(self.T_max - n_rec, 1)
+        if keep_cap >= self.T:
+            return
+        keep_set: set[int] = set()
+        if self.active_mode == "pareto":
+            front = pareto_front_indices(self.objs_hist[: self.T, : self.n_objs])
+            for idx in front[: max(keep_cap // 2, 1)]:
+                keep_set.add(int(idx))
+        elite_target = max(keep_cap // 2, len(keep_set))
+        for idx in np.argsort(self.y_tot_hist[: self.T]):
+            if len(keep_set) >= elite_target:
+                break
+            keep_set.add(int(idx))
+        for idx in range(self.T - 1, -1, -1):
+            if len(keep_set) >= keep_cap:
+                break
+            keep_set.add(idx)
+        keep = np.array(sorted(keep_set)[:keep_cap], dtype=np.int32)
+        K = len(keep)
+
+        def _shrink(arr: np.ndarray, fill: float = 0.0) -> None:
+            arr[:K] = arr[keep]
+            arr[K:] = fill
+
+        _shrink(self.seqs_hist_pad, 0)
+        _shrink(self.y_tot_hist, 0.0)
+        _shrink(self.y_res_hist, 0.0)
+        for yc in self.y_ch_hist:
+            _shrink(yc, 0.0)
+        _shrink(self.y_if_res_hist, 0.0)
+        _shrink(self.contacts_hist, 0.0)
+        _shrink(self.plddt_hist, 1.0)
+        _shrink(self.objs_hist, 0.0)
+        if self.mpnn_targets_hist is not None:
+            _shrink(self.mpnn_targets_hist, 0.0)
+        if self.mpnn_logp_hist is not None:
+            _shrink(self.mpnn_logp_hist, 0.0)
+        if self.grads_hist is not None:
+            _shrink(self.grads_hist, 0.0)
+        _shrink(self.has_grad_mask, False)
+        _shrink(self.grad_ch_id_hist, -1)
+        _shrink(self.key_ids_hist, 0)
+        self.crn_mat_np.fill(0.0)
+        kids = self.key_ids_hist[:K]
+        self.crn_mat_np[:K, :K] = (kids[:, None] == kids[None, :]).astype(np.float32)
+        self.T = K
 
     def _next_keys(self, crn_pairs: bool) -> None:
         self.jax_key, k_b = jax.random.split(self.jax_key)
@@ -953,11 +1018,32 @@ class _Runner:
                 lml_lr=cfg.lml_lr,
             )
             self.state.theta_scalar = ex.theta
-            h_all = h_all + ex.H_slots
+            w_ex_np = np.ones((B,), dtype=np.float32)
+            if slot_ch_w is not None and self.active_mode == "pareto":
+                ch_stds = np.zeros(n_ch, dtype=np.float64)
+                for c in range(n_ch):
+                    dec_c = agg(y_ch_fit[c], axis=1) + (
+                        np.mean(y_if_valid, axis=1)
+                        if (c == 0 and self.pareto_has_fold and y_if_valid is not None)
+                        else 0.0
+                    )
+                    ch_stds[c] = float(np.std(self.objs_hist[:T, c] - dec_c))
+                if float(np.sum(ch_stds)) > 1e-12:
+                    w_ex_np = ((slot_ch_w[:, :n_ch] @ ch_stds) / float(np.sum(ch_stds))).astype(np.float32)
+            w_ex_j = jnp.asarray(w_ex_np, jnp.float32)
+            h_all = h_all + ex.H_slots * w_ex_j[:, None, None]
             pred_tot += ex.pred_mean_train_raw
             pred_std = np.sqrt(pred_std**2 + ex.pred_std_train_raw**2)
             sig_tot = float(np.sqrt(sig_tot**2 + ex.obs_noise_raw**2))
-            g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
+            g_parts.append(
+                (
+                    ex.alpha_mat_slots * w_ex_j[:, None],
+                    ex.inv_ell2,
+                    ex.rff_w_aa_slots,
+                    ex.rff_b_slots,
+                    ex.rff_coef_slots * w_ex_j[:, None],
+                )
+            )
 
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
         return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if)
@@ -975,8 +1061,16 @@ class _Runner:
         )
 
         if self.active_mode == "pareto":
+            verify_slot = (
+                (2 if B >= 3 else (1 if B == 2 else -1)) if self.tracker.pending_verify_seq is not None else -1
+            )
             g_slots, g_ancs, g_rhos = [], [], []
             for s in range(B):
+                if s == verify_slot and self.tracker.pending_verify_seq is not None:
+                    next_seqs[s] = self.tracker.pending_verify_seq.copy()
+                    slot_basins[s] = 0
+                    allow_dup.add(s)
+                    continue
                 if s == scout_slot and scout_seq_pad is not None:
                     next_seqs[s] = scout_seq_pad
                     continue
@@ -1000,7 +1094,12 @@ class _Runner:
                 )
                 for p_w, s_idx in enumerate(g_slots):
                     next_seqs[s_idx] = np.asarray(g_out[p_w], dtype=np.int32)
-            return deduplicate_batch(next_seqs, self.tracker, self.basis, self.free_mask_L, self.rng), slot_basins
+            return (
+                deduplicate_batch(
+                    next_seqs, self.tracker, self.basis, self.free_mask_L, self.rng, allow_duplicate_slots=allow_dup
+                ),
+                slot_basins,
+            )
 
         verify = (self.tracker.pending_verify_seq is not None) and (B >= 2)
         b0, b2 = basins[0], (basins[1] if len(basins) >= 2 else basins[0])
@@ -1084,8 +1183,8 @@ class _Runner:
         last_grad_anchor: np.ndarray | None = None
         last_grad_beta: float | None = None
         last_grad_r_loo: float | None = None
-        last_grad_beta_ch: list[float | None] = [None, None]
-        last_grad_r_loo_ch: list[float | None] = [None, None]
+        last_grad_beta_ch: list[float | None] = [None] * max(self.n_objs, 2)
+        last_grad_r_loo_ch: list[float | None] = [None] * max(self.n_objs, 2)
         last_front_idx = np.empty((0,), dtype=np.int32)
         last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
         last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
@@ -1155,24 +1254,18 @@ class _Runner:
             if not np.isfinite(tot_y).all():
                 raise FloatingPointError(f"nonfinite loss at step {step}")
 
-            step0_pareto_fallback = False
-            if step == 0:
-                self.active_mode, self.n_objs, step0_pareto_fallback = _resolve_step0_mode(self.mode, batch)
+            if step == 0 and self.static_struct is None:
+                self.active_mode, self.n_objs, self.pareto_has_fold = _resolve_step0_mode(self.pareto, batch)
                 if self.active_mode == "pareto" and self.n_objs > self.objs_hist.shape[1]:
                     self.objs_hist = np.zeros((self.T_max, self.n_objs), dtype=np.float64)
                     self.y_ch_hist = [np.zeros((self.T_max, L), dtype=np.float64) for _ in range(self.n_objs)]
                     last_grad_beta_ch, last_grad_r_loo_ch = [None] * self.n_objs, [None] * self.n_objs
                     self.state.ensure_channels(self.n_objs)
-                if (
-                    self.active_mode == "pareto"
-                    and self.in_soft_phase
-                    and self.adaptive_soft
-                    and not self.can_split_grad
-                ):
+                if self.active_mode == "pareto" and self.in_soft_phase and self.adaptive_soft:
                     self.in_soft_phase, self.soft_cont = False, None
 
-            if self.T_max < self.T + n_rec:
-                break
+            if self.T + n_rec > self.T_max:
+                self._compact_history(n_rec)
 
             # 2) Record strictly discrete telemetry, CRN graph, and incumbent history.
             T = self.T
@@ -1201,7 +1294,8 @@ class _Runner:
             if batch.per_residue is not None:
                 pr = batch.per_residue[disc_slots]
                 self.y_res_hist[T : T + n_rec] = pr - y_if_b if y_if_b is not None else pr
-            if batch.fold_per_residue is not None:
+            fold_off = 1 if self.pareto_has_fold else 0
+            if self.pareto_has_fold and batch.fold_per_residue is not None:
                 fpr = batch.fold_per_residue[disc_slots]
                 self.y_ch_hist[0][T : T + n_rec] = fpr - y_if_b if y_if_b is not None else fpr
                 self.objs_hist[T : T + n_rec, 0] = (
@@ -1209,23 +1303,31 @@ class _Runner:
                     if batch.fold_total is not None
                     else (np.mean(fpr, axis=1) if cfg.loss_is_mean else np.sum(fpr, axis=1))
                 )
-            if self.active_mode == "pareto" and self.n_objs >= 3 and batch.state_interfaces is not None:
+            elif self.pareto_has_fold and batch.fold_total is not None:
+                self.objs_hist[T : T + n_rec, 0] = batch.fold_total[disc_slots] + (
+                    np.mean(y_if_obs, axis=1) if y_if_obs is not None else 0.0
+                )
+            if self.active_mode == "pareto" and batch.state_interfaces is not None:
                 st_if = batch.state_interfaces[disc_slots]
                 st_pr = (
                     None if batch.state_interface_per_residue is None else batch.state_interface_per_residue[disc_slots]
                 )
-                for s_k in range(self.n_objs - 1):
-                    self.objs_hist[T : T + n_rec, 1 + s_k] = st_if[:, s_k]
+                for s_k in range(min(st_if.shape[1], self.n_objs - fold_off)):
+                    self.objs_hist[T : T + n_rec, fold_off + s_k] = st_if[:, s_k]
                     if st_pr is not None:
-                        self.y_ch_hist[1 + s_k][T : T + n_rec] = st_pr[:, s_k]
-            elif batch.interface_per_residue is not None:
-                ipr = batch.interface_per_residue[disc_slots]
-                self.y_ch_hist[1][T : T + n_rec] = ipr
-                self.objs_hist[T : T + n_rec, 1] = (
-                    batch.interface_total[disc_slots]
-                    if batch.interface_total is not None
-                    else (np.mean(ipr, axis=1) if cfg.loss_is_mean else np.sum(ipr, axis=1))
-                )
+                        self.y_ch_hist[fold_off + s_k][T : T + n_rec] = st_pr[:, s_k]
+            elif batch.interface_per_residue is not None or batch.interface_total is not None:
+                if batch.interface_per_residue is not None:
+                    ipr = batch.interface_per_residue[disc_slots]
+                    self.y_ch_hist[fold_off][T : T + n_rec] = ipr
+                else:
+                    ipr = None
+                if batch.interface_total is not None:
+                    self.objs_hist[T : T + n_rec, fold_off] = batch.interface_total[disc_slots]
+                elif ipr is not None:
+                    self.objs_hist[T : T + n_rec, fold_off] = (
+                        np.mean(ipr, axis=1) if cfg.loss_is_mean else np.sum(ipr, axis=1)
+                    )
             if batch.contacts is not None:
                 self.contacts_hist[T : T + n_rec] = batch.contacts[disc_slots]
             if batch.plddt is not None:
@@ -1238,23 +1340,22 @@ class _Runner:
                     raise ValueError(f"gradient must have shape ({B}, {L}, 20), got {grad_b_full.shape}")
                 if not np.isfinite(grad_b_full).all():
                     raise FloatingPointError(f"nonfinite gradient at step {step}")
-                if not step0_pareto_fallback:
-                    if self.grads_hist is None:
-                        self.grads_hist = np.zeros((self.T_max, L, 20), dtype=np.float32)
-                    strip = use_mpnn and not (use_ch_grad and cur_ch_ids is not None)
-                    self.grads_hist[T : T + n_rec] = preprocess_struct_grad(
-                        grad_b_full[disc_slots],
-                        self.basis,
-                        self.free_mask_L,
-                        mpnn_target=mpnn_t_rec if strip else None,
-                        mpnn_weight=self.mpnn_w_if if strip else 0.0,
-                    )
-                    self.has_grad_mask[T : T + n_rec] = True
-                    last_grad_step, n_grad_steps_run = step, n_grad_steps_run + 1
-                    if not self.in_soft_phase:
-                        last_grad_anchor, fwd_stall = rec_seqs_pad[int(np.argmin(tot_y_rec))].copy(), 0
-                        if use_ch_grad and cur_ch_ids is not None:
-                            self.grad_ch_id_hist[T : T + n_rec] = cur_ch_ids
+                if self.grads_hist is None:
+                    self.grads_hist = np.zeros((self.T_max, L, 20), dtype=np.float32)
+                strip = use_mpnn and not (use_ch_grad and cur_ch_ids is not None)
+                self.grads_hist[T : T + n_rec] = preprocess_struct_grad(
+                    grad_b_full[disc_slots],
+                    self.basis,
+                    self.free_mask_L,
+                    mpnn_target=mpnn_t_rec if strip else None,
+                    mpnn_weight=self.mpnn_w_if if strip else 0.0,
+                )
+                self.has_grad_mask[T : T + n_rec] = True
+                last_grad_step, n_grad_steps_run = step, n_grad_steps_run + 1
+                if not self.in_soft_phase:
+                    last_grad_anchor, fwd_stall = rec_seqs_pad[int(np.argmin(tot_y_rec))].copy(), 0
+                    if use_ch_grad and cur_ch_ids is not None:
+                        self.grad_ch_id_hist[T : T + n_rec] = cur_ch_ids
 
             self.key_ids_hist[T : T + n_rec] = self.cur_key_ids[disc_slots]
             T_next = T + n_rec
@@ -1310,12 +1411,12 @@ class _Runner:
             if last_grad_beta is not None:
                 metrics["grad_beta"], metrics["grad_r_loo"] = last_grad_beta, last_grad_r_loo
             if self.active_mode == "pareto":
-                cur_f = pareto_front_indices(self.objs_hist[:T])
+                cur_f = pareto_front_indices(self.objs_hist[:T, : self.n_objs])
                 metrics["pareto_size"] = len(cur_f)
                 if self.n_objs == 2:
-                    lo_m, _, ref_m = compute_objective_scales(self.objs_hist[:T])
+                    lo_m, _, ref_m = compute_objective_scales(self.objs_hist[:T, :2])
                     metrics["pareto_hv"] = hypervolume_2d(
-                        normalize_objectives(self.objs_hist[cur_f], lo_m, ref_m), np.ones(2)
+                        normalize_objectives(self.objs_hist[cur_f, :2], lo_m, ref_m), np.ones(2)
                     )
                 if last_grad_beta_ch[0] is not None:
                     metrics["grad_beta_fold"], metrics["grad_r_loo_fold"] = last_grad_beta_ch[0], last_grad_r_loo_ch[0]
@@ -1338,12 +1439,8 @@ class _Runner:
 
             # 4a) Phase 1 (Soft-to-Hard simplex continuation).
             if self.in_soft_phase and self.soft_cont is not None:
-                keep = (
-                    grad_b_full is not None
-                    and not step0_pareto_fallback
-                    and self.soft_cont.update(
-                        step, tot_y[: self.soft_cont.K], grad_b_full[: self.soft_cont.K], y_disc=float(tot_y[B - 1])
-                    )
+                keep = grad_b_full is not None and self.soft_cont.update(
+                    step, tot_y[: self.soft_cont.K], grad_b_full[: self.soft_cont.K], y_disc=float(tot_y[B - 1])
                 )
                 if (not keep) or (step + 1 >= self.soft_steps):
                     self.in_soft_phase, phase2_start, adaptive_next_grad = False, step + 1, True
@@ -1359,22 +1456,22 @@ class _Runner:
             if step == 0:
                 if self.active_mode == "pareto":
                     last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
-                        self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                        self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                     )
                 else:
-                    self.portfolio.seed_from_initial(self.cur_seqs_pad, tot_y)
+                    self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], self.y_tot_hist[:T])
                 next_seqs: np.ndarray | None = None
-                if cfg.use_gradients and self.grads_hist is not None:
+                if cfg.use_gradients and self.grads_hist is not None and T > 0:
                     slot_srcs = None
-                    if self.active_mode == "pareto" and cur_ch_ids is not None:
+                    if self.active_mode == "pareto" and cur_ch_ids is not None and T == B:
                         norms0 = (
-                            np.sqrt(np.sum(self.grads_hist[:B, self.free_idx, :] ** 2, axis=(1, 2)))
+                            np.sqrt(np.sum(self.grads_hist[:T, self.free_idx, :] ** 2, axis=(1, 2)))
                             if len(self.free_idx)
-                            else np.zeros(B)
+                            else np.zeros(T)
                         )
                         best_ch = [
                             min(
-                                [b for b in range(B) if cur_ch_ids[b] == c and norms0[b] > 1e-15],
+                                [b for b in range(T) if cur_ch_ids[b] == c and norms0[b] > 1e-15],
                                 key=lambda b, ch_c=c: float(self.objs_hist[b, ch_c]),
                                 default=int(np.argmax(norms0)),
                             )
@@ -1384,9 +1481,9 @@ class _Runner:
                             best_ch[0 if s == 0 else (1 + ((s - 1) % max(self.n_objs - 1, 1)))] for s in range(B)
                         ]
                     next_seqs = propose_grad_step0(
-                        grads_step0=self.grads_hist[:B],
-                        seqs_step0=self.cur_seqs_pad,
-                        ys_step0=tot_y,
+                        grads_step0=self.grads_hist[:T],
+                        seqs_step0=self.seqs_hist_pad[:T],
+                        ys_step0=self.y_tot_hist[:T],
                         basis=self.basis,
                         free_mask_L=self.free_mask_L,
                         B=B,
@@ -1413,19 +1510,20 @@ class _Runner:
             if step == phase2_start and phase2_start > 0:
                 if self.active_mode == "pareto":
                     last_front_idx, _, _ = self.portfolio.sync_pareto_from_history(
-                        self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                        self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                     )
                 else:
                     self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], self.y_tot_hist[:T])
 
             pareto_lo, pareto_scales, pareto_ref = (
-                compute_objective_scales(self.objs_hist[:T])
+                compute_objective_scales(self.objs_hist[:T, : self.n_objs])
                 if self.active_mode == "pareto"
                 else (np.zeros(1), np.ones(1), np.ones(1))
             )
             if self.active_mode == "pareto":
+                valid_lf = last_front_idx[last_front_idx < T]
                 prev_f = (
-                    self.objs_hist[last_front_idx].copy() if len(last_front_idx) > 0 else np.empty((0, self.n_objs))
+                    self.objs_hist[valid_lf, : self.n_objs].copy() if len(valid_lf) > 0 else np.empty((0, self.n_objs))
                 )
                 if has_prev_step:
                     for bi in sorted(set(last_slot_basins)):
@@ -1437,14 +1535,14 @@ class _Runner:
                                 y_obs=tot_y[si],
                                 sigma_obs=last_sigma_obs,
                                 step=step,
-                                objs_obs=self.objs_hist[T - B : T][si],
+                                objs_obs=self.objs_hist[T - B : T, : self.n_objs][si],
                                 lo=pareto_lo,
                                 ref=pareto_ref,
                                 prev_front_objs=prev_f,
                                 sigma_obs_iface=last_sigma_iface,
                             )
                 last_front_idx, pareto_lo, pareto_ref = self.portfolio.sync_pareto_from_history(
-                    self.seqs_hist_pad[:T], self.objs_hist[:T], step
+                    self.seqs_hist_pad[:T], self.objs_hist[:T, : self.n_objs], step
                 )
             elif has_prev_step:
                 for bi in sorted(set(last_slot_basins)):
@@ -1555,7 +1653,11 @@ class _Runner:
                 and np.any(self.grad_ch_id_hist[:T] >= 0)
             ):
                 y_if_tot = np.mean(self.y_if_res_hist[:T], axis=1) if has_mpnn_ch else np.zeros(T)
-                ch_t = [self.objs_hist[:T, 0] - y_if_tot, *[self.objs_hist[:T, c] for c in range(1, self.n_objs)]]
+                ch_t = (
+                    [self.objs_hist[:T, 0] - y_if_tot, *[self.objs_hist[:T, c] for c in range(1, self.n_objs)]]
+                    if self.pareto_has_fold
+                    else [self.objs_hist[:T, c] for c in range(self.n_objs)]
+                )
                 y_ch_fit = [yc.copy() for yc in y_ch_fit]
                 for c in range(self.n_objs):
                     ic = np.flatnonzero(self.grad_ch_id_hist[:T] == c)
@@ -1619,7 +1721,7 @@ class _Runner:
                 crn_j,
                 mm_valid,
                 y_tot_fit,
-                [y_res_fit] if self.active_mode == "sfp" else y_ch_fit,
+                [y_res_fit] if self.active_mode == "structured" else y_ch_fit,
                 self.y_if_res_hist[:T] if has_mpnn_ch else None,
                 pareto_raw_w if self.active_mode == "pareto" else None,
                 step,
@@ -1635,7 +1737,7 @@ class _Runner:
                         if c < len(surr.h_ch_mean):
                             surr.h_ch_mean[c] = surr.h_ch_mean[c] + gr_c.H_grad_slots[0]
             elif grad_res is not None and any(b > 1e-6 for b in grad_res.betas):
-                if self.active_mode == "pareto" and pareto_norm_w is not None:
+                if self.active_mode == "pareto" and pareto_norm_w is not None and self.pareto_has_fold:
                     gw = np.array(
                         [
                             0.0
@@ -1655,17 +1757,20 @@ class _Runner:
             if has_mpnn_ch and self.active_mode != "scalar" and self.mpnn_targets_hist is not None:
                 mat_g = float(step / (step + 6.0)) * float(np.clip(0.35 + 0.65 * gamma_c, 0.35, 1.0))
                 if self.active_mode == "pareto" and pareto_norm_w is not None:
-                    if_c = np.mean(self.objs_hist[:T, 1:], axis=1)
+                    if_start = 1 if self.pareto_has_fold else 0
+                    if_c = np.mean(self.objs_hist[:T, if_start : self.n_objs], axis=1)
                     if_p = float(
                         np.clip(
                             (float(np.median(if_c[: min(B, T)])) - float(np.min(if_c)))
-                            / (0.5 * max(float(np.mean(pareto_scales[1:])), 1e-12)),
+                            / (0.5 * max(float(np.mean(pareto_scales[if_start : self.n_objs])), 1e-12)),
                             0.0,
                             1.0,
                         )
                     )
                     sgains = [
-                        mat_g * (0.45 + 0.55 * if_p) * max(0.35, min(2.0 * float(pareto_norm_w[b, 0]), 1.0))
+                        mat_g
+                        * (0.45 + 0.55 * if_p)
+                        * (max(0.35, min(2.0 * float(pareto_norm_w[b, 0]), 1.0)) if self.pareto_has_fold else 1.0)
                         for b in range(B)
                     ]
                 else:
@@ -1695,7 +1800,9 @@ class _Runner:
                 surr.sigma_obs_tot = float(np.sqrt(surr.sigma_obs_tot**2 + mpnn_r.obs_noise_tot**2))
 
             last_sigma_obs, last_sigma_iface = surr.sigma_obs_tot, surr.sigma_obs_iface
-            ranked_ucb = self.tracker.rank_ucb_inc(surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs)
+            ranked_ucb = self.tracker.rank_ucb_inc(
+                surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs, active_seqs_pad=self.seqs_hist_pad[:T]
+            )
             if self.active_mode != "pareto" and ranked_ucb:
                 self.portfolio.sync_primary_anchor(ranked_ucb[0][4], ranked_ucb[0][1], step)
 
@@ -1750,7 +1857,7 @@ class _Runner:
                         portfolio=self.portfolio,
                         h_fields=h_sc,
                         train_seqs_pad=self.seqs_hist_pad[:T],
-                        train_y=self.objs_hist[:T],
+                        train_y=self.objs_hist[:T, : self.n_objs],
                         ell_g=surr.ell_scout,
                         basis=self.basis,
                         free_mask_L=self.free_mask_L,
@@ -1819,8 +1926,14 @@ class _Runner:
 
         pareto_front: tuple[ParetoPoint, ...] = ()
         if self.active_mode == "pareto" and self.T > 0:
-            ff = pareto_front_indices(self.objs_hist[: self.T])
-            ff = ff[np.argsort(self.objs_hist[ff, 1] if self.n_objs == 2 else np.mean(self.objs_hist[ff, 1:], axis=1))]
+            ff = pareto_front_indices(self.objs_hist[: self.T, : self.n_objs])
+            ff = ff[
+                np.argsort(
+                    self.objs_hist[ff, 1]
+                    if (self.n_objs == 2 and self.pareto_has_fold)
+                    else np.mean(self.objs_hist[ff, (1 if self.pareto_has_fold else 0) : self.n_objs], axis=1)
+                )
+            ]
             pareto_front = tuple(
                 ParetoPoint(
                     tokens=self.seqs_hist_pad[int(i), :L].copy(),
@@ -1860,17 +1973,71 @@ def bayesian_optimize(
     fixed_mask: jax.Array | np.ndarray | None = None,
     letter_mask: jax.Array | np.ndarray | None = None,
     config: BOConfig | None = None,
-    mode: BOMode = "auto",
+    pareto: bool = True,
     use_gradients: bool | None = None,
     trajectory_fn: Callable[[dict[str, Any], jax.Array], Any] | None = None,
     stop_fn: Callable[[dict[str, Any], jax.Array], bool] | None = None,
     max_wall_s: float | None = None,
 ) -> BOResult:
-    """Optimize discrete protein sequences with Gaussian Bayesian optimization."""
+    """Optimize discrete protein sequences with Gaussian Bayesian optimization.
+
+    Automatically dispatches from the objective's declared channel structure:
+
+    - Multi-channel structure losses (binders, cross-species, on/off-target ``Combination``) run
+      scale-invariant $M$-objective Pareto BO when ``pareto=True`` (or 1-channel structured BO
+      when ``pareto=False``).
+    - Single-channel structure losses (monomers or interface-only objectives) run 1-channel
+      structured Woodbury-Schur BO.
+    - Plain ``BatchLoss`` objectives and black-box callables run the warped scalar GP.
+
+    Parameters
+    ----------
+    loss:
+        A :class:`~mufold.design.StructureDesignLoss`, ``Combination`` of losses, ``BatchLoss``,
+        :class:`~mufold.design.bo.TelemetryEvaluator`, or callable ``(x[B, L, 20], *, key) -> (values[B], aux)``.
+    x:
+        Optional initial batch ``[B, L, 20]`` (one-hot or soft simplex probabilities). Required when
+        ``fixed_mask`` marks any fixed positions; otherwise sampled from the UniRef50 background.
+    n_steps:
+        Number of optimization iterations after step 0 (evaluates ``(n_steps + 1) * B`` sequences).
+    key:
+        JAX PRNG key seeding both surrogate sampling and objective evaluation.
+    length:
+        Design sequence length ``L``. Inferred automatically from ``x`` or a ``StructureDesignLoss``.
+    batch_size:
+        Number of parallel designs per step when ``x`` is ``None`` (default ``4``).
+    fixed_mask:
+        Optional boolean ``[L]`` or ``[B, L]`` mask marking fixed scaffold positions (shared across
+        the batch). Fixed positions retain their initial one-hot identities even if ``letter_mask``
+        forbids that residue at designed positions (e.g. conserved VHH framework cysteines).
+    letter_mask:
+        Optional boolean ``[20]`` mask forbidding amino acids (in ``AMINO_ACIDS`` order) at free positions.
+    config:
+        Optional :class:`BOConfig` overriding kernel, Gibbs solver, MPNN, or gradient hyperparameters.
+    pareto:
+        When ``True`` (default), optimize multi-channel objectives as an $M$-objective Pareto frontier.
+        Set ``False`` to optimize the scalarized weighted sum as a single objective.
+    use_gradients:
+        Convenience override for ``config.use_gradients``. ``False`` (default) runs purely
+        derivative-free BO; ``True`` enables self-calibrating Hermite gradient conditioning and
+        adaptive Soft-to-Hard continuation on differentiable models.
+    trajectory_fn:
+        Optional callback ``(metrics_dict, evaluated_x) -> Any`` recorded after each step.
+    stop_fn:
+        Optional early-stopping predicate ``(metrics_dict, evaluated_x) -> bool``.
+    max_wall_s:
+        Optional wall-clock budget in seconds; stops cleanly after the step that reaches it.
+
+    Returns
+    -------
+    BOResult
+        Contains ``best_one_hot``, ``best_tokens``, ``best_sequence``, ``best_loss``,
+        ``final_batch``, ``history_best``, ``pareto_front`` (non-empty in Pareto mode), and timing.
+    """
     if isinstance(n_steps, bool) or not isinstance(n_steps, int) or n_steps < 0:
         raise ValueError("n_steps must be a nonnegative integer")
-    if mode not in ("auto", "pareto", "sfp", "scalar"):
-        raise ValueError(f"mode must be 'auto', 'pareto', 'sfp', or 'scalar', got {mode!r}")
+    if not isinstance(pareto, bool):
+        raise ValueError("pareto must be a boolean")
     if max_wall_s is not None and (not np.isfinite(max_wall_s) or max_wall_s <= 0.0):
         raise ValueError("max_wall_s must be positive and finite, or None")
 
@@ -1887,6 +2054,6 @@ def bayesian_optimize(
         fixed_mask=fixed_mask,
         letter_mask=letter_mask,
         cfg=cfg,
-        mode=mode,
+        pareto=pareto,
     )
     return runner.run(trajectory_fn=trajectory_fn, stop_fn=stop_fn, max_wall_s=max_wall_s)

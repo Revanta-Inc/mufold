@@ -226,6 +226,23 @@ More building blocks in `mufold.design`:
 - **Confidence & geometry terms:** Compose `PLDDTLoss`, `IPTMLoss`, `BinderTargetIPTM`, `IPSAE`, `BinderTargetPAE`, `WithinBinderPAE`, `pTMEnergy`, `ConfidenceScoredDesignLoss`, `HelixLoss`, `StrandLoss`, and `DistogramRadiusOfGyration`.
 - **Standalone differentiable signals:** Optimize directly against binding affinity in [`mufold.models.nesso1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/nesso1/README.md) (`affinity_of_sequence`), ESM-C sparse autoencoder features in `mufold.models.esmc` (`EsmcDesigner`), or pH-switch electrostatics in [`mufold.models.proton_potts`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/proton_potts/README.md) (`AcidOnLoss`).
 
+### Bayesian sequence optimization (`bayesian_optimize`)
+
+When you want discrete sequence optimization directly on one-hot sequences — either purely derivative-free (`use_gradients=False`, avoiding backprop through diffusion/LM trunks) or gradient-accelerated with adaptive soft-to-hard continuation (`use_gradients=True`) — swap `optimize_then_sharpen` for `bayesian_optimize` using the exact same `loss`:
+
+```python
+from mufold.design import bayesian_optimize
+
+# Derivative-free Pareto BO (fold vs interface, or multi-state cross-species / off-target)
+res = bayesian_optimize(loss, n_steps=60, batch_size=4, key=jax.random.key(0))
+print(res.best_sequence, res.best_loss, len(res.pareto_front))
+
+# Gradient-accelerated adaptive Soft-to-Hard BO on differentiable models (Boltz-2, Mol-1, OpenDDE)
+res_grad = bayesian_optimize(loss, n_steps=60, batch_size=4, key=jax.random.key(0), use_gradients=True)
+```
+
+`bayesian_optimize` accepts any `StructureDesignLoss`, `Combination` (including cross-species `human + cyno` or negative design with `OffTargetIPTM`), `BatchLoss`, or custom callable, and shares `fixed_mask` and `letter_mask` semantics with `batched_simplex_APGM`. Pass `pareto=False` to optimize the scalarized weighted sum as a single objective.
+
 ### Generative design & trajectory search (RFD4, MPNN, BioEmu2)
 
 For backbone-first binder generation, `mufold.models.rfd4` generates conditioned all-atom complexes and composes directly with `mufold.models.mpnn` and `mufold.design.beam_search` in the same process:

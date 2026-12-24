@@ -20,12 +20,27 @@ from mufold.design.optimizers import COMPILER_OPTIONS, batch_value_and_grad
 from mufold.design.outputs import OutputRequirements
 
 __all__ = [
+    "ObjectiveStructure",
     "ScalarLossAdapter",
     "StructureTelemetryAdapter",
     "TelemetryBatch",
     "TelemetryEvaluator",
     "adapt_objective",
+    "infer_objective_structure",
 ]
+
+
+@dataclass(frozen=True)
+class ObjectiveStructure:
+    """Statically declared channel structure of a ``StructureDesignLoss`` or ``Combination``."""
+
+    has_per_residue: bool
+    has_fold: bool
+    n_interface_states: int  # 0 for monomer, 1 for single binder, S >= 2 for multi-state / off-target
+
+    @property
+    def n_channels(self) -> int:
+        return (1 if self.has_fold else 0) + self.n_interface_states
 
 
 @dataclass(frozen=True)
@@ -57,7 +72,22 @@ class TelemetryEvaluator(Protocol):
 
 
 def _is_mpnn_recovery(term: OutputLoss) -> bool:
-    return callable(getattr(term, "recovery_target_and_log_probs", None))
+    if not callable(getattr(term, "recovery_target_and_log_probs", None)):
+        return False
+    mro = type(term).__mro__
+    rec_cls = next((c for c in mro if "recovery_target_and_log_probs" in c.__dict__), None)
+    call_cls = next((c for c in mro if "__call__" in c.__dict__), OutputLoss)
+    return rec_cls is not None and mro.index(rec_cls) <= mro.index(call_cls)
+
+
+def _uses_per_residue_score(term: OutputLoss) -> bool:
+    """True when ``per_residue_score`` is defined at least as specifically as ``__call__``."""
+    mro = type(term).__mro__
+    pr_cls = next((c for c in mro if "per_residue_score" in c.__dict__), OutputLoss)
+    if pr_cls is OutputLoss:
+        return False
+    call_cls = next((c for c in mro if "__call__" in c.__dict__), OutputLoss)
+    return mro.index(pr_cls) <= mro.index(call_cls)
 
 
 def _leaf_terms(term: OutputLoss) -> list[OutputLoss]:
@@ -164,7 +194,11 @@ class _TelemetryOutputLoss(OutputLoss):
             mpnn_t, mpnn_lp = target.astype(jnp.float32), log_probs.astype(jnp.float32)
             mpnn_w = jnp.asarray(weight, dtype=jnp.float32)
         else:
-            val, metrics, per_res = term.per_residue_score(sequence, output, key=key)
+            if _uses_per_residue_score(term):
+                val, metrics, per_res = term.per_residue_score(sequence, output, key=key)
+            else:
+                val, metrics = term(sequence, output, key=key)
+                per_res = None
             channel = term.channel
 
         w_val = (weight * val).astype(jnp.float32)
@@ -304,9 +338,14 @@ class StructureTelemetryAdapter:
         )
         extra = OutputRequirements(distogram=distogram_cheap, plddt_token=base_req.structure and cap.plddt_token)
         self.wrapped_terms = _TelemetryOutputLoss(base=loss.terms, extra_requirements=extra)
-        self.has_per_residue = any(
-            type(t).per_residue_score is not OutputLoss.per_residue_score or _is_mpnn_recovery(t)
-            for t in _leaf_terms(loss.terms)
+        leaves = _leaf_terms(loss.terms)
+        self.has_per_residue = any(_uses_per_residue_score(t) or _is_mpnn_recovery(t) for t in leaves)
+        has_fold = any(t.channel == "fold" or _is_mpnn_recovery(t) for t in leaves)
+        has_iface = any(t.channel == "interface" for t in leaves)
+        self.structure = ObjectiveStructure(
+            has_per_residue=self.has_per_residue,
+            has_fold=has_fold,
+            n_interface_states=1 if has_iface else 0,
         )
 
     def __call__(
@@ -411,6 +450,12 @@ class _CombinedTelemetryAdapter:
         self.with_grad = with_grad
         self.weights = [float(w) for w in combo.weights]
         self.adapters = [adapt_objective(term, with_grad=with_grad) for term in combo.terms]
+        sub_structs = [s for a in self.adapters if (s := infer_objective_structure(a)) is not None]
+        self.structure = ObjectiveStructure(
+            has_per_residue=any(s.has_per_residue for s in sub_structs),
+            has_fold=any(s.has_fold for s in sub_structs),
+            n_interface_states=sum(s.n_interface_states for s in sub_structs),
+        )
 
     def __call__(
         self,
@@ -425,6 +470,7 @@ class _CombinedTelemetryAdapter:
         total = np.zeros((B,), dtype=np.float64)
         per_res = fold_pr = iface_pr = fold_tot = iface_tot = contacts = plddt = mpnn_t = mpnn_lp = grad_acc = None
         mpnn_w, aux, state_tots, state_prs, state_pos = 0.0, {}, [], [], 0
+        fold_offset = 1 if self.structure.has_fold else 0
 
         def _acc(cur: np.ndarray | None, val: np.ndarray | None, w: float) -> np.ndarray | None:
             if val is None:
@@ -433,13 +479,27 @@ class _CombinedTelemetryAdapter:
 
         for i, (adapter, w) in enumerate(zip(self.adapters, self.weights, strict=True)):
             sub_keys = jax.vmap(lambda k, idx=i: jax.random.fold_in(k, idx))(key)
-            is_struct = isinstance(adapter, (StructureTelemetryAdapter, _CombinedTelemetryAdapter))
-            if is_struct:
+            sub_struct: ObjectiveStructure | None = None
+            if isinstance(adapter, (StructureTelemetryAdapter, _CombinedTelemetryAdapter)):
+                sub_struct = adapter.structure
+                n_sub_if = sub_struct.n_interface_states
                 cw = channel_weights
-                if cw is not None and cw.shape[-1] > 2 and (1 + state_pos) < cw.shape[-1]:
-                    cw = jnp.stack([cw[:, 0], cw[:, 1 + state_pos]], axis=1)
-                batch = adapter(x, key=sub_keys, channel_weights=cw, compute_grad=want_grad)
-                state_pos += 1
+                if cw is not None:
+                    w_fold = cw[:, 0] if self.structure.has_fold else jnp.zeros((B,), dtype=jnp.float32)
+                    if n_sub_if == 0:
+                        cw_sub = jnp.stack([w_fold, jnp.zeros((B,), dtype=jnp.float32)], axis=1)
+                    elif isinstance(adapter, StructureTelemetryAdapter):
+                        idx_if = min(fold_offset + state_pos, cw.shape[-1] - 1)
+                        cw_sub = jnp.stack([w_fold, cw[:, idx_if]], axis=1)
+                    else:
+                        end_if = min(fold_offset + state_pos + n_sub_if, cw.shape[-1])
+                        cols = [w_fold] if sub_struct.has_fold else []
+                        cols.extend(cw[:, c] for c in range(fold_offset + state_pos, end_if))
+                        cw_sub = jnp.stack(cols, axis=1) if cols else cw
+                else:
+                    cw_sub = None
+                batch = adapter(x, key=sub_keys, channel_weights=cw_sub, compute_grad=want_grad)
+                state_pos += n_sub_if
             elif isinstance(adapter, ScalarLossAdapter):
                 batch = adapter(x, key=sub_keys, compute_grad=want_grad)
             else:
@@ -452,7 +512,7 @@ class _CombinedTelemetryAdapter:
             iface_pr = _acc(iface_pr, batch.interface_per_residue, w)
             fold_tot = _acc(fold_tot, batch.fold_total, w)
             iface_tot = _acc(iface_tot, batch.interface_total, w)
-            if is_struct and (batch.interface_total is not None or batch.interface_per_residue is not None):
+            if sub_struct is not None and sub_struct.n_interface_states > 0:
                 if batch.state_interfaces is not None:
                     for s_k in range(batch.state_interfaces.shape[1]):
                         state_tots.append(w * batch.state_interfaces[:, s_k])
@@ -483,7 +543,7 @@ class _CombinedTelemetryAdapter:
                     if mpnn_lp is not None and batch.mpnn_log_probs is not None:
                         mpnn_lp = (mpnn_w * mpnn_lp + eff_w * batch.mpnn_log_probs) / max(new_w, 1e-8)
                     mpnn_w = new_w
-            if batch.grad is not None and (channel_weights is None or is_struct):
+            if batch.grad is not None and (channel_weights is None or sub_struct is not None):
                 wg = (w * batch.grad).astype(np.float32)
                 grad_acc = wg if grad_acc is None else grad_acc + wg
 
@@ -529,6 +589,13 @@ def adapt_objective(loss: Any, *, with_grad: bool = False) -> TelemetryEvaluator
     if callable(loss):
         return ScalarLossAdapter(loss, with_grad=with_grad)
     raise TypeError(f"unsupported objective type {type(loss).__name__!r}")
+
+
+def infer_objective_structure(adapter: Any) -> ObjectiveStructure | None:
+    """Return statically declared channel structure for ``StructureTelemetryAdapter`` / combinations, else ``None``."""
+    if isinstance(adapter, (StructureTelemetryAdapter, _CombinedTelemetryAdapter)):
+        return adapter.structure
+    return None
 
 
 def infer_design_length(loss: Any) -> int | None:

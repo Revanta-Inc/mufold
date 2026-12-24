@@ -109,12 +109,17 @@ def hypervolume_2d(front_objs: np.ndarray, ref_point: np.ndarray) -> float:
 
 
 def compute_objective_scales(objs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return robust ``(lo[M], scale[M], ref[M])`` for scale-invariant Pareto normalization."""
+    """Return robust ``(lo[M], scale[M], ref[M])`` for scale-invariant Pareto normalization.
+
+    Constant objectives have ``scale[c] == 0.0`` so downstream weighting can ignore them cleanly.
+    """
     arr = np.asarray(objs, dtype=np.float64)
     lo = np.min(arr, axis=0)
     q25, q75, q90 = np.percentile(arr, 25, axis=0), np.percentile(arr, 75, axis=0), np.percentile(arr, 90, axis=0)
-    scale = np.maximum(np.maximum(q75 - q25, 0.5 * (q90 - lo)), 1e-12)
-    return lo, scale, q90 + 0.25 * scale
+    span = np.ptp(arr, axis=0)
+    raw_scale = np.maximum(q75 - q25, 0.5 * (q90 - lo))
+    scale = np.where(span > 0.0, np.maximum(raw_scale, 1e-12 * np.maximum(span, 1e-12)), 0.0)
+    return lo, scale, q90 + 0.25 * np.maximum(scale, 1e-12)
 
 
 def normalize_objectives(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.ndarray:
@@ -129,26 +134,50 @@ def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
 def sample_pareto_slot_weights(
     B: int, rng: np.random.Generator, *, scales: np.ndarray, step: int = 0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(raw_ch_weights[B, M], norm_weights[B, M])`` for scale-invariant M-objective Pareto."""
-    s_safe = np.maximum(np.asarray(scales, dtype=np.float64), 1e-12)
-    M = len(s_safe)
-    norm_w = np.zeros((B, M), dtype=np.float64)
-    w_min = 0.05 / max(M - 1, 1)
+    """Return ``(raw_ch_weights[B, M], norm_weights[B, M])`` for scale-invariant M-objective Pareto.
+
+    Constant objectives (relative scale ``<= 1e-10 * max(scales)``) are excluded from the geometric
+    mean and assigned zero weight so they cannot attenuate active objectives. Active weights are
+    normalized so equal-scale active channels carry mean weight ``1.0`` (matching additive scalar
+    and gradient fields).
+    """
+    s_raw = np.maximum(np.asarray(scales, dtype=np.float64), 0.0)
+    M = len(s_raw)
+    s_max = float(np.max(s_raw)) if M > 0 else 0.0
+    active = (s_raw > 0.0) & (s_raw > 1e-10 * s_max)
+    act_idx = np.flatnonzero(active)
+    M_act = len(act_idx)
+
+    if M_act == 0:
+        return np.ones((B, M), dtype=np.float64), np.full((B, M), 1.0 / max(M, 1), dtype=np.float64)
+    if M_act == 1:
+        norm_w = np.zeros((B, M), dtype=np.float64)
+        norm_w[:, act_idx[0]] = 1.0
+        return norm_w.copy(), norm_w
+
+    norm_act = np.zeros((B, M_act), dtype=np.float64)
+    w_min = 0.05 / max(M_act - 1, 1)
     for b in range(B):
         if b == 0:
-            norm_w[b] = np.full(M, 1.0 / M)
+            norm_act[b] = np.full(M_act, 1.0 / M_act)
         elif b == 1:
-            if M == 2:
-                norm_w[b] = (0.08, 0.92)
+            if M_act == 2:
+                norm_act[b] = (0.08, 0.92)
             else:
-                norm_w[b] = np.full(M, 0.15 / (M - 1))
-                norm_w[b, 1 + (step % (M - 1))] = 0.85
+                norm_act[b] = np.full(M_act, 0.15 / (M_act - 1))
+                norm_act[b, 1 + (step % (M_act - 1))] = 0.85
         else:
-            alpha = np.ones(M) if b == 2 else np.concatenate([[0.7], np.full(M - 1, 1.3)])
+            alpha = np.ones(M_act) if b == 2 else np.concatenate([[0.7], np.full(M_act - 1, 1.3)])
             w = np.clip(rng.dirichlet(alpha), w_min, 0.95)
-            norm_w[b] = w / w.sum()
-    geo = float(np.exp(np.mean(np.log(s_safe))))
-    return (norm_w * (geo / s_safe)[None, :]).astype(np.float64), norm_w.astype(np.float64)
+            norm_act[b] = w / w.sum()
+
+    s_act = s_raw[act_idx]
+    geo = float(np.exp(np.mean(np.log(s_act))))
+    norm_w = np.zeros((B, M), dtype=np.float64)
+    raw_w = np.zeros((B, M), dtype=np.float64)
+    norm_w[:, act_idx] = norm_act
+    raw_w[:, act_idx] = float(M_act) * norm_act * (geo / s_act)[None, :]
+    return raw_w, norm_w
 
 
 @dataclass
@@ -501,12 +530,22 @@ class IncumbentTracker:
         return seq_hash_pair(seq_pad, self.L) in self.by_hash
 
     def rank_ucb_inc(
-        self, pred_mean_train_raw: np.ndarray, pred_std_train_raw: np.ndarray, sigma_obs_raw: float
+        self,
+        pred_mean_train_raw: np.ndarray,
+        pred_std_train_raw: np.ndarray,
+        sigma_obs_raw: float,
+        active_seqs_pad: np.ndarray | None = None,
     ) -> list[tuple[float, float, int, tuple[int, int], np.ndarray]]:
         T = len(pred_mean_train_raw)
+        idx_by_hash: dict[tuple[int, int], list[int]] = {}
+        if active_seqs_pad is not None:
+            for t in range(T):
+                idx_by_hash.setdefault(seq_hash_pair(active_seqs_pad[t], self.L), []).append(t)
         rows = []
         for h, info in self.by_hash.items():
-            idxs = [idx for idx in info["indices"] if idx < T]
+            idxs = (
+                idx_by_hash.get(h, []) if active_seqs_pad is not None else [idx for idx in info["indices"] if idx < T]
+            )
             if not idxs:
                 continue
             y_bar, n_u = float(np.mean(info["ys"])), len(info["ys"])

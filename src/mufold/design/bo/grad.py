@@ -283,11 +283,12 @@ def propose_grad_step0(
     if len(free_idx) == 0:
         return None
     norms = np.sqrt(np.sum(grads_step0[:, free_idx, :] ** 2, axis=(1, 2)))
-    if float(np.max(norms)) < 1e-15:
+    valid_srcs = np.flatnonzero(norms > 1e-15)
+    if len(valid_srcs) == 0:
         return None
 
     allowed_idx = np.flatnonzero(basis.allowed_mask)
-    order = np.argsort(ys_step0)
+    order = valid_srcs[np.argsort(ys_step0[valid_srcs])]
     best_b = int(order[0])
     fracs = [0.06, 0.12, 0.18, 0.24]
     next_seqs = np.zeros((B, L_pad), dtype=np.int32)
@@ -295,9 +296,9 @@ def propose_grad_step0(
     for slot in range(B):
         if slot_srcs is not None:
             src = int(slot_srcs[slot])
-            g_src = grads_step0[slot] if norms[slot] > 1e-15 else grads_step0[src]
+            g_src = grads_step0[slot] if (slot < len(norms) and norms[slot] > 1e-15) else grads_step0[src]
         else:
-            src = int(order[1]) if (slot == 2 and B >= 3 and norms[int(order[1])] > 1e-15) else best_b
+            src = int(order[1]) if (slot == 2 and len(order) >= 2 and B >= 3) else best_b
             g_src = grads_step0[src]
         anc = seqs_step0[src].copy()
         g = g_src.astype(np.float64)
