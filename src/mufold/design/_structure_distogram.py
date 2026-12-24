@@ -629,7 +629,7 @@ class TargetTemplateRMSD(OutputLoss):
 
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
         rmsd = self._rmsd(output)
         return rmsd, self.tolerance, {self.label: rmsd}
 

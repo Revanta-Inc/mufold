@@ -76,7 +76,7 @@ class WithinBinderPAE(_ConfidenceLoss):
 
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
         _, metrics, _ = self.per_residue_score(sequence, output, key=key)
         return metrics["bb_pae"], self.target, metrics
 
@@ -278,7 +278,7 @@ class OffTargetIPTM(_ConfidenceLoss):
 
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
         score = _binder_target_iptm(output)
         return score, self.ceiling, {"off_target_iptm": score}
 

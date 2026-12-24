@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -282,12 +282,13 @@ class OutputLoss(eqx.Module):
 
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
-        """Unhinged ``(raw, upper, metrics)`` of a term whose value is ``relu(raw - upper)``, or None.
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        """Unhinged ``(raw, upper, metrics)``, for a term to define when its value is ``relu(raw - upper)``.
 
-        ``bayesian_optimize`` models ``raw`` with a constraint GP instead of fitting the hinge as an objective.
+        ``bayesian_optimize`` then models ``raw`` with a constraint GP instead of fitting the hinge as an objective,
+        unless `is_guardrail` is false.
         """
-        return None
+        raise NotImplementedError
 
     @property
     def is_guardrail(self) -> bool:
@@ -423,7 +424,7 @@ class OutputConstraint(_NestedOutputLoss):
     ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
         if has_constraint_spec(self.term):
             # relu(raw - inner) <= upper exactly when raw <= inner + upper, for upper >= 0.
-            raw, inner, metrics = cast(tuple, self.term.constraint_spec(sequence, output, key=key))
+            raw, inner, metrics = self.term.constraint_spec(sequence, output, key=key)
             return raw, inner + self.upper, metrics
         value, metrics = self.term(sequence, output, key=key)
         return value, self.upper, metrics
@@ -431,6 +432,10 @@ class OutputConstraint(_NestedOutputLoss):
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         raw, upper, metrics = self.constraint_spec(sequence, output, key=key)
         return jax.nn.relu(raw - upper), metrics
+
+    def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
+        # Only a combination records the term's loss beside its metrics.
+        return metrics["loss"] <= 0 if "loss" in metrics else None
 
 
 def largest(x: jax.Array, k: int) -> jax.Array:

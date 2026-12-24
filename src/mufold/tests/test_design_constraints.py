@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 
 from mufold.design import (
+    BigramExcess,
     BinderTargetContact,
     BinderTargetIPTM,
     Constraint,
+    DistogramCE,
     EvaluationOptions,
     GradientPolicy,
     OffTargetIPTM,
@@ -121,7 +123,7 @@ def test_constraint_rejects_bounds_and_nestings_that_would_hide_the_metric():
         Constraint(Constraint(PLDDTLoss(), upper=0.0), upper=0.0)
     with pytest.raises(ValueError, match="constrain each term"):
         Constraint(PLDDTLoss() + OffTargetIPTM(0.3), upper=0.0)
-    with pytest.raises(ValueError, match="constrain each loss"):
+    with pytest.raises(ValueError, match="constrain each term"):
         Constraint(ResidueFraction(0) + Constraint(ResidueFraction(1), upper=0.1), upper=0.0)
     with pytest.raises(ValueError, match="finite scalar"):
         Constraint(PLDDTLoss(), upper=float("nan"))
@@ -320,3 +322,151 @@ def test_constraint_only_losses_have_no_objective():
     rewrapped = adapt_objective(adapter, with_grad=True)
     assert rewrapped.constraint_names == ("OffTargetIPTM",)
     assert isinstance(OffTargetIPTM(0.1), OutputLoss)
+
+
+def test_the_weight_of_a_whole_state_decides_what_its_guardrails_are():
+    on = ConfidentAdapter(PLDDTLoss() + BinderTargetContact(), evaluation=ONE_SAMPLE)
+    off = ConfidentAdapter(OffTargetIPTM(0.05), evaluation=ONE_SAMPLE)
+    assert adapt_objective(on + 0.5 * off).constraint_names == ("OffTargetIPTM",)
+    x, keys = one_hot_inputs()
+    for weight in (0.0, -1.0):
+        loss = on + weight * off
+        adapter = adapt_objective(loss)
+        assert adapter.constraint_names == ()
+        np.testing.assert_allclose(adapter(x, key=keys).total, loss(x, key=keys)[0], rtol=1e-5)
+        explicit = ConfidentAdapter(PLDDTLoss() + Constraint(BinderTargetIPTM(), upper=0.0), evaluation=ONE_SAMPLE)
+        for state in (explicit, StraightThrough(Constraint(ResidueFraction(), upper=0.1))):
+            with pytest.raises(ValueError, match="positive weight"):
+                adapt_objective(on + weight * state)
+
+
+class OwnEvaluation(ConfidentAdapter):
+    def evaluate_one(self, sequence, *, key, coordinates=None):
+        return super().evaluate_one(sequence, key=key, coordinates=coordinates)
+
+
+class Doubled(OutputLoss):
+    inner: OutputLoss
+
+    def __call__(self, sequence, output, *, key):
+        value, metrics = self.inner(sequence, output, key=key)
+        return 2 * value, metrics
+
+
+class Shifted(BatchLoss):
+    inner: BatchLoss
+
+    def __call__(self, x, *, key):
+        values, aux = self.inner(x, key=key)
+        return values + 1, aux
+
+
+def test_constraints_that_cannot_be_read_are_refused():
+    held = PLDDTLoss() + Constraint(BinderTargetIPTM(), upper=-0.9)
+    plain = ConfidentAdapter(PLDDTLoss(), evaluation=ONE_SAMPLE)
+    for loss in (
+        OwnEvaluation(held, evaluation=ONE_SAMPLE),
+        plain + OwnEvaluation(held, evaluation=ONE_SAMPLE),
+        ConfidentAdapter(Doubled(Constraint(BinderTargetIPTM(), upper=-0.9)) + PLDDTLoss(), evaluation=ONE_SAMPLE),
+        Shifted(Constraint(ResidueFraction(), upper=0.1)),
+        plain + Constraint(Shifted(Constraint(ResidueFraction(), upper=0.1)), upper=0.1),
+    ):
+        with pytest.raises(ValueError, match="cannot read the Constraint inside"):
+            adapt_objective(loss)
+    # A guardrail there is a hinge objective, as for any overridden __call__, and other losses are left alone.
+    own = OwnEvaluation(PLDDTLoss() + OffTargetIPTM(0.1), evaluation=ONE_SAMPLE)
+    for loss in (own, Shifted(ResidueFraction())):
+        assert not getattr(adapt_objective(loss), "constraint_names", ())
+    assert adapt_objective(plain + Constraint(own, upper=0.3)).constraint_names == ("OwnEvaluation",)
+
+
+def test_a_value_on_the_bound_is_feasible():
+    x = jax.nn.one_hot(jnp.array([[0] * 3 + [1] * 7]), 20)
+    loss = Constraint(ResidueFraction(0), upper=0.3)
+    telemetry = adapt_objective(loss, with_grad=True)(x, key=KEY[None], penalty_weights=jnp.ones(1))
+    assert float(loss(x, key=KEY[None])[0][0]) == 0
+    assert telemetry.constraint_values[0, 0] <= telemetry.constraint_upper[0]
+    assert telemetry.penalty[0] == 0
+    np.testing.assert_array_equal(telemetry.grad, 0)
+
+
+def test_scaled_losses_cannot_average_a_violation_away():
+    member = ConfidentAdapter(PLDDTLoss(), evaluation=ONE_SAMPLE)
+    pool = PooledDistogramLoss((member, member), names=("a", "b"), output_loss=BinderTargetContact())
+    sampled = ConfidentAdapter(PLDDTLoss(), evaluation=EvaluationOptions(num_samples=3, batch_size=None))
+    for loss in (1.0 * pool, StraightThrough(StraightThrough(1.0 * pool)), 2.0 * sampled, member + sampled):
+        with pytest.raises(ValueError, match="mean over its samples and models"):
+            Constraint(loss, upper=0.0)
+    with pytest.raises(ValueError, match="inside PooledDistogramLoss"):
+        Constraint(StraightThrough(StraightThrough(pool)), upper=0.0)
+    Constraint(sampled, upper=0.0)
+    Constraint(2.0 * member, upper=0.0)
+
+
+@pytest.mark.parametrize("mode", ["distribution", "loss"])
+@pytest.mark.parametrize("num_samples", [1, 2])
+def test_pool_metrics_match_the_plain_loss_for_bare_constraints(mode, num_samples):
+    evaluation = EvaluationOptions(num_samples=num_samples, batch_size=None)
+    member = ConfidentAdapter(PLDDTLoss(), evaluation=evaluation)
+    x, keys = one_hot_inputs()
+    for terms in (
+        {"output_loss": Constraint(BinderTargetContact(), upper=1.0), "member_loss": OffTargetIPTM(0.0)},
+        {"output_loss": Constraint(BigramExcess(), upper=0.0)},
+    ):
+        pool = PooledDistogramLoss((member, member), names=("a", "b"), weights=(0.3, 0.7), mode=mode, **terms)
+        values, aux = pool(x, key=keys)
+        assert float(np.max(values)) > 0
+        telemetry = adapt_objective(pool)(x, key=keys)
+        jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-5, atol=1e-6), telemetry.aux, aux)
+        np.testing.assert_array_equal(telemetry.total, 0)
+        np.testing.assert_allclose(telemetry.penalty, values, rtol=1e-5)
+
+
+def test_hinges_inside_a_constrained_sum_are_refused():
+    for terms in (2.0 * WithinBinderPAE(17.0), PLDDTLoss() + WithinBinderPAE(6.0)):
+        with pytest.raises(ValueError, match="hide the metric"):
+            Constraint(terms, upper=0.5)
+        with pytest.raises(ValueError, match="hide the metric"):
+            Constraint(ConfidentAdapter(terms, evaluation=ONE_SAMPLE), upper=0.5)
+    # Nothing is hidden where the bound is zero.
+    Constraint(PLDDTLoss() + 0.1 * TargetTemplateRMSD(jnp.zeros((2, 3))), upper=0.5)
+
+
+def test_pair_restraint_floor_applies_to_the_built_in_loss_only():
+    class Raw(PairContacts):
+        def __call__(self, sequence, output, *, key):
+            value, metrics = super().__call__(sequence, output, key=key)
+            return value - 1.0, metrics
+
+    class Unfloored(PairContacts):
+        def _per_pair_loss(self, log_event):
+            return -log_event
+
+    for kind in (Raw, Unfloored):
+        Constraint(kind([[0, 2]], cutoff=8.0), upper=0.0)
+
+
+def test_pooled_constraints_reject_mixed_bin_layouts():
+    member = ConfidentAdapter(PLDDTLoss(), evaluation=ONE_SAMPLE)
+    target = jnp.zeros(81).at[3].set(1.0)
+    for other in (PLDDTLoss(), BigramExcess()):
+        with pytest.raises(ValueError, match="pooled DistogramCE"):
+            PooledDistogramLoss(
+                (member, member),
+                names=("a", "b"),
+                output_loss=Constraint(DistogramCE(target=target) + other, upper=1.0),
+            )
+
+
+def test_contacts_come_from_the_first_state_with_an_objective():
+    class SequenceScore(OutputLoss):
+        def __call__(self, sequence, output, *, key):
+            value = sequence[:, 3].mean()
+            return value, {"score": value}
+
+    x, keys = one_hot_inputs()
+    scored = ConfidentAdapter(SequenceScore() + Constraint(PLDDTLoss(), upper=0.0), evaluation=ONE_SAMPLE)
+    other = ConfidentAdapter(BinderTargetContact(), evaluation=ONE_SAMPLE)
+    adapter = adapt_objective(scored + other)
+    first = adapter.adapters[0](x, key=jax.vmap(lambda k: jax.random.fold_in(k, 0))(keys))
+    np.testing.assert_array_equal(adapter(x, key=keys).contacts, first.contacts)

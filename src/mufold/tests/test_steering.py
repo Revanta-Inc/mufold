@@ -11,6 +11,7 @@ import pytest
 from mufold import AtomArray
 from mufold.design import (
     BinderTargetContact,
+    Constraint,
     DistogramCE,
     ESMFoldInterContact,
     PairContacts,
@@ -363,6 +364,17 @@ def test_satisfied_round_advances_and_rechecks_after_the_carry_changes():
     assert 0 < report.steps <= 4
     assert len(report.loss_curve) <= 5
     np.testing.assert_array_equal(out.carry.s, initial.carry.s + config.extra_passes)
+
+
+def test_a_constrained_restraint_is_steered_until_its_bound_holds():
+    adapter, initial = fixture(gain=1.0)
+    term = PairContacts([[0, 2]], cutoff=5.0, target_probability=0.99)
+    config = SteeringConfig(steps=16)
+    _, free = steer(adapter, initial, term, key=jax.random.key(0), config=config)
+    _, held = steer(adapter, initial, 1.0 * Constraint(term, upper=0.5), key=jax.random.key(0), config=config)
+    assert free.loss_at_zero_offset > 0.5
+    assert held.loss_before_release == 0
+    assert held.steps < free.steps
 
 
 def test_entropy_and_chain_weights_use_only_valid_pairs_and_preserve_scale():

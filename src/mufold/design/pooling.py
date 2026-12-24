@@ -293,9 +293,13 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
 
     for path, term, weight in _leaves(loss):
         # A constraint goes where the terms it bounds go, or to the members when they disagree.
-        inner = _leaves(term.term, weight=weight) if isinstance(term, OutputConstraint) else [(path, term, weight)]
-        kinds = {route(leaf, leaf_weight) for _, leaf, leaf_weight in inner}
-        routes[kinds.pop() if len(kinds) == 1 else "member"].append(path)
+        held = _leaves(term.term, weight=weight) if isinstance(term, OutputConstraint) else [(path, term, weight)]
+        inner = [(leaf, route(leaf, leaf_weight)) for _, leaf, leaf_weight in held]
+        kinds = {kind for _, kind in inner}
+        chosen = kinds.pop() if len(kinds) == 1 else "member"
+        if chosen == "member" and any(isinstance(leaf, DistogramCE) for leaf, _ in inner):
+            raise ValueError("a Constraint cannot add a pooled DistogramCE to terms that read each member's own output")
+        routes[chosen].append(path)
     return {name: tuple(paths) for name, paths in routes.items()}, binder_length
 
 

@@ -261,7 +261,7 @@ print(res.feasible, dict(zip(res.constraint_names, res.constraint_values)))
 ```
 
 - A constraint on an `OutputLoss` reads the structure its neighbours are scored on, with no extra folding pass. Wrap a `BatchLoss` to constrain another complex or a standalone scorer.
-- Each constraint gets its own Gaussian process on the raw metric and stays out of the objectives. `OffTargetIPTM`, and `TargetTemplateRMSD` with a positive `tolerance`, act as constraints without being wrapped. Their weights no longer matter here.
+- Each constraint gets its own Gaussian process on the raw metric and stays out of the objectives. `OffTargetIPTM`, and `TargetTemplateRMSD` with a positive `tolerance`, act as constraints without being wrapped. A constraint's weight must be positive and is otherwise ignored; a guardrail with a zero or negative weight stays an ordinary objective.
 - A design is feasible when every diffusion sample, pooled model and repeat evaluation of it meets every bound. The result is the best feasible design, or the least violating one with `res.feasible == False` if none was found.
 - Under `batched_simplex_APGM` the same term is the hinge `relu(term - upper)`, scaled by its weight.
 
