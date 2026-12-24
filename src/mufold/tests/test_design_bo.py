@@ -858,7 +858,7 @@ def test_pareto_small_scale_invariance_and_incumbent_tracker_no_double_count():
 
 def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
     from mufold.design import DistogramIPTMProxy, PooledDistogramLoss
-    from mufold.design.bo.telemetry import ScalarLossAdapter, adapt_objective
+    from mufold.design.bo.telemetry import PooledTelemetryAdapter, adapt_objective
 
     # 1) adapt_objective re-wraps pre-wrapped adapters when with_grad differs.
     base_loss = TinyAdapter(
@@ -875,10 +875,10 @@ def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
     assert telem.interface_total is not None
     assert float(np.max(np.abs(telem.interface_total))) > 0.0
 
-    # 2) PooledDistogramLoss (overrides evaluate_one) falls back to ScalarLossAdapter instead of crashing.
+    # 2) PooledDistogramLoss adapts via PooledTelemetryAdapter (not ScalarLossAdapter).
     pooled = PooledDistogramLoss((base_loss, base_loss), names=("m0", "m1"), output_loss=WithinBinderContact())
     adapted_pooled = adapt_objective(pooled, with_grad=False)
-    assert isinstance(adapted_pooled, ScalarLossAdapter)
+    assert isinstance(adapted_pooled, PooledTelemetryAdapter)
 
     # 3) Plain callable with with_grad=True is not double-evaluated on subsequent steps.
     calls = 0
@@ -1612,7 +1612,9 @@ def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
         @property
         def capabilities(self):
             return OutputCapabilities(
-                OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt_token=True, pae_logits=True)
+                OutputRequirements(
+                    distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
+                )
             )
 
         def output(self, state, coordinates, *, requirements):
@@ -1620,7 +1622,8 @@ def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
             _, s = state
             pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
             pae_bins = jnp.linspace(0.5, 31.5, 8)
-            return replace(out, pae_logits=pae_logits, pae_bins=pae_bins)
+            pae = (jax.nn.softmax(pae_logits, axis=-1) * pae_bins).sum(-1)
+            return replace(out, pae=pae, pae_logits=pae_logits, pae_bins=pae_bins)
 
     # 1) OffTargetIPTM(ceiling=0.99) starts at exact 0.0 on step 0, yet static channel introspection
     #    must still select 3-objective Pareto (Fold, On-target, Off-target).
@@ -1754,3 +1757,282 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
     )
     proposed, _ = runner._propose_batch(surr, scout_seq_pad=None, step=2)
     np.testing.assert_array_equal(proposed[2, : runner.L], verify_target[: runner.L])
+
+
+def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
+    from dataclasses import replace
+
+    from mufold.design import (
+        IPSAE,
+        BinderPTMLoss,
+        IPTMLoss,
+        OutputCapabilities,
+        OutputRequirements,
+    )
+
+    class _TinyPaeAdapter(TinyAdapter):
+        @property
+        def capabilities(self):
+            return OutputCapabilities(
+                OutputRequirements(
+                    distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
+                )
+            )
+
+        def output(self, state, coordinates, *, requirements):
+            out = super().output(state, coordinates, requirements=requirements)
+            _, s = state
+            pae_logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
+            pae_bins = jnp.linspace(0.5, 31.5, 8)
+            pae = (jax.nn.softmax(pae_logits, axis=-1) * pae_bins).sum(-1)
+            return replace(out, pae=pae, pae_logits=pae_logits, pae_bins=pae_bins)
+
+    # 1) Pure-scalar Pareto (BinderPTMLoss + IPSAE): has_per_residue=False, still resolves to "pareto"
+    #    and runs independent per-channel scalar GPs cleanly.
+    pure_scalar_pareto = _TinyPaeAdapter(
+        BinderPTMLoss() + IPSAE(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    res_sp = bayesian_optimize(
+        pure_scalar_pareto,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(41),
+        use_gradients=True,
+        config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+    )
+    assert res_sp.mode == "pareto"
+    assert len(res_sp.pareto_front) >= 1
+    assert np.isfinite(res_sp.best_loss)
+
+    # 2) Mixed Pareto (per-residue PLDDTLoss + scalar IPTMLoss): independent channel residual GP.
+    mixed = _TinyPaeAdapter(
+        PLDDTLoss() + IPTMLoss(),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+    res_mix = bayesian_optimize(
+        mixed,
+        n_steps=4,
+        batch_size=4,
+        key=jax.random.key(43),
+        use_gradients=False,
+        config=_fast_config(enable_layer3_tournament=False),
+    )
+    assert res_mix.mode == "pareto"
+    assert np.isfinite(res_mix.best_loss)
+
+    # 3) Per-channel scalar Pareto + pareto_select="knee" is invariant to rescaling channel 1 by 100x.
+    L, B = 8, 4
+    basis = build_aa_basis(r_epistasis=3)
+    rng = np.random.default_rng(71)
+    t0 = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    t1 = (t0 + 5) % 20
+    phi1 = basis.phi1.astype(np.float64)
+    u0, u1 = phi1[t0], phi1[t1]
+    x_init = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(B, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
+
+    def make_scalar_pareto(c1_scale: float):
+        def eval_fn(x: jax.Array, *, key: jax.Array) -> TelemetryBatch:
+            del key
+            u = np.einsum("bla,ar->blr", np.asarray(x, dtype=np.float64), phi1)
+            f0 = 0.5 * np.mean(np.sum((u - u0[None]) ** 2, axis=-1), axis=-1)
+            f1 = c1_scale * 0.5 * np.mean(np.sum((u - u1[None]) ** 2, axis=-1), axis=-1)
+            return TelemetryBatch(total=f0 + f1, fold_total=f0, interface_total=f1)
+
+        return eval_fn
+
+    res_1x = bayesian_optimize(
+        make_scalar_pareto(1.0),
+        x=x_init,
+        n_steps=6,
+        key=jax.random.key(55),
+        use_gradients=False,
+        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+    )
+    res_100x = bayesian_optimize(
+        make_scalar_pareto(100.0),
+        x=x_init,
+        n_steps=6,
+        key=jax.random.key(55),
+        use_gradients=False,
+        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+    )
+    assert res_1x.mode == "pareto"
+    assert res_100x.mode == "pareto"
+    np.testing.assert_array_equal(res_1x.best_tokens, res_100x.best_tokens)
+
+
+def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_scalar_grad():
+    from dataclasses import replace
+
+    from mufold.design import (
+        BigramExcess,
+        DistogramCE,
+        OutputLoss,
+        PairContacts,
+        PairDistanceRange,
+        UnigramExcess,
+    )
+    from mufold.design._structure_core import _CompositeOutputLoss
+    from mufold.design.bo.telemetry import _TelemetryOutputLoss
+    from mufold.models.proton_potts.loss import AcidOnLoss
+
+    # 1) Every concrete built-in OutputLoss subclass declares an explicit non-"scalar" channel.
+    def _all_subclasses(cls: type[OutputLoss]) -> set[type[OutputLoss]]:
+        out: set[type[OutputLoss]] = set()
+        for sub in cls.__subclasses__():
+            out.add(sub)
+            out.update(_all_subclasses(sub))
+        return out
+
+    builtin_missing = []
+    for sub in _all_subclasses(OutputLoss):
+        mod = sub.__module__
+        if not mod.startswith("mufold.") or ".tests." in mod or sub.__name__.startswith("_"):
+            continue
+        if issubclass(sub, _CompositeOutputLoss) or sub is _TelemetryOutputLoss:
+            continue
+        if sub.channel not in ("fold", "interface", "mpnn", "dynamic"):
+            builtin_missing.append(f"{mod}.{sub.__name__} (channel={sub.channel!r})")
+    assert not builtin_missing, f"Built-in OutputLoss classes missing explicit channel: {builtin_missing}"
+    assert AcidOnLoss.channel == "interface"
+
+    # 2) PairContacts & PairDistanceRange split intra-binder -> fold, binder-target -> interface, and mixed -> both.
+    class _TinyBoundsAdapter(TinyAdapter):
+        def output(self, state, coordinates, *, requirements):
+            out = super().output(state, coordinates, requirements=requirements)
+            return replace(out, distogram_boundaries=jnp.array([4.0, 10.0, 22.0]))
+
+    # binder_rows = [2, 0], target_rows = [1, 3]
+    x, keys = inputs(batch=2)
+    intra_pc = _TinyBoundsAdapter(
+        PairContacts(pairs=[[0, 2]], cutoff=10.0), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
+    )
+    cross_pc = _TinyBoundsAdapter(
+        PairContacts(pairs=[[0, 1]], cutoff=10.0), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
+    )
+    mixed_pr = _TinyBoundsAdapter(
+        PairDistanceRange(pairs=[[0, 2], [2, 3]], min_distance=0.0, max_distance=10.0),
+        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    )
+
+    t_intra = StructureTelemetryAdapter(intra_pc, with_grad=True)(x, key=keys)
+    assert t_intra.fold_per_residue is not None
+    assert t_intra.fold_total is not None
+    assert t_intra.interface_total is not None
+    np.testing.assert_allclose(t_intra.fold_total, t_intra.total, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(t_intra.interface_total, 0.0, atol=1e-6)
+    np.testing.assert_allclose(t_intra.fold_per_residue.mean(-1), t_intra.fold_total, rtol=1e-5, atol=1e-5)
+
+    t_cross = StructureTelemetryAdapter(cross_pc, with_grad=True)(x, key=keys)
+    assert t_cross.interface_per_residue is not None
+    assert t_cross.fold_total is not None
+    assert t_cross.interface_total is not None
+    np.testing.assert_allclose(t_cross.interface_total, t_cross.total, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(t_cross.fold_total, 0.0, atol=1e-6)
+    np.testing.assert_allclose(t_cross.interface_per_residue.mean(-1), t_cross.interface_total, rtol=1e-5, atol=1e-5)
+
+    t_mix = StructureTelemetryAdapter(mixed_pr, with_grad=True)(x, key=keys)
+    assert t_mix.fold_per_residue is not None
+    assert t_mix.interface_per_residue is not None
+    assert t_mix.fold_total is not None
+    assert t_mix.interface_total is not None
+    np.testing.assert_allclose(t_mix.fold_total + t_mix.interface_total, t_mix.total, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(t_mix.fold_per_residue.mean(-1), t_mix.fold_total, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(t_mix.interface_per_residue.mean(-1), t_mix.interface_total, rtol=1e-5, atol=1e-5)
+
+    res_mix_pr = bayesian_optimize(
+        mixed_pr,
+        n_steps=2,
+        batch_size=4,
+        key=jax.random.key(61),
+        use_gradients=True,
+        config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+    )
+    assert res_mix_pr.mode == "pareto"
+
+    # 3) DistogramCE and paratope-scoped BinderTargetContact satisfy mean(per_residue) == loss.
+    ce_target = jnp.full((2, 2, 4), 0.25, dtype=jnp.float32)
+    ce_loss = TinyAdapter(DistogramCE(target=ce_target), evaluation=EvaluationOptions(num_samples=1, batch_size=None))
+    t_ce = StructureTelemetryAdapter(ce_loss, with_grad=True)(x, key=keys)
+    assert t_ce.fold_per_residue is not None
+    np.testing.assert_allclose(t_ce.fold_per_residue.mean(-1), t_ce.total, rtol=1e-5, atol=1e-5)
+
+    para_loss = TinyAdapter(
+        BinderTargetContact(paratope_idx=(0,)), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
+    )
+    t_para = StructureTelemetryAdapter(para_loss, with_grad=False)(x, key=keys)
+    assert t_para.interface_per_residue is not None
+    np.testing.assert_allclose(t_para.interface_per_residue.mean(-1), t_para.total, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(t_para.interface_per_residue[:, 1], 0.0, atol=1e-6)
+
+    # 4) Channel-split gradients are nonzero for UnigramExcess, BigramExcess, DistogramCE, and custom scalar losses.
+    class CustomScalarLoss(OutputLoss):
+        def __call__(self, sequence, output, *, key):
+            del output, key
+            v = jnp.square(sequence[:, 0]).mean()
+            return v, {"custom": v}
+
+    w_fold = jnp.array([[1.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
+    for term in (UnigramExcess(), BigramExcess(), DistogramCE(target=ce_target), CustomScalarLoss()):
+        ad = StructureTelemetryAdapter(
+            TinyAdapter(term, evaluation=EvaluationOptions(num_samples=1, batch_size=None)), with_grad=True
+        )
+        tb = ad(x, key=keys, channel_weights=w_fold)
+        assert tb.grad is not None
+        assert float(np.max(np.abs(tb.grad))) > 1e-6
+
+
+def test_pooled_distogram_and_confidence_scored_telemetry():
+    from dataclasses import replace
+
+    from mufold.design import ConfidenceScoredDesignLoss, PooledDistogramLoss, StructureDesignLoss
+    from mufold.design.bo.telemetry import PooledTelemetryAdapter, adapt_objective, infer_design_length
+
+    class _TinyPoolMember(TinyAdapter):
+        def output(self, state, coordinates, *, requirements):
+            out = super().output(state, coordinates, requirements=requirements)
+            return replace(out, distogram_boundaries=jnp.array([4.0, 10.0, 22.0]))
+
+    base = _TinyPoolMember(
+        PLDDTLoss() + BinderTargetContact(), evaluation=EvaluationOptions(num_samples=1, batch_size=None)
+    )
+
+    # 1) ConfidenceScoredDesignLoss inherits StructureDesignLoss.evaluate_one -> StructureTelemetryAdapter.
+    assert ConfidenceScoredDesignLoss.evaluate_one is StructureDesignLoss.evaluate_one
+
+    # 2) PooledDistogramLoss: distribution & loss modes + member_loss + exact aux + Pareto BO + channel grads.
+    x, keys = inputs(batch=2)
+    for pool_mode in ("distribution", "loss"):
+        pooled = PooledDistogramLoss(
+            (base, base),
+            names=("m0", "m1"),
+            output_loss=WithinBinderContact() + BinderTargetContact(),
+            member_loss=PLDDTLoss(),
+            mode=pool_mode,
+        )
+        assert infer_design_length(pooled) == base.design_length
+        ad = adapt_objective(pooled, with_grad=True)
+        assert isinstance(ad, PooledTelemetryAdapter)
+        telem = ad(x, key=keys)
+        ref_vals, ref_aux = pooled(x, key=keys)
+        np.testing.assert_allclose(telem.total, np.asarray(ref_vals), rtol=1e-5, atol=1e-5)
+        assert jax.tree.structure(telem.aux) == jax.tree.structure(ref_aux)
+        assert telem.contacts is not None
+        assert telem.contacts.shape == (2, 2, 2)
+        assert telem.fold_per_residue is not None
+        assert telem.interface_per_residue is not None
+        assert telem.grad is not None
+        assert float(np.max(np.abs(telem.grad))) > 1e-6
+
+        res_p = bayesian_optimize(
+            pooled,
+            n_steps=3,
+            batch_size=4,
+            key=jax.random.key(67),
+            use_gradients=True,
+            config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+        )
+        assert res_p.mode == "pareto"
+        assert len(res_p.pareto_front) >= 1
+        assert np.isfinite(res_p.best_loss)

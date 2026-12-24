@@ -75,8 +75,16 @@ class BinderTargetContact(_DistogramLoss):
             per_residue = jnp.where(count > 0, per_residue, -jnp.inf)
         else:
             per_residue = largest(scores, 3).mean(-1)
-            if self.paratope_idx is None and self.paratope_size is None:
-                full_per_res = -per_residue
+            if self.paratope_size is None:
+                if self.paratope_idx is None:
+                    full_per_res = -per_residue
+                else:
+                    scale = output.binder_rows.size / max(binder.size, 1)
+                    full_per_res = (
+                        jnp.zeros(output.binder_rows.size, dtype=per_residue.dtype)
+                        .at[jnp.asarray(self.paratope_idx)]
+                        .add(-per_residue * scale)
+                    )
         if self.paratope_size is not None:
             per_residue = jax.lax.top_k(per_residue, self.paratope_size)[0]
         score = per_residue.mean(where=per_residue != -jnp.inf) if output.shared_contact_rows else per_residue.mean()
@@ -173,6 +181,7 @@ def _boundary_centers(boundaries: jax.Array) -> jax.Array:
 
 
 class _PairRestraint(_DistogramLoss):
+    channel: ClassVar[str] = "dynamic"
     pairs: jax.Array
     target_probability: float = eqx.field(static=True)
     distance_weight: float = eqx.field(static=True)
@@ -251,6 +260,32 @@ class _PairRestraint(_DistogramLoss):
         if self.target_probability < 1:
             return jnp.all(metrics["pair_probability"] >= self.target_probability)
         return None
+
+    def split_pair_telemetry(
+        self, output: StructureOutput, pair_loss: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Split per-pair restraint losses into ``(fold_pr, iface_pr, fold_val, iface_val)``."""
+        binder = output.binder_rows
+        L = binder.size
+        P = max(int(self.pairs.shape[0]), 1)
+        dtype = pair_loss.dtype
+        m0 = self.pairs[:, 0, None] == binder[None, :]
+        m1 = self.pairs[:, 1, None] == binder[None, :]
+        in0, in1 = m0.any(-1), m1.any(-1)
+        idx0, idx1 = m0.argmax(-1), m1.argmax(-1)
+        is_intra = in0 & in1
+        is_cross = in0 ^ in1
+
+        w_pair = pair_loss / P
+        fold_val = jnp.where(is_cross, 0.0, w_pair).sum()
+        iface_val = jnp.where(is_cross, w_pair, 0.0).sum()
+
+        scale = jnp.asarray(L / P, dtype=dtype)
+        intra_half = jnp.where(is_intra, 0.5 * scale * pair_loss, 0.0)
+        fold_pr = jnp.zeros((L,), dtype=dtype).at[idx0].add(intra_half).at[idx1].add(intra_half)
+        cross_idx = jnp.where(in0, idx0, idx1)
+        iface_pr = jnp.zeros((L,), dtype=dtype).at[cross_idx].add(jnp.where(is_cross, scale * pair_loss, 0.0))
+        return fold_pr, iface_pr, fold_val, iface_val
 
 
 class PairContacts(_PairRestraint):
@@ -544,6 +579,7 @@ class ActualRadiusOfGyration(OutputLoss):
 class TargetTemplateRMSD(OutputLoss):
     """Template Cα coordinates follow target_rows order. The rigid fit excludes masked and nonfinite rows."""
 
+    channel: ClassVar[str] = "fold"
     coordinates: jax.Array
     mask: jax.Array | None = None
     tolerance: float = 0.0
@@ -587,23 +623,30 @@ class TargetTemplateRMSD(OutputLoss):
 
 
 class DistogramCE(_DistogramLoss):
+    channel: ClassVar[str] = "fold"
     target: jax.Array
     label: str = eqx.field(static=True, default="distogram_ce")
     lower: float = float("-inf")
     upper: float = float("inf")
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.distogram_logits is None:
             raise ValueError("DistogramCE requires distogram logits")
         rows = output.binder_rows
         target = jnp.asarray(self.target)
         target = jnp.expand_dims(target, tuple(range(3 - target.ndim)))
         logp = jax.nn.log_softmax(output.distogram_logits[rows[:, None], rows[None, :]], axis=-1)
-        ce = -jnp.where(jnp.eye(rows.size, dtype=bool), 0, (logp * target).sum(-1)).mean()
-        return jnp.clip(ce, self.lower, self.upper), {
-            self.label: ce,
-            "pair_probability": (jnp.exp(logp) * target).sum(-1),
-        }
+        ce_mat = -jnp.where(jnp.eye(rows.size, dtype=bool), 0, (logp * target).sum(-1))
+        ce = ce_mat.mean()
+        val = jnp.clip(ce, self.lower, self.upper)
+        per_res = jnp.where((ce >= self.lower) & (ce <= self.upper), ce_mat.mean(-1), val)
+        return val, {self.label: ce, "pair_probability": (jnp.exp(logp) * target).sum(-1)}, per_res
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        value, metrics, _ = self.per_residue_score(sequence, output, key=key)
+        return value, metrics
 
 
 def _template_pairs(coordinates: jax.Array, mask: jax.Array | None, rows: int) -> tuple[jax.Array, jax.Array]:
@@ -622,6 +665,7 @@ class TargetTemplateDistogram(_DistogramLoss):
     Masked and nonfinite rows are excluded.
     """
 
+    channel: ClassVar[str] = "fold"
     coordinates: jax.Array
     mask: jax.Array | None = None
     cutoff: float | None = None

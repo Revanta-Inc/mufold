@@ -321,6 +321,8 @@ def _natural_marginals() -> tuple[np.ndarray, np.ndarray]:
 
 
 class _SequenceLoss(OutputLoss):
+    channel: ClassVar[str] = "fold"
+
     @property
     def requirements(self) -> OutputRequirements:
         return OutputRequirements()

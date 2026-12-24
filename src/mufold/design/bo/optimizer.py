@@ -52,6 +52,7 @@ from .portfolio import (
 from .scalar_gp import fit_and_sample_scalar_gp, unpack_scalar_theta
 from .telemetry import (
     ObjectiveStructure,
+    PooledTelemetryAdapter,
     StructureTelemetryAdapter,
     TelemetryBatch,
     _CombinedTelemetryAdapter,
@@ -131,6 +132,7 @@ class BOConfig:
     grad_beta_prior: float = 0.65
     grad_beta_max: float = 1.5
     grad_ts_scale: float = 0.65
+    pareto_select: Literal["total", "knee"] = "total"
 
     def __post_init__(self) -> None:
         for name in (
@@ -183,6 +185,8 @@ class BOConfig:
             isinstance(self.soft_frac, bool) or not np.isfinite(self.soft_frac) or not 0.0 <= self.soft_frac <= 0.85
         ):
             raise ValueError("soft_frac must be in [0.0, 0.85] or None")
+        if self.pareto_select not in ("total", "knee"):
+            raise ValueError("pareto_select must be 'total' or 'knee'")
         if (
             not 0.0 <= self.iso_floor <= 1.0
             or not 0.0 <= self.gamma_phys <= 1.0
@@ -233,18 +237,22 @@ class _SurrogateState:
     m_adams_ch: list[jax.Array] = field(default_factory=list)
     v_adams_ch: list[jax.Array] = field(default_factory=list)
     adam_steps_ch: list[jax.Array] = field(default_factory=list)
+    thetas_extra_ch: list[jax.Array] = field(default_factory=list)
     theta_scalar: jax.Array = field(
         default_factory=lambda: jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32)
     )
 
     def ensure_channels(self, n_channels: int) -> None:
         th = jnp.array([0.0, -0.7, -0.8, 0.0, 0.3, -0.8, -1.5, -1.2], dtype=jnp.float32)
+        th_sc = jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32)
         z, zero_s = jnp.zeros_like(th), jnp.asarray(0.0, dtype=jnp.float32)
         while len(self.thetas_ch) < n_channels:
             self.thetas_ch.append(th)
             self.m_adams_ch.append(z)
             self.v_adams_ch.append(z)
             self.adam_steps_ch.append(zero_s)
+        while len(self.thetas_extra_ch) < n_channels:
+            self.thetas_extra_ch.append(th_sc)
 
 
 @dataclass
@@ -563,7 +571,7 @@ class _Runner:
 
         self.adaptive_soft = cfg.soft_frac is None
         self.can_split_grad = cfg.grad_channel_split and isinstance(
-            self.evaluator, (StructureTelemetryAdapter, _CombinedTelemetryAdapter)
+            self.evaluator, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)
         )
         eff_cap = (
             0.0
@@ -837,6 +845,7 @@ class _Runner:
         y_if_valid: np.ndarray | None,
         slot_ch_w: np.ndarray | None,
         step: int,
+        objs_fit: np.ndarray | None = None,
     ) -> _StepSurrogate:
         T, L, B, cfg = self.T, self.L, self.B, self.cfg
         if self.active_mode == "scalar":
@@ -901,11 +910,6 @@ class _Runner:
         )
 
         agg = np.mean if cfg.loss_is_mean else np.sum
-        decomp = sum((agg(yc, axis=1) for yc in y_ch_fit), np.zeros(T, np.float64))
-        if y_if_valid is not None:
-            decomp = decomp + np.mean(y_if_valid, axis=1)
-        extra = y_tot_fit - decomp
-        has_extra = float(np.std(extra)) > 1e-4 * max(float(np.std(y_tot_fit)), 1e-12)
 
         U_tr_f = self.basis.phi1[self.seqs_hist_pad[:T]][:, self.free_idx, :]
         h_all = jnp.zeros((B, self.L_pad, 20), jnp.float32)
@@ -990,15 +994,68 @@ class _Runner:
                 * float(np.sqrt(ch["s_gind"] ** 2 + ch["s_gkey"] ** 2 + (ch["s_loc"] ** 2) / max(L, 1)))
                 * (1.0 if cfg.loss_is_mean else L)
             )
-            if c == 1:
+            if c == (1 if self.pareto_has_fold else 0):
                 sig_if = sig_c
             sig_sq += sig_c * sig_c
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
-        pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
-        sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
+        lml_extra = 8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0
+        if self.active_mode == "pareto":
+            objs_cur = self.objs_hist[:T, :n_ch] if objs_fit is None else objs_fit[:, :n_ch]
+            if_c_idx = 1 if self.pareto_has_fold else 0
+            for c in range(n_ch):
+                dec_c = agg(y_ch_fit[c], axis=1) + (
+                    np.mean(y_if_valid, axis=1) if (c == 0 and self.pareto_has_fold and y_if_valid is not None) else 0.0
+                )
+                extra_c = objs_cur[:, c] - dec_c
+                if float(np.std(extra_c)) <= 1e-4 * max(float(np.std(objs_cur[:, c])), 1e-12):
+                    continue
+                ex_c = fit_and_sample_scalar_gp(
+                    theta_init=self.state.thetas_extra_ch[c],
+                    seqs_pad=seqs_pad_j,
+                    y_raw_valid=extra_c,
+                    T=T,
+                    L_pad=self.L_pad,
+                    basis=self.basis,
+                    d2_global=d2_global_j,
+                    crn_mat=crn_j,
+                    free_mask=self.free_mask_j,
+                    valid_mask=self.valid_mask_j,
+                    B=B,
+                    n_rff=cfg.n_rff,
+                    rng=self.rng,
+                    asinh_kappa=cfg.asinh_kappa,
+                    lml_steps=lml_extra,
+                    lml_lr=cfg.lml_lr,
+                )
+                self.state.thetas_extra_ch[c] = ex_c.theta
+                w_b = jnp.ones((B,), jnp.float32) if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
+                h_ch_mean[c] = h_ch_mean[c] + np.asarray(ex_c.H_slots[0], dtype=np.float32)
+                h_all = h_all + ex_c.H_slots * w_b[:, None, None]
+                pred_tot += ex_c.pred_mean_train_raw
+                pred_var += ex_c.pred_std_train_raw**2
+                sig_sq += ex_c.obs_noise_raw**2
+                if c == if_c_idx:
+                    sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
+                if not got_ell:
+                    ell_sc, got_ell = float(unpack_scalar_theta(ex_c.theta)[3]), True
+                g_parts.append(
+                    (
+                        ex_c.alpha_mat_slots * w_b[:, None],
+                        ex_c.inv_ell2,
+                        ex_c.rff_w_aa_slots,
+                        ex_c.rff_b_slots,
+                        ex_c.rff_coef_slots * w_b[:, None],
+                    )
+                )
+            extra = y_tot_fit - np.sum(objs_cur, axis=1)
+        else:
+            decomp = sum((agg(yc, axis=1) for yc in y_ch_fit), np.zeros(T, np.float64))
+            if y_if_valid is not None:
+                decomp = decomp + np.mean(y_if_valid, axis=1)
+            extra = y_tot_fit - decomp
 
-        if has_extra:
+        if float(np.std(extra)) > 1e-4 * max(float(np.std(y_tot_fit)), 1e-12):
             ex = fit_and_sample_scalar_gp(
                 theta_init=self.state.theta_scalar,
                 seqs_pad=seqs_pad_j,
@@ -1014,37 +1071,20 @@ class _Runner:
                 n_rff=cfg.n_rff,
                 rng=self.rng,
                 asinh_kappa=cfg.asinh_kappa,
-                lml_steps=8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0,
+                lml_steps=lml_extra,
                 lml_lr=cfg.lml_lr,
             )
             self.state.theta_scalar = ex.theta
-            w_ex_np = np.ones((B,), dtype=np.float32)
-            if slot_ch_w is not None and self.active_mode == "pareto":
-                ch_stds = np.zeros(n_ch, dtype=np.float64)
-                for c in range(n_ch):
-                    dec_c = agg(y_ch_fit[c], axis=1) + (
-                        np.mean(y_if_valid, axis=1)
-                        if (c == 0 and self.pareto_has_fold and y_if_valid is not None)
-                        else 0.0
-                    )
-                    ch_stds[c] = float(np.std(self.objs_hist[:T, c] - dec_c))
-                if float(np.sum(ch_stds)) > 1e-12:
-                    w_ex_np = ((slot_ch_w[:, :n_ch] @ ch_stds) / float(np.sum(ch_stds))).astype(np.float32)
-            w_ex_j = jnp.asarray(w_ex_np, jnp.float32)
-            h_all = h_all + ex.H_slots * w_ex_j[:, None, None]
+            h_all = h_all + ex.H_slots
             pred_tot += ex.pred_mean_train_raw
-            pred_std = np.sqrt(pred_std**2 + ex.pred_std_train_raw**2)
-            sig_tot = float(np.sqrt(sig_tot**2 + ex.obs_noise_raw**2))
-            g_parts.append(
-                (
-                    ex.alpha_mat_slots * w_ex_j[:, None],
-                    ex.inv_ell2,
-                    ex.rff_w_aa_slots,
-                    ex.rff_b_slots,
-                    ex.rff_coef_slots * w_ex_j[:, None],
-                )
-            )
+            pred_var += ex.pred_std_train_raw**2
+            sig_sq += ex.obs_noise_raw**2
+            if not got_ell:
+                ell_sc, got_ell = float(unpack_scalar_theta(ex.theta)[3]), True
+            g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
 
+        pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
+        sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
         return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if)
 
@@ -1626,6 +1666,9 @@ class _Runner:
             grad_ch_res: list[GradFieldResult | None] = [None] * self.n_objs
             y_tot_fit, y_res_fit = self.y_tot_hist[:T], self.y_res_hist[:T]
             y_ch_fit = [yc[:T] for yc in self.y_ch_hist[: self.n_objs]]
+            objs_fit: np.ndarray | None = (
+                self.objs_hist[:T, : self.n_objs].copy() if self.active_mode == "pareto" else None
+            )
             grad_prior_tot, grad_prior_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
             use_uk, grad_reliable = False, False
             grad_idx = np.flatnonzero(self.has_grad_mask[:T])
@@ -1676,8 +1719,12 @@ class _Runner:
                     if gr_c.primary_fit.beta > 1e-6:
                         p0 = gr_c.primary_fit
                         g0 = p0.g_bar_loc.astype(np.float64)[i_idx_L, self.seqs_hist_pad[:T, :L]]
-                        y_ch_fit[c] = y_ch_fit[c] - (p0.beta * pr_scale) * g0
-                        grad_prior_tot += p0.beta * np.sum(g0, axis=1)
+                        gp_c = p0.beta * np.sum(g0, axis=1)
+                        if float(np.std(y_ch_fit[c])) >= 1e-12:
+                            y_ch_fit[c] = y_ch_fit[c] - (p0.beta * pr_scale) * g0
+                        if objs_fit is not None:
+                            objs_fit[:, c] = objs_fit[:, c] - gp_c
+                        grad_prior_tot += gp_c
                         grad_prior_var += _grad_prior_std(p0, self.grads_hist[ic], self.seqs_hist_pad[:T, :L]) ** 2
                         use_uk = True
                 y_tot_fit = self.y_tot_hist[:T] - grad_prior_tot
@@ -1725,6 +1772,7 @@ class _Runner:
                 self.y_if_res_hist[:T] if has_mpnn_ch else None,
                 pareto_raw_w if self.active_mode == "pareto" else None,
                 step,
+                objs_fit=objs_fit,
             )
 
             if any(gr_c is not None for gr_c in grad_ch_res):
@@ -1943,6 +1991,12 @@ class _Runner:
                 )
                 for i in ff
             )
+            if cfg.pareto_select == "knee" and len(pareto_front) > 0:
+                lo_f, _, ref_f = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
+                front_objs = np.array([pt.objectives for pt in pareto_front], dtype=np.float64)
+                knee_idx = int(np.argmin(np.linalg.norm(normalize_objectives(front_objs, lo_f, ref_f), axis=1)))
+                best_tokens = pareto_front[knee_idx].tokens.copy()
+                best_loss = pareto_front[knee_idx].total
 
         return BOResult(
             best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),

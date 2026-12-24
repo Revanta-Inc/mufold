@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import equinox as eqx
 import jax
@@ -44,6 +44,7 @@ class InverseFoldingSequenceRecovery(OutputLoss):
     once per sampled structure.
     """
 
+    channel: ClassVar[str] = "mpnn"
     params: dict[str, jax.Array]
     kind: str = eqx.field(static=True)
     temp: float
