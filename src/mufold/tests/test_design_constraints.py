@@ -18,6 +18,7 @@ from mufold.design import (
     OutputLoss,
     OutputRequirements,
     PairContacts,
+    PairDistanceRange,
     PLDDTLoss,
     PooledDistogramLoss,
     StraightThrough,
@@ -26,6 +27,7 @@ from mufold.design import (
     WithinBinderPAE,
 )
 from mufold.design.bo.telemetry import StructureTelemetryAdapter, adapt_objective, constraint_labels
+from mufold.design.constraint import promote_guardrails
 from mufold.design.losses import BatchLoss
 from mufold.design.optimizers import batch_value_and_grad
 from mufold.tests._design import TinyAdapter, confidence_output, inputs
@@ -432,6 +434,45 @@ def test_hinges_inside_a_constrained_sum_are_refused():
     Constraint(PLDDTLoss() + 0.1 * TargetTemplateRMSD(jnp.zeros((2, 3))), upper=0.5)
 
 
+def _pair_output(*probabilities):
+    """An output whose pairs (0, 1), (1, 2), ... are in contact with the given probabilities."""
+    p = jnp.array(probabilities)
+    logits = (
+        jnp.zeros((5, 5, 2))
+        .at[jnp.arange(p.size), jnp.arange(1, p.size + 1)]
+        .set(jnp.stack([jnp.log(p), jnp.log1p(-p)], -1))
+    )
+    output = confidence_output()
+    return replace(output, distogram_logits=logits, distogram_boundaries=jnp.array([8.0]), token_mask=jnp.ones(5, bool))
+
+
+@pytest.mark.parametrize("kind", ["contacts", "range"])
+@pytest.mark.parametrize("options", [{}, {"max_loss": 2.0}, {"distance_weight": 0.1}, {"target_probability": 1.0}])
+def test_a_wrapped_pair_restraint_keeps_its_bound_and_shows_how_far_it_is_met(kind, options):
+    pairs = [[0, 1], [1, 2]]
+    term = (
+        PairContacts(pairs, cutoff=8.0, **options)
+        if kind == "contacts"
+        else PairDistanceRange(pairs, max_distance=8.0, **options)
+    )
+    sequence = jnp.zeros((2, 20))
+    floor = float(term._per_pair_loss(jnp.zeros(())))
+    raws = {}
+    for p in ((0.3, 0.4), (0.9999, 0.9), (0.9999, 0.949), (0.951, 0.96), (0.98, 0.99), (0.999, 0.9995)):
+        value = float(term(sequence, _pair_output(*p), key=KEY)[0])
+        for upper in (floor + 1e-3, 0.06 + floor, 0.4):
+            held = Constraint(term, upper=upper)
+            raw, bound, _ = held.constraint_spec(sequence, _pair_output(*p), key=KEY)
+            assert bool(raw <= bound) == (value <= upper)
+            np.testing.assert_allclose(held(sequence, _pair_output(*p), key=KEY)[0], max(value - upper, 0), atol=1e-6)
+        raws[p] = float(raw)
+    # No plateau: a surer design has a lower metric, and nothing jumps where the last pair meets its target.
+    assert raws[(0.999, 0.9995)] < raws[(0.98, 0.99)] < raws[(0.951, 0.96)] < raws[(0.9999, 0.9)]
+    assert abs(raws[(0.9999, 0.949)] - raws[(0.951, 0.96)]) < 0.02
+    # Unwrapped it stays an objective.
+    assert promote_guardrails(term).channel != "constraint"
+
+
 def test_pair_restraint_floor_applies_to_the_built_in_loss_only():
     class Raw(PairContacts):
         def __call__(self, sequence, output, *, key):
@@ -443,7 +484,11 @@ def test_pair_restraint_floor_applies_to_the_built_in_loss_only():
             return -log_event
 
     for kind in (Raw, Unfloored):
-        Constraint(kind([[0, 2]], cutoff=8.0), upper=0.0)
+        term = kind([[0, 1], [1, 2]], cutoff=8.0)
+        output = _pair_output(0.97, 0.98)
+        raw, bound, _ = Constraint(term, upper=0.0).constraint_spec(jnp.zeros((2, 20)), output, key=KEY)
+        np.testing.assert_allclose(raw, term(jnp.zeros((2, 20)), output, key=KEY)[0])
+        assert bound == 0
 
 
 def test_pooled_constraints_reject_mixed_bin_layouts():

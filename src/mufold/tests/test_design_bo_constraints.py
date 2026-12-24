@@ -74,16 +74,14 @@ class Problem:
         del key
         self.seen.extend(np.asarray(x).argmax(-1))
         y = np.stack([_distance(x, k) for k in range(self.n_objectives)], 1) * self.scales[0]
-        c = np.stack([_distance(x, 3 - k) for k in range(len(self.upper))], 1) * self.scales[1]
-        channels = {"fold_total": y[:, 0], "interface_total": y[:, 1]} if self.n_objectives == 2 else {}
+        channels: dict[str, Any] = {"fold_total": y[:, 0], "interface_total": y[:, 1]} if self.n_objectives == 2 else {}
         if self.n_objectives == 3:
             channels = {"fold_total": y[:, 0], "state_interfaces": y[:, 1:]}
-        return TelemetryBatch(
-            total=y.sum(1),
-            constraint_values=c,
-            constraint_upper=np.array(self.upper) * self.scales[1],
-            **channels,
-        )
+        if self.upper:
+            values = np.stack([_distance(x, 3 - k) for k in range(len(self.upper))], 1)
+            channels["constraint_values"] = values * self.scales[1]
+            channels["constraint_upper"] = np.array(self.upper) * self.scales[1]
+        return TelemetryBatch(total=y.sum(1), **channels)
 
     def run(self, n_steps: int = 8, seed: int = 0, **config: Any):
         return bayesian_optimize(self, length=L, n_steps=n_steps, key=jax.random.key(seed), config=_fast(**config))
