@@ -107,6 +107,11 @@ _MC_FEATURES = 256
 _REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spreads of the metric
 
 
+def _is_rounding(part: np.ndarray, whole: np.ndarray) -> bool:
+    """Whether ``part`` varies too little to be more than what is left of subtracting everything else in ``whole``."""
+    return float(np.ptp(part)) <= 1e-4 * float(np.ptp(whole))
+
+
 @dataclass(frozen=True)
 class BOConfig:
     """Configuration for Gaussian Bayesian sequence optimization."""
@@ -140,12 +145,6 @@ class BOConfig:
     T_max: int = 384
     loss_is_mean: bool = True
 
-    # Batch selection from the pooled candidates
-    n_mc_samples: int = 64
-    n_scouts: int = 512
-    n_hv_probes: int = 512
-    constraint_strength: float = 2.0  # pull of a violated constraint on the generator, relative to the objectives
-
     # Noise-robust CRN incumbent selection
     enable_layer2_verify: bool = True
     enable_layer3_tournament: bool = True
@@ -172,6 +171,12 @@ class BOConfig:
     grad_beta_max: float = 1.5
     grad_ts_scale: float = 0.65
     pareto_select: Literal["total", "knee"] = "total"
+
+    # Batch selection from the pooled candidates
+    n_mc_samples: int = 64
+    n_scouts: int = 512
+    n_hv_probes: int = 512
+    constraint_strength: float = 2.0  # pull of a violated constraint on the generator, relative to the objectives
 
     def __post_init__(self) -> None:
         for name in (
@@ -1030,6 +1035,7 @@ class _Runner:
         y_ch_fit: list[np.ndarray],
         y_if_valid: np.ndarray | None,
         slot_ch_w: np.ndarray | None,
+        merit: np.ndarray,
         step: int,
         objs_fit: np.ndarray | None = None,
     ) -> _StepSurrogate:
@@ -1065,7 +1071,7 @@ class _Runner:
 
         site_het_j, het_pad = None, None
         if n_ch >= 2 and cfg.het_strength > 0.0:
-            el = np.argsort(self.y_tot_hist[:T])[: min(12, T)]
+            el = np.argsort(merit)[: min(12, T)]
             flex = 1.0 - np.clip(np.mean(self.plddt_hist[el], axis=0), 0.0, 1.0)
             het_pad = np.ones(self.L_pad, dtype=np.float32)
             het_pad[:L] = np.clip(np.exp(cfg.het_strength * (flex - np.mean(flex))), 0.5, 2.5).astype(np.float32)
@@ -1206,7 +1212,7 @@ class _Runner:
                     np.mean(y_if_valid, axis=1) if (c == 0 and self.pareto_has_fold and y_if_valid is not None) else 0.0
                 )
                 extra_c = objs_cur[:, c] - dec_c
-                if float(np.std(extra_c)) <= 1e-4 * max(float(np.std(objs_cur[:, c])), 1e-12):
+                if _is_rounding(extra_c, objs_cur[:, c]):
                     continue
                 ex_c = self._fit_scalar(
                     self.state.thetas_extra_ch[c], extra_c, seqs_pad_j, d2_global_j, crn_j, lml_extra
@@ -1220,13 +1226,15 @@ class _Runner:
                 if c == if_c_idx:
                     sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
             extra = y_tot_fit - np.sum(objs_cur, axis=1)
+            if y_if_valid is not None and not self.pareto_has_fold:
+                extra = extra - np.mean(y_if_valid, axis=1)
         else:
             decomp = sum((agg(yc, axis=1) for yc in y_ch_fit), np.zeros(T, np.float64))
             if y_if_valid is not None:
                 decomp = decomp + np.mean(y_if_valid, axis=1)
             extra = y_tot_fit - decomp
 
-        if float(np.std(extra)) > 1e-4 * max(float(np.std(y_tot_fit)), 1e-12):
+        if not _is_rounding(extra, y_tot_fit):
             ex = self._fit_scalar(self.state.theta_scalar, extra, seqs_pad_j, d2_global_j, crn_j, lml_extra)
             self.state.theta_scalar = ex.theta
             parts.append((None, self._scalar_part(ex)))
@@ -1293,7 +1301,10 @@ class _Runner:
         channel_scales: np.ndarray,  # [M] spread of each objective
         any_feasible: bool,
     ) -> None:
-        """Pull each slot's Potts field down its constraint draws, as hard as its anchor is likely to violate them."""
+        """Pull each slot's Potts field down its constraint draws, as hard as its anchor is likely to violate them.
+
+        Later waves start the same field from other basins, whose anchors may violate them less.
+        """
         if not self.constraint_gps:
             return
         posterior = self._constraint_posterior(slot_anchors)
@@ -1392,7 +1403,9 @@ class _Runner:
         targets = self.objs_hist[: self.T, : self.n_objs] if pareto else self.y_tot_hist[: self.T, None]
         if pareto:
             # Loss outside every channel moves all objectives alike.
-            targets = targets + (self.y_tot_hist[: self.T, None] - targets.sum(axis=1, keepdims=True))
+            shared = self.y_tot_hist[: self.T] - targets.sum(axis=1)
+            if not _is_rounding(shared, self.y_tot_hist[: self.T]):
+                targets = targets + shared[:, None]
         lo, scale, ref = compute_objective_scales(targets)
         active = np.flatnonzero(scale > 1e-10 * max(float(np.max(scale)), 1e-300))
         if not np.any(judged.feasible) or (len(active) == 0 and self.constraint_gps):
@@ -1411,7 +1424,10 @@ class _Runner:
             active = np.arange(1)
         # Parts are centred independently. Only gaps between designs matter, except to the reference point.
         draws += (targets[rows].mean(axis=0) - draws[:, :, : len(rows)].mean(axis=(0, 2)))[None, :, None]
-        ref = np.maximum(ref, targets[rows].max(axis=0) + 0.1 * scale)
+        # Keep the whole front inside the box. Dominated designs may be arbitrarily bad, so they do not count.
+        best = targets[rows]
+        best = best[pareto_front_indices(best)] if best.shape[1] >= 2 else best.min(axis=0, keepdims=True)
+        ref = np.maximum(ref, best.max(axis=0) + 0.1 * scale)
         normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
         normalized = np.moveaxis(normalized[:, active], 1, 2)
         constraints = self._constraint_posterior(pool)
@@ -1654,7 +1670,7 @@ class _Runner:
                 self.has_grad_mask[T : T + n_rec] = True
                 last_grad_step, n_grad_steps_run = step, n_grad_steps_run + 1
                 if not self.in_soft_phase:
-                    last_grad_anchor, fwd_stall = rec_seqs_pad[int(np.argmin(tot_y_rec))].copy(), 0
+                    fwd_stall = 0
                     if use_ch_grad and cur_ch_ids is not None:
                         self.grad_ch_id_hist[T : T + n_rec] = cur_ch_ids
 
@@ -1697,8 +1713,10 @@ class _Runner:
             )
             T = T_next
             judged = self._judge()
-            cur_min = float(np.min(self.y_tot_hist[:T][judged.feasible], initial=float("inf")))
+            cur_min = self.tracker.lowest_feasible_loss()
             merit_min = float(np.min(judged.merit))
+            if last_grad_step == step and not self.in_soft_phase:
+                last_grad_anchor = rec_seqs_pad[int(np.argmin(judged.merit[-n_rec:]))].copy()
             if not self.in_soft_phase and not do_grad_step:
                 fwd_stall = 0 if merit_min < prev_disc_min - 0.01 * y_scale_cur else fwd_stall + 1
             prev_disc_min = min(prev_disc_min, merit_min)
@@ -2044,6 +2062,7 @@ class _Runner:
                 [y_res_fit] if self.active_mode == "structured" else y_ch_fit,
                 self.y_if_res_hist[:T] if has_mpnn_ch else None,
                 pareto_raw_w if self.active_mode == "pareto" else None,
+                judged.merit,
                 step,
                 objs_fit=objs_fit,
             )
@@ -2079,15 +2098,10 @@ class _Runner:
                 mat_g = float(step / (step + 6.0)) * float(np.clip(0.35 + 0.65 * gamma_c, 0.35, 1.0))
                 if self.active_mode == "pareto" and pareto_norm_w is not None:
                     if_start = 1 if self.pareto_has_fold else 0
-                    if_c = np.mean(self.objs_hist[:T, if_start : self.n_objs], axis=1)
-                    if_p = float(
-                        np.clip(
-                            (float(np.median(if_c[: min(B, T)])) - float(np.min(if_c)))
-                            / (0.5 * max(float(np.mean(pareto_scales[if_start : self.n_objs])), 1e-12)),
-                            0.0,
-                            1.0,
-                        )
-                    )
+                    if_scales = pareto_scales[if_start : self.n_objs]
+                    if_scales = np.where(if_scales > 0.0, if_scales, np.inf)
+                    if_c = np.mean(self.objs_hist[:T, if_start : self.n_objs] / if_scales, axis=1)
+                    if_p = float(np.clip((float(np.median(if_c[: min(B, T)])) - float(np.min(if_c))) / 0.5, 0.0, 1.0))
                     sgains = [
                         mat_g
                         * (0.45 + 0.55 * if_p)
@@ -2096,7 +2110,9 @@ class _Runner:
                     ]
                 else:
                     sgains = ([mat_g, 0.30 * mat_g, 0.85 * mat_g] + [0.50 * mat_g] * max(B - 3, 0))[:B]
-                h_s = np.asarray(surr.h_all, dtype=np.float64)[0, :L]
+                # The recovery is part of the first objective, so its field takes that objective's units in the slots.
+                units = float(pareto_raw_w[0, 0]) if pareto_raw_w is not None and self.pareto_has_fold else 1.0
+                h_s = np.asarray(surr.h_all, dtype=np.float64)[0, :L] / (units or 1.0)
                 mpnn_r = fit_and_sample_mpnn_field(
                     seqs_hist=self.seqs_hist_pad[:T, :L],
                     mpnn_targets_hist=self.mpnn_targets_hist[:T],
@@ -2115,12 +2131,14 @@ class _Runner:
                     slot_gains=sgains,
                     struct_h_std=max(float(np.std(h_s[self.free_mask_L])) if np.any(self.free_mask_L) else 0.0, 1e-12),
                 )
-                prior_parts.append((0 if self.active_mode == "pareto" else None, mpnn_r.posterior))
-                surr.h_all = surr.h_all + jnp.asarray(mpnn_r.H_if_slots)
+                in_fold = self.active_mode == "pareto" and self.pareto_has_fold
+                prior_parts.append((0 if in_fold else None, mpnn_r.posterior))
+                surr.h_all = surr.h_all + jnp.asarray(mpnn_r.H_if_slots * units, jnp.float32)
                 surr.pred_tot_raw_tr += mpnn_r.pred_mean_train
                 surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + mpnn_r.pred_std_train**2)
                 surr.sigma_obs_tot = float(np.sqrt(surr.sigma_obs_tot**2 + mpnn_r.obs_noise_tot**2))
-                surr.sigma_obs_ch[0] = np.hypot(surr.sigma_obs_ch[0], mpnn_r.obs_noise_tot)
+                if in_fold:
+                    surr.sigma_obs_ch[0] = np.hypot(surr.sigma_obs_ch[0], mpnn_r.obs_noise_tot)
 
             for c, posterior in prior_parts:
                 if posterior is not None:
@@ -2203,13 +2221,16 @@ class _Runner:
             last_slot_basins, has_prev_step, self.cur_seqs_pad = slot_basins, True, next_seqs
             bo_overhead_s += time.perf_counter() - t_bo0
 
-        if final_tournament_done:
-            best_tokens, best_loss = self.tracker.select_final_winner(
+        self._judge()  # measures violations over the whole history
+        best_loss, _, best_pad = self.tracker.best_raw()
+        best_tokens = best_pad[:L].copy()
+        if final_tournament_done and self.tracker.bounds is None:
+            finalist, score = self.tracker.select_final_winner(
                 self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
             )
-        else:
-            best_loss, _, best_pad = self.tracker.best_raw()
-            best_tokens = best_pad[:L].copy()
+            # The finalists share one draw, which can fail them all while another design holds up.
+            if self.tracker.violation(finalist) <= self.tracker.violation(best_tokens):
+                best_tokens, best_loss = finalist, score
 
         pareto_front: tuple[ParetoPoint, ...] = ()
         if self.active_mode == "pareto" and self.T > 0:
@@ -2262,7 +2283,7 @@ class _Runner:
             pareto_front=pareto_front,
             feasible=self.tracker.violation(best_tokens) == 0.0,
             constraint_values=self.tracker.constraint_values(best_tokens),
-            constraint_upper=tuple(float(u) for u in self.constraint_upper_hist[: self.T].max(axis=0, initial=-np.inf)),
+            constraint_upper=self.tracker.constraint_upper(best_tokens),
             constraint_names=constraint_labels(self.evaluator, self.n_constraints),
         )
 
@@ -2296,8 +2317,9 @@ def bayesian_optimize(
     - Plain ``BatchLoss`` objectives and black-box callables run the warped scalar GP.
 
     ``Constraint(term, upper=...)`` terms, ``OffTargetIPTM`` and ``TargetTemplateRMSD`` with a positive tolerance are
-    constraints: each gets its own Gaussian process on the raw metric, no objective axis and no weight. A subclass that
-    overrides only their ``__call__`` stays an objective.
+    constraints: each gets its own Gaussian process on the raw metric and no objective axis. Its weight must be positive
+    and only scales the penalty of the soft gradient phase. A subclass that overrides only their ``__call__`` stays an
+    objective.
 
     Parameters
     ----------

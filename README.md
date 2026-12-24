@@ -249,6 +249,7 @@ Wrap a term in `Constraint(term, upper=...)` to require it rather than trade it 
 
 ```python
 from mufold.design import Constraint, OffTargetIPTM, PLDDTLoss
+from mufold.models.boltz2.design import BoltzDesignLoss
 
 on_target = BoltzDesignLoss(
     model, on_features, on_rows,

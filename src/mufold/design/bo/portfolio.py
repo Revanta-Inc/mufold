@@ -563,15 +563,17 @@ class IncumbentTracker:
             margin = raw - upper
             if h not in self.by_hash:
                 self.by_hash[h] = {"seq": seq, "ys": [y], "indices": [start_idx + b]}
-                self.by_hash[h] |= {"margin": margin, "raw": np.array(raw), "objs": [] if objs is None else [objs[b]]}
+                self.by_hash[h] |= {"margin": margin, "raw": np.array(raw), "upper": np.array(upper)}
+                self.by_hash[h]["objs"] = [] if objs is None else [objs[b]]
                 score = self._score(self.by_hash[h])
                 if score < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref) and np.all(margin <= 0.0):
                     best_new_y, best_new_seq, best_new_hash = score, seq, h
             else:
                 if objs is not None:
                     self.by_hash[h]["objs"].append(objs[b])
-                self.by_hash[h]["raw"] = np.where(margin > self.by_hash[h]["margin"], raw, self.by_hash[h]["raw"])
-                self.by_hash[h]["margin"] = np.maximum(self.by_hash[h]["margin"], margin)
+                worse = margin > self.by_hash[h]["margin"]
+                for name, value in (("raw", raw), ("upper", upper), ("margin", margin)):
+                    self.by_hash[h][name] = np.where(worse, value, self.by_hash[h][name])
                 self.by_hash[h]["ys"].append(y)
                 self.by_hash[h]["indices"].append(start_idx + b)
                 if self.pending_verify_hash == h:
@@ -590,6 +592,15 @@ class IncumbentTracker:
     def constraint_values(self, seq_pad: np.ndarray) -> tuple[float, ...]:
         """Each constraint's raw metric in the design's worst evaluation of it."""
         return tuple(float(v) for v in self.by_hash[seq_hash_pair(seq_pad, self.L)]["raw"])
+
+    def constraint_upper(self, seq_pad: np.ndarray) -> tuple[float, ...]:
+        """The bounds those worst values are held to."""
+        return tuple(float(v) for v in self.by_hash[seq_hash_pair(seq_pad, self.L)]["upper"])
+
+    def lowest_feasible_loss(self) -> float:
+        """The lowest loss recorded for any feasible design, including those no longer in the history."""
+        feasible = (info for info in self.by_hash.values() if self._violation(info) == 0.0)
+        return min((min(info["ys"]) for info in feasible), default=float("inf"))
 
     def _violation(self, info: dict[str, Any]) -> float:
         over = np.maximum(info["margin"], 0.0)

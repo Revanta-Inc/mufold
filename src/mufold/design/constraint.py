@@ -16,7 +16,7 @@ from ._structure_core import (
     acts_as_constraint,
     has_constraint_spec,
 )
-from ._structure_distogram import PairContacts, PairDistanceRange, TargetTemplateRMSD, _PairRestraint
+from ._structure_distogram import TargetTemplateRMSD, _PairRestraint
 from .evaluation import StructureDesignLoss
 from .losses import BatchLoss, Combination, StraightThrough
 from .pooling import PooledDistogramLoss
@@ -86,15 +86,17 @@ def _check_output_term(term: OutputLoss, upper: float) -> None:
         raise ValueError("a Constraint cannot wrap another Constraint")
     if isinstance(term, _NestedOutputLoss) and any(map(_hides_metric, _output_leaves(term))):
         raise ValueError(_HIDDEN)
-    if has_constraint_spec(term) and upper < 0:
-        raise ValueError(f"{type(term).__name__} is never negative, so upper must be >= 0")
-    if isinstance(term, _PairRestraint) and type(term).__call__ in (PairContacts.__call__, PairDistanceRange.__call__):
+    if not has_constraint_spec(term):
+        return
+    if isinstance(term, _PairRestraint):
         floor = float(term._per_pair_loss(jnp.zeros(())))
         if upper < floor - 1e-6:
             raise ValueError(
                 f"{type(term).__name__} is at least {floor:.4g} at target_probability="
                 f"{term.target_probability:g}, so upper={upper:g} can never be met"
             )
+    elif upper < 0:
+        raise ValueError(f"{type(term).__name__} is never negative, so upper must be >= 0")
 
 
 def _check_batch_term(term: BatchLoss, upper: float) -> None:

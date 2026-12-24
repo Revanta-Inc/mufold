@@ -35,12 +35,16 @@ class ConstraintPosterior:
         return log_ndtr(z).sum(axis=0)
 
     def believe(self, j: int) -> ConstraintPosterior:
-        """Condition on candidate ``j`` landing on its mean, which leaves less to gain from its neighbours."""
+        """Condition on candidate ``j`` landing on its mean, or on its bounds where that would make it feasible.
+
+        Only a pick that fails leaves anything to look for, and its neighbours are then less likely to succeed.
+        """
         column = self.cov[:, :, j]
         gain = column / np.maximum(column[:, j] + self.noise_var, 1e-18)[:, None]
-        return ConstraintPosterior(
-            self.mean, self.cov - gain[:, :, None] * column[:, None, :], self.noise_var, self.upper
-        )
+        short = self.upper - self.mean[:, j]
+        shift = gain * (short if np.all(short > 0.0) else np.zeros_like(short))[:, None]
+        cov = self.cov - gain[:, :, None] * column[:, None, :]
+        return ConstraintPosterior(self.mean + shift, cov, self.noise_var, self.upper)
 
 
 def _improvement_2d(candidates: np.ndarray, front: np.ndarray) -> np.ndarray:
@@ -64,8 +68,11 @@ def _dominated(points: np.ndarray, probes: np.ndarray) -> np.ndarray:
 
 
 def _probes(candidates: np.ndarray, front: np.ndarray, n_probes: int, rng: np.random.Generator) -> np.ndarray:
-    corner = np.minimum(np.quantile(candidates, 0.01, axis=(0, 1)), np.quantile(front, 0.05, axis=(0, 1)))
-    return 1.0 - rng.random((n_probes, candidates.shape[2])) * np.maximum(1.0 - corner, 1e-9)
+    """Points spread evenly over what the candidates could add: the box they reach, less what every front covers."""
+    corner = np.minimum(np.quantile(candidates, 0.05, axis=0).min(axis=0), 1.0)
+    probes = 1.0 - rng.random((8 * n_probes, candidates.shape[2])) * np.maximum(1.0 - corner, 1e-9)
+    useful = np.flatnonzero(~_dominated(front, probes).any(axis=1).all(axis=0))
+    return probes[useful[:n_probes]] if len(useful) else probes[:n_probes]
 
 
 def hypervolume_improvement(
@@ -90,9 +97,14 @@ def hypervolume_improvement(
 
 
 def _front_margin(candidates: np.ndarray, front: np.ndarray) -> np.ndarray:
-    """How far each candidate mean ``[P, M]`` clears the front ``[N, M]``; negative when it is dominated."""
-    reference = np.vstack([front, np.ones((1, front.shape[1]))])
-    return np.min(np.max(reference[None] - candidates[:, None], axis=-1), axis=1)
+    """How far each candidate mean ``[P, M]`` clears the front ``[N, M]``; negative when dominated or out of the box."""
+    clears_front = np.min(np.max(front[None] - candidates[:, None], axis=-1), axis=1)
+    return np.minimum(clears_front, np.min(1.0 - candidates, axis=1))
+
+
+def _best(score: np.ndarray, open_: np.ndarray) -> int:
+    allowed = np.flatnonzero(open_)
+    return int(allowed[np.argmax(score[allowed])])
 
 
 def _select_feasible_first(
@@ -102,7 +114,7 @@ def _select_feasible_first(
     for _ in range(min(n_select, int(eligible.sum()))):
         score = constraints.log_feasible()
         first = score if not picks else first
-        j = int(np.argmax(np.where(open_, score, -np.inf)))
+        j = _best(score, open_)
         picks.append(j)
         open_[j] = False
         constraints = constraints.believe(j)
@@ -131,7 +143,7 @@ def select_batch(
 
     S, P, M = candidates.shape
     log_feasible = np.zeros(P) if constraints is None else constraints.log_feasible()
-    probes = _probes(candidates, front, n_probes, rng) if M >= 3 else None
+    probes = _probes(candidates[:, eligible], front, n_probes, rng) if M >= 3 and np.any(eligible) else None
     mean, front_mean = candidates.mean(axis=0), front.mean(axis=0)
     covered = None if probes is None else _dominated(candidates, probes)
     open_probes = None if probes is None else ~_dominated(front, probes).any(axis=1)
@@ -146,7 +158,7 @@ def select_batch(
         tie = _TIE_BREAK * np.exp(np.clip(_front_margin(mean, front_mean) / 0.2, -300.0, 0.0))
         score = np.log(improvement + tie) + log_feasible
         first = score if not picks else first
-        j = int(np.argmax(np.where(open_, score, -np.inf)))
+        j = _best(score, open_)
         picks.append(j)
         open_[j] = False
         # The pick joins the front only in the draws where it turns out feasible.
