@@ -412,9 +412,22 @@ def test_letter_mask_pass_through_optimize_then_sharpen_and_validation():
     for bad in (jnp.zeros(19, dtype=bool), jnp.zeros(20), jnp.ones(20, dtype=bool)):
         with pytest.raises(ValueError, match="letter_mask"):
             _run(x=x, n_steps=1, stepsize=1, letter_mask=bad)
-    held = jnp.zeros((1, 2, 20)).at[0, 0, CYS].set(1).at[0, 1, 0].set(1)
-    with pytest.raises(ValueError, match="forbidden letter"):
-        _run(x=held, n_steps=1, stepsize=1, fixed_mask=jnp.array([True, False]), letter_mask=FORBID_CYS)
+    # Fixed scaffold positions (e.g. conserved VHH framework cysteines) may hold letters forbidden at free sites.
+    held = jnp.full((1, 2, 20), 0.05).at[0, 0].set(jax.nn.one_hot(CYS, 20))
+    for logspace in (False, True):
+        seen_vhh = []
+        final_vhh, best_vhh, _ = _run(
+            x=held,
+            n_steps=4,
+            stepsize=0.5,
+            logspace=logspace,
+            fixed_mask=jnp.array([True, False]),
+            letter_mask=FORBID_CYS,
+            trajectory_fn=lambda _, p, out=seen_vhh: out.append(np.asarray(p)),
+        )
+        for p in (*seen_vhh, np.asarray(final_vhh), np.asarray(best_vhh)):
+            np.testing.assert_array_equal(p[:, 0], np.asarray(held)[:, 0])
+            assert (p[:, 1, CYS] == 0).all()
     nearly_one_hot = jnp.zeros((1, 2, 20)).at[0, 0, 0].set(1.0).at[0, 0, 1].set(3e-7).at[0, 1, 0].set(1.0)
     with pytest.raises(ValueError, match="one-hot"):
         _run(x=nearly_one_hot, n_steps=1, stepsize=1, fixed_mask=jnp.array([True, False]))

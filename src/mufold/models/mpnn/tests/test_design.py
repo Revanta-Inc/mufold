@@ -220,3 +220,62 @@ def test_ligand_context_shape_and_dtype_validation(coordinates, numbers, mask, m
 def test_ligand_context_real_atom_validation(coordinates, numbers, mask, message):
     with pytest.raises(ValueError, match=message):
         LigandContext(coordinates, numbers, mask).validate(check_values=True)
+
+
+def test_recovery_target_and_log_probs_matches_target_and_returns_normalized_log_probs(monkeypatch):
+    def decode(params, encoded, sequence, mask, priority):
+        del params, encoded, mask, priority
+        logits = jnp.linspace(-2.0, 2.0, sequence.shape[-1])[None, :].repeat(sequence.shape[0], axis=0)
+        return jax.nn.log_softmax(logits, axis=-1)
+
+    monkeypatch.setattr(design, "_encode", lambda *args: ())
+    monkeypatch.setattr(design, "decode_parallel", decode)
+    output = output_for_recovery()
+    key = jax.random.key(5)
+    recovery = design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}), temp=0.1, num_samples=4, jacobi_iterations=3
+    )
+    target, log_probs = eqx.filter_jit(lambda loss, o: loss.recovery_target_and_log_probs(o, key=key))(recovery, output)
+    expected_target = eqx.filter_jit(lambda loss, o: loss.recovery_target(o, key=key))(recovery, output)
+    np.testing.assert_array_equal(target, expected_target)
+    assert log_probs.shape == (2, 20)
+    assert bool(jnp.all(jnp.isfinite(log_probs)))
+    np.testing.assert_allclose(jax.scipy.special.logsumexp(log_probs, axis=-1), 0.0, atol=1e-5)
+    # Invalid bias propagates NaN cleanly to both target and log_probs.
+    invalid = design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}),
+        structure_bias=lambda o: jnp.full((2, 20), jnp.nan),
+        num_samples=1,
+        jacobi_iterations=1,
+    )
+    bad_t, bad_lp = invalid.recovery_target_and_log_probs(output, key=key)
+    assert bool(jnp.all(jnp.isnan(bad_t)) & jnp.all(jnp.isnan(bad_lp)))
+
+
+def test_recovery_target_and_log_probs_handles_bfloat16_order_dependent_logits_and_neg_inf_bias(monkeypatch):
+    def decode_bf16(params, encoded, sequence, mask, priority):
+        del params, encoded, mask
+        # Priority-dependent bfloat16 logits differ across decode orders, testing scan carry dtype and normalization.
+        base = jnp.linspace(-2.0, 2.0, sequence.shape[-1], dtype=jnp.bfloat16)
+        shift = (priority[:, None] * jnp.asarray(0.7, dtype=jnp.bfloat16)).astype(jnp.bfloat16)
+        return jax.nn.log_softmax(base[None, :] + shift, axis=-1).astype(jnp.bfloat16)
+
+    monkeypatch.setattr(design, "_encode", lambda *args: ())
+    monkeypatch.setattr(design, "decode_parallel", decode_bf16)
+    output = output_for_recovery()
+    key = jax.random.key(9)
+    bias_arr = jnp.zeros((2, 20), dtype=jnp.float32).at[:, 4].set(-jnp.inf)
+    recovery = design.InverseFoldingSequenceRecovery(
+        MPNN("protein_mpnn", {}),
+        structure_bias=lambda o: bias_arr,
+        temp=0.2,
+        num_samples=4,
+        jacobi_iterations=2,
+    )
+    target, log_probs = eqx.filter_jit(lambda loss, o: loss.recovery_target_and_log_probs(o, key=key))(recovery, output)
+    expected_target = eqx.filter_jit(lambda loss, o: loss.recovery_target(o, key=key))(recovery, output)
+    np.testing.assert_array_equal(target, expected_target)
+    assert target[:, 4].sum() == 0.0
+    assert bool(jnp.all(jnp.isneginf(log_probs[:, 4])))
+    assert bool(jnp.all(jnp.isfinite(log_probs[:, :4])) & jnp.all(jnp.isfinite(log_probs[:, 5:])))
+    np.testing.assert_allclose(jax.scipy.special.logsumexp(log_probs, axis=-1), 0.0, atol=1e-5)

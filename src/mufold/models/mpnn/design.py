@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import equinox as eqx
 import jax
@@ -44,6 +44,7 @@ class InverseFoldingSequenceRecovery(OutputLoss):
     once per sampled structure.
     """
 
+    channel: ClassVar[str] = "mpnn"
     params: dict[str, jax.Array]
     kind: str = eqx.field(static=True)
     temp: float
@@ -113,8 +114,8 @@ class InverseFoldingSequenceRecovery(OutputLoss):
         )
         return required | getattr(self.structure_bias, "requirements", OutputRequirements())
 
-    def recovery_sequences(self, output: StructureOutput, *, key: jax.Array) -> jax.Array:
-        """Stopped hard suggestions [num_samples,L]; -1 marks invalid biases."""
+    def _recover_samples(self, output: StructureOutput, *, key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Stopped hard samples ``[num_samples, L]`` (``-1`` if invalid) and mean ``log_softmax`` ``[L, 20]``."""
         if output.backbone_coordinates is None or output.backbone_mask is None:
             raise ValueError("MPNN recovery requires backbone coordinates and masks")
         rows = output.binder_rows
@@ -194,28 +195,51 @@ class InverseFoldingSequenceRecovery(OutputLoss):
         # Preserve the unknown channel for fixed noncanonical/masked residues.
         full_sequence = jnp.concatenate((full_sequence, 1 - full_sequence.sum(-1, keepdims=True)), axis=-1)
 
-        def recover(sample_key: jax.Array) -> jax.Array:
+        def recover(sample_key: jax.Array) -> tuple[jax.Array, jax.Array]:
             order_key, gumbel_key, initial_key = jax.random.split(sample_key, 3)
             priority = jax.random.uniform(order_key, (full_sequence.shape[0],)).at[rows].add(2.0)
             gumbel = jax.random.gumbel(gumbel_key, (rows.size, 20))
             initial = jax.random.randint(initial_key, (rows.size,), 0, 20)
+            init_logits = jnp.zeros((rows.size, 20), dtype=jnp.float32)
 
-            def step(sequence: jax.Array, _: None) -> tuple[jax.Array, None]:
+            def step(carry: tuple[jax.Array, jax.Array], _: None) -> tuple[tuple[jax.Array, jax.Array], None]:
+                sequence, _prev_logits = carry
                 seq = full_sequence.at[rows].set(jax.nn.one_hot(sequence, 21))
-                logits = decode_parallel(self.params, encoded, seq, mask, priority)[rows, :20]
-                return (logits + bias + self.temp * gumbel).argmax(-1), None
+                logits = decode_parallel(self.params, encoded, seq, mask, priority)[rows, :20].astype(jnp.float32)
+                return ((logits + bias + self.temp * gumbel).argmax(-1), logits), None
 
             with jax.named_scope("mpnn_decode"):
-                sequence, _ = jax.lax.scan(step, initial, None, length=self.jacobi_iterations)
-            return sequence
+                (sequence, final_logits), _ = jax.lax.scan(
+                    step, (initial, init_logits), None, length=self.jacobi_iterations
+                )
+            log_probs = jax.nn.log_softmax(final_logits + bias, axis=-1)
+            return sequence, log_probs
 
-        sequences = jax.vmap(recover)(jax.random.split(key, self.num_samples))
+        sequences, log_probs = jax.vmap(recover)(jax.random.split(key, self.num_samples))
         # Invalid scores must reach the optimizer's nonfinite check, rather
         # than silently turn into alanine through argmax(NaN). Negative
         # infinity may still exclude amino acids if each row has a valid choice.
         finite_choices = jnp.isfinite(jnp.broadcast_to(bias, (rows.size, 20))).any(-1).all()
         valid_bias = finite_choices & ~(jnp.isnan(bias) | jnp.isposinf(bias)).any()
-        return jax.lax.stop_gradient(jnp.where(valid_bias, sequences, -1))
+        safe_sequences = jax.lax.stop_gradient(jnp.where(valid_bias, sequences, -1))
+        mean_log_probs = jax.nn.log_softmax(log_probs.mean(0), axis=-1)
+        safe_log_probs = jax.lax.stop_gradient(jnp.where(valid_bias, mean_log_probs, jnp.nan))
+        return safe_sequences, safe_log_probs
+
+    def recovery_sequences(self, output: StructureOutput, *, key: jax.Array) -> jax.Array:
+        """Stopped hard suggestions [num_samples,L]; -1 marks invalid biases."""
+        sequences, _ = self._recover_samples(output, key=key)
+        return sequences
+
+    def recovery_target_and_log_probs(self, output: StructureOutput, *, key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """Stopped ``(target, log_probs)`` pair, each ``[L, 20]``, from one MPNN decode pass."""
+        sequences, log_probs = self._recover_samples(output, key=key)
+        target = jax.nn.one_hot(sequences, 20).mean(0)
+        valid = (sequences >= 0).all()
+        return (
+            jax.lax.stop_gradient(jnp.where(valid, target, jnp.nan)),
+            jax.lax.stop_gradient(jnp.where(valid, log_probs, jnp.nan)),
+        )
 
     def recovery_target(self, output: StructureOutput, *, key: jax.Array) -> jax.Array:
         """Stopped [L,20] ensemble target for the existing recovery objective."""

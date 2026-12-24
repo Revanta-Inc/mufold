@@ -1,0 +1,783 @@
+"""Unified M-objective trust-region basin portfolio, Pareto frontier, global scout, and CRN incumbent tracker.
+
+Supports both scalar optimization (``M = 1``) and arbitrary multi-objective Pareto optimization
+(``M = 2`` binder ``(Fold, Interface)`` with exact 2D HV; ``M >= 3`` cross-species or on/off-target
+with additive epsilon-dominance) inside one ``Portfolio`` and one ``propose_scout`` implementation.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from .basis import AABasis
+from .scalar_gp import matern52_gp_predict
+
+__all__ = [
+    "Basin",
+    "IncumbentTracker",
+    "ParetoPoint",
+    "Portfolio",
+    "compute_objective_scales",
+    "deduplicate_batch",
+    "hypervolume_2d",
+    "norm_chem_dist",
+    "normalize_objectives",
+    "pareto_front_indices",
+    "propose_scout",
+    "raw_chem_dist",
+    "sample_pareto_slot_weights",
+    "seq_hash_pair",
+]
+
+
+def seq_hash_pair(seq: np.ndarray, L: int) -> tuple[int, int]:
+    """Dual 32-bit polynomial rolling hash for O(L) sequence identity."""
+    s = np.asarray(seq[:L], dtype=np.uint64) + np.uint64(1)
+    idx = np.arange(L, dtype=np.uint64)
+    p1 = (idx * np.uint64(31) + np.uint64(17)) * np.uint64(1315423911)
+    p2 = (idx * np.uint64(131) + np.uint64(53)) * np.uint64(2654435761)
+    h1 = int((np.uint64(2166136261) ^ np.bitwise_xor.reduce(s * p1 + (s << np.uint64(7)))) & np.uint64(0xFFFFFFFF))
+    h2 = int((np.uint64(1469598103) ^ np.bitwise_xor.reduce(s * p2 + (s << np.uint64(13)))) & np.uint64(0xFFFFFFFF))
+    h1 = (h1 ^ int(np.sum(s * (idx + np.uint64(1))) & np.uint64(0xFFFFFFFF))) & 0xFFFFFFFF
+    h2 = (h2 ^ int(np.sum(s * (idx * idx + np.uint64(3))) & np.uint64(0xFFFFFFFF))) & 0xFFFFFFFF
+    return (h1, h2)
+
+
+def norm_chem_dist(seq_a: np.ndarray, seq_b: np.ndarray, dist_aa: np.ndarray, free_mask_L: np.ndarray) -> float:
+    """Normalized chemical-edit distance over free positions."""
+    L = len(free_mask_L)
+    return float(np.sum(dist_aa[seq_a[:L], seq_b[:L]][free_mask_L]) / max(float(np.sum(free_mask_L)), 1.0))
+
+
+def raw_chem_dist(seq_a: np.ndarray, seq_b: np.ndarray, dist_aa: np.ndarray, free_mask_L: np.ndarray) -> float:
+    """Unnormalized chemical-edit distance over free positions."""
+    L = len(free_mask_L)
+    return float(np.sum(dist_aa[seq_a[:L], seq_b[:L]][free_mask_L]))
+
+
+@dataclass(frozen=True)
+class ParetoPoint:
+    """Single non-dominated solution on the multi-objective Pareto frontier (all objectives minimized)."""
+
+    tokens: np.ndarray  # int32[L]
+    objectives: tuple[float, ...]
+    total: float
+    eval_idx: int
+
+
+def pareto_front_indices(objs: np.ndarray) -> np.ndarray:
+    """Return indices of non-dominated points (minimization) sorted by ascending objective 0."""
+    arr = np.asarray(objs, dtype=np.float64)
+    n = arr.shape[0]
+    if n == 0:
+        return np.empty((0,), dtype=np.int32)
+    if arr.shape[1] == 2:
+        front: list[int] = []
+        best_y = float("inf")
+        for idx in np.lexsort((arr[:, 1], arr[:, 0])):
+            if float(arr[idx, 1]) < best_y - 1e-12:
+                front.append(int(idx))
+                best_y = float(arr[idx, 1])
+        return np.asarray(front, dtype=np.int32)
+
+    is_dom = np.zeros(n, dtype=bool)
+    for i in range(n):
+        if not is_dom[i] and np.any(np.all(arr <= arr[i] + 1e-12, axis=1) & np.any(arr < arr[i] - 1e-12, axis=1)):
+            is_dom[i] = True
+    keep = np.flatnonzero(~is_dom)
+    return keep[np.argsort(arr[keep, 0])].astype(np.int32)
+
+
+def hypervolume_2d(front_objs: np.ndarray, ref_point: np.ndarray) -> float:
+    """Exact 2D dominated hypervolume (minimization) below ``ref_point[2]``."""
+    if front_objs.shape[0] == 0:
+        return 0.0
+    valid = (front_objs[:, 0] < ref_point[0]) & (front_objs[:, 1] < ref_point[1])
+    if not np.any(valid):
+        return 0.0
+    pts = front_objs[valid][np.argsort(front_objs[valid, 0])]
+    hv, cur_y = 0.0, float(ref_point[1])
+    for x, y in pts:
+        if float(y) < cur_y:
+            hv += (float(ref_point[0]) - float(x)) * (cur_y - float(y))
+            cur_y = float(y)
+    return float(hv)
+
+
+def compute_objective_scales(objs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return robust ``(lo[M], scale[M], ref[M])`` for scale-invariant Pareto normalization.
+
+    Constant objectives have ``scale[c] == 0.0`` so downstream weighting can ignore them cleanly.
+    """
+    arr = np.asarray(objs, dtype=np.float64)
+    lo = np.min(arr, axis=0)
+    q25, q75, q90 = np.percentile(arr, 25, axis=0), np.percentile(arr, 75, axis=0), np.percentile(arr, 90, axis=0)
+    span = np.ptp(arr, axis=0)
+    raw_scale = np.maximum(q75 - q25, 0.5 * (q90 - lo))
+    scale = np.where(span > 0.0, np.maximum(raw_scale, 1e-12 * np.maximum(span, 1e-12)), 0.0)
+    return lo, scale, q90 + 0.25 * np.maximum(scale, 1e-12)
+
+
+def normalize_objectives(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """Map objectives into normalized ``[0, 1]`` coordinates relative to ``(lo, ref)``."""
+    return (np.asarray(objs, dtype=np.float64) - lo[None, :]) / np.maximum(ref - lo, 1e-12)[None, :]
+
+
+def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
+    return np.max(norm_objs, axis=-1) + 0.05 * np.sum(norm_objs, axis=-1)
+
+
+def sample_pareto_slot_weights(
+    B: int, rng: np.random.Generator, *, scales: np.ndarray, step: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(raw_ch_weights[B, M], norm_weights[B, M])`` for scale-invariant M-objective Pareto.
+
+    Constant objectives (relative scale ``<= 1e-10 * max(scales)``) are excluded from the geometric
+    mean and assigned zero weight so they cannot attenuate active objectives. Active weights are
+    normalized so equal-scale active channels carry mean weight ``1.0`` (matching additive scalar
+    and gradient fields).
+    """
+    s_raw = np.maximum(np.asarray(scales, dtype=np.float64), 0.0)
+    M = len(s_raw)
+    s_max = float(np.max(s_raw)) if M > 0 else 0.0
+    active = (s_raw > 0.0) & (s_raw > 1e-10 * s_max)
+    act_idx = np.flatnonzero(active)
+    M_act = len(act_idx)
+
+    if M_act == 0:
+        return np.ones((B, M), dtype=np.float64), np.full((B, M), 1.0 / max(M, 1), dtype=np.float64)
+    if M_act == 1:
+        norm_w = np.zeros((B, M), dtype=np.float64)
+        norm_w[:, act_idx[0]] = 1.0
+        return norm_w.copy(), norm_w
+
+    norm_act = np.zeros((B, M_act), dtype=np.float64)
+    w_min = 0.05 / max(M_act - 1, 1)
+    for b in range(B):
+        if b == 0:
+            norm_act[b] = np.full(M_act, 1.0 / M_act)
+        elif b == 1:
+            if M_act == 2:
+                norm_act[b] = (0.08, 0.92)
+            else:
+                norm_act[b] = np.full(M_act, 0.15 / (M_act - 1))
+                norm_act[b, 1 + (step % (M_act - 1))] = 0.85
+        else:
+            alpha = np.ones(M_act) if b == 2 else np.concatenate([[0.7], np.full(M_act - 1, 1.3)])
+            w = np.clip(rng.dirichlet(alpha), w_min, 0.95)
+            norm_act[b] = w / w.sum()
+
+    s_act = s_raw[act_idx]
+    geo = float(np.exp(np.mean(np.log(s_act))))
+    norm_w = np.zeros((B, M), dtype=np.float64)
+    raw_w = np.zeros((B, M), dtype=np.float64)
+    norm_w[:, act_idx] = norm_act
+    raw_w[:, act_idx] = float(M_act) * norm_act * (geo / s_act)[None, :]
+    return raw_w, norm_w
+
+
+@dataclass
+class Basin:
+    """Single trust-region basin state."""
+
+    anchor: np.ndarray  # int32[L_pad]
+    rho: float
+    best_y: float
+    n_succ: int = 0
+    n_fail: int = 0
+    last_improve_step: int = 0
+    tunnel_steps_left: int = 0
+
+
+@dataclass
+class Portfolio:
+    """Unified K-basin trust-region portfolio for both scalar (``M=1``) and Pareto (``M>=2``) BO."""
+
+    L: int
+    L_pad: int
+    free_mask: np.ndarray
+    dist_aa: np.ndarray
+    K_max: int = 3
+    delta_sep: float = 0.25
+    basins: list[Basin] = field(default_factory=list)
+    roles: list[str] = field(default_factory=list)
+    basin_objs: list[np.ndarray] = field(default_factory=list)
+
+    @property
+    def n_free(self) -> float:
+        return max(float(np.sum(self.free_mask)), 1.0)
+
+    @property
+    def _chem_diam(self) -> float:
+        return 1.4 * self.n_free
+
+    @property
+    def rho_min(self) -> float:
+        return min(max(2.0, 0.03 * self.n_free), max(0.15 * self._chem_diam, 0.5))
+
+    @property
+    def rho_init(self) -> float:
+        return min(max(4.5, 0.23 * self.n_free), max(0.35 * self._chem_diam, 1.5))
+
+    @property
+    def rho_max(self) -> float:
+        return min(max(12.0, 0.85 * self.n_free), max(0.90 * self._chem_diam, 2.0))
+
+    def seed_from_initial(self, seqs_pad: np.ndarray, ys: np.ndarray) -> None:
+        order = np.argsort(ys)
+        self.basins = []
+        for idx in order:
+            seq = seqs_pad[idx].copy()
+            if all(
+                norm_chem_dist(seq, b.anchor, self.dist_aa, self.free_mask) >= self.delta_sep * 0.6 for b in self.basins
+            ):
+                self.basins.append(Basin(anchor=seq, rho=self.rho_init, best_y=float(ys[idx])))
+            if len(self.basins) >= self.K_max:
+                break
+        if not self.basins:
+            self.basins.append(Basin(anchor=seqs_pad[order[0]].copy(), rho=self.rho_init, best_y=float(ys[order[0]])))
+
+    def sync_primary_anchor(self, best_anchor: np.ndarray, best_y: float, step: int) -> None:
+        if not self.basins:
+            self.basins.append(
+                Basin(anchor=best_anchor.copy(), rho=self.rho_init, best_y=best_y, last_improve_step=step)
+            )
+            return
+        d_move = norm_chem_dist(best_anchor, self.basins[0].anchor, self.dist_aa, self.free_mask)
+        if d_move > 1e-6:
+            self.basins[0].anchor = best_anchor.copy()
+            if best_y < self.basins[0].best_y:
+                self.basins[0].best_y, self.basins[0].n_fail, self.basins[0].last_improve_step = best_y, 0, step
+            if d_move >= self.delta_sep:
+                self.basins[0].rho = max(self.basins[0].rho, self.rho_init)
+                self.basins[0].n_fail = self.basins[0].n_succ = 0
+
+    def try_admit_basin(self, seq_pad: np.ndarray, y: float, step: int) -> bool:
+        if any(norm_chem_dist(seq_pad, b.anchor, self.dist_aa, self.free_mask) < self.delta_sep for b in self.basins):
+            return False
+        if len(self.basins) < self.K_max:
+            self.basins.append(Basin(anchor=seq_pad.copy(), rho=self.rho_init, best_y=y, last_improve_step=step))
+            return True
+        if self.K_max >= 2:
+            worst_i = 1 + int(np.argmax([b.best_y for b in self.basins[1:]]))
+            if y < self.basins[worst_i].best_y or self.basins[worst_i].n_fail >= 5:
+                self.basins[worst_i] = Basin(anchor=seq_pad.copy(), rho=self.rho_init, best_y=y, last_improve_step=step)
+                return True
+        return False
+
+    def sync_pareto_from_history(
+        self, seqs_hist_pad: np.ndarray, objs_hist: np.ndarray, step: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Refresh the M-D Pareto frontier and synchronize ``[knee, interface, diverse]`` basin anchors."""
+        by_hash: dict[tuple[int, int], list[int]] = {}
+        for i in range(objs_hist.shape[0]):
+            by_hash.setdefault(seq_hash_pair(seqs_hist_pad[i], self.L), []).append(i)
+        rep_indices = np.array([idxs[0] for idxs in by_hash.values()], dtype=np.int32)
+        rep_objs = np.array([np.mean(objs_hist[idxs], axis=0) for idxs in by_hash.values()], dtype=np.float64)
+
+        front_local = pareto_front_indices(rep_objs)
+        front_idx, front_objs = rep_indices[front_local], rep_objs[front_local]
+        lo, _, ref = compute_objective_scales(rep_objs)
+        front_norm = normalize_objectives(front_objs, lo, ref)
+        M = objs_hist.shape[1]
+
+        knee_pos = int(np.argmin(_knee_score(front_norm)))
+        knee_idx, knee_obj = int(front_idx[knee_pos]), front_objs[knee_pos]
+
+        order_if = np.argsort(front_objs[:, 1] if M == 2 else _knee_score(front_norm[:, 1:]))
+        iface_pos = int(
+            order_if[1] if (int(front_idx[order_if[0]]) == knee_idx and len(front_idx) >= 2) else order_if[0]
+        )
+        iface_idx, iface_obj = int(front_idx[iface_pos]), front_objs[iface_pos]
+
+        desired: list[tuple[str, int, np.ndarray]] = [("knee", knee_idx, knee_obj)]
+        if self.K_max >= 2:
+            desired.append(("interface", iface_idx, iface_obj))
+        if self.K_max >= 3 and len(front_idx) >= 3:
+            cands = [(pos_f, int(idx)) for pos_f, idx in enumerate(front_idx) if int(idx) not in (knee_idx, iface_idx)]
+            if cands:
+                best_pos_f, div_idx = max(
+                    cands,
+                    key=lambda item: min(
+                        norm_chem_dist(seqs_hist_pad[item[1]], seqs_hist_pad[knee_idx], self.dist_aa, self.free_mask),
+                        norm_chem_dist(seqs_hist_pad[item[1]], seqs_hist_pad[iface_idx], self.dist_aa, self.free_mask),
+                    ),
+                )
+                desired.append(("diverse", div_idx, front_objs[best_pos_f]))
+
+        while len(self.basins) < len(desired):
+            role, idx, o = desired[len(self.basins)]
+            score = float(np.mean(o[1:])) if role == "interface" else float(np.sum(o))
+            self.basins.append(
+                Basin(anchor=seqs_hist_pad[idx].copy(), rho=self.rho_init, best_y=score, last_improve_step=step)
+            )
+            self.roles.append(role)
+            self.basin_objs.append(o.copy())
+
+        for k, (role, idx, cand_obj) in enumerate(desired):
+            cand_seq = seqs_hist_pad[idx]
+            d_move = norm_chem_dist(cand_seq, self.basins[k].anchor, self.dist_aa, self.free_mask)
+            self.roles[k] = role
+            if d_move > 1e-6:
+                old_obj = self.basin_objs[k]
+                if role == "interface" and M == 2:
+                    better = float(cand_obj[1]) < float(old_obj[1]) - 1e-6 * max(float(ref[1] - lo[1]), 1e-12)
+                else:
+                    sl = slice(1, None) if role == "interface" else slice(None)
+                    better = (
+                        float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref)[:, sl])[0])
+                        < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref)[:, sl])[0]) - 1e-4
+                    )
+                self.basins[k].anchor = cand_seq.copy()
+                self.basin_objs[k] = cand_obj.copy()
+                self.basins[k].best_y = float(np.mean(cand_obj[1:])) if role == "interface" else float(np.sum(cand_obj))
+                if better:
+                    self.basins[k].n_fail, self.basins[k].last_improve_step = 0, step
+                if d_move >= self.delta_sep:
+                    self.basins[k].rho = max(self.basins[k].rho, self.rho_init)
+                    self.basins[k].n_succ = 0
+            else:
+                self.basin_objs[k] = cand_obj.copy()
+        return front_idx, lo, ref
+
+    def update_basin(
+        self,
+        basin_idx: int,
+        *,
+        slot_seqs_pad: np.ndarray,
+        y_obs: np.ndarray,
+        sigma_obs: float,
+        step: int,
+        y_scale: float | None = None,
+        objs_obs: np.ndarray | None = None,
+        lo: np.ndarray | None = None,
+        ref: np.ndarray | None = None,
+        prev_front_objs: np.ndarray | None = None,
+        sigma_obs_iface: float | None = None,
+    ) -> None:
+        """TuRBO trust-region update for scalar (``objs_obs=None``) or M-objective Pareto basins."""
+        if basin_idx >= len(self.basins) or len(y_obs) == 0:
+            return
+        b = self.basins[basin_idx]
+        ys = max(y_scale if y_scale is not None else max(sigma_obs, float(np.std(y_obs))), 1e-12)
+
+        if objs_obs is None:
+            best_slot = int(np.argmin(y_obs))
+            improved = float(y_obs[best_slot]) < b.best_y - max(0.05 * sigma_obs, 1e-4 * ys)
+        else:
+            assert lo is not None
+            assert ref is not None
+            role = self.roles[basin_idx]
+            M = objs_obs.shape[1]
+            norm_cand = normalize_objectives(objs_obs, lo, ref)
+            norm_cur = normalize_objectives(self.basin_objs[basin_idx][None, :], lo, ref)[0]
+            if role == "interface":
+                if M == 2:
+                    sig_if = sigma_obs if sigma_obs_iface is None else sigma_obs_iface
+                    best_slot = int(np.argmin(objs_obs[:, 1]))
+                    improved = float(objs_obs[best_slot, 1]) < float(self.basin_objs[basin_idx][1]) - max(
+                        0.03 * sig_if, 1e-4 * max(float(ref[1] - lo[1]), 1e-12)
+                    )
+                else:
+                    if_scores = _knee_score(norm_cand[:, 1:])
+                    best_slot = int(np.argmin(if_scores))
+                    improved = float(if_scores[best_slot]) < float(_knee_score(norm_cur[None, 1:])[0]) - 1e-3
+            else:
+                scores_cand = _knee_score(norm_cand)
+                best_slot = int(np.argmin(scores_cand))
+                front_gain = False
+                if prev_front_objs is not None and prev_front_objs.shape[0] > 0:
+                    prev_norm = normalize_objectives(prev_front_objs, lo, ref)
+                    cand_p = norm_cand[best_slot]
+                    if M == 2:
+                        ref_unit = np.ones(2, dtype=np.float64)
+                        aug = np.vstack([prev_norm, cand_p[None, :]])
+                        front_gain = (
+                            hypervolume_2d(aug[pareto_front_indices(aug)], ref_unit)
+                            > hypervolume_2d(prev_norm, ref_unit) + 1e-4
+                        )
+                    else:
+                        front_gain = (
+                            bool(np.all(cand_p < 1.0))
+                            and float(np.min(np.max(prev_norm - cand_p[None, :], axis=1))) > 1e-3
+                        )
+                improved = (
+                    float(scores_cand[best_slot]) < float(_knee_score(norm_cur[None, :])[0]) - 1e-3
+                ) or front_gain
+
+        if improved:
+            realized = raw_chem_dist(slot_seqs_pad[best_slot], b.anchor, self.dist_aa, self.free_mask)
+            b.anchor = slot_seqs_pad[best_slot].copy()
+            if objs_obs is not None:
+                self.basin_objs[basin_idx] = objs_obs[best_slot].copy()
+                b.best_y = (
+                    float(np.mean(objs_obs[best_slot, 1:]))
+                    if self.roles[basin_idx] == "interface"
+                    else float(y_obs[best_slot])
+                )
+            else:
+                b.best_y = float(y_obs[best_slot])
+            b.n_fail, b.n_succ, b.last_improve_step, b.tunnel_steps_left = 0, b.n_succ + 1, step, 0
+            b.rho = float(
+                np.clip(
+                    np.exp(0.75 * np.log(max(b.rho, self.rho_min)) + 0.25 * np.log(max(1.25 * realized, self.rho_min))),
+                    self.rho_min,
+                    self.rho_max,
+                )
+            )
+            if b.n_succ >= 3:
+                b.rho, b.n_succ = float(min(1.5 * b.rho, self.rho_max)), 0
+        else:
+            b.n_succ, b.n_fail = 0, b.n_fail + 1
+            if b.tunnel_steps_left > 0:
+                b.tunnel_steps_left -= 1
+                if b.tunnel_steps_left == 0:
+                    b.rho = self.rho_init
+                    if objs_obs is not None:
+                        b.n_fail = 0
+            elif b.n_fail in (3, 6):
+                b.rho = float(max(self.rho_min, 0.65 * b.rho))
+
+        tunnel_fail = 7 if objs_obs is not None else 8
+        if (objs_obs is not None or basin_idx == 0) and b.n_fail >= tunnel_fail and b.tunnel_steps_left == 0:
+            b.rho, b.tunnel_steps_left = float(min(2.5 * self.rho_init, self.rho_max)), 2
+        if objs_obs is None and basin_idx == 0 and b.n_fail >= 12 and len(self.basins) >= 2:
+            sec = self.basins[1]
+            if (step - sec.last_improve_step) <= 6 and sec.best_y < b.best_y + 0.5 * ys:
+                self.basins[0], self.basins[1] = self.basins[1], self.basins[0]
+                self.basins[0].n_fail = 0
+
+    def maybe_restart_secondary(self, scout_pool: np.ndarray, scout_lcb: np.ndarray, step: int) -> None:
+        for k in range(1, len(self.basins)):
+            b = self.basins[k]
+            if not (b.n_fail >= 6 or (b.rho <= 1.1 * self.rho_min and b.n_fail >= 4)):
+                continue
+            for idx in np.argsort(scout_lcb):
+                cand = scout_pool[idx]
+                if all(
+                    norm_chem_dist(cand, o.anchor, self.dist_aa, self.free_mask) >= self.delta_sep
+                    for j, o in enumerate(self.basins)
+                    if j != k
+                ):
+                    self.basins[k] = Basin(
+                        anchor=cand.copy(), rho=self.rho_init, best_y=float("inf"), last_improve_step=step
+                    )
+                    break
+
+
+class IncumbentTracker:
+    """Three-layer noise-robust incumbent tracker (``UCB_inc`` + CRN replication + final tournament)."""
+
+    def __init__(self, L: int, L_pad: int) -> None:
+        self.L, self.L_pad = L, L_pad
+        self.by_hash: dict[tuple[int, int], dict[str, Any]] = {}
+        self.pending_verify_seq: np.ndarray | None = None
+        self.pending_verify_hash: tuple[int, int] | None = None
+
+    def record(
+        self,
+        seqs_pad: np.ndarray,
+        ys: np.ndarray,
+        start_idx: int,
+        sigma_obs: float,
+        iqr_y: float,
+        enable_layer2: bool = True,
+    ) -> None:
+        best_new_y = min((float(np.mean(v["ys"])) for v in self.by_hash.values()), default=float("inf"))
+        best_new_seq: np.ndarray | None = None
+        best_new_hash: tuple[int, int] | None = None
+        y_ref = max(iqr_y, sigma_obs, 1e-12)
+        for b in range(len(ys)):
+            seq, y = np.asarray(seqs_pad[b], dtype=np.int32).copy(), float(ys[b])
+            h = seq_hash_pair(seq, self.L)
+            if h not in self.by_hash:
+                self.by_hash[h] = {"seq": seq, "ys": [y], "indices": [start_idx + b]}
+                if y < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref):
+                    best_new_y, best_new_seq, best_new_hash = y, seq, h
+            else:
+                self.by_hash[h]["ys"].append(y)
+                self.by_hash[h]["indices"].append(start_idx + b)
+                if self.pending_verify_hash == h:
+                    self.pending_verify_seq = self.pending_verify_hash = None
+
+        if (
+            enable_layer2
+            and best_new_seq is not None
+            and len(self.by_hash) >= 8
+            and sigma_obs > 0.12 * max(iqr_y, 1e-12)
+        ):
+            emp_noise = self.empirical_noise()
+            if emp_noise is None or emp_noise > 0.02 * y_ref:
+                self.pending_verify_seq, self.pending_verify_hash = best_new_seq, best_new_hash
+
+    def empirical_noise(self) -> float | None:
+        sq_errs = [
+            (float(v) - float(np.mean(info["ys"]))) ** 2
+            for info in self.by_hash.values()
+            if len(info["ys"]) >= 2
+            for v in info["ys"]
+        ]
+        if not sq_errs:
+            return None
+        n_rep = sum(1 for info in self.by_hash.values() if len(info["ys"]) >= 2)
+        return float(np.sqrt(sum(sq_errs) / max(len(sq_errs) - n_rep, 1)))
+
+    def has_seen(self, seq_pad: np.ndarray) -> bool:
+        return seq_hash_pair(seq_pad, self.L) in self.by_hash
+
+    def rank_ucb_inc(
+        self,
+        pred_mean_train_raw: np.ndarray,
+        pred_std_train_raw: np.ndarray,
+        sigma_obs_raw: float,
+        active_seqs_pad: np.ndarray | None = None,
+    ) -> list[tuple[float, float, int, tuple[int, int], np.ndarray]]:
+        T = len(pred_mean_train_raw)
+        idx_by_hash: dict[tuple[int, int], list[int]] = {}
+        if active_seqs_pad is not None:
+            for t in range(T):
+                idx_by_hash.setdefault(seq_hash_pair(active_seqs_pad[t], self.L), []).append(t)
+        rows = []
+        for h, info in self.by_hash.items():
+            idxs = (
+                idx_by_hash.get(h, []) if active_seqs_pad is not None else [idx for idx in info["indices"] if idx < T]
+            )
+            if not idxs:
+                continue
+            y_bar, n_u = float(np.mean(info["ys"])), len(info["ys"])
+            ucb = max(float(np.mean(pred_mean_train_raw[idxs])), y_bar - sigma_obs_raw / np.sqrt(n_u)) + 0.5 * float(
+                np.mean(pred_std_train_raw[idxs])
+            )
+            rows.append((ucb, y_bar, n_u, h, info["seq"]))
+        rows.sort(key=lambda r: r[0])
+        return rows
+
+    def best_raw(self) -> tuple[float, tuple[int, int], np.ndarray]:
+        best_h = min(self.by_hash, key=lambda h: float(np.mean(self.by_hash[h]["ys"])))
+        return float(np.mean(self.by_hash[best_h]["ys"])), best_h, self.by_hash[best_h]["seq"].copy()
+
+    def build_final_tournament(
+        self,
+        B: int,
+        ranked_ucb: list,
+        dist_aa: np.ndarray,
+        free_mask_L: np.ndarray,
+        polish_cand: np.ndarray | None = None,
+    ) -> np.ndarray:
+        finalists, chosen = [], set()
+
+        def _add(seq: np.ndarray) -> bool:
+            h = seq_hash_pair(seq, self.L)
+            if h not in chosen:
+                chosen.add(h)
+                finalists.append(seq.copy())
+                return True
+            return False
+
+        by_raw = sorted(self.by_hash.items(), key=lambda kv: float(np.mean(kv[1]["ys"])))
+        if by_raw:
+            _add(by_raw[0][1]["seq"])
+        if ranked_ucb:
+            _add(ranked_ucb[0][4])
+            if finalists:
+                for _, _, _, _, seq in ranked_ucb:
+                    if norm_chem_dist(seq, finalists[0], dist_aa, free_mask_L) >= 0.15 and _add(seq):
+                        break
+        if polish_cand is not None and len(finalists) < B:
+            _add(polish_cand)
+        for seq in [info["seq"] for _, info in by_raw] + [r[4] for r in ranked_ucb]:
+            if len(finalists) >= B:
+                break
+            _add(seq)
+        while len(finalists) < B and finalists:
+            finalists.append(finalists[0].copy())
+        return np.stack(finalists[:B], axis=0).astype(np.int32)
+
+    def select_final_winner(
+        self, finalists_pad: np.ndarray, y_ver: np.ndarray, sigma_obs_raw: float, *, already_recorded: bool = True
+    ) -> tuple[np.ndarray, float]:
+        best_score, best_seq = float("inf"), finalists_pad[0].copy()
+        for b, yv_raw in enumerate(y_ver):
+            seq, yv = finalists_pad[b], float(yv_raw)
+            h = seq_hash_pair(seq, self.L)
+            prev_ys = (
+                (self.by_hash[h]["ys"][:-1] if already_recorded else self.by_hash[h]["ys"]) if h in self.by_hash else []
+            )
+            if prev_ys:
+                y_bar, n_u = float(np.mean(prev_ys)), len(prev_ys)
+                score = (n_u * y_bar + yv) / (n_u + 1.0) if yv <= y_bar + 2.0 * max(sigma_obs_raw, 1e-12) else yv
+            else:
+                score = yv
+            if score < best_score:
+                best_score, best_seq = score, seq.copy()
+        return best_seq[: self.L].copy(), best_score
+
+
+def propose_scout(
+    *,
+    portfolio: Portfolio,
+    h_fields: Sequence[np.ndarray],  # 1 array for scalar or M arrays for Pareto
+    train_seqs_pad: np.ndarray,  # int32[T, L_pad]
+    train_y: np.ndarray,  # float64[T] for M=1 or float64[T, M] for M>=2
+    ell_g: float,
+    basis: AABasis,
+    free_mask_L: np.ndarray,
+    template_seq_pad: np.ndarray,
+    seen_tracker: IncumbentTracker,
+    beta_scout: float,
+    rng: np.random.Generator,
+    front_idx: np.ndarray | None = None,
+    lo: np.ndarray | None = None,
+    ref: np.ndarray | None = None,
+    n_pool: int = 512,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unified global scout for both scalar (``M=1``) and Pareto (``M>=2``) backed by ``matern52_gp_predict``."""
+    L, L_pad = portfolio.L, portfolio.L_pad
+    free_idx = np.flatnonzero(free_mask_L)
+    L_free = max(len(free_idx), 1)
+    allowed_idx = np.flatnonzero(basis.allowed_mask)
+    pi_a = basis.pi0[allowed_idx].astype(np.float64)
+    pi_a /= max(pi_a.sum(), 1e-12)
+
+    pool = np.broadcast_to(template_seq_pad[None, :], (n_pool, L_pad)).copy()
+    if len(free_idx) == 0:
+        return pool[0].copy(), pool, np.zeros(n_pool, dtype=np.float64)
+
+    n_q = max(n_pool // 4, 1)
+    h_norms = [
+        hf[free_idx][:, allowed_idx] / max(float(np.std(hf[free_idx][:, allowed_idx])), 1e-12) for hf in h_fields
+    ]
+    f1 = np.mean(h_norms[1:], axis=0) if len(h_norms) >= 2 else h_norms[0]
+    f2 = np.mean(h_norms, axis=0)
+
+    def _sample_boltzmann(start: int, end: int, field_mat: np.ndarray, tau: float) -> None:
+        logits = np.log(pi_a[None, :] + 1e-8) - field_mat / tau
+        probs = np.exp(logits - np.max(logits, axis=1, keepdims=True))
+        probs /= np.sum(probs, axis=1, keepdims=True)
+        picks = np.argmax(rng.random((end - start, len(free_idx), 1)) < np.cumsum(probs, axis=1)[None, :, :], axis=-1)
+        pool[start:end, free_idx] = allowed_idx[picks]
+
+    _sample_boltzmann(0, n_q, f1, 0.75)
+    pool[n_q : 2 * n_q, free_idx] = rng.choice(allowed_idx, size=(min(2 * n_q, n_pool) - n_q, len(free_idx)), p=pi_a)
+    n_basins = max(len(portfolio.basins), 1)
+    if len(h_fields) >= 2:
+        _sample_boltzmann(min(2 * n_q, n_pool), min(3 * n_q, n_pool), f2, 0.85)
+    else:
+        for c in range(min(2 * n_q, n_pool), min(3 * n_q, n_pool)):
+            anc = portfolio.basins[c % n_basins].anchor.copy()
+            n_mut = max(2, int(rng.uniform(0.20, 0.50) * L_free))
+            ms = rng.choice(free_idx, size=min(n_mut, len(free_idx)), replace=False)
+            anc[ms] = rng.choice(allowed_idx, size=len(ms), p=pi_a)
+            pool[c] = anc
+    for c in range(min(3 * n_q, n_pool), n_pool):
+        if len(h_fields) == 1 and n_basins >= 2:
+            s1_a = portfolio.basins[c % n_basins].anchor
+            s2_a = portfolio.basins[(c + 1) % n_basins].anchor
+            p1, p2 = sorted(rng.integers(0, L, size=2).tolist())
+            seg = np.zeros(L, dtype=bool)
+            seg[p1 : p2 + 1] = True
+            seg &= free_mask_L
+            anc = s1_a.copy()
+            anc[:L] = np.where(seg, s2_a[:L], s1_a[:L])
+            n_m = min(len(free_idx), int(rng.integers(2, max(4, L_free // 10))))
+            ms = rng.choice(free_idx, size=n_m, replace=False)
+            anc[ms] = rng.choice(allowed_idx, size=n_m, p=pi_a)
+            pool[c] = anc
+        else:
+            anc = portfolio.basins[c % n_basins].anchor.copy()
+            n_mut = max(2, int(rng.uniform(0.20, 0.55) * L_free))
+            ms = rng.choice(free_idx, size=min(n_mut, len(free_idx)), replace=False)
+            anc[ms] = rng.choice(allowed_idx, size=len(ms), p=pi_a)
+            pool[c] = anc
+
+    T = train_seqs_pad.shape[0]
+    U_t = basis.phi1[train_seqs_pad[:, :L]][:, free_idx, :].reshape(T, -1).astype(np.float64)
+    U_p = basis.phi1[pool[:, :L]][:, free_idx, :].reshape(n_pool, -1).astype(np.float64)
+    ell = max(float(ell_g), 0.25)
+
+    if train_y.ndim == 1:
+        mu_c, std_p = matern52_gp_predict(U_t, train_y[:, None].astype(np.float64), U_p, L_free=L_free, ell=ell)
+        mu_p = mu_c[:, 0]
+        e_1b = np.sum(h_fields[0][free_idx[None, :], pool[:, free_idx]], axis=1).astype(np.float64)
+        e_1b_z = (e_1b - np.mean(e_1b)) / max(float(np.std(e_1b)), 1e-12)
+        mu_z = (mu_p - np.mean(mu_p)) / max(float(np.std(mu_p)), 1e-12)
+        lcb = 0.65 * mu_z + 0.35 * e_1b_z - beta_scout * (std_p / max(float(np.mean(std_p)), 1e-12))
+        order = np.argsort(lcb)
+        chosen = next((pool[i].copy() for i in order if not seen_tracker.has_seen(pool[i])), pool[order[0]].copy())
+        return chosen, pool, lcb
+
+    assert front_idx is not None
+    assert lo is not None
+    assert ref is not None
+    y_norm = normalize_objectives(train_y, lo, ref)
+    means = np.mean(y_norm, axis=0)
+    stds = np.maximum(np.std(y_norm, axis=0), 0.1)
+    mu_centered, unit_std = matern52_gp_predict(
+        U_t, y_norm - means[None, :], U_p, L_free=L_free, ell=ell, k1_weight=0.0
+    )
+    lcb_md = (means[None, :] + mu_centered) - beta_scout * unit_std[:, None] * stds[None, :]
+    front_norm = y_norm[front_idx]
+    scores = np.full(n_pool, -1e9, dtype=np.float64)
+    if train_y.shape[1] == 2:
+        ref_n = np.ones(2, dtype=np.float64)
+        base_hv = hypervolume_2d(front_norm, ref_n)
+        f_pts = front_norm[np.argsort(front_norm[:, 0])]
+        for k in range(n_pool):
+            if seen_tracker.has_seen(pool[k]):
+                continue
+            p = lcb_md[k]
+            if p[0] < 1.0 and p[1] < 1.0:
+                aug = np.vstack([f_pts, p[None, :]])
+                scores[k] = hypervolume_2d(aug[pareto_front_indices(aug)], ref_n) - base_hv
+            else:
+                scores[k] = -float(np.max(p))
+    else:
+        for k in range(n_pool):
+            if seen_tracker.has_seen(pool[k]):
+                continue
+            p = lcb_md[k]
+            scores[k] = float(np.min(np.max(front_norm - p[None, :], axis=1))) - 0.15 * float(
+                _knee_score(p[None, :])[0]
+            )
+    return pool[int(np.argmax(scores))].copy(), pool, -scores
+
+
+def deduplicate_batch(
+    seqs_pad: np.ndarray,
+    seen_tracker: IncumbentTracker,
+    basis: AABasis,
+    free_mask_L: np.ndarray,
+    rng: np.random.Generator,
+    allow_duplicate_slots: set[int] | None = None,
+) -> np.ndarray:
+    """Ensure every non-verification slot in the batch is unseen and mutually distinct."""
+    out = seqs_pad.copy()
+    L, free_idx, allowed_idx = len(free_mask_L), np.flatnonzero(free_mask_L), np.flatnonzero(basis.allowed_mask)
+    if len(free_idx) == 0 or len(allowed_idx) <= 1:
+        return out
+    pi_a = basis.pi0[allowed_idx].astype(np.float64)
+    pi_a /= max(pi_a.sum(), 1e-12)
+    batch_hashes: set[tuple[int, int]] = set()
+    allow_set = allow_duplicate_slots or set()
+    for b in range(out.shape[0]):
+        h = seq_hash_pair(out[b], L)
+        if b in allow_set:
+            batch_hashes.add(h)
+            continue
+        for tries in range(24):
+            if not (seen_tracker.has_seen(out[b]) or h in batch_hashes):
+                break
+            n_flip = 1 if tries < 8 else (2 if tries < 16 else 4)
+            for s in rng.choice(free_idx, size=min(n_flip, len(free_idx)), replace=False):
+                cur = out[b, s]
+                alt = rng.choice(allowed_idx, p=pi_a)
+                out[b, s] = (
+                    allowed_idx[(int(np.searchsorted(allowed_idx, cur)) + 1) % len(allowed_idx)] if alt == cur else alt
+                )
+            h = seq_hash_pair(out[b], L)
+        batch_hashes.add(h)
+    return out
