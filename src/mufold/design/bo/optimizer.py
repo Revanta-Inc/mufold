@@ -103,6 +103,7 @@ __all__ = ["BOConfig", "BOResult", "bayesian_optimize"]
 _N_INCUMBENTS = 48  # incumbents nearest the front, which improvement is measured against
 _N_WAVES = 3  # Potts-Gibbs waves per step; each pairs the posterior draws with another basin
 _MC_FEATURES = 256
+_REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spreads of the metric
 
 
 @dataclass(frozen=True)
@@ -1329,6 +1330,23 @@ class _Runner:
         )
         return np.concatenate([*pools, scouts]), np.concatenate([*origins, np.full(len(scouts), -1)])
 
+    def _reachable_bounds(self, judged: _Judgement) -> np.ndarray:
+        """Bounds no further than ``_REACH`` below the least violating design, in each GP's warped units.
+
+        Against a bound far below every prediction, the probability of meeting it only rewards uncertainty.
+        """
+        best = int(np.argmin(judged.merit))
+        margin = self.constraint_raw_hist[best] - self.constraint_upper_hist[best]
+        return np.array(
+            [
+                max(
+                    float(apply_asinh_warp(0.0, gp.q50, gp.scale, gp.kappa)),
+                    float(apply_asinh_warp(margin[k], gp.q50, gp.scale, gp.kappa)) - _REACH,
+                )
+                for k, gp in enumerate(self.constraint_gps)
+            ]
+        )
+
     def _incumbents(self, judged: _Judgement, targets: np.ndarray) -> np.ndarray:
         """History rows of the feasible designs nearest the front, repeated up to a fixed number."""
         first_row: dict[tuple[int, int], int] = {}
@@ -1354,6 +1372,8 @@ class _Runner:
         active = np.flatnonzero(scale > 1e-10 * max(float(np.max(scale)), 1e-300))
         if not np.any(judged.feasible) or (len(active) == 0 and self.constraint_gps):
             constraints = self._constraint_posterior(self._query(pool).gram)
+            if constraints is not None and not np.any(judged.feasible):
+                constraints = replace(constraints, upper=self._reachable_bounds(judged))
             return select_batch(None, None, constraints, eligible=eligible, n_select=n_select, rng=self.rng)
 
         rows = self._incumbents(judged, targets)
