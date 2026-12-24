@@ -13,6 +13,7 @@ from mufold.design import (
     Constraint,
     OffTargetIPTM,
     PLDDTLoss,
+    PooledDistogramLoss,
     TelemetryBatch,
     WithinBinderContact,
     batched_simplex_APGM,
@@ -346,6 +347,28 @@ def test_same_structure_and_cross_state_constraints_run_together():
     np.testing.assert_allclose(result.constraint_upper, [0.9, 0.5], rtol=1e-6)
     assert {len(point.objectives) for point in result.pareto_front} == {2}
     assert result.feasible
+
+
+def test_pooled_constraints_run_with_split_gradients():
+    member = ConfidentAdapter(PLDDTLoss(), evaluation=ONE_SAMPLE)
+    pool = PooledDistogramLoss(
+        (member, member),
+        names=("a", "b"),
+        output_loss=WithinBinderContact() + BinderTargetContact() + Constraint(BinderTargetContact(), upper=0.5),
+        member_loss=PLDDTLoss() + OffTargetIPTM(0.02),
+    )
+    result = bayesian_optimize(
+        pool,
+        n_steps=5,
+        key=jax.random.key(0),
+        use_gradients=True,
+        config=_fast(grad_channel_split=True, enable_layer3_tournament=True),
+    )
+    assert result.mode == "pareto"
+    assert result.constraint_names == ("BinderTargetContact", "OffTargetIPTM")
+    met = np.array(result.constraint_values) <= np.array(result.constraint_upper)
+    assert result.feasible == met.all()
+    assert {point.feasible for point in result.pareto_front} == {result.feasible}
 
 
 def test_constraint_only_loss_searches_for_feasibility():
