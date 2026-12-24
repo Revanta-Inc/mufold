@@ -32,6 +32,13 @@ KEY = jax.random.key(0)
 ONE_SAMPLE = EvaluationOptions(num_samples=1, batch_size=None)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _release_compiled_code():
+    """Hundreds of small compilations would otherwise exhaust XLA's code memory in a long-lived test worker."""
+    yield
+    jax.clear_caches()
+
+
 class ConfidentAdapter(TinyAdapter):
     """TinyAdapter with PAE and distogram boundaries. ``trunks`` counts traced folding passes."""
 

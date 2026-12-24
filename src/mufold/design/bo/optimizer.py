@@ -1242,11 +1242,11 @@ class _Runner:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
         return lambda q: draw_scalar_gp(gp, q.gram, crn, self.cfg.n_mc_samples, self.rng)
 
+    def _site_features(self, seqs_pad: np.ndarray) -> np.ndarray:
+        return self.basis.phi1[seqs_pad][:, self.free_idx].reshape(len(seqs_pad), -1)
+
     def _query(self, seqs_pad: np.ndarray) -> _Query:
-        U_t, U_q = (
-            self.basis.phi1[seqs][:, self.free_idx].reshape(len(seqs), -1)
-            for seqs in (self.seqs_hist_pad[: self.T], seqs_pad)
-        )
+        U_t, U_q = self._site_features(self.seqs_hist_pad[: self.T]), self._site_features(seqs_pad)
         Phi = None
         if self.active_mode != "scalar" and self.layout is not None:
             Phi = build_phi_base(
@@ -1273,9 +1273,11 @@ class _Runner:
         ]
         state.thetas_constraint = [gp.theta for gp in self.constraint_gps]
 
-    def _constraint_posterior(self, gram: GramBlocks) -> ConstraintPosterior | None:
+    def _constraint_posterior(self, seqs_pad: np.ndarray) -> ConstraintPosterior | None:
         if not self.constraint_gps:
             return None
+        U_t = self._site_features(self.seqs_hist_pad[: self.T])
+        gram = GramBlocks.build(U_t, self._site_features(seqs_pad), len(self.free_idx))
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
         means, covs = zip(*(scalar_gp_joint(gp, gram, crn) for gp in self.constraint_gps), strict=True)
         noise = [sum(float(v) ** 2 for v in unpack_scalar_theta(gp.theta)[4:]) for gp in self.constraint_gps]
@@ -1294,7 +1296,7 @@ class _Runner:
         """Pull each slot's Potts field down its constraint draws, as hard as its anchor is likely to violate them."""
         if not self.constraint_gps:
             return
-        posterior = self._constraint_posterior(self._query(slot_anchors).gram)
+        posterior = self._constraint_posterior(slot_anchors)
         assert posterior is not None
         for k, gp in enumerate(self.constraint_gps):
             alone = ConstraintPosterior(
@@ -1394,7 +1396,7 @@ class _Runner:
         lo, scale, ref = compute_objective_scales(targets)
         active = np.flatnonzero(scale > 1e-10 * max(float(np.max(scale)), 1e-300))
         if not np.any(judged.feasible) or (len(active) == 0 and self.constraint_gps):
-            constraints = self._constraint_posterior(self._query(pool).gram)
+            constraints = self._constraint_posterior(pool)
             if constraints is not None and not np.any(judged.feasible):
                 constraints = replace(constraints, upper=self._reachable_bounds(judged))
             return select_batch(None, None, constraints, eligible=eligible, n_select=n_select, rng=self.rng)
@@ -1412,7 +1414,7 @@ class _Runner:
         ref = np.maximum(ref, targets[rows].max(axis=0) + 0.1 * scale)
         normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
         normalized = np.moveaxis(normalized[:, active], 1, 2)
-        constraints = self._constraint_posterior(self._query(pool).gram)
+        constraints = self._constraint_posterior(pool)
         return select_batch(
             normalized[:, len(rows) :],
             normalized[:, : len(rows)],
