@@ -15,6 +15,19 @@ def fp32_reference() -> Iterator[None]:
         yield
 
 
+@pytest.fixture(scope="module")
+def release_compiled_code() -> Iterator[None]:
+    """Free a module's compiled code when it ends.
+
+    Each XLA CPU executable holds memory maps, and a worker that reaches the kernel's limit (65,530 on Linux) fails in
+    whichever test compiles next.
+    """
+    import jax
+
+    yield
+    jax.clear_caches()
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     eager = [item for item in items if item.get_closest_marker("eager")]
     if not eager or os.environ.get("RUN_EAGER_ON_GPU") == "1":

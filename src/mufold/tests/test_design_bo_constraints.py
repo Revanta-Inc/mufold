@@ -31,16 +31,11 @@ from mufold.design.bo.portfolio import (
 )
 from mufold.tests.test_design_constraints import ONE_SAMPLE, ConfidentAdapter
 
+pytestmark = pytest.mark.usefixtures("release_compiled_code")
+
 L, B = 10, 4
 PHI = build_aa_basis(r_epistasis=3).phi1.astype(np.float64)
 TARGETS = np.random.default_rng(5).integers(0, 20, size=(4, L))
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _release_compiled_code():
-    """Hundreds of small compilations would otherwise exhaust XLA's code memory in a long-lived test worker."""
-    yield
-    jax.clear_caches()
 
 
 def _fast(**overrides: Any) -> BOConfig:
