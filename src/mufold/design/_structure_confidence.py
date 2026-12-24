@@ -70,6 +70,16 @@ class WithinBinderPAE(_ConfidenceLoss):
         per_res = jnp.where(valid & (score > self.target), row_mean - self.target, 0.0)
         return jax.nn.relu(score - self.target), {"bb_pae": score}, per_res
 
+    @property
+    def is_guardrail(self) -> bool:
+        return False  # an objective, unless wrapped in Constraint
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+        _, metrics, _ = self.per_residue_score(sequence, output, key=key)
+        return metrics["bb_pae"], self.target, metrics
+
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         value, metrics, _ = self.per_residue_score(sequence, output, key=key)
         return value, metrics
@@ -254,7 +264,10 @@ class BinderTargetIPTM(_ConfidenceLoss):
 
 
 class OffTargetIPTM(_ConfidenceLoss):
-    """Hinge on BinderTargetIPTM's score for a target the binder must not bind: `max(0, iptm - ceiling)`."""
+    """Hinge on BinderTargetIPTM's score for a target the binder must not bind: `max(0, iptm - ceiling)`.
+
+    `bayesian_optimize` treats it as the constraint `iptm <= ceiling`.
+    """
 
     channel: ClassVar[str] = "interface"
     ceiling: float
@@ -262,6 +275,12 @@ class OffTargetIPTM(_ConfidenceLoss):
     @property
     def requirements(self) -> OutputRequirements:
         return OutputRequirements(pae_logits=True)
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+        score = _binder_target_iptm(output)
+        return score, self.ceiling, {"off_target_iptm": score}
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         score = _binder_target_iptm(output)

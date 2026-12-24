@@ -16,6 +16,7 @@ from .structure import (
     ESMFoldInterContact,
     HelixLoss,
     OutputCombination,
+    OutputConstraint,
     OutputLoss,
     StructureOutput,
     WithinBinderContact,
@@ -243,13 +244,15 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
     routes: dict[str, list[tuple[int, ...]]] = {"pooled": [], "sequence": [], "member": []}
     binder_length = None
     representatives = (grid[:-2] + grid[1:-1]) / 2
-    for path, term, weight in _leaves(loss):
+
+    def route(term: OutputLoss, weight: Any) -> str:
+        nonlocal binder_length
         required = term.requirements
         if required == OutputRequirements():
-            route = "sequence"
-        elif required | DISTOGRAM != DISTOGRAM:
-            route = "member"
-        elif isinstance(term, DistogramCE):
+            return "sequence"
+        if required | DISTOGRAM != DISTOGRAM:
+            return "member"
+        if isinstance(term, DistogramCE):
             shape = np.shape(term.target)
             if len(shape) > 3 or (shape and shape[-1] not in (1, len(grid))):
                 raise ValueError(f"DistogramCE target must broadcast to the pool's {len(grid)} bins, got {shape}")
@@ -269,28 +272,30 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
                 disagreement_mass = target if not shape or shape[-1] == 1 else target[..., -1]
                 if np.any(disagreement_mass != 0):
                     raise ValueError("DistogramCE target must put zero mass on the disagreement bin")
-            route = "pooled"
-        else:
-            # Unknown distogram terms use native outputs; requirements alone do not describe bin interpretation.
-            field = next((name for kind, name in _CUTOFF_TERMS.items() if isinstance(term, kind)), None)
-            route = "member"
-            if field is not None:
-                cutoff = _check_cutoff(getattr(term, field), f"{type(term).__name__}'s {field}")
-                if cutoff is None:
-                    raise ValueError("construct a pooled loss with concrete cutoffs before tracing")
-                effective = _concrete(weight)
-                if effective is None:
-                    raise ValueError("construct a pooled loss with concrete weights before tracing")
-                if effective.shape != () or effective.dtype == bool or not np.isfinite(effective):
-                    raise ValueError("pooling term weights must be finite scalars")
-                min_bins = 2 if isinstance(term, DistogramIPTMProxy) else 1
-                if (
-                    float(effective) >= 0
-                    and cutoff <= float(grid[-2])
-                    and int(np.sum(representatives < cutoff)) >= min_bins
-                ):
-                    route = "pooled"
-        routes[route].append(path)
+            return "pooled"
+        # Unknown distogram terms use native outputs; requirements alone do not describe bin interpretation.
+        field = next((name for kind, name in _CUTOFF_TERMS.items() if isinstance(term, kind)), None)
+        if field is None:
+            return "member"
+        cutoff = _check_cutoff(getattr(term, field), f"{type(term).__name__}'s {field}")
+        if cutoff is None:
+            raise ValueError("construct a pooled loss with concrete cutoffs before tracing")
+        effective = _concrete(weight)
+        if effective is None:
+            raise ValueError("construct a pooled loss with concrete weights before tracing")
+        if effective.shape != () or effective.dtype == bool or not np.isfinite(effective):
+            raise ValueError("pooling term weights must be finite scalars")
+        min_bins = 2 if isinstance(term, DistogramIPTMProxy) else 1
+        poolable = (
+            float(effective) >= 0 and cutoff <= float(grid[-2]) and int(np.sum(representatives < cutoff)) >= min_bins
+        )
+        return "pooled" if poolable else "member"
+
+    for path, term, weight in _leaves(loss):
+        # A constraint goes where the terms it bounds go, or to the members when they disagree.
+        inner = _leaves(term.term, weight=weight) if isinstance(term, OutputConstraint) else [(path, term, weight)]
+        kinds = {route(leaf, leaf_weight) for _, leaf, leaf_weight in inner}
+        routes[kinds.pop() if len(kinds) == 1 else "member"].append(path)
     return {name: tuple(paths) for name, paths in routes.items()}, binder_length
 
 
@@ -621,21 +626,22 @@ class PooledDistogramLoss(StructureDesignLoss):
             scored = [(v, m) for v, m, _ in scored_full]
             if self.mode == "distribution":
                 value, aux, pooled_telem = score_grid(pooled)
-                if telemetry is not None and pooled_telem is not None:
-                    telemetry.add(pooled_telem, 1.0)
+                if telemetry is not None:
+                    telemetry.add(pooled_telem, "pooled")
+                    for _, _, member_telem in scored_full:
+                        telemetry.check(member_telem, "pooled")
             else:
                 value, aux = _weighted(scored, self.weights)
                 if telemetry is not None:
                     for w_m, (_, _, t_m) in zip(self.weights, scored_full, strict=True):
-                        if t_m is not None:
-                            telemetry.add(t_m, w_m)
+                        telemetry.add(t_m, "pooled", w_m)
             for name, (_, metrics) in zip(self.names, scored, strict=True):
                 members[name]["distogram"] = metrics
         if sequence_loss is not None:
             w_seq = sequence_loss if telemetry is None else telemetry.wrap(sequence_loss, OutputRequirements())
             sequence_value, raw_seq = w_seq(sequence, pooled, key=pooled_key)
             _check_scalar(sequence_value)
-            sequence_aux = telemetry.consume(raw_seq, 1.0) if telemetry is not None else raw_seq
+            sequence_aux = telemetry.consume(raw_seq, "sequence") if telemetry is not None else raw_seq
             if not _is_grouped(sequence_loss):
                 sequence_aux = with_loss(sequence_aux, sequence_value)
             value = value + sequence_value
@@ -653,7 +659,9 @@ class PooledDistogramLoss(StructureDesignLoss):
                     w_mem, req_m, want_plddt = member_terms, member_terms.requirements, False
                 with matmul_precision_scope(member.evaluation):
                     m_val, m_raw = member._score(sequence, state, req_m, sample_key, loss_key, None, w_mem)
-                m_aux = telemetry.consume(m_raw, w_m, take_plddt=want_plddt) if telemetry is not None else m_raw
+                m_aux = (
+                    telemetry.consume(m_raw, "member", w_m, take_plddt=want_plddt) if telemetry is not None else m_raw
+                )
                 structure.append((m_val, m_aux))
             value = value + sum(w * v for w, (v, _) in zip(self.weights, structure, strict=True))
             grouped = _is_grouped(member_terms)

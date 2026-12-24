@@ -577,7 +577,10 @@ class ActualRadiusOfGyration(OutputLoss):
 
 
 class TargetTemplateRMSD(OutputLoss):
-    """Template Cα coordinates follow target_rows order. The rigid fit excludes masked and nonfinite rows."""
+    """Template Cα coordinates follow target_rows order. The rigid fit excludes masked and nonfinite rows.
+
+    With a positive `tolerance`, `bayesian_optimize` treats the term as the constraint `rmsd <= tolerance`.
+    """
 
     channel: ClassVar[str] = "fold"
     coordinates: jax.Array
@@ -601,7 +604,11 @@ class TargetTemplateRMSD(OutputLoss):
     def backbone_atoms(self) -> tuple[str, ...]:
         return ("CA",)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    @property
+    def is_guardrail(self) -> bool:
+        return bool(self.tolerance > 0)  # at zero tolerance the RMSD itself is minimized; no design could satisfy it
+
+    def _rmsd(self, output: StructureOutput) -> jax.Array:
         if output.backbone_coordinates is None:
             raise ValueError("TargetTemplateRMSD requires backbone coordinates")
         rows = output.target_rows
@@ -618,7 +625,16 @@ class TargetTemplateRMSD(OutputLoss):
         predicted = jnp.where(resolved[:, None], output.backbone_coordinates[rows, 1], 0.0)[None]  # CA is index 1
         fitted = weighted_rigid_align(predicted, template, weight, weight)
         mean_square = (weight * jnp.square(fitted - template).sum(-1)).sum() / jnp.maximum(weight.sum(), 1.0)
-        rmsd = jnp.sqrt(mean_square + 1e-8)
+        return jnp.sqrt(mean_square + 1e-8)
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+        rmsd = self._rmsd(output)
+        return rmsd, self.tolerance, {self.label: rmsd}
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        rmsd = self._rmsd(output)
         return jax.nn.relu(rmsd - self.tolerance), {self.label: rmsd}
 
 

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import equinox as eqx
 import jax
@@ -280,6 +280,20 @@ class OutputLoss(eqx.Module):
         value, metrics = self(sequence, output, key=key)
         return value, metrics, None
 
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]] | None:
+        """Unhinged ``(raw, upper, metrics)`` of a term whose value is ``relu(raw - upper)``, or None.
+
+        ``bayesian_optimize`` models ``raw`` with a constraint GP instead of fitting the hinge as an objective.
+        """
+        return None
+
+    @property
+    def is_guardrail(self) -> bool:
+        """Whether a term that defines `constraint_spec` acts as a constraint without being wrapped in `Constraint`."""
+        return True
+
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
         """Boolean JAX scalar if this objective defines a stopping margin, or None if unbounded."""
         return None
@@ -309,7 +323,9 @@ def with_loss(metrics: dict[str, Any], value: jax.Array) -> dict[str, Any]:
     return {**metrics, "loss": value}
 
 
-class _CompositeOutputLoss(OutputLoss):
+class _NestedOutputLoss(OutputLoss):
+    """A term built from other terms, whose requirements are the union of theirs."""
+
     @property
     def _child_terms(self) -> tuple[OutputLoss, ...]:
         raise NotImplementedError
@@ -343,6 +359,10 @@ class _CompositeOutputLoss(OutputLoss):
         return tuple(cutoff for term in self._child_terms for cutoff in term.distogram_cutoffs)
 
 
+class _CompositeOutputLoss(_NestedOutputLoss):
+    """A sum of terms whose metrics already record each term's loss."""
+
+
 class OutputCombination(_CompositeOutputLoss):
     terms: tuple[OutputLoss, ...]
     weights: tuple[jax.Array, ...]
@@ -369,6 +389,48 @@ class OutputCombination(_CompositeOutputLoss):
                 return None
             checks.append((weight > 0) & flag)
         return jnp.all(jnp.stack(checks)) if checks else None
+
+
+def defining_class(term: OutputLoss, *names: str) -> int:
+    """MRO position of the most specific class that defines any of `names`."""
+    mro = type(term).__mro__
+    return next((i for i, cls in enumerate(mro) if any(name in cls.__dict__ for name in names)), len(mro))
+
+
+def has_constraint_spec(term: OutputLoss) -> bool:
+    """True when `constraint_spec` is defined at least as specifically as the score it unhinges."""
+    spec = defining_class(term, "constraint_spec")
+    return type(term).__mro__[spec] is not OutputLoss and spec <= defining_class(term, "__call__", "per_residue_score")
+
+
+def acts_as_constraint(term: OutputLoss) -> bool:
+    return isinstance(term, OutputConstraint) or (has_constraint_spec(term) and term.is_guardrail)
+
+
+class OutputConstraint(_NestedOutputLoss):
+    """`term <= upper` on the structure its neighbours are scored on. Build it with `Constraint`."""
+
+    channel: ClassVar[str] = "constraint"
+    term: OutputLoss
+    upper: jax.Array | float
+
+    @property
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        return (self.term,)
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        if has_constraint_spec(self.term):
+            # relu(raw - inner) <= upper exactly when raw <= inner + upper, for upper >= 0.
+            raw, inner, metrics = cast(tuple, self.term.constraint_spec(sequence, output, key=key))
+            return raw, inner + self.upper, metrics
+        value, metrics = self.term(sequence, output, key=key)
+        return value, self.upper, metrics
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        raw, upper, metrics = self.constraint_spec(sequence, output, key=key)
+        return jax.nn.relu(raw - upper), metrics
 
 
 def largest(x: jax.Array, k: int) -> jax.Array:
