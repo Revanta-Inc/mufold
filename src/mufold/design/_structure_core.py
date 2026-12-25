@@ -1,6 +1,4 @@
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Sequence
 from typing import Any, ClassVar
 
 import equinox as eqx
@@ -285,17 +283,11 @@ class OutputLoss(eqx.Module):
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
     ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
-        """Unhinged ``(raw, upper, metrics)``, for a term to define when its value is ``relu(raw - upper)``.
+        """Unhinged ``(raw, upper, metrics)``, for a guardrail to define when its value is ``relu(raw - upper)``.
 
-        ``bayesian_optimize`` then models ``raw`` with a constraint GP instead of fitting the hinge as an objective,
-        unless `is_guardrail` is false.
+        ``bayesian_optimize`` then holds ``raw`` to ``upper`` as a constraint instead of optimizing the hinge.
         """
         raise NotImplementedError
-
-    @property
-    def is_guardrail(self) -> bool:
-        """Whether a term that defines `constraint_spec` acts as a constraint without being wrapped in `Constraint`."""
-        return True
 
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
         """Boolean JAX scalar if this objective defines a stopping margin, or None if unbounded."""
@@ -394,39 +386,24 @@ class OutputCombination(_CompositeOutputLoss):
         return jnp.all(jnp.stack(checks)) if checks else None
 
 
-def defining_class(term: OutputLoss, *names: str) -> int:
-    """MRO position of the most specific class that defines any of `names`."""
+def leaf_terms(term: OutputLoss) -> list[OutputLoss]:
+    if isinstance(term, _CompositeOutputLoss):
+        return [leaf for child in term._child_terms for leaf in leaf_terms(child)]
+    return [term]
+
+
+def defines(term: OutputLoss, name: str, *scores: str) -> bool:
+    """Whether the term's class defines `name` at least as specifically as the `scores` it must agree with."""
     mro = type(term).__mro__
-    return next((i for i, cls in enumerate(mro) if any(name in cls.__dict__ for name in names)), len(mro))
+
+    def position(*names: str) -> int:
+        return next((i for i, cls in enumerate(mro) if any(n in cls.__dict__ for n in names)), len(mro))
+
+    return position(name) < mro.index(OutputLoss) and position(name) <= position(*scores)
 
 
 def has_constraint_spec(term: OutputLoss) -> bool:
-    """True when `constraint_spec` is defined at least as specifically as the score it unhinges."""
-    spec = defining_class(term, "constraint_spec")
-    return type(term).__mro__[spec] is not OutputLoss and spec <= defining_class(term, "__call__", "per_residue_score")
-
-
-def acts_as_constraint(term: OutputLoss) -> bool:
-    return isinstance(term, OutputConstraint) or (has_constraint_spec(term) and term.is_guardrail)
-
-
-_evaluated_hinges: ContextVar[list[str] | None] = ContextVar("evaluated_hinges", default=None)
-
-
-@contextmanager
-def record_hinges() -> Generator[list[str]]:
-    """List the constraints that are scored as hinges within the block, or traced there for the first time."""
-    names: list[str] = []
-    token = _evaluated_hinges.set(names)
-    try:
-        yield names
-    finally:
-        _evaluated_hinges.reset(token)
-
-
-def note_hinge(term: Any) -> None:
-    if (names := _evaluated_hinges.get()) is not None:
-        names.append(type(term).__name__)
+    return defines(term, "constraint_spec", "__call__", "per_residue_score")
 
 
 class OutputConstraint(_NestedOutputLoss):
@@ -451,7 +428,6 @@ class OutputConstraint(_NestedOutputLoss):
         return value, self.upper, metrics
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
-        note_hinge(self.term)
         raw, upper, metrics = self.constraint_spec(sequence, output, key=key)
         return jax.nn.relu(raw - upper), metrics
 

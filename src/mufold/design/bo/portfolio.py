@@ -529,14 +529,12 @@ class IncumbentTracker:
     """Three-layer noise-robust incumbent tracker (``UCB_inc`` + CRN replication + final tournament).
 
     A design is feasible while every evaluation of it has been. Rankings put feasible designs first, then the rest by
-    violation in units of ``constraint_scale``. Within each group they go by loss, or with ``bounds = (lo, ref)`` by
-    :func:`utopia_distance`; noise and spread are given in those units too.
+    violation in units of ``constraint_scale``, and go by loss within each group.
     """
 
     def __init__(self, L: int, L_pad: int) -> None:
         self.L, self.L_pad = L, L_pad
         self.constraint_scale: np.ndarray = np.ones(0)
-        self.bounds: tuple[np.ndarray, np.ndarray] | None = None
         self.by_hash: dict[tuple[int, int], dict[str, Any]] = {}
         self.pending_verify_seq: np.ndarray | None = None
         self.pending_verify_hash: tuple[int, int] | None = None
@@ -550,7 +548,6 @@ class IncumbentTracker:
         iqr_y: float,
         enable_layer2: bool = True,
         constraints: tuple[np.ndarray, np.ndarray] | None = None,  # (raw, upper), each [len(ys), K]
-        objs: np.ndarray | None = None,  # [len(ys), M]
     ) -> None:
         best_new_y = min((self._score(v) for v in self.by_hash.values() if self._violation(v) == 0.0), default=np.inf)
         best_new_seq: np.ndarray | None = None
@@ -564,13 +561,10 @@ class IncumbentTracker:
             if h not in self.by_hash:
                 self.by_hash[h] = {"seq": seq, "ys": [y], "indices": [start_idx + b]}
                 self.by_hash[h] |= {"margin": margin, "raw": np.array(raw), "upper": np.array(upper)}
-                self.by_hash[h]["objs"] = [] if objs is None else [objs[b]]
                 score = self._score(self.by_hash[h])
                 if score < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref) and np.all(margin <= 0.0):
                     best_new_y, best_new_seq, best_new_hash = score, seq, h
             else:
-                if objs is not None:
-                    self.by_hash[h]["objs"].append(objs[b])
                 worse = margin > self.by_hash[h]["margin"]
                 for name, value in (("raw", raw), ("upper", upper), ("margin", margin)):
                     self.by_hash[h][name] = np.where(worse, value, self.by_hash[h][name])
@@ -597,11 +591,6 @@ class IncumbentTracker:
         """The bounds those worst values are held to."""
         return tuple(float(v) for v in self.by_hash[seq_hash_pair(seq_pad, self.L)]["upper"])
 
-    def lowest_feasible_loss(self) -> float:
-        """The lowest loss recorded for any feasible design, including those no longer in the history."""
-        feasible = (info for info in self.by_hash.values() if self._violation(info) == 0.0)
-        return min((min(info["ys"]) for info in feasible), default=float("inf"))
-
     def _violation(self, info: dict[str, Any]) -> float:
         over = np.maximum(info["margin"], 0.0)
         # A unit scale stands in until enough of the history is known to measure one.
@@ -612,15 +601,11 @@ class IncumbentTracker:
         """Normalized constraint violation of an evaluated design; zero when it is feasible."""
         return self._violation(self.by_hash[seq_hash_pair(seq_pad, self.L)])
 
-    def _values(self, info: dict[str, Any]) -> np.ndarray:
-        """What each evaluation of a design is ranked by."""
-        return np.asarray(info["ys"]) if self.bounds is None else utopia_distance(np.stack(info["objs"]), *self.bounds)
-
     def _score(self, info: dict[str, Any]) -> float:
-        return float(np.mean(self._values(info)))
+        return float(np.mean(info["ys"]))
 
     def empirical_noise(self) -> float | None:
-        repeats = [self._values(info) for info in self.by_hash.values() if len(info["ys"]) >= 2]
+        repeats = [info["ys"] for info in self.by_hash.values() if len(info["ys"]) >= 2]
         sq_errs = [(float(v) - float(np.mean(values))) ** 2 for values in repeats for v in values]
         if not sq_errs:
             return None
@@ -654,12 +639,7 @@ class IncumbentTracker:
                 np.mean(pred_std_train_raw[idxs])
             )
             rows.append((ucb, y_bar, n_u, h, info["seq"]))
-        rows.sort(
-            key=lambda r: (
-                self._violation(self.by_hash[r[3]]),
-                r[0] if self.bounds is None else self._score(self.by_hash[r[3]]),
-            )
-        )
+        rows.sort(key=lambda r: (self._violation(self.by_hash[r[3]]), r[0]))
         return rows
 
     def _raw_rank(self, info: dict[str, Any]) -> tuple[float, float]:

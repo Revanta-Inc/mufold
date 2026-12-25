@@ -300,6 +300,12 @@ def draw_scalar_gp(
 ) -> np.ndarray:
     """``[S, N]`` joint posterior draws at the query sequences, in the units of the observations."""
     mean, cov = scalar_gp_joint(gp, gram, crn_mat)
-    jitter = 1e-6 * max(float(np.max(np.diag(cov))), 1e-12)
-    L = np.linalg.cholesky(cov + jitter * np.eye(len(mean)))
+    top = max(float(np.max(np.diag(cov))), 1e-12)
+    for jitter in (1e-6, 1e-4, 1e-2):  # copies of a sequence leave the covariance singular
+        try:
+            L = np.linalg.cholesky(cov + jitter * top * np.eye(len(mean)))
+            break
+        except np.linalg.LinAlgError:
+            if jitter == 1e-2:
+                raise
     return invert_asinh_warp(mean + rng.standard_normal((n_draws, len(mean))) @ L.T, gp.q50, gp.scale, gp.kappa)

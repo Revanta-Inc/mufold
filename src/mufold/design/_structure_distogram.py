@@ -256,10 +256,6 @@ class _PairRestraint(_DistogramLoss):
         pair_loss = pair_loss + self.distance_weight * violation
         return pair_loss.mean(), pair_loss, log_event, violation
 
-    @property
-    def is_guardrail(self) -> bool:
-        return False
-
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
         if self.target_probability < 1:
             return jnp.all(metrics["pair_probability"] >= self.target_probability)
@@ -292,18 +288,6 @@ class _PairRestraint(_DistogramLoss):
         return fold_pr, iface_pr, fold_val, iface_val
 
 
-def _pair_constraint_spec(
-    self: _PairRestraint, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
-    """The loss itself down to its floor, where every pair has met its target. From there the least likely pair keeps
-    lowering it, so it exceeds a bound above the floor exactly when the loss does.
-    """
-    value, metrics = self(sequence, output, key=key)
-    if self.distance_weight == 0 and type(self)._per_pair_loss is _PairRestraint._per_pair_loss:
-        value = value - jnp.log(jnp.maximum(metrics["pair_probability"].min() / self.target_probability, 1.0))
-    return value, 0.0, metrics
-
-
 class PairContacts(_PairRestraint):
     """Require or forbid contacts on explicit zero-based native token pairs."""
 
@@ -330,8 +314,6 @@ class PairContacts(_PairRestraint):
             raise ValueError("cutoff must be finite and positive")
         self.contact = jnp.broadcast_to(jnp.asarray(desired), (len(self.pairs),))
         self.cutoff = float(cutoff)
-
-    constraint_spec = _pair_constraint_spec
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         logp, boundaries = self._log_probabilities(output)
@@ -382,8 +364,6 @@ class PairDistanceRange(_PairRestraint):
             raise ValueError("distance bounds must be finite and satisfy 0 <= min_distance < max_distance")
         self.min_distance = jnp.broadcast_to(jnp.asarray(lower), shape)
         self.max_distance = jnp.broadcast_to(jnp.asarray(upper), shape)
-
-    constraint_spec = _pair_constraint_spec
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         logp, boundaries = self._log_probabilities(output)
@@ -623,10 +603,6 @@ class TargetTemplateRMSD(OutputLoss):
     @property
     def backbone_atoms(self) -> tuple[str, ...]:
         return ("CA",)
-
-    @property
-    def is_guardrail(self) -> bool:
-        return bool(self.tolerance > 0)  # at zero tolerance the RMSD itself is minimized; no design could satisfy it
 
     def _rmsd(self, output: StructureOutput) -> jax.Array:
         if output.backbone_coordinates is None:

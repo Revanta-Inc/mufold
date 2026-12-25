@@ -20,15 +20,15 @@ from mufold.design._structure_core import (
     OutputLoss,
     StructureOutput,
     _CompositeOutputLoss,
-    record_hinges,
+    defines,
+    leaf_terms,
     with_loss,
 )
 from mufold.design._structure_distogram import PairContacts, PairDistanceRange, _PairRestraint
 from mufold.design.constraint import (
     BatchConstraint,
-    hidden_constraint_error,
     promote_guardrails,
-    reject_hidden_constraint,
+    scores_terms,
     without_straight_through,
 )
 from mufold.design.evaluation import StructureDesignLoss, matmul_precision_scope
@@ -110,36 +110,19 @@ class TelemetryEvaluator(Protocol):
 
 
 def _is_mpnn_recovery(term: OutputLoss) -> bool:
-    if not callable(getattr(term, "recovery_target_and_log_probs", None)):
-        return False
-    mro = type(term).__mro__
-    rec_cls = next((c for c in mro if "recovery_target_and_log_probs" in c.__dict__), None)
-    call_cls = next((c for c in mro if "__call__" in c.__dict__), OutputLoss)
-    return rec_cls is not None and mro.index(rec_cls) <= mro.index(call_cls)
+    return defines(term, "recovery_target_and_log_probs", "__call__")
 
 
 def _uses_per_residue_score(term: OutputLoss) -> bool:
-    """True when ``per_residue_score`` is defined at least as specifically as ``__call__``."""
-    mro = type(term).__mro__
-    pr_cls = next((c for c in mro if "per_residue_score" in c.__dict__), OutputLoss)
-    if pr_cls is OutputLoss:
-        return False
-    call_cls = next((c for c in mro if "__call__" in c.__dict__), OutputLoss)
-    return mro.index(pr_cls) <= mro.index(call_cls)
+    return defines(term, "per_residue_score", "__call__")
 
 
 def _is_pair_restraint(term: OutputLoss) -> bool:
     """True for ``PairContacts`` / ``PairDistanceRange`` whose ``__call__`` is not overridden by a subclass."""
-    if not isinstance(term, _PairRestraint):
-        return False
-    call_cls = next((c for c in type(term).__mro__ if "__call__" in c.__dict__), OutputLoss)
-    return call_cls in (PairContacts, PairDistanceRange)
-
-
-def _leaf_terms(term: OutputLoss) -> list[OutputLoss]:
-    if isinstance(term, _CompositeOutputLoss):
-        return [leaf for child in term._child_terms for leaf in _leaf_terms(child)]
-    return [term]
+    return isinstance(term, _PairRestraint) and type(term).__call__ in (
+        PairContacts.__call__,
+        PairDistanceRange.__call__,
+    )
 
 
 def _extract_contacts(output: StructureOutput) -> jax.Array:
@@ -405,7 +388,6 @@ class _PoolTelemetryCollector:
     def __init__(self) -> None:
         self.acc: dict[str, jax.Array] = {}
         self.plddt_w_sum: float = 0.0
-        self.constraints: dict[str, tuple[jax.Array, jax.Array]] = {}  # by routing group, in evaluation order
 
     def init(self, sequence: jax.Array, pooled: StructureOutput, key: jax.Array) -> None:
         empty = self.wrap(OutputCombination((), ()), OutputRequirements())
@@ -414,17 +396,13 @@ class _PoolTelemetryCollector:
     def wrap(self, term: OutputLoss, extra: OutputRequirements) -> _TelemetryOutputLoss:
         return _TelemetryOutputLoss(base=term, extra_requirements=extra)
 
-    def check(self, part: dict[str, jax.Array], group: str) -> None:
-        """Hold the group's constraints to their worst case over every output they are scored on."""
-        if "constraint_values" not in part:
-            return
-        new = (part["constraint_values"], part["constraint_upper"])
-        if group in self.constraints:
-            new = _worst_case(*(jnp.stack(pair) for pair in zip(self.constraints[group], new, strict=True)), 0, jnp)
-        self.constraints[group] = new
-
-    def add(self, part: dict[str, jax.Array], group: str, weight: float = 1.0, *, take_plddt: bool = False) -> None:
-        self.check(part, group)
+    def add(self, part: dict[str, jax.Array], weight: float, *, take_plddt: bool = False) -> None:
+        if "constraint_values" in part:  # scored on each member; the worst counts
+            new = tuple(part[k] for k in _CONSTRAINT_KEYS)
+            if _CONSTRAINT_KEYS[0] in self.acc:
+                seen = (self.acc[k] for k in _CONSTRAINT_KEYS)
+                new = _worst_case(*(jnp.stack(pair) for pair in zip(seen, new, strict=True)), 0, jnp)
+            self.acc |= zip(_CONSTRAINT_KEYS, new, strict=True)
         for k in _ADDITIVE_TELEM_KEYS:
             if k in part:
                 self.acc[k] = self.acc[k] + weight * part[k]
@@ -451,17 +429,14 @@ class _PoolTelemetryCollector:
                 )
                 self.acc["mpnn_weight"] = new_w
 
-    def consume(self, raw: Any, group: str, weight: float = 1.0, *, take_plddt: bool = False) -> Any:
+    def consume(self, raw: Any, weight: float, *, take_plddt: bool = False) -> Any:
         aux, telem = _split_samples_telemetry(raw, 0, jnp)
-        self.add(telem, group, weight, take_plddt=take_plddt)
+        self.add(telem, weight, take_plddt=take_plddt)
         return aux
 
     def finish(self) -> dict[str, jax.Array]:
         if self.plddt_w_sum > 0.0:
             self.acc["plddt"] = self.acc["plddt"] / self.plddt_w_sum
-        if self.constraints:
-            columns = zip(*self.constraints.values(), strict=True)
-            self.acc |= {k: jnp.concatenate(column) for k, column in zip(_CONSTRAINT_KEYS, columns, strict=True)}
         return self.acc
 
 
@@ -581,7 +556,7 @@ def _eval_batch_loss(loss: BatchLoss, x: jax.Array, keys: jax.Array) -> tuple[ja
 
 
 def _constraint_name(term: OutputLoss) -> str:
-    return getattr(term, "label", None) or "+".join(type(leaf).__name__ for leaf in _leaf_terms(term))
+    return getattr(term, "label", None) or "+".join(type(leaf).__name__ for leaf in leaf_terms(term))
 
 
 def _structure_from_leaves(leaves: list[OutputLoss]) -> tuple[bool, ObjectiveStructure | None]:
@@ -610,8 +585,6 @@ class _BaseStructureTelemetryAdapter:
     constraint_only: bool
 
     def _describe(self, leaves: list[OutputLoss]) -> None:
-        for leaf in leaves:
-            reject_hidden_constraint(leaf.term if isinstance(leaf, OutputConstraint) else leaf)
         self.constraint_only = all(isinstance(leaf, OutputConstraint) for leaf in leaves)
         self.has_per_residue, self.structure = _structure_from_leaves(leaves)
         self.constraint_names = tuple(_constraint_name(t.term) for t in leaves if isinstance(t, OutputConstraint))
@@ -626,6 +599,8 @@ class _BaseStructureTelemetryAdapter:
         penalty_weights: jax.Array | None = None,
     ) -> TelemetryBatch:
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
+        # Without an objective, only the penalty has a gradient, which is not worth a backward pass while unused.
+        want_grad = want_grad and not (self.constraint_only and penalty_weights is None)
         if want_grad and (channel_weights is not None or (penalty_weights is not None and self.constraint_names)):
             (values, raw), grad = _eval_weighted_value_and_grad_with_telemetry(
                 self.loss,
@@ -689,7 +664,7 @@ class StructureTelemetryAdapter(_BaseStructureTelemetryAdapter):
         )
         extra = OutputRequirements(distogram=distogram_cheap, plddt_token=base_req.structure and cap.plddt_token)
         self.wrapped_terms = _TelemetryOutputLoss(base=self.terms, extra_requirements=extra)
-        self._describe(_leaf_terms(self.terms))
+        self._describe(leaf_terms(self.terms))
 
 
 class PooledTelemetryAdapter(_BaseStructureTelemetryAdapter):
@@ -707,7 +682,7 @@ class PooledTelemetryAdapter(_BaseStructureTelemetryAdapter):
             leaf
             for group in (loss.pooled_loss, loss.sequence_loss, loss.member_terms)
             if group is not None
-            for leaf in _leaf_terms(group)
+            for leaf in leaf_terms(group)
         ]
         self._describe(leaves)
 
@@ -716,7 +691,6 @@ class ScalarLossAdapter:
     """Adapter wrapping a plain ``BatchLoss`` or callable ``(x[B, L, 20], *, key) -> (values[B], aux)``."""
 
     def __init__(self, loss: Callable[..., Any], *, with_grad: bool = False) -> None:
-        reject_hidden_constraint(loss)
         self.loss = loss
         self.with_grad = with_grad
         self._returns_telemetry: bool | None = False if isinstance(loss, BatchLoss) else None
@@ -729,12 +703,7 @@ class ScalarLossAdapter:
             self._supports_compute_grad = False
 
     def _call_direct(self, x: jax.Array, *, key: jax.Array, want_grad: bool) -> Any:
-        kwargs = {"compute_grad": want_grad} if self._supports_compute_grad else {}
-        with record_hinges() as hinges:
-            out = self.loss(x, key=key, **kwargs)
-        if hinges and not isinstance(out, TelemetryBatch):
-            raise hidden_constraint_error(self.loss)
-        return out
+        return self.loss(x, key=key, compute_grad=want_grad) if self._supports_compute_grad else self.loss(x, key=key)
 
     def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
@@ -765,16 +734,15 @@ class ScalarLossAdapter:
         return TelemetryBatch(total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64), aux=hpf_jax.to_numpy(aux))
 
 
-class _BatchConstraintAdapter:
+class _BatchConstraintAdapter(ScalarLossAdapter):
     """Reports a ``Constraint`` around a standalone ``BatchLoss`` as its raw value and bound."""
 
     structure = ObjectiveStructure(has_per_residue=False, has_fold=False, n_interface_states=0)
     constraint_only = True
 
     def __init__(self, constraint: BatchConstraint, *, with_grad: bool = False) -> None:
-        reject_hidden_constraint(constraint.term)
-        self.constraint = constraint
-        self.with_grad = with_grad
+        super().__init__(constraint.term, with_grad=with_grad)
+        self.upper = np.full((1,), np.float32(constraint.upper), dtype=np.float64)  # rounded like the metric
         self.constraint_names = (type(constraint.term).__name__,)
 
     def __call__(
@@ -788,26 +756,18 @@ class _BatchConstraintAdapter:
     ) -> TelemetryBatch:
         del channel_weights
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
-        grad = None
-        if want_grad and penalty_weights is not None:
-            (values, aux), raw_grad = batch_value_and_grad(self.constraint.term, x, key)
-            grad = np.asarray(hpf_jax.to_numpy(raw_grad), dtype=np.float32)
-        else:
-            values, aux = _eval_batch_loss(self.constraint.term, x, key)
-        values = np.asarray(hpf_jax.to_numpy(values))
-        # In the metric's own precision, as in the loss, so that a value on the bound meets it.
-        upper = np.full((1,), values.dtype.type(self.constraint.upper), dtype=np.float64)
-        raw = values.astype(np.float64)
+        batch = super().__call__(x, key=key, compute_grad=want_grad and penalty_weights is not None)
+        grad, over = batch.grad, batch.total - self.upper
         if grad is not None:
-            scale = (np.asarray(penalty_weights) * (raw > upper))[:, None, None].astype(np.float32)
+            scale = (np.asarray(penalty_weights) * (over > 0.0))[:, None, None].astype(np.float32)
             grad = np.where(scale != 0.0, grad, 0.0) * scale
         return TelemetryBatch(
-            total=np.zeros_like(raw),
+            total=np.zeros_like(batch.total),
             grad=grad,
-            aux=hpf_jax.to_numpy(aux),
-            constraint_values=raw[:, None],
-            constraint_upper=upper,
-            penalty=np.maximum(raw - upper, 0.0),
+            aux=batch.aux,
+            constraint_values=batch.total[:, None],
+            constraint_upper=self.upper,
+            penalty=np.maximum(over, 0.0),
         )
 
 
@@ -988,9 +948,7 @@ def _supports_structure_telemetry(loss: Any) -> bool:
         return True
     if isinstance(loss, Combination):
         return any(_supports_structure_telemetry(t) for t in loss.terms)
-    return isinstance(loss, PooledDistogramLoss) or (
-        isinstance(loss, StructureDesignLoss) and (type(loss).evaluate_one is StructureDesignLoss.evaluate_one)
-    )
+    return isinstance(loss, PooledDistogramLoss) or scores_terms(loss)
 
 
 def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0) -> TelemetryEvaluator:
@@ -998,18 +956,11 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0) 
 
     ``weight`` is the loss's weight in the whole objective. It does not scale the telemetry.
     """
-    if isinstance(loss, StructureTelemetryAdapter):
-        if loss.with_grad == with_grad:
-            return loss
-        return StructureTelemetryAdapter(loss.loss, with_grad=with_grad, terms=loss.terms)
-    if isinstance(loss, PooledTelemetryAdapter):
-        return loss if loss.with_grad == with_grad else PooledTelemetryAdapter(loss.loss, with_grad=with_grad)
-    if isinstance(loss, ScalarLossAdapter):
-        return loss if loss.with_grad == with_grad else ScalarLossAdapter(loss.loss, with_grad=with_grad)
-    if isinstance(loss, _BatchConstraintAdapter):
-        return loss if loss.with_grad == with_grad else _BatchConstraintAdapter(loss.constraint, with_grad=with_grad)
-    if isinstance(loss, _CombinedTelemetryAdapter):
-        return loss if loss.with_grad == with_grad else _CombinedTelemetryAdapter(loss.combo, with_grad=with_grad)
+    if isinstance(loss, (*_STRUCT_ADAPTERS, ScalarLossAdapter)):
+        if loss.with_grad != with_grad:
+            loss = copy.copy(loss)
+            loss.with_grad = with_grad
+        return loss
     if isinstance(loss, StraightThrough):
         # Unwrap StraightThrough so discrete BO evaluates one-hot directly and soft continuation isn't rounded.
         return adapt_objective(loss.loss, with_grad=with_grad, weight=weight)
@@ -1017,13 +968,13 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0) 
         if not weight > 0:
             raise ValueError("bayesian_optimize needs a positive weight on every Constraint")
         term = without_straight_through(loss.term)
-        if isinstance(term, StructureDesignLoss) and type(term).evaluate_one is StructureDesignLoss.evaluate_one:
+        if scores_terms(term):
             terms = OutputConstraint(term.terms, loss.upper)
             return StructureTelemetryAdapter(term, with_grad=with_grad, terms=terms)
         return _BatchConstraintAdapter(BatchConstraint(term, loss.upper), with_grad=with_grad)
     if isinstance(loss, PooledDistogramLoss):
         return PooledTelemetryAdapter(loss, with_grad=with_grad, weight=weight)
-    if isinstance(loss, StructureDesignLoss) and type(loss).evaluate_one is StructureDesignLoss.evaluate_one:
+    if scores_terms(loss):
         return StructureTelemetryAdapter(loss, with_grad=with_grad, weight=weight)
     if isinstance(loss, Combination) and _supports_structure_telemetry(loss):
         return _CombinedTelemetryAdapter(loss, with_grad=with_grad, weight=weight)
@@ -1044,7 +995,7 @@ def infer_design_length(loss: Any) -> int | None:
     if isinstance(loss, _CombinedTelemetryAdapter):
         return infer_design_length(loss.combo)
     if isinstance(loss, _BatchConstraintAdapter):
-        return infer_design_length(loss.constraint)
+        return infer_design_length(loss.loss)
     if isinstance(loss, BatchConstraint):
         return infer_design_length(loss.term)
     if isinstance(loss, StraightThrough):

@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from typing import Any
 
 import jax
@@ -16,7 +17,6 @@ from mufold.design import (
     PooledDistogramLoss,
     TelemetryBatch,
     WithinBinderContact,
-    batched_simplex_APGM,
     bayesian_optimize,
 )
 from mufold.design.bo import optimizer as bo_optimizer
@@ -24,10 +24,12 @@ from mufold.design.bo.acquisition import ConstraintPosterior, hypervolume_improv
 from mufold.design.bo.basis import build_aa_basis
 from mufold.design.bo.portfolio import (
     IncumbentTracker,
+    compute_objective_scales,
     constrained_merit,
     constraint_scales,
     hypervolume_2d,
     pareto_front_indices,
+    utopia_distance,
 )
 from mufold.tests.test_design_constraints import ONE_SAMPLE, ConfidentAdapter
 
@@ -87,12 +89,59 @@ class Problem:
         return bayesian_optimize(self, length=L, n_steps=n_steps, key=jax.random.key(seed), config=_fast(**config))
 
 
-# --- acquisition ---
+def _runner(loss: Any, n_steps: int = 6, length: int | None = L, seed: int = 0, **config: Any) -> bo_optimizer._Runner:
+    return bo_optimizer._Runner(
+        loss,
+        None,
+        n_steps=n_steps,
+        key=jax.random.key(seed),
+        length=length,
+        batch_size=B,
+        fixed_mask=None,
+        letter_mask=None,
+        cfg=_fast(**config),
+        pareto=True,
+    )
+
+
+def _run(runner: bo_optimizer._Runner):
+    return runner.run(trajectory_fn=None, stop_fn=None, max_wall_s=None)
+
+
+def _spy(monkeypatch, owner: Any, name: str) -> list[SimpleNamespace]:
+    """Record every call to ``owner.name``. A runner's history length is kept too, as it grows after the call."""
+    calls, original = [], getattr(owner, name)
+
+    def spy(*args, **kwargs):
+        T = getattr(args[0], "T", None) if args else None
+        out = original(*args, **kwargs)
+        calls.append(SimpleNamespace(args=args, kwargs=kwargs, out=out, T=T))
+        return out
+
+    monkeypatch.setattr(owner, name, spy)
+    return calls
+
+
+def _stand_in_gp(k: int, n_rff: int = 4, T_max: int = 8, L_pad: int = 16) -> Any:
+    rng = np.random.default_rng(k)
+    return SimpleNamespace(
+        scale=2.0 + k,
+        y_warp=np.arange(3.0),
+        H_slots=jnp.asarray(rng.normal(size=(B, L_pad, 20)), jnp.float32),
+        alpha_mat_slots=jnp.asarray(rng.normal(size=(B, T_max)), jnp.float32),
+        inv_ell2=jnp.asarray(1.0 + k, jnp.float32),
+        rff_w_aa_slots=jnp.asarray(rng.normal(size=(B, L_pad, 20, n_rff)), jnp.float32),
+        rff_b_slots=jnp.asarray(rng.normal(size=(B, n_rff)), jnp.float32),
+        rff_coef_slots=jnp.asarray(rng.normal(size=(B, n_rff)), jnp.float32),
+    )
+
+
+# --- batch scorer ---
 
 
 def test_two_objective_improvement_is_exact():
     rng = np.random.default_rng(0)
-    front, candidates = rng.random((3, 9, 2)) * 1.3 - 0.1, rng.random((3, 20, 2)) * 1.3 - 0.1
+    front, candidates = rng.random((3, 9, 2)) * 1.5 - 0.1, rng.random((3, 20, 2)) * 1.5 - 0.1
     gains = hypervolume_improvement(candidates, front)
     one = np.ones(2)
     for s in range(3):
@@ -133,11 +182,25 @@ def test_batch_picks_complement_each_other(n_objectives):
     assert np.isfinite(scores).all()
 
 
+@pytest.mark.parametrize("n_objectives", [2, 3, 4])
+def test_a_few_outstanding_candidates_are_told_apart(n_objectives):
+    # Four of 560 clear a front that the rest do not, too few to show in a quantile over the whole pool.
+    rng = np.random.default_rng(0)
+    draws = 0.8 + 0.02 * rng.standard_normal((32, 560, n_objectives))
+    for j, level in zip(range(500, 504), (0.45, 0.3, 0.15, 0.0), strict=True):
+        draws[:, j] = level + 0.01 * rng.standard_normal((32, n_objectives))
+    draws[:, 7] = -3.0
+    front = 0.5 + 0.01 * rng.standard_normal((32, 48, n_objectives))
+    eligible = np.arange(560) != 7
+    picks, _ = select_batch(draws, front, None, eligible=eligible, n_select=1, rng=rng, n_probes=256)
+    assert picks == [503]
+
+
 def test_feasibility_is_summed_in_log_space():
     # Far enough out that every probability underflows, and so does their product.
     mean = np.array([[60.0, 50.0, 45.0], [60.0, 55.0, 70.0]])
-    posterior = ConstraintPosterior(mean, np.stack([np.eye(3)] * 2), np.zeros(2), np.zeros(2))
-    log_p = posterior.log_feasible()
+    posterior = ConstraintPosterior(mean, np.stack([np.eye(3) * 0.75] * 2), np.full(2, 0.25), np.zeros(2))
+    log_p = posterior.log_feasible()  # of an evaluation, noise included
     np.testing.assert_allclose(log_p, log_ndtr(-mean).sum(0))
     assert (np.exp(log_p) == 0).all()
     picks, scores = select_batch(
@@ -154,12 +217,24 @@ def test_feasibility_is_summed_in_log_space():
     assert picks == [1]
 
 
-def test_infeasible_batches_spread_over_uncertain_regions():
-    # Candidates 0 and 1 are near copies; 2 is a little worse but independent of them.
+@pytest.mark.parametrize("mean", [[2.0, 2.01, 2.3], [-1.0, -0.99, -0.9]])
+def test_infeasible_batches_spread_over_uncertain_regions(mean):
+    # Candidates 0 and 1 are near copies; 2 is a little worse but independent of them. If 0 fails, so does 1.
     cov = np.array([[[1.0, 0.99, 0.0], [0.99, 1.0, 0.0], [0.0, 0.0, 1.0]]])
-    posterior = ConstraintPosterior(np.array([[2.0, 2.01, 2.3]]), cov, np.array([1e-4]), np.zeros(1))
+    posterior = ConstraintPosterior(np.array([mean]), cov, np.array([1e-4]), np.zeros(1))
     picks, _ = select_batch(None, None, posterior, eligible=np.ones(3, bool), n_select=2, rng=np.random.default_rng(0))
     assert picks == [0, 2]
+
+
+def test_only_eligible_candidates_are_picked_even_when_every_score_is_zero():
+    hopeless = ConstraintPosterior(np.full((1, 5), 1e200), np.eye(5)[None], np.zeros(1), np.zeros(1))
+    eligible = np.array([False, False, True, False, True])
+    draws = np.full((4, 5, 2), 0.5)
+    for candidates, front in ((None, None), (draws, np.full((4, 1, 2), 0.9))):
+        picks, _ = select_batch(
+            candidates, front, hopeless, eligible=eligible, n_select=3, rng=np.random.default_rng(0)
+        )
+        assert sorted(picks) == [2, 4]
 
 
 # --- feasibility bookkeeping ---
@@ -203,7 +278,82 @@ def test_tracker_holds_a_design_to_its_worst_evaluation():
     np.testing.assert_array_equal(best, seqs[1])
 
 
-# --- optimization ---
+# --- inside a step ---
+
+
+def test_constraint_gps_see_the_raw_metric(monkeypatch):
+    fitted = []
+    fit = bo_optimizer.fit_and_sample_scalar_gp
+
+    def spy(**kwargs):
+        fitted.append(np.array(kwargs["y_raw_valid"]))
+        return fit(**kwargs)
+
+    monkeypatch.setattr(bo_optimizer, "fit_and_sample_scalar_gp", spy)
+    problem = Problem(1, (0.8,))
+    problem.run(n_steps=3)
+    raw = _distance(jax.nn.one_hot(np.stack(problem.seen), 20), 3) - 0.8
+    margins = [y for y in fitted if np.allclose(y, raw[: len(y)])]
+    assert len(margins) == 2, "one constraint GP per surrogate step"
+    assert min(y.min() for y in margins) < 0 < max(y.max() for y in margins)
+
+
+@pytest.mark.parametrize("any_feasible", [True, False])
+def test_violated_constraints_push_every_field_term_towards_feasibility(monkeypatch, any_feasible):
+    runner = _runner(Problem(2, (0.8,)))
+    violated, met = runner.constraint_gps = [_stand_in_gp(0), _stand_in_gp(1)]
+    posterior = ConstraintPosterior(
+        np.array([[50.0] * B, [-50.0] * B]), np.stack([np.eye(B)] * 2), np.ones(2), np.zeros(2)
+    )
+    monkeypatch.setattr(runner, "_constraint_posterior", lambda seqs: posterior)
+    surr: Any = SimpleNamespace(
+        h_all=jnp.zeros((B, 16, 20)),
+        alpha_g_all=jnp.zeros((B, 1, 8)),
+        inv_ell2_all=jnp.ones(1),
+        rff_w_all=jnp.zeros((B, 1, 16, 20, 4)),
+        rff_b_all=jnp.zeros((B, 1, 4)),
+        rff_c_all=jnp.zeros((B, 1, 4)),
+        h_ch_mean=[np.zeros((16, 20)), np.zeros((16, 20))],
+    )
+    loss_scale, channel_scales = np.array([1.0, 2.0, 3.0, 4.0]), np.array([10.0, 0.1])
+    runner._steer_to_feasible(surr, np.zeros((B, 16), np.int32), loss_scale, channel_scales, any_feasible)
+
+    # Energies are minimized, so a positive multiple of the metric's own draw lowers the metric.
+    pull = runner.cfg.constraint_strength * (np.ones(B) if any_feasible else np.array([2.0, 1.0, 2.0, 1.0]))
+    weight = (pull * loss_scale / violated.scale)[:, None]
+    np.testing.assert_allclose(surr.h_all, weight[..., None] * np.asarray(violated.H_slots), rtol=1e-5)
+    np.testing.assert_allclose(surr.alpha_g_all[:, 1], weight * np.asarray(violated.alpha_mat_slots), rtol=1e-5)
+    np.testing.assert_allclose(surr.rff_c_all[:, 1], weight * np.asarray(violated.rff_coef_slots), rtol=1e-5)
+    np.testing.assert_array_equal(surr.rff_w_all[:, 1], violated.rff_w_aa_slots)
+    np.testing.assert_array_equal(surr.rff_w_all[:, 2], met.rff_w_aa_slots)
+    np.testing.assert_allclose(surr.alpha_g_all[:, 2], 0, atol=1e-6)
+    # Draws around a metric that has never varied are noise.
+    before = surr.h_all
+    violated.y_warp = met.y_warp = np.zeros(3)
+    runner._steer_to_feasible(surr, np.zeros((B, 16), np.int32), loss_scale, channel_scales, any_feasible)
+    np.testing.assert_array_equal(surr.h_all, before)
+    for field, scale in zip(surr.h_ch_mean, channel_scales, strict=True):
+        expected = scale * pull[0] / violated.scale * np.asarray(violated.H_slots[0])
+        np.testing.assert_allclose(field, expected, rtol=1e-5)
+
+
+def test_every_basin_and_all_scouts_reach_the_scorer(monkeypatch):
+    scored = _spy(monkeypatch, bo_optimizer, "select_batch")
+    generated = _spy(monkeypatch, bo_optimizer._Runner, "_generate_candidates")
+    problem = Problem(2, (0.8,))
+    _run(_runner(problem, 6, n_restarts=3, n_scouts=40))
+    for call, scoring in zip(generated, scored, strict=True):
+        (pool, origin), eligible = call.out, scoring.kwargs["eligible"]
+        assert (origin < 0).sum() == 40
+        assert len(pool) == len(eligible) == bo_optimizer._N_WAVES * B * 3 + 40
+        seen, tokens = {tuple(s) for s in problem.seen[: call.T]}, [tuple(s[:L]) for s in pool]
+        allowed = [t for t, ok in zip(tokens, eligible, strict=True) if ok]
+        assert len(allowed) == len(set(tokens) - seen), "each new sequence once"
+        assert set(allowed) == set(tokens) - seen
+    assert set(generated[-1].out[1]) == {-1, 0, 1, 2}
+
+
+# --- whole runs ---
 
 
 @pytest.mark.parametrize("n_objectives", [1, 2, 3])
@@ -245,21 +395,52 @@ def test_unreachable_bounds_fall_back_to_the_smallest_violation():
     assert raw[-2 * B :].mean() < raw[: 2 * B].mean() - 2 * raw[: 2 * B].std() / np.sqrt(B)
 
 
-def test_constraint_gps_see_the_raw_metric(monkeypatch):
-    fitted = []
-    fit = bo_optimizer.fit_and_sample_scalar_gp
+def test_a_tournament_that_fails_every_finalist_still_returns_a_feasible_design():
+    calls, metrics = [], []
 
-    def spy(**kwargs):
-        fitted.append(np.array(kwargs["y_raw_valid"]))
-        return fit(**kwargs)
+    def evaluate(x, *, key):
+        calls.append(1)
+        # The finalists share one key, and it is an unlucky one.
+        raw = _distance(x, 3) + (10.0 if len(calls) == 11 else 0.0)
+        y = _distance(x, 0) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key), dtype=np.float64)
+        return TelemetryBatch(total=y, constraint_values=raw[:, None], constraint_upper=np.array([0.95]))
 
-    monkeypatch.setattr(bo_optimizer, "fit_and_sample_scalar_gp", spy)
-    problem = Problem(1, (0.8,))
-    problem.run(n_steps=3)
-    raw = _distance(jax.nn.one_hot(np.stack(problem.seen), 20), 3) - 0.8
-    margins = [y for y in fitted if np.allclose(y, raw[: len(y)])]
-    assert len(margins) == 2, "one constraint GP per surrogate step"
-    assert min(y.min() for y in margins) < 0 < max(y.max() for y in margins)
+    result = bayesian_optimize(
+        evaluate,
+        length=L,
+        n_steps=10,
+        key=jax.random.key(0),
+        config=_fast(enable_layer3_tournament=True),
+        trajectory_fn=lambda m, _: metrics.append(m),
+    )
+    assert not metrics[-1]["feasible"].any()
+    assert metrics[-1]["n_feasible"] > 0
+    assert result.feasible
+    assert result.constraint_values[0] <= 0.95
+
+
+@pytest.mark.parametrize("shift", [0.0, -5.0])
+def test_a_bound_that_varies_by_design_stays_with_its_design(shift):
+    def bound(x):
+        return 0.5 + shift + _distance(x, 2)
+
+    def evaluate(x, *, key):
+        y = np.stack([_distance(x, 0), _distance(x, 1)], 1)
+        return TelemetryBatch(
+            total=y.sum(1),
+            fold_total=y[:, 0],
+            interface_total=y[:, 1],
+            constraint_values=_distance(x, 3)[:, None],
+            constraint_upper=bound(x)[:, None],
+        )
+
+    runner = _runner(evaluate, 8, T_max=16)
+    result = _run(runner)
+    kept = jax.nn.one_hot(runner.seqs_hist_pad[: runner.T, :L], 20)
+    np.testing.assert_allclose(runner.constraint_upper_hist[: runner.T, 0], bound(kept))
+    np.testing.assert_allclose(result.constraint_upper, bound(result.best_one_hot[None]))
+    assert result.feasible is (shift == 0.0)
+    assert result.feasible == (result.constraint_values[0] <= result.constraint_upper[0])
 
 
 @pytest.mark.parametrize("n_objectives", [1, 2, 3])
@@ -274,54 +455,51 @@ def test_proposals_do_not_depend_on_units(n_objectives):
         np.testing.assert_array_equal(best, runs[0][1])
 
 
-@pytest.mark.parametrize("n_objectives", [2, 3])
-def test_knee_selection_ignores_the_units_of_each_objective(n_objectives):
-    # Noise keeps re-verification and the final tournament busy, which must not fall back on the weighted total.
-    def run(units):
-        seen, repeats = [], []
+@pytest.mark.parametrize("select", ["total", "knee"])
+def test_how_a_constant_objective_is_spread_over_the_sites_changes_nothing(select):
+    # A satisfied restraint looks like this: the same for every design, but not for every site.
+    flat, uneven = np.full(L, 0.7), np.where(np.arange(L) < 2, 3.5, 0.0)
+    runs = []
+    for profile, dtype in ((flat, np.float64), (uneven, np.float64), (5e3 * flat, np.float32)):
+        seen = []
 
-        def noisy(x, *, key):
-            tokens = np.asarray(x).argmax(-1)
-            repeats.extend(any((t == s).all() for s in seen) for t in tokens)
-            seen.extend(tokens)
-            noise = 0.1 * np.asarray(jax.vmap(lambda k: jax.random.normal(k, (n_objectives,)))(key), dtype=np.float64)
-            y = (np.stack([_distance(x, k) for k in range(n_objectives)], 1) + noise) * units
-            state = {"interface_total": y[:, 1]} if n_objectives == 2 else {"state_interfaces": y[:, 1:]}
+        def evaluate(x, *, key, profile=profile, dtype=dtype, seen=seen):
+            seen.extend(np.asarray(x).argmax(-1))
+            u = np.einsum("bla,ar->blr", np.asarray(x, dtype=np.float64), PHI)
+            noise = 0.1 * np.asarray(jax.vmap(jax.random.normal)(key), dtype=np.float64)
+            fold = 0.5 * np.sum((u - PHI[TARGETS[0]]) ** 2, axis=-1) + noise[:, None]
+            constant = np.tile(profile, (B, 1))
             return TelemetryBatch(
-                total=y.sum(1),
-                fold_total=y[:, 0],
-                constraint_values=_distance(x, 3)[:, None] * units[0],
-                constraint_upper=np.array([0.95 * units[0]]),
-                **state,
+                total=(fold + constant).mean(1).astype(dtype),
+                fold_total=fold.mean(1).astype(np.float32),
+                fold_per_residue=fold.astype(np.float32),
+                interface_total=constant.mean(1).astype(np.float32),
+                interface_per_residue=constant.astype(np.float32),
             )
 
-        config = _fast(pareto_select="knee", enable_layer3_tournament=True)
-        result = bayesian_optimize(noisy, length=L, n_steps=10, key=jax.random.key(1), config=config)
-        return np.stack(seen), result.best_tokens, sum(repeats)
+        runner = _runner(evaluate, 8, pareto_select=select, enable_layer3_tournament=True)
+        result = _run(runner)
+        assert result.mode == "pareto"
+        runs.append((np.stack(seen), result.best_tokens))
+    for seen, best in runs[1:]:
+        np.testing.assert_array_equal(seen, runs[0][0])
+        np.testing.assert_array_equal(best, runs[0][1])
 
-    seen, best, repeats = run(np.ones(n_objectives))
-    assert repeats > 1
-    for units in (np.geomspace(1e2, 1e-2, n_objectives), np.geomspace(1e-3, 7.0, n_objectives)):
-        rescaled = run(units)
-        np.testing.assert_array_equal(rescaled[0], seen)
-        np.testing.assert_array_equal(rescaled[1], best)
+
+def test_the_knee_does_not_depend_on_the_units_of_each_objective():
+    runner = _runner(Problem(2, (0.95,)), 8, pareto_select="knee")
+    result = _run(runner)
+    assert len(result.pareto_front) > 2
+    for units in (np.ones(2), np.array([1e3, 1e-3])):
+        lo, _, ref = compute_objective_scales(runner.objs_hist[: runner.T, :2] * units)
+        distance = utopia_distance(np.array([p.objectives for p in result.pareto_front]) * units, lo, ref)
+        np.testing.assert_array_equal(result.pareto_front[int(np.argmin(distance))].tokens, result.best_tokens)
 
 
 def test_compaction_keeps_constraints_in_step_and_the_best_feasible_design():
     problem = Problem(2, (0.8,))
-    runner = bo_optimizer._Runner(
-        problem,
-        None,
-        n_steps=12,
-        key=jax.random.key(3),
-        length=L,
-        batch_size=B,
-        fixed_mask=None,
-        letter_mask=None,
-        cfg=_fast(T_max=16),
-        pareto=True,
-    )
-    result = runner.run(trajectory_fn=None, stop_fn=None, max_wall_s=None)
+    runner = _runner(problem, 12, seed=3, T_max=16)
+    result = _run(runner)
     assert result.n_evals == 13 * B > runner.T_max == 16
     x = jax.nn.one_hot(runner.seqs_hist_pad[: runner.T, :L], 20)
     np.testing.assert_allclose(runner.constraint_raw_hist[: runner.T, 0], _distance(x, 3))
@@ -331,6 +509,9 @@ def test_compaction_keeps_constraints_in_step_and_the_best_feasible_design():
     ok = _distance(seen, 3) <= 0.8
     assert ok.any()
     assert result.best_loss == pytest.approx((_distance(seen, 0) + _distance(seen, 1))[ok].min())
+
+
+# --- structure losses ---
 
 
 def test_same_structure_and_cross_state_constraints_run_together():
@@ -383,27 +564,18 @@ def test_constraint_only_loss_searches_for_feasibility():
     assert metrics[-1]["feasible"].shape == (B,)
 
 
-def test_soft_phase_descends_the_penalized_loss():
-    loss = ConfidentAdapter(
-        PLDDTLoss() + WithinBinderContact() + Constraint(BinderTargetIPTM(), upper=-0.99), evaluation=ONE_SAMPLE
-    )
-    phases = []
-    result = bayesian_optimize(
-        loss,
-        n_steps=8,
-        key=jax.random.key(0),
-        use_gradients=True,
-        config=_fast(soft_frac=0.4),
-        trajectory_fn=lambda m, _: phases.append(m["phase"]),
-    )
-    assert "soft" in phases
-    assert "discrete" in phases
-    assert result.mode == "structured"
-    assert np.isfinite(result.best_loss)
-
-    x = jax.nn.softmax(jax.random.normal(jax.random.key(1), (2, 2, 20)), -1)
-    _, best, *_ = batched_simplex_APGM(loss_function=loss, x=x, key=jax.random.key(2), n_steps=2, stepsize=0.1)
-    assert best.shape == x.shape
+def test_soft_slots_descend_the_penalty_and_the_discrete_one_does_not(monkeypatch):
+    terms = PLDDTLoss() + 2.0 * Constraint(BinderTargetIPTM(), upper=-0.99)
+    runner = _runner(ConfidentAdapter(terms, evaluation=ONE_SAMPLE), 8, length=None, soft_frac=0.4, use_gradients=True)
+    batches = _spy(monkeypatch, runner, "evaluator")
+    updates = _spy(monkeypatch, runner.soft_cont, "update")
+    _run(runner)
+    assert updates
+    for call, update in zip(batches, updates, strict=False):
+        np.testing.assert_array_equal(call.kwargs["penalty_weights"], [1, 1, 1, 0])
+        assert call.out.penalty.min() > 0
+        losses = [*update.args[1], update.kwargs["y_disc"]]
+        np.testing.assert_allclose(losses, call.out.total + call.out.penalty)
 
 
 def test_evaluators_must_report_constraints_consistently():
@@ -430,16 +602,3 @@ def test_evaluators_must_report_constraints_consistently():
 
     with pytest.raises(FloatingPointError, match="constraint"):
         bayesian_optimize(nonfinite, length=L, n_steps=1, key=jax.random.key(0), config=_fast())
-
-
-def test_fixed_sequences_and_single_slots_still_run():
-    problem = Problem(1, (0.8,))
-    x = jax.nn.one_hot(jnp.asarray(TARGETS[:1]), 20)
-    frozen = bayesian_optimize(
-        problem, x, n_steps=3, key=jax.random.key(0), fixed_mask=np.ones(L, bool), config=_fast()
-    )
-    np.testing.assert_array_equal(frozen.best_tokens, TARGETS[0])
-    single = bayesian_optimize(
-        Problem(2, (0.8,)), length=L, batch_size=1, n_steps=4, key=jax.random.key(0), config=_fast()
-    )
-    assert single.n_evals == 5

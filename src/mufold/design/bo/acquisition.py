@@ -28,11 +28,14 @@ class ConstraintPosterior:
     noise_var: np.ndarray  # [K]
     upper: np.ndarray  # [K]
 
-    def log_feasible(self) -> np.ndarray:
-        """Log probability ``[P]`` that an evaluation meets every constraint."""
+    def log_met(self) -> np.ndarray:
+        """Log probability ``[K, P]`` that an evaluation meets each constraint."""
         variance = np.diagonal(self.cov, axis1=1, axis2=2) + self.noise_var[:, None]
-        z = (self.upper[:, None] - self.mean) / np.sqrt(np.maximum(variance, 1e-18))
-        return log_ndtr(z).sum(axis=0)
+        return log_ndtr((self.upper[:, None] - self.mean) / np.sqrt(np.maximum(variance, 1e-18)))
+
+    def log_feasible(self) -> np.ndarray:
+        """Log probability ``[P]`` that an evaluation meets all of them."""
+        return self.log_met().sum(axis=0)
 
     def believe(self, j: int) -> ConstraintPosterior:
         """Condition on candidate ``j`` landing on its mean, or on its bounds where that would make it feasible.

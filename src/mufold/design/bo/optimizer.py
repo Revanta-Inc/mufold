@@ -331,7 +331,6 @@ class _StepSurrogate:
     ell_scout: float
     h_ch_mean: list[np.ndarray] = field(default_factory=list)
     sigma_obs_iface: float | None = None
-    sigma_obs_ch: np.ndarray = field(default_factory=lambda: np.zeros(0))  # noise of each objective
     # Draws [S, N] of each additive part at a query, with the objective it belongs to (None: shared by all of them).
     parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = field(default_factory=list)
 
@@ -352,8 +351,7 @@ class _Judgement:
 
     feasible: np.ndarray  # bool[T]
     violation: np.ndarray  # float64[T], normalized
-    loss: np.ndarray  # float64[T] what designs are ranked by: the total, or a scale-free distance to the ideal point
-    merit: np.ndarray  # float64[T] that loss, with infeasible designs behind every feasible one
+    merit: np.ndarray  # float64[T] the total, with infeasible designs behind every feasible one
 
 
 def _compute_elite_contacts(
@@ -701,28 +699,17 @@ class _Runner:
 
     def _judge(self) -> _Judgement:
         loss = self.y_tot_hist[: self.T]
-        if self.active_mode == "pareto" and self.cfg.pareto_select == "knee":
-            loss = utopia_distance(self.objs_hist[: self.T, : self.n_objs], *self._objective_bounds())
         if not self.n_constraints:
-            return _Judgement(np.ones(self.T, dtype=bool), np.zeros(self.T), loss, loss)
+            return _Judgement(np.ones(self.T, dtype=bool), np.zeros(self.T), loss)
         self.tracker.constraint_scale = constraint_scales(
             self.constraint_raw_hist[: self.T] - self.constraint_upper_hist[: self.T]
         )
         violation = np.array([self.tracker.violation(seq) for seq in self.seqs_hist_pad[: self.T]])
-        return _Judgement(violation == 0.0, violation, loss, constrained_merit(loss[:, None], violation)[:, 0])
+        return _Judgement(violation == 0.0, violation, constrained_merit(loss[:, None], violation)[:, 0])
 
     def _objective_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         lo, _, ref = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
         return lo, ref
-
-    def _ranking_noise(self, surr: _StepSurrogate) -> float:
-        """Observation noise in the units of :attr:`_Judgement.loss`."""
-        if self.active_mode != "pareto" or self.cfg.pareto_select != "knee":
-            return surr.sigma_obs_tot
-        lo, scale, ref = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
-        active = scale > 0.0
-        noise = surr.sigma_obs_ch[active] / (ref - lo)[active]
-        return float(np.linalg.norm(noise) / np.sqrt(max(len(noise), 1)))
 
     def _merit_objs(self, judged: _Judgement) -> np.ndarray:
         return constrained_merit(self.objs_hist[: self.T, : self.n_objs], judged.violation)
@@ -823,7 +810,6 @@ class _Runner:
             anchors,
             surr.h_all[slot_idx],
             surr.j_adj_all[slot_idx],
-            jnp.zeros((self.B, self.L_pad, 20), jnp.float32),
             self.d2_table_j,
             surr.alpha_g_all[slot_idx],
             surr.inv_ell2_all,
@@ -1096,7 +1082,6 @@ class _Runner:
         j_all = jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32)
         pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
         sig_sq, sig_if, ell_sc, got_ell = 0.0, None, 1.0, False
-        sig_ch_sq = np.zeros(n_ch)
         h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
         g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
@@ -1186,7 +1171,6 @@ class _Runner:
             if c == (1 if self.pareto_has_fold else 0):
                 sig_if = sig_c
             sig_sq += sig_c * sig_c
-            sig_ch_sq[c] = sig_c * sig_c
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
         def _accum_scalar(ex: ScalarGPPosterior, w_b: jax.Array | None = None) -> None:
@@ -1229,7 +1213,6 @@ class _Runner:
                 h_ch_mean[c] = h_ch_mean[c] + np.asarray(ex_c.H_slots[0], dtype=np.float32)
                 w_b = None if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
                 parts.append((c, self._scalar_part(ex_c)))
-                sig_ch_sq[c] += ex_c.obs_noise_raw**2
                 _accum_scalar(ex_c, w_b)
                 if c == if_c_idx:
                     sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
@@ -1253,8 +1236,7 @@ class _Runner:
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
-        sig_ch = np.sqrt(sig_ch_sq)
-        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if, sig_ch, parts)
+        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
@@ -1263,8 +1245,10 @@ class _Runner:
     def _site_features(self, seqs_pad: np.ndarray) -> np.ndarray:
         return self.basis.phi1[seqs_pad][:, self.free_idx].reshape(len(seqs_pad), -1)
 
+    def _gram(self, U: np.ndarray) -> GramBlocks:
+        return GramBlocks.build(self._site_features(self.seqs_hist_pad[: self.T]), U, len(self.free_idx))
+
     def _query(self, seqs_pad: np.ndarray) -> _Query:
-        U_t, U_q = self._site_features(self.seqs_hist_pad[: self.T]), self._site_features(seqs_pad)
         Phi = None
         if self.active_mode != "scalar" and self.layout is not None:
             Phi = build_phi_base(
@@ -1276,7 +1260,8 @@ class _Runner:
                 self.free_mask_j,
                 jnp.ones(len(seqs_pad), jnp.bool_),
             )
-        return _Query(seqs_pad, U_q, GramBlocks.build(U_t, U_q, len(self.free_idx)), Phi)
+        U = self._site_features(seqs_pad)
+        return _Query(seqs_pad, U, self._gram(U), Phi)
 
     def _fit_constraints(self, seqs_pad_j: jax.Array, d2_global_j: jax.Array, crn_j: jax.Array, step: int) -> None:
         """Fit an independent GP to each constraint's raw margin ``raw - upper``."""
@@ -1294,8 +1279,7 @@ class _Runner:
     def _constraint_posterior(self, seqs_pad: np.ndarray) -> ConstraintPosterior | None:
         if not self.constraint_gps:
             return None
-        U_t = self._site_features(self.seqs_hist_pad[: self.T])
-        gram = GramBlocks.build(U_t, self._site_features(seqs_pad), len(self.free_idx))
+        gram = self._gram(self._site_features(seqs_pad))
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
         means, covs = zip(*(scalar_gp_joint(gp, gram, crn) for gp in self.constraint_gps), strict=True)
         noise = [sum(float(v) ** 2 for v in unpack_scalar_theta(gp.theta)[4:]) for gp in self.constraint_gps]
@@ -1319,14 +1303,11 @@ class _Runner:
             return
         posterior = self._constraint_posterior(slot_anchors)
         assert posterior is not None
+        violated = -np.expm1(posterior.log_met())
         for k, gp in enumerate(self.constraint_gps):
-            alone = ConstraintPosterior(
-                posterior.mean[k : k + 1],
-                posterior.cov[k : k + 1],
-                posterior.noise_var[k : k + 1],
-                posterior.upper[k:][:1],
-            )
-            pull = self.cfg.constraint_strength * -np.expm1(alone.log_feasible())
+            if np.ptp(gp.y_warp) == 0.0:
+                continue  # the same for every design so far, so its draws are pure prior noise
+            pull = self.cfg.constraint_strength * violated[k]
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B) % 2 == 0, 2.0, 1.0)
             w = jnp.asarray(pull * loss_scale / gp.scale, jnp.float32)
@@ -1507,10 +1488,9 @@ class _Runner:
         last_grad_r_loo_ch: list[float | None] = [None] * max(self.n_objs, 2)
         prev_front_objs = np.empty((0, self.n_objs), dtype=np.float64)
         last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
-        last_best_y, prev_disc_min, last_sigma_obs, last_noise, last_sigma_iface, y_scale_cur = (
+        last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
             float("inf"),
             float("inf"),
-            0.0,
             0.0,
             None,
             1.0,
@@ -1690,39 +1670,32 @@ class _Runner:
                 self.crn_mat_np[i_new, :T_next] = self.crn_mat_np[:T_next, i_new] = m_row
 
             self.T = T_next
-            knee = self.active_mode == "pareto" and cfg.pareto_select == "knee"
-            if knee:
-                self.tracker.bounds = self._objective_bounds()
-                losses = utopia_distance(self.objs_hist[:T_next, : self.n_objs], *self.tracker.bounds)
-            else:
-                losses = self.y_tot_hist[:T_next]
             iqr_y = (
-                float(np.subtract(*np.percentile(losses, [75, 25])))
+                float(np.subtract(*np.percentile(self.y_tot_hist[:T_next], [75, 25])))
                 if T_next >= 4
-                else (float(np.ptp(losses)) if T_next >= 2 else 0.0)
+                else (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0)
             )
             y_scale_cur = max(
                 iqr_y,
-                float(np.std(losses)) if T_next >= 2 else float(np.std(tot_y)),
-                0.25 * (float(np.ptp(losses)) if T_next >= 2 else 0.0),
+                float(np.std(self.y_tot_hist[:T_next])) if T_next >= 2 else float(np.std(tot_y)),
+                0.25 * (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0),
                 1e-12,
             )
             self.tracker.record(
                 rec_seqs_pad,
                 tot_y_rec,
                 start_idx=T,
-                sigma_obs=last_noise,
+                sigma_obs=last_sigma_obs,
                 iqr_y=max(iqr_y, y_scale_cur),
                 enable_layer2=(not self.in_soft_phase)
                 and cfg.enable_layer2_verify
                 and step >= 2
                 and step < n_steps - 1,
                 constraints=constraints_rec,
-                objs=self.objs_hist[T:T_next, : self.n_objs].copy() if knee else None,
             )
             T = T_next
             judged = self._judge()
-            cur_min = self.tracker.lowest_feasible_loss()
+            cur_min = float(np.min(self.y_tot_hist[:T][judged.feasible], initial=float("inf")))
             merit_min = float(np.min(judged.merit))
             if last_grad_step == step and not self.in_soft_phase:
                 last_grad_anchor = rec_seqs_pad[int(np.argmin(judged.merit[-n_rec:]))].copy()
@@ -2146,8 +2119,6 @@ class _Runner:
                 surr.pred_tot_raw_tr += mpnn_r.pred_mean_train
                 surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + mpnn_r.pred_std_train**2)
                 surr.sigma_obs_tot = float(np.sqrt(surr.sigma_obs_tot**2 + mpnn_r.obs_noise_tot**2))
-                if in_fold:
-                    surr.sigma_obs_ch[0] = np.hypot(surr.sigma_obs_ch[0], mpnn_r.obs_noise_tot)
 
             for c, posterior in prior_parts:
                 if posterior is not None:
@@ -2168,7 +2139,6 @@ class _Runner:
             )
 
             last_sigma_obs, last_sigma_iface = surr.sigma_obs_tot, surr.sigma_obs_iface
-            last_noise = self._ranking_noise(surr)
             ranked_ucb = self.tracker.rank_ucb_inc(
                 surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs, active_seqs_pad=self.seqs_hist_pad[:T]
             )
@@ -2177,7 +2147,7 @@ class _Runner:
 
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
-            noise_l3 = (last_noise > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
+            noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
             if cfg.enable_layer3_tournament and noise_l3 and step == n_steps - 1 and step >= 3:
                 pol_anc = (
                     self.portfolio.basins[0].anchor
@@ -2233,7 +2203,7 @@ class _Runner:
         self._judge()  # measures violations over the whole history
         best_loss, _, best_pad = self.tracker.best_raw()
         best_tokens = best_pad[:L].copy()
-        if final_tournament_done and self.tracker.bounds is None:
+        if final_tournament_done:
             finalist, score = self.tracker.select_final_winner(
                 self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
             )

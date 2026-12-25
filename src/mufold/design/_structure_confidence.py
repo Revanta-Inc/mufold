@@ -70,16 +70,6 @@ class WithinBinderPAE(_ConfidenceLoss):
         per_res = jnp.where(valid & (score > self.target), row_mean - self.target, 0.0)
         return jax.nn.relu(score - self.target), {"bb_pae": score}, per_res
 
-    @property
-    def is_guardrail(self) -> bool:
-        return False  # an objective, unless wrapped in Constraint
-
-    def constraint_spec(
-        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
-    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
-        _, metrics, _ = self.per_residue_score(sequence, output, key=key)
-        return metrics["bb_pae"], self.target, metrics
-
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         value, metrics, _ = self.per_residue_score(sequence, output, key=key)
         return value, metrics

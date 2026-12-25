@@ -286,7 +286,6 @@ def _solve_single_chain(
     anchor_seq: jax.Array,
     H: jax.Array,
     J_adj: jax.Array,
-    H_rep: jax.Array,
     g: GlobalTerms,
     adj_idx: jax.Array,
     adj_mask: jax.Array,
@@ -321,14 +320,13 @@ def _solve_single_chain(
     std_sorted = jnp.sort(jnp.where(free_mask, jnp.sqrt(jnp.maximum(var_a, 0.0)), jnp.inf))
     raw_de = std_sorted[jnp.maximum(jnp.sum(free_mask.astype(jnp.int32)), 1) // 2]
     Delta_E = jnp.where(jnp.isfinite(raw_de) & (raw_de > 1e-15), jnp.maximum(raw_de, 1e-12), jnp.asarray(1.0, dtype))
-    H_eff = H + Delta_E * H_rep
     gain_tol = 1e-6 * Delta_E
 
     # 2) Bisection for initial Lagrangian multiplier lam_0.
     def bisect_body(_: jax.Array, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
         lo, hi = carry
         mid = 0.5 * (lo + hi)
-        a_star = jnp.argmin(jnp.where(allowed_mask[None, :], h_loc_0 + Delta_E * H_rep + mid * d_anc, inf_val), axis=-1)
+        a_star = jnp.argmin(jnp.where(allowed_mask[None, :], h_loc_0 + mid * d_anc, inf_val), axis=-1)
         d_star = jnp.sum(jnp.where(free_mask, d_anc[idx_L, a_star], 0.0))
         return jnp.where(d_star > rho, mid, lo), jnp.where(d_star > rho, hi, mid)
 
@@ -354,7 +352,7 @@ def _solve_single_chain(
             J_adj[sites][m_ar, idx_D[None, :], :, x[adj_idx[sites]]] * adj_mask[sites][:, :, None].astype(dtype), axis=1
         )
         dE_glob = _linearized_global_delta(sites, x, D2_v, rff_p, g, valid_mask)
-        E_cand = jnp.where(allowed_mask[None, :], H_eff[sites] + j_field + dE_glob + lam * d_anc[sites], inf_val)
+        E_cand = jnp.where(allowed_mask[None, :], H[sites] + j_field + dE_glob + lam * d_anc[sites], inf_val)
 
         gumbel = -jnp.log(-jnp.log(jnp.clip(jax.random.uniform(k_sub, (M_c, 20)), 1e-7, 1.0 - 1e-7)))
         logits = jnp.where(
@@ -396,7 +394,7 @@ def _solve_single_chain(
         x_p, D2_p, rff_pp, dist_p, step = st
         mutated = free_mask & (x_p != anchor_seq)
         j_all = jnp.sum(J_adj[idx_L[:, None], idx_D[None, :], :, x_p[adj_idx]] * adj_mask[:, :, None].astype(dtype), 1)
-        h_all = H_eff + j_all + _linearized_global_delta(idx_L, x_p, D2_p, rff_pp, g, valid_mask)
+        h_all = H + j_all + _linearized_global_delta(idx_L, x_p, D2_p, rff_pp, g, valid_mask)
         ratio = jnp.where(
             mutated, (h_all[idx_L, anchor_seq] - h_all[idx_L, x_p]) / jnp.maximum(d_anc[idx_L, x_p], 1e-6), jnp.inf
         )
@@ -431,7 +429,7 @@ def _solve_single_chain(
         )
         E_cand = jnp.where(
             allowed_mask[None, :],
-            H_eff[sites] + j_field + _linearized_global_delta(sites, x_p, D2_p, rff_pp, g, valid_mask),
+            H[sites] + j_field + _linearized_global_delta(sites, x_p, D2_p, rff_pp, g, valid_mask),
             inf_val,
         )
         x_old_s = x_p[sites]
@@ -456,7 +454,7 @@ def _solve_single_chain(
         return _apply_site_updates(x_p, sites, a_fin, x_old_s, accept, D2_p, rff_pp, dist_p, d_anc, g, valid_mask), None
 
     (x, *_), _ = jax.lax.scan(hard_color_polish, (x, D2_v, rff_p, cur_dist), jnp.arange(C_max, dtype=jnp.int32))
-    return x, _eval_full_energy_exact(x, H_eff, J_adj, adj_idx, adj_mask, g, valid_mask)
+    return x, _eval_full_energy_exact(x, H, J_adj, adj_idx, adj_mask, g, valid_mask)
 
 
 @functools.partial(jax.jit, static_argnames=("n_restarts", "n_sweeps", "all_restarts"))
@@ -464,7 +462,6 @@ def solve_potts_batch(
     anchor_seqs: jax.Array,  # int32[B_w, L_pad]
     H_batch: jax.Array,  # [B_w, L_pad, 20]
     J_adj_batch: jax.Array,  # [B_w, L_pad, D_adj, 20, 20]
-    H_rep_batch: jax.Array,  # [B_w, L_pad, 20]
     d2_table: jax.Array,  # [L_pad, 20, T_max]
     alpha_g_batch: jax.Array,  # [B_w, G, T_max]
     inv_ell2: jax.Array,  # [G]
@@ -498,7 +495,6 @@ def solve_potts_batch(
         anc: jax.Array,
         H: jax.Array,
         J: jax.Array,
-        Hr: jax.Array,
         ag: jax.Array,
         rw: jax.Array,
         rb: jax.Array,
@@ -512,7 +508,6 @@ def solve_potts_batch(
                 anc,
                 H,
                 J,
-                Hr,
                 g_terms,
                 adj_idx,
                 adj_mask,
@@ -537,7 +532,6 @@ def solve_potts_batch(
         anchor_seqs,
         H_batch,
         J_adj_batch,
-        H_rep_batch,
         alpha_g_batch,
         rff_W_aa_batch,
         rff_b_batch,
