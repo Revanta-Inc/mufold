@@ -144,7 +144,7 @@ class JobFeatures(PreparedJob):
 
     @property
     def lm_pad_length(self) -> int:
-        return lm_bucket(lm_inputs(self.features).length)
+        return lm_bucket(len(lm_inputs(self.features).lm_input_ids))
 
 
 def features_for_job(

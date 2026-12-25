@@ -270,13 +270,21 @@ def _job(port: str, binder: str | None = None, **kw):
 def _df(port: str, binder: str | None = None, *, st: tuple[str, ...] = (), **kw):
     if port in ("promera", "promera2"):
         f, h = _job(port, binder)
-        cls = pm_df.PromeraDesignFeatures if port == "promera" else pm2_df.Promera2DesignFeatures
-        return cls(
+        if port == "promera":
+            return pm_df.PromeraDesignFeatures(
+                f,
+                np.arange(2, len(f["restype"])),
+                atom_names=h["ref_atom_name"],
+                templates=_tmpl(port),
+                straight_through=st,
+            )
+        return pm2_df.Promera2DesignFeatures(
             f,
             np.arange(2, len(f["restype"])),
             atom_names=h["ref_atom_name"],
             templates=_tmpl(port),
             straight_through=st,
+            detached=(),
         )
     base = _job(port, binder or ("GGGGG" if port in ("esmfold2", "simplefold2") else None), **kw)
     if port == "protenix2":

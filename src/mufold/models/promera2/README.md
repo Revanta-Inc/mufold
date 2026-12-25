@@ -95,8 +95,15 @@ loss = Promera2DesignLoss(
     design_feats,
     output_loss=IPTMLoss() + 0.5 * BinderTargetContact(contact_distance=12.0),
     confidence_source="trunk",  # trunk-only PAE (no diffusion); use "sample" for sample-conditioned PAE
+    lm_dropout=0.5,  # upstream optimizes with 0.5; Promera2DesignLoss defaults to 0.0 for deterministic eval
 )
 ```
+
+By default, `Promera2DesignFeatures` matches upstream Promera-2's `design_inputs`: soft probabilities and gradients
+enter through `restype` only, while the MSA query row (`alignment`), `profile`, and ESM-C (`lm_input="hard"`)
+receive the detached argmax sequence. Upstream also applies `lm_dropout=0.5` on `esmc_pair_embedder` during
+optimization steps, while `Promera2DesignLoss` defaults `lm_dropout=0.0` so evaluation stays deterministic unless
+opted in.
 
 ### Fixed shapes and precompilation
 

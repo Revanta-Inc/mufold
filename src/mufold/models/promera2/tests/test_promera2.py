@@ -146,29 +146,9 @@ def test_convert_checkpoint_and_convert_all_shard_and_reload(tmp_path):
         convert_all(dest_dir, source_root=raw_dir, names=("unknown_ckpt",))
 
 
-def _scan_fusion_names(jaxpr) -> list[str]:
-    from highpairformer.jax._mlx_fusion import match_fusion_eqn
-
-    found: list[str] = []
-    for eqn in jaxpr.eqns:
-        if eqn.primitive.name == "scan":
-            sub = eqn.params["jaxpr"].jaxpr
-            for e in sub.eqns:
-                name = match_fusion_eqn(e)
-                if name is not None:
-                    found.append(name)
-            found.extend(_scan_fusion_names(sub))
-        elif eqn.primitive.name in ("jit", "pjit", "closed_call"):
-            name = match_fusion_eqn(eqn)
-            if name is not None:
-                found.append(name)
-            sub = eqn.params.get("call_jaxpr") or eqn.params.get("jaxpr")
-            if sub is not None:
-                found.extend(_scan_fusion_names(sub.jaxpr if hasattr(sub, "jaxpr") else sub))
-    return found
-
-
 def test_diffusion_transformers_use_fused_hpf_kernels_and_match_reference(monkeypatch):
+    from mufold.models.promera2.model import transformers as tr_mod
+
     # 1. Packed token transformer: folded conditioning + hpf_dt_pre_attn + hpf_dt_post_attn_ffn_0 + pair_bias_projection
     k = jax.random.split(jax.random.key(7), 8)
     tok = randomize_tree(
@@ -206,16 +186,26 @@ def test_diffusion_transformers_use_fused_hpf_kernels_and_match_reference(monkey
     biases = hpf_jax.prepare_attention_bias(tok.pair_biases(z), mask[None, None, None, :], neg_inf=-1e6)
     assert pbp_calls == 2
 
+    dt_calls = {"pre": 0, "post": 0}
+    orig_pre, orig_post = tr_mod.hpf_dt_pre_attn, tr_mod.hpf_dt_post_attn_ffn_0
+
+    def spy_pre(*args, **kwargs):
+        dt_calls["pre"] += 1
+        return orig_pre(*args, **kwargs)
+
+    def spy_post(*args, **kwargs):
+        dt_calls["post"] += 1
+        return orig_post(*args, **kwargs)
+
+    monkeypatch.setattr(tr_mod, "hpf_dt_pre_attn", spy_pre)
+    monkeypatch.setattr(tr_mod, "hpf_dt_post_attn_ffn_0", spy_post)
+
     got_tok = tok(a, s, biases, mask, rope, bias_includes_mask=True)
+    assert dt_calls == {"pre": 1, "post": 1}
     ref_tok = a.astype(jnp.float32)
     for i, layer in enumerate(tok.layers):
         ref_tok = layer(ref_tok, s, biases[i], mask, rope, bias_includes_mask=True)
     np.testing.assert_allclose(np.asarray(got_tok), np.asarray(ref_tok), atol=1e-5, rtol=1e-5)
-
-    tok_jaxpr = jax.make_jaxpr(lambda x, c, b: tok(x, c, b, mask, rope, bias_includes_mask=True))(a, s, biases).jaxpr
-    tok_fusions = _scan_fusion_names(tok_jaxpr)
-    assert "hpf_dt_pre_attn" in tok_fusions
-    assert "hpf_dt_post_attn_ffn_0" in tok_fusions
 
     # 2. AtomTransformer: hpf_dt_pre_attn + windowed_biased_attention + hpf_dt_post_attn_ffn_0
     W, H, N = 8, 16, 24
@@ -270,18 +260,13 @@ def test_diffusion_transformers_use_fused_hpf_kernels_and_match_reference(monkey
         wba_calls += 1
         return orig_wba(*args, **kwargs)
 
+    dt_calls["pre"] = dt_calls["post"] = 0
     monkeypatch.setattr(hpf_jax, "supports_windowed_biased_attention", lambda _dt, _hd: True)
     monkeypatch.setattr(hpf_jax, "windowed_biased_attention", spy_wba)
     got_wba = atom_tr(q, None, atom_biases, atom_mask, atom_rope, raw_conds, conditions_are_logits=True)
     assert wba_calls == 1
+    assert dt_calls == {"pre": 1, "post": 1}
     np.testing.assert_allclose(np.asarray(got_wba[:, :20]), np.asarray(ref_atom[:, :20]), atol=1e-5, rtol=1e-5)
-
-    atom_jaxpr = jax.make_jaxpr(
-        lambda x, b, rc: atom_tr(x, None, b, atom_mask, atom_rope, rc, conditions_are_logits=True)
-    )(q, atom_biases, raw_conds).jaxpr
-    atom_fusions = _scan_fusion_names(atom_jaxpr)
-    assert "hpf_dt_pre_attn" in atom_fusions
-    assert "hpf_dt_post_attn_ffn_0" in atom_fusions
 
 
 def test_esmc_featurization_anti_epitopes_and_lm_padding(small_templates):
@@ -326,6 +311,18 @@ def test_esmc_featurization_anti_epitopes_and_lm_padding(small_templates):
     assert np.all(padded["esmc_sequence_id"][11:] == -1)
     assert np.all(padded["esmc_crop_to_input"][7:] == -1)
 
+    # Pre-padded LM features must bucket from array length, never shrinking down to real-token count.
+    from dataclasses import replace
+
+    from mufold.models.promera2.inference import _prepare_lm_args
+
+    pre_padded = replace(built, features=pad_features(built.features, tokens=12, atoms=64, lm_length=128))
+    assert pre_padded.lm_pad_length == 128
+    ids, seq_id, tok_idx, _ = _prepare_lm_args(pre_padded)
+    assert ids.shape == (128,)
+    assert seq_id.shape == (128,)
+    assert tok_idx.shape == (12,)
+
 
 @needs_store
 def test_esmc_ligand_only_and_predict_validation():
@@ -348,14 +345,46 @@ def test_esmc_ligand_only_and_predict_validation():
 
 @needs_store
 def test_design_trunk_confidence_skips_sampling_and_requires_esmc(monkeypatch):
+    from mufold.soft import rounded
+
     asm = Assembly((Protein("DC", ids="T", unpaired_msa=""), Protein("WWW", ids="B", unpaired_msa="")))
     built = features_for_job(asm, rng=np.random.RandomState(0))
+    # Defaults match upstream Promera-2: soft restype with grad, detached hard argmax alignment/profile/ESM-C.
     df = Promera2DesignFeatures(
         built.features,
         np.arange(2, 5),
         atom_names=built.host["ref_atom_name"],
-        straight_through=(),
     )
+    assert df.straight_through == frozenset()
+    assert df.detached == frozenset({"alignment", "profile"})
+    p = jax.nn.softmax(jax.random.normal(jax.random.key(3), (3, 20)), axis=-1)
+    plain_df = Promera2DesignFeatures(
+        built.features, np.arange(2, 5), atom_names=built.host["ref_atom_name"], detached=()
+    )
+    out, out_soft, out_hard = df(p), plain_df(p), plain_df(rounded(p))
+    np.testing.assert_allclose(np.asarray(out["restype_probabilities"]), np.asarray(out_soft["restype_probabilities"]))
+    np.testing.assert_allclose(np.asarray(out["msa_probabilities"]), np.asarray(out_hard["msa_probabilities"]))
+    np.testing.assert_allclose(np.asarray(out["profile"]), np.asarray(out_hard["profile"]))
+    for key_name, expect_zero in (("restype_probabilities", False), ("msa_probabilities", True), ("profile", True)):
+        w = jax.random.normal(jax.random.key(4), out[key_name].shape)
+        g = jax.grad(lambda q, k=key_name, wt=w: (df(q)[k] * wt).sum())(p)
+        if expect_zero:
+            np.testing.assert_array_equal(np.asarray(g), 0.0)
+        else:
+            assert float(jnp.linalg.norm(g)) > 0.0
+    with pytest.raises(ValueError, match="both straight_through and detached"):
+        Promera2DesignFeatures(
+            built.features,
+            np.arange(2, 5),
+            atom_names=built.host["ref_atom_name"],
+            straight_through=("profile",),
+            detached=("profile",),
+        )
+    with pytest.raises(ValueError, match="unknown sequence inputs"):
+        Promera2DesignFeatures(
+            built.features, np.arange(2, 5), atom_names=built.host["ref_atom_name"], detached=("atoms",)
+        )
+
     with pytest.raises(ValueError, match="ESM-C"):
         Promera2DesignLoss(tiny_model(esmc=False), df, output_loss=IPTMLoss())
 
@@ -364,7 +393,7 @@ def test_design_trunk_confidence_skips_sampling_and_requires_esmc(monkeypatch):
         df,
         output_loss=IPTMLoss() + BinderTargetPAE() + BinderTargetIPSAE(),
         confidence_source="trunk",
-        lm_input="soft",
+        lm_input="hard",
         augment_geometry=False,
         kernel="xla",
         trunk_precision="fp32",

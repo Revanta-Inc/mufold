@@ -407,7 +407,7 @@ def _prepare_lm_args(
     soft_probs: np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
     lm = lm_inputs(built.features)
-    lm = lm.pad(lm_bucket(lm.length) if lm_length is None else lm_length)
+    lm = lm.pad(lm_bucket(len(lm.lm_input_ids)) if lm_length is None else lm_length)
     tok_idx = lm.token_lm_index
     if pad_tokens is not None and pad_tokens > len(tok_idx):
         tok_idx = np.concatenate([tok_idx, np.full(pad_tokens - len(tok_idx), -1, tok_idx.dtype)])
@@ -423,13 +423,7 @@ def _prepare_lm_args(
             if soft_inputs.lm_input == "hard":
                 ids = soft_lm_tokens(ids, pos, probs, soft=False)
             else:
-                soft_tokens = soft_lm_tokens(
-                    ids,
-                    pos,
-                    probs,
-                    soft=True,
-                    straight_through=(soft_inputs.lm_input == "straight_through"),
-                )
+                soft_tokens = soft_lm_tokens(ids, pos, probs, soft=True)
     return ids, seq_id, tok_idx_j, soft_tokens
 
 
