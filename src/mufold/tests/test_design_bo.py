@@ -1814,7 +1814,8 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
     assert res_mix.mode == "pareto"
     assert np.isfinite(res_mix.best_loss)
 
-    # 3) Per-channel scalar Pareto + pareto_select="knee" is invariant to rescaling channel 1 by 100x.
+    # 3) Per-channel scalar Pareto + pareto_select="knee" is invariant to rescaling channel 1 by 100x. Re-verification
+    #    and the tournament rank by the weighted total, which is not, so both are off.
     L, B = 8, 4
     basis = build_aa_basis(r_epistasis=3)
     rng = np.random.default_rng(71)
@@ -1840,7 +1841,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
     )
     res_100x = bayesian_optimize(
         make_scalar_pareto(100.0),
@@ -1848,7 +1849,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
     )
     assert res_1x.mode == "pareto"
     assert res_100x.mode == "pareto"
