@@ -19,7 +19,7 @@ from mufold.design import (
 from mufold.design.bo import optimizer as bo_optimizer
 from mufold.design.bo.acquisition import ConstraintPosterior, hypervolume_improvement, select_batch
 from mufold.design.bo.basis import apply_asinh_warp
-from mufold.design.bo.portfolio import IncumbentTracker, compute_objective_scales, pareto_front_indices
+from mufold.design.bo.portfolio import IncumbentTracker, compute_objective_scales
 from mufold.design.bo.telemetry import ObjectiveStructure
 from mufold.tests.test_design_bo_constraints import PHI, TARGETS, B, L, Problem, _distance, _fast
 from mufold.tests.test_design_constraints import ONE_SAMPLE, ConfidentAdapter
@@ -156,29 +156,18 @@ def test_improvement_is_measured_against_feasible_designs_only(monkeypatch):
 
 
 @pytest.mark.parametrize("n_objectives", [1, 2, 3])
-def test_draws_are_centred_on_the_incumbents_in_a_box_that_ignores_dominated_outliers(monkeypatch, n_objectives):
-    class OneBadStart(Problem):
-        def __call__(self, x, *, key):
-            first, batch = not self.seen, super().__call__(x, key=key)
-            if first:
-                for name in ("total", "fold_total", "interface_total", "state_interfaces"):
-                    if getattr(batch, name) is not None:
-                        getattr(batch, name)[0] += 100.0 * (self.n_objectives if name == "total" else 1)
-            return batch
-
+def test_draws_are_centred_on_the_incumbents_in_a_box_that_holds_them_all(monkeypatch, n_objectives):
     scored = _spy(monkeypatch, bo_optimizer, "select_batch")
     incumbents = _spy(monkeypatch, bo_optimizer._Runner, "_incumbents")
-    # Enough designs that the outlier is no longer in the upper decile, which also sets the box.
-    _run(_runner(OneBadStart(n_objectives, ()), 7))
-    assert len(scored) == len(incumbents) == 6
-    targets, rows = incumbents[-1].args[2], incumbents[-1].out
-    assert targets.max() > 90
-    front = scored[-1].args[1].mean(axis=0)
-    keep = pareto_front_indices(targets[rows]) if n_objectives > 1 else [int(np.argmin(targets[rows, 0]))]
-    lo, scale, ref = compute_objective_scales(targets)
-    ref = np.maximum(ref, targets[rows][keep].max(axis=0) + 0.1 * scale)
-    np.testing.assert_allclose(front.mean(0), ((targets[rows] - lo) / (ref - lo)).mean(0), atol=1e-9)
-    assert (ref < 10).all()
+    _run(_runner(Problem(n_objectives, ()), 5))
+    assert len(scored) == len(incumbents) == 4
+    for call, scoring in zip(incumbents, scored, strict=True):
+        targets, rows = call.args[2], call.out
+        lo, scale, ref = compute_objective_scales(targets)
+        ref = np.maximum(ref, targets[rows].max(axis=0) + 0.1 * scale)
+        expected = (targets[rows] - lo) / (ref - lo)
+        assert expected.max() < 1
+        np.testing.assert_allclose(scoring.args[1].mean((0, 1)), expected.mean(0), atol=1e-9)
 
 
 def test_rounding_in_float32_totals_does_not_revive_a_constant_objective(monkeypatch):

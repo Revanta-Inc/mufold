@@ -1434,10 +1434,9 @@ class _Runner:
             active = np.arange(1)
         # Parts are centred independently. Only gaps between designs matter, except to the reference point.
         draws += (targets[rows].mean(axis=0) - draws[:, :, : len(rows)].mean(axis=(0, 2)))[None, :, None]
-        # Keep the whole front inside the box. Dominated designs may be arbitrarily bad, so they do not count.
-        best = targets[rows]
-        best = best[pareto_front_indices(best)] if best.shape[1] >= 2 else best.min(axis=0, keepdims=True)
-        ref = np.maximum(ref, best.max(axis=0) + 0.1 * scale)
+        # The box holds every incumbent, dominated ones too: a wide one leaves credit for widening the front. Fitting
+        # it to the front alone found worse fronts on synthetic landscapes, even with an outlier among the incumbents.
+        ref = np.maximum(ref, targets[rows].max(axis=0) + 0.1 * scale)
         normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
         normalized = np.moveaxis(normalized[:, active], 1, 2)
         constraints = self._constraint_posterior(pool)
