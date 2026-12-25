@@ -15,6 +15,7 @@ from ._structure_core import (
     _NestedOutputLoss,
     acts_as_constraint,
     has_constraint_spec,
+    note_hinge,
 )
 from ._structure_distogram import TargetTemplateRMSD, _PairRestraint
 from .evaluation import StructureDesignLoss
@@ -31,10 +32,12 @@ class BatchConstraint(BatchLoss):
     upper: jax.Array | float
 
     def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple:
+        note_hinge(self.term)
         values, aux = self.term(x, key=key)
         return jax.nn.relu(values - self.upper), aux
 
     def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
+        note_hinge(self.term)
         # Through the term's own value_and_grad, which may bound backward memory.
         (values, aux), grad = self.term.value_and_grad(x, key=key)
         active = values > self.upper
@@ -55,12 +58,22 @@ def _shares_one_evaluation(loss: Any) -> bool:
     return isinstance(loss, StructureDesignLoss) and type(loss).evaluate_one is StructureDesignLoss.evaluate_one
 
 
-def _unwrapped(loss: BatchLoss) -> BatchLoss:
-    return _unwrapped(loss.loss) if isinstance(loss, StraightThrough) else loss
+def _averages_samples(loss: BatchLoss) -> bool:
+    return (
+        isinstance(loss, StructureDesignLoss)
+        and loss.num_samples > 1
+        and loss._needs_coordinates(loss.terms.requirements)
+    )
+
+
+def without_straight_through(loss: BatchLoss) -> BatchLoss:
+    while isinstance(loss, StraightThrough):
+        loss = loss.loss
+    return loss
 
 
 def _batch_leaves(loss: BatchLoss) -> Iterator[BatchLoss]:
-    loss = _unwrapped(loss)
+    loss = without_straight_through(loss)
     if isinstance(loss, Combination):
         for term in loss.terms:
             yield from _batch_leaves(term)
@@ -100,7 +113,7 @@ def _check_output_term(term: OutputLoss, upper: float) -> None:
 
 
 def _check_batch_term(term: BatchLoss, upper: float) -> None:
-    inner = _unwrapped(term)
+    inner = without_straight_through(term)
     if isinstance(inner, BatchConstraint):
         raise ValueError("a Constraint cannot wrap another Constraint")
     if isinstance(inner, PooledDistogramLoss):
@@ -111,7 +124,7 @@ def _check_batch_term(term: BatchLoss, upper: float) -> None:
     for leaf in _batch_leaves(inner) if isinstance(inner, Combination) else ():
         if isinstance(leaf, BatchConstraint):
             raise ValueError(_HIDDEN)
-        if isinstance(leaf, PooledDistogramLoss) or (isinstance(leaf, StructureDesignLoss) and leaf.num_samples > 1):
+        if isinstance(leaf, PooledDistogramLoss) or _averages_samples(leaf):
             raise ValueError(
                 "a weighted or summed loss reports only the mean over its samples and models; to hold every one of "
                 "them to the bound, move the weight and the Constraint onto the terms inside the loss"
@@ -136,8 +149,8 @@ def Constraint(term: Any, *, upper: float) -> Any:  # noqa: N802 - reads as a te
     Under `batched_simplex_APGM` the value is `relu(term - upper)`, scaled by its weight. `bayesian_optimize` instead
     fits a Gaussian process to the unhinged metric, keeps it out of the objectives and prefers feasible designs; there
     the weight only scales the penalty of the soft gradient phase, and must be positive. A design is feasible when
-    every diffusion sample and pooled model it is scored on meets the bound; a loss that overrides `evaluate_one` is
-    held to the single value it returns.
+    every diffusion sample and pooled model it is scored on meets the bound; a custom `BatchLoss`, or a loss that
+    overrides `evaluate_one`, is held to the single value it returns.
     """
     bound = np.asarray(upper)
     if bound.shape != () or bound.dtype == bool or not np.isfinite(bound):
@@ -167,14 +180,25 @@ def promote_guardrails(term: OutputLoss, weight: Any = 1.0) -> OutputLoss:
     return OutputConstraint(term, 0.0) if float(weight) > 0 else term
 
 
+def _wrapped(loss: Any) -> Iterator[Any]:
+    """The loss, then what it is a jitted, partial or bound-method form of."""
+    while loss is not None:
+        yield loss
+        loss = next((v for name in ("__wrapped__", "func", "__self__") if (v := getattr(loss, name, None))), None)
+
+
+def hidden_constraint_error(loss: Any) -> ValueError:
+    return ValueError(
+        f"bayesian_optimize cannot read the Constraint inside {type(loss).__name__}, which would score it as a "
+        "plain hinge; pass the loss itself, or add the Constraint next to it"
+    )
+
+
 def reject_hidden_constraint(loss: Any) -> None:
     """Refuse a loss that buries a `Constraint` where only its hinge would come out."""
 
     def is_constraint(node: Any) -> bool:
         return isinstance(node, OutputConstraint | BatchConstraint)
 
-    if any(map(is_constraint, jax.tree.leaves(loss, is_leaf=is_constraint))):
-        raise ValueError(
-            f"bayesian_optimize cannot read the Constraint inside {type(loss).__name__}, which would score it as a "
-            "plain hinge; add the Constraint next to that loss instead"
-        )
+    if any(is_constraint(node) for form in _wrapped(loss) for node in jax.tree.leaves(form, is_leaf=is_constraint)):
+        raise hidden_constraint_error(loss)

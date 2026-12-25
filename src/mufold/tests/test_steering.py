@@ -375,6 +375,10 @@ def test_a_constrained_restraint_is_steered_until_its_bound_holds():
     assert free.loss_at_zero_offset > 0.5
     assert held.loss_before_release == 0
     assert held.steps < free.steps
+    # The pairs inside the Constraint also set which pairs steering may move.
+    local = SteeringConfig(steps=1, rounds=1, lookahead=1, pair_scope="local")
+    _, held = steer(adapter, initial, Constraint(term, upper=0.5), key=jax.random.key(0), config=local)
+    assert held.steps == 1
 
 
 def test_entropy_and_chain_weights_use_only_valid_pairs_and_preserve_scale():

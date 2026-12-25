@@ -20,10 +20,17 @@ from mufold.design._structure_core import (
     OutputLoss,
     StructureOutput,
     _CompositeOutputLoss,
+    record_hinges,
     with_loss,
 )
 from mufold.design._structure_distogram import PairContacts, PairDistanceRange, _PairRestraint
-from mufold.design.constraint import BatchConstraint, promote_guardrails, reject_hidden_constraint
+from mufold.design.constraint import (
+    BatchConstraint,
+    hidden_constraint_error,
+    promote_guardrails,
+    reject_hidden_constraint,
+    without_straight_through,
+)
 from mufold.design.evaluation import StructureDesignLoss, matmul_precision_scope
 from mufold.design.losses import BatchLoss, Combination, StraightThrough
 from mufold.design.optimizers import COMPILER_OPTIONS, batch_value_and_grad
@@ -709,6 +716,7 @@ class ScalarLossAdapter:
     """Adapter wrapping a plain ``BatchLoss`` or callable ``(x[B, L, 20], *, key) -> (values[B], aux)``."""
 
     def __init__(self, loss: Callable[..., Any], *, with_grad: bool = False) -> None:
+        reject_hidden_constraint(loss)
         self.loss = loss
         self.with_grad = with_grad
         self._returns_telemetry: bool | None = False if isinstance(loss, BatchLoss) else None
@@ -721,7 +729,12 @@ class ScalarLossAdapter:
             self._supports_compute_grad = False
 
     def _call_direct(self, x: jax.Array, *, key: jax.Array, want_grad: bool) -> Any:
-        return self.loss(x, key=key, compute_grad=want_grad) if self._supports_compute_grad else self.loss(x, key=key)
+        kwargs = {"compute_grad": want_grad} if self._supports_compute_grad else {}
+        with record_hinges() as hinges:
+            out = self.loss(x, key=key, **kwargs)
+        if hinges and not isinstance(out, TelemetryBatch):
+            raise hidden_constraint_error(self.loss)
+        return out
 
     def __call__(self, x: jax.Array, *, key: jax.Array, compute_grad: bool | None = None) -> TelemetryBatch:
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
@@ -786,7 +799,8 @@ class _BatchConstraintAdapter:
         upper = np.full((1,), values.dtype.type(self.constraint.upper), dtype=np.float64)
         raw = values.astype(np.float64)
         if grad is not None:
-            grad = grad * (np.asarray(penalty_weights) * (raw > upper))[:, None, None].astype(np.float32)
+            scale = (np.asarray(penalty_weights) * (raw > upper))[:, None, None].astype(np.float32)
+            grad = np.where(scale != 0.0, grad, 0.0) * scale
         return TelemetryBatch(
             total=np.zeros_like(raw),
             grad=grad,
@@ -1002,7 +1016,7 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0) 
     if isinstance(loss, BatchConstraint):
         if not weight > 0:
             raise ValueError("bayesian_optimize needs a positive weight on every Constraint")
-        term = loss.term.loss if isinstance(loss.term, StraightThrough) else loss.term
+        term = without_straight_through(loss.term)
         if isinstance(term, StructureDesignLoss) and type(term).evaluate_one is StructureDesignLoss.evaluate_one:
             terms = OutputConstraint(term.terms, loss.upper)
             return StructureTelemetryAdapter(term, with_grad=with_grad, terms=terms)
@@ -1014,7 +1028,6 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0) 
     if isinstance(loss, Combination) and _supports_structure_telemetry(loss):
         return _CombinedTelemetryAdapter(loss, with_grad=with_grad, weight=weight)
     if callable(loss):
-        reject_hidden_constraint(loss)
         return ScalarLossAdapter(loss, with_grad=with_grad)
     raise TypeError(f"unsupported objective type {type(loss).__name__!r}")
 

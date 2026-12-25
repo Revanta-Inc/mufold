@@ -300,7 +300,7 @@ def _pair_constraint_spec(
     """
     value, metrics = self(sequence, output, key=key)
     if self.distance_weight == 0 and type(self)._per_pair_loss is _PairRestraint._per_pair_loss:
-        value = value - jax.nn.relu(jnp.log(metrics["pair_probability"].min() / self.target_probability))
+        value = value - jnp.log(jnp.maximum(metrics["pair_probability"].min() / self.target_probability, 1.0))
     return value, 0.0, metrics
 
 

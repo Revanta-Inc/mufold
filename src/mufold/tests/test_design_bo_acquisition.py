@@ -210,6 +210,37 @@ def test_a_constant_objective_changes_nothing_in_any_units():
     np.testing.assert_array_equal(runs[2], runs[0])
 
 
+@pytest.mark.parametrize("select", ["total", "knee"])
+def test_how_a_constant_objective_is_spread_over_the_sites_changes_nothing(select):
+    # A satisfied restraint looks like this: the same for every design, but not for every site.
+    flat, uneven = np.full(L, 0.7), np.where(np.arange(L) < 2, 3.5, 0.0)
+    runs = []
+    for profile, dtype in ((flat, np.float64), (uneven, np.float64), (5e3 * flat, np.float32)):
+        seen = []
+
+        def evaluate(x, *, key, profile=profile, dtype=dtype, seen=seen):
+            seen.extend(np.asarray(x).argmax(-1))
+            u = np.einsum("bla,ar->blr", np.asarray(x, dtype=np.float64), PHI)
+            noise = 0.1 * np.asarray(jax.vmap(jax.random.normal)(key), dtype=np.float64)
+            fold = 0.5 * np.sum((u - PHI[TARGETS[0]]) ** 2, axis=-1) + noise[:, None]
+            constant = np.tile(profile, (B, 1))
+            return TelemetryBatch(
+                total=(fold + constant).mean(1).astype(dtype),
+                fold_total=fold.mean(1).astype(np.float32),
+                fold_per_residue=fold.astype(np.float32),
+                interface_total=constant.mean(1).astype(np.float32),
+                interface_per_residue=constant.astype(np.float32),
+            )
+
+        runner = _runner(evaluate, 8, pareto_select=select, enable_layer3_tournament=True)
+        result = _run(runner)
+        assert result.mode == "pareto"
+        runs.append((np.stack(seen), result.best_tokens))
+    for seen, best in runs[1:]:
+        np.testing.assert_array_equal(seen, runs[0][0])
+        np.testing.assert_array_equal(best, runs[0][1])
+
+
 def _recovery(x: Any) -> tuple[np.ndarray, np.ndarray]:
     """An inverse-folding target that depends on each site's neighbours, and its log-probabilities."""
     u = np.einsum("bla,ar->blr", np.asarray(x, dtype=np.float64), PHI)
@@ -404,6 +435,25 @@ def test_a_tournament_that_fails_every_finalist_still_returns_a_feasible_design(
     assert metrics[-1]["n_feasible"] > 0
     assert result.feasible
     assert result.constraint_values[0] <= 0.95
+
+
+def test_the_one_finalist_left_standing_must_still_be_competitive():
+    # Every repeat of a design breaks the bound, unless the design is poor. Many good designs were seen only once.
+    repeats: dict[bytes, int] = {}
+
+    def evaluate(x, *, key):
+        y = _distance(x, 0) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key), dtype=np.float64)
+        raw = np.zeros(len(y))
+        for i, tokens in enumerate(np.asarray(x).argmax(-1).astype(np.int8)):
+            repeats[tokens.tobytes()] = repeats.get(tokens.tobytes(), 0) + 1
+            raw[i] = float(repeats[tokens.tobytes()] > 1 and y[i] < 0.8)
+        return TelemetryBatch(total=y, constraint_values=raw[:, None], constraint_upper=np.full(1, 0.5))
+
+    runner = _runner(evaluate, 10, seed=1, enable_layer3_tournament=True)
+    result = _run(runner)
+    assert max(repeats.values()) > 1
+    assert result.feasible
+    assert result.best_loss < runner.tracker.best_raw()[0] + 0.2
 
 
 def test_replicates_report_the_worst_evaluation():

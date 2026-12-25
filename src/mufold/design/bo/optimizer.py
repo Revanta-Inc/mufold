@@ -108,8 +108,10 @@ _REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spr
 
 
 def _is_rounding(part: np.ndarray, whole: np.ndarray) -> bool:
-    """Whether ``part`` varies too little to be more than what is left of subtracting everything else in ``whole``."""
-    return float(np.ptp(part)) <= 1e-4 * float(np.ptp(whole))
+    """Whether ``part`` of ``whole`` differs between designs (rows) by no more than float32 arithmetic or a trifle."""
+    spread = float(np.subtract(*np.percentile(whole, [75, 25])))
+    rounding = 4.0 * float(np.finfo(np.float32).eps) * max(float(np.max(np.abs(part))), float(np.max(np.abs(whole))))
+    return float(np.max(np.ptp(part, axis=0))) <= max(1e-4 * spread, rounding)
 
 
 @dataclass(frozen=True)
@@ -717,8 +719,10 @@ class _Runner:
         """Observation noise in the units of :attr:`_Judgement.loss`."""
         if self.active_mode != "pareto" or self.cfg.pareto_select != "knee":
             return surr.sigma_obs_tot
-        lo, ref = self._objective_bounds()
-        return float(np.linalg.norm(surr.sigma_obs_ch / np.maximum(ref - lo, 1e-300)) / np.sqrt(self.n_objs))
+        lo, scale, ref = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])
+        active = scale > 0.0
+        noise = surr.sigma_obs_ch[active] / (ref - lo)[active]
+        return float(np.linalg.norm(noise) / np.sqrt(max(len(noise), 1)))
 
     def _merit_objs(self, judged: _Judgement) -> np.ndarray:
         return constrained_merit(self.objs_hist[: self.T, : self.n_objs], judged.violation)
@@ -1098,8 +1102,12 @@ class _Runner:
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
         per_site = 1.0 / L if cfg.loss_is_mean else 1.0
 
+        objs_cur = y_tot_fit[:, None]
+        if self.active_mode == "pareto":
+            objs_cur = self.objs_hist[:T, :n_ch] if objs_fit is None else objs_fit[:, :n_ch]
         for c, yc in enumerate(y_ch_fit):
-            if float(np.std(yc)) < 1e-12:
+            if _is_rounding(yc, objs_cur[:, c]):
+                pred_tot += float(np.mean(agg(yc, axis=1)))
                 continue
             w_b = jnp.ones((B,), jnp.float32) if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
             yc_w_flat, q50_c, scale_c = asinh_warp(yc.reshape(-1), kappa=cfg.asinh_kappa)
@@ -1205,7 +1213,6 @@ class _Runner:
 
         lml_extra = 8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0
         if self.active_mode == "pareto":
-            objs_cur = self.objs_hist[:T, :n_ch] if objs_fit is None else objs_fit[:, :n_ch]
             if_c_idx = 1 if self.pareto_has_fold else 0
             for c in range(n_ch):
                 dec_c = agg(y_ch_fit[c], axis=1) + (
@@ -1213,6 +1220,7 @@ class _Runner:
                 )
                 extra_c = objs_cur[:, c] - dec_c
                 if _is_rounding(extra_c, objs_cur[:, c]):
+                    pred_tot += float(np.mean(extra_c))
                     continue
                 ex_c = self._fit_scalar(
                     self.state.thetas_extra_ch[c], extra_c, seqs_pad_j, d2_global_j, crn_j, lml_extra
@@ -1234,7 +1242,9 @@ class _Runner:
                 decomp = decomp + np.mean(y_if_valid, axis=1)
             extra = y_tot_fit - decomp
 
-        if not _is_rounding(extra, y_tot_fit):
+        if _is_rounding(extra, y_tot_fit):
+            pred_tot += float(np.mean(extra))
+        else:
             ex = self._fit_scalar(self.state.theta_scalar, extra, seqs_pad_j, d2_global_j, crn_j, lml_extra)
             self.state.theta_scalar = ex.theta
             parts.append((None, self._scalar_part(ex)))
@@ -2228,8 +2238,10 @@ class _Runner:
             finalist, score = self.tracker.select_final_winner(
                 self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
             )
-            # The finalists share one draw, which can fail them all while another design holds up.
-            if self.tracker.violation(finalist) <= self.tracker.violation(best_tokens):
+            # The finalists share one draw, which can fail the good ones while another design holds up.
+            gap = self.tracker.violation(finalist) - self.tracker.violation(best_tokens)
+            again = np.any(np.all(self.cur_seqs_pad == best_pad, axis=1))
+            if gap < 0.0 or (gap == 0.0 and (again or score <= best_loss + 2.0 * last_sigma_obs)):
                 best_tokens, best_loss = finalist, score
 
         pareto_front: tuple[ParetoPoint, ...] = ()

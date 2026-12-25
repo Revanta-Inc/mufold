@@ -297,7 +297,8 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
         inner = [(leaf, route(leaf, leaf_weight)) for _, leaf, leaf_weight in held]
         kinds = {kind for _, kind in inner}
         chosen = kinds.pop() if len(kinds) == 1 else "member"
-        if chosen == "member" and any(isinstance(leaf, DistogramCE) for leaf, _ in inner):
+        mixed = isinstance(term, OutputConstraint) and chosen == "member"
+        if mixed and any(isinstance(leaf, DistogramCE) for leaf, _ in inner):
             raise ValueError("a Constraint cannot add a pooled DistogramCE to terms that read each member's own output")
         routes[chosen].append(path)
     return {name: tuple(paths) for name, paths in routes.items()}, binder_length

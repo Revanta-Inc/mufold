@@ -1,4 +1,6 @@
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, ClassVar
 
 import equinox as eqx
@@ -408,6 +410,25 @@ def acts_as_constraint(term: OutputLoss) -> bool:
     return isinstance(term, OutputConstraint) or (has_constraint_spec(term) and term.is_guardrail)
 
 
+_evaluated_hinges: ContextVar[list[str] | None] = ContextVar("evaluated_hinges", default=None)
+
+
+@contextmanager
+def record_hinges() -> Generator[list[str]]:
+    """List the constraints that are scored as hinges within the block, or traced there for the first time."""
+    names: list[str] = []
+    token = _evaluated_hinges.set(names)
+    try:
+        yield names
+    finally:
+        _evaluated_hinges.reset(token)
+
+
+def note_hinge(term: Any) -> None:
+    if (names := _evaluated_hinges.get()) is not None:
+        names.append(type(term).__name__)
+
+
 class OutputConstraint(_NestedOutputLoss):
     """`term <= upper` on the structure its neighbours are scored on. Build it with `Constraint`."""
 
@@ -430,6 +451,7 @@ class OutputConstraint(_NestedOutputLoss):
         return value, self.upper, metrics
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        note_hinge(self.term)
         raw, upper, metrics = self.constraint_spec(sequence, output, key=key)
         return jax.nn.relu(raw - upper), metrics
 

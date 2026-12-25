@@ -69,7 +69,8 @@ def _dominated(points: np.ndarray, probes: np.ndarray) -> np.ndarray:
 
 def _probes(candidates: np.ndarray, front: np.ndarray, n_probes: int, rng: np.random.Generator) -> np.ndarray:
     """Points spread evenly over what the candidates could add: the box they reach, less what every front covers."""
-    corner = np.minimum(np.quantile(candidates, 0.05, axis=0).min(axis=0), 1.0)
+    # Observed designs lie between 0 and 1, so -1 leaves room without one wild posterior taking every probe.
+    corner = np.clip(np.quantile(candidates, 0.05, axis=0).min(axis=0), -1.0, 1.0)
     probes = 1.0 - rng.random((8 * n_probes, candidates.shape[2])) * np.maximum(1.0 - corner, 1e-9)
     useful = np.flatnonzero(~_dominated(front, probes).any(axis=1).all(axis=0))
     return probes[useful[:n_probes]] if len(useful) else probes[:n_probes]
