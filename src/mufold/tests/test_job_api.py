@@ -41,7 +41,7 @@ from mufold.tests._helpers import (
 _PROT_A = "ACDEFGH"
 _PROT_B = "IKLMNPQ"
 # Mol1 stands in for Protenix2: they share a featurizer, and only Mol1's conformers are hosted.
-_HOSTED_PORTS = ("boltz2", "mol1", "opendde", "promera", "esmfold2")
+_HOSTED_PORTS = ("boltz2", "mol1", "opendde", "promera", "promera2", "esmfold2")
 
 
 def test_job_chain_ids_normalization_and_validation():
@@ -539,11 +539,11 @@ def test_cyclic_polymers_across_all_ports():
 
     all_atom = featurize_all_atom_ports(mixed, ports=_HOSTED_PORTS)
 
-    for name in ("boltz2", "mol1", "opendde", "promera"):
+    for name in ("boltz2", "mol1", "opendde", "promera", "promera2"):
         f = all_atom[name].features
         assert np.all(f["cyclic_period"][:n] == n), name
         assert np.all(f["cyclic_period"][n:] == 0), name
-    for name in ("mol1", "opendde", "promera"):
+    for name in ("mol1", "opendde", "promera", "promera2"):
         f = all_atom[name].features
         assert f["token_bonds"][0, n - 1] == 1, name
         assert f["token_bonds"][n - 1, 0] == 1, name

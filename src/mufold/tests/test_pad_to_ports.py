@@ -27,6 +27,10 @@ from mufold.models.promera import data as pm_data
 from mufold.models.promera import inference as pm_inf
 from mufold.models.promera.sampler import sample_diffusion as pm_sample
 from mufold.models.promera.tests._tiny import tiny_model as pm_tiny
+from mufold.models.promera2 import inference as pm2_inf
+from mufold.models.promera2.sampler import sample_diffusion as pm2_sample
+from mufold.models.promera2.tests._tiny import random_lm_states as pm2_lm_states
+from mufold.models.promera2.tests._tiny import tiny_model as pm2_tiny
 from mufold.models.protenix2 import data as px_data
 from mufold.models.protenix2 import inference as px_inf
 from mufold.models.protenix2.inputs import representative_atoms as px_rep_atoms
@@ -46,7 +50,7 @@ from mufold.tests._helpers import (
 )
 from mufold.tests.test_stages import patch_fake_stages
 
-PORTS = ["boltz2", "esmfold2", "opendde", "promera", "protenix2"]
+PORTS = ["boltz2", "esmfold2", "opendde", "promera", "promera2", "protenix2"]
 XLA: dict[str, Any] = {"trimul_kernel": "xla", "triattn_kernel": "xla"}
 A3M = ">query\nMKTAYIAK\n>a\nMKTAYLAK\n>b\nMRTAYIA-\n>c\nMKSAYIAK\n"
 SMALL_AA = Assembly([Protein("ACDEF", ids="A")])
@@ -133,6 +137,14 @@ PORT_MAP: dict[str, _Port] = {
         Assembly((Protein("MKTAYIAK", ids="A", unpaired_msa=A3M), Protein("GSHM", ids="B"), Ligand("ATP", ids="C"))),
         atom_mult=32,
     ),
+    "promera2": _Port(
+        "promera2",
+        pm2_inf,
+        ("token_pad_mask", "atom_pad_mask", "msa_mask", None),
+        lambda: _cached("model:promera2", lambda: pm2_tiny(seed=7, esmc=False)),
+        Assembly((Protein("MKTAYIAK", ids="A", unpaired_msa=A3M), Protein("GSHM", ids="B"), Ligand("ATP", ids="C"))),
+        atom_mult=32,
+    ),
     "protenix2": _Port(
         "protenix2",
         px_inf,
@@ -173,6 +185,9 @@ def _opts(name: str, job, pad: PadTo | None, *, steer: bool = False) -> dict[str
     if name == "promera":
         cfg = pm_inf.InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=s)
         return base | {"cfg": cfg, "kernel": "xla"}
+    if name == "promera2":
+        cfg = pm2_inf.InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=s)
+        return base | {"cfg": cfg, "kernel": "xla", "lm_hidden_states": pm2_lm_states(job.n_token)}
     return base | {
         "sampler": SamplerConfig(2 if steer else 3, s),
         "recycling_steps": 0 if steer else 1,
@@ -264,6 +279,48 @@ def _run_promera(model, features: dict, draws: SamplerDraws, *, masked: bool = T
         }
 
     return _step(model, feats, draws)
+
+
+def _run_promera2(
+    model,
+    features: dict,
+    lm: jax.Array,
+    draws: SamplerDraws,
+    *,
+    masked: bool = True,
+    break_masks: bool = False,
+):
+    feats = {k: jnp.asarray(v) for k, v in features.items()}
+    if break_masks:
+        feats |= {k: jnp.ones_like(feats[k]) for k in ("token_pad_mask", "atom_pad_mask", "msa_mask")}
+    diff = pm2_inf.InferenceConfig(diffusion_steps=3).diffusion
+
+    @eqx.filter_jit
+    def _step(m, f, h, d):
+        t = m.pairformer_forward(f, 2, key=jax.random.key(0), hidden_states=h, kernel="xla")
+        ctx = m.structure_module.score_model.context(f, t.s_inputs, t.z, t.relpos, 2)
+        x = pm2_sample(
+            m.structure_module,
+            f,
+            ctx,
+            diff,
+            num_samples=2,
+            num_steps=3,
+            key=jax.random.key(0),
+            masked_centering=masked,
+            draws=d,
+        )
+        conf = jax.lax.map(lambda s: m.sm_confidence_module(f, t, s, kernel="xla"), x)
+        trunk_conf = m.trunk_confidence_module(f, t, kernel="xla")
+        return {
+            "z": t.z,
+            "distogram_logits": t.distogram_logits,
+            "coords": x,
+            "pae": conf["pae"],
+            "trunk_pae": trunk_conf["pae"],
+        }
+
+    return _step(model, feats, lm, draws)
 
 
 def _run_esmfold2(model, features: dict, lm: jax.Array, *, rows: int, break_masks: bool = False):
@@ -364,6 +421,14 @@ def _run_port_stages(port_name: str, *, break_masks: bool = False):
             _run_promera(model, job.features, sampler_draws(a, seed=9)),
             _run_promera(model, padded, sampler_draws(a, 64, seed=9), break_masks=break_masks),
         )
+    if port_name == "promera2":
+        lm = pm2_lm_states(n)
+        lm_p = jnp.zeros((n + 9, *lm.shape[1:]), lm.dtype).at[:n].set(lm)
+        padded = _pad(port_name, job.features, tokens=n + 9, atoms=a + 64, msa_rows=m + 5)
+        return (
+            _run_promera2(model, job.features, lm, sampler_draws(a, seed=9)),
+            _run_promera2(model, padded, lm_p, sampler_draws(a, 64, seed=9), break_masks=break_masks),
+        )
     pm = 0 if break_masks else 3
     padded, rows = _pad(port_name, job.features, tokens=n + 7, atoms=a + 41, msa_rows=m + pm), np.ones((2, m), bool)
     b0, b1 = px_inf.model_inputs(job.features), px_inf.model_inputs(padded)
@@ -450,6 +515,9 @@ def test_pad_features_grows_axes_and_rejects_invalid(port_name: str) -> None:
         cp = pm_inf.pad_features(cond.features, tokens=9, atoms=cond.n_allocated_atom + 32)
         assert (cp["distogram_emb"].shape, cp["distogram_mask"].shape) == ((9, 9), (9, 9))
         assert (bool(cp["distogram_mask"][5:].any()), bool(cp["distogram_mask"][:, 5:].any())) == (False, False)
+    elif port_name == "promera2":
+        assert np.all(np.asarray(padded["esmc_crop_to_input"])[n:] == -1)
+        assert np.all(np.asarray(padded["is_anti_epitope"])[n:] == 0)
     for bad_t, bad_a in ((n - 1, a), (n, a - (p.atom_mult or 1))):
         with pytest.raises(ValueError, match=p.shrink_match):
             _pad(port_name, f, tokens=bad_t, atoms=bad_a)
@@ -495,7 +563,7 @@ def test_precompile_and_predict_with_pad_to_fit(port_name: str, on_cpu) -> None:
             large.n_structural_token,
             large.features["msa"].shape[0],
         )
-    elif port_name == "promera":
+    elif port_name in ("promera", "promera2"):
         pad = replace(pad, tokens=pad.tokens + 4, atoms=pad.atoms + 32)
     elif port_name == "protenix2":
         pad = replace(pad, tokens=pad.tokens + 5, atoms=pad.atoms + 20, msa_rows=max(pad.msa_rows or 0, 8))
@@ -613,23 +681,25 @@ def _gap_2res(feats: dict, n_atom: int, tok_k: str, atm_k: str, a2t_k: str) -> t
     return dict(feats) | {tok_k: np.array([True, False, True, False]), atm_k: am, a2t_k: a2t}, am, a2t
 
 
-@pytest.mark.parametrize("port_name", ["opendde", "promera", "protenix2"])
+@pytest.mark.parametrize("port_name", ["opendde", "promera", "promera2", "protenix2"])
 def test_non_prefix_masks_compact_outputs_and_metadata(port_name: str, monkeypatch, on_cpu) -> None:
     del on_cpu
-    if port_name == "promera":
-        PORT_MAP["promera"].get()
-        model = PORT_MAP["promera"].model()
-        base = pm_inf.features_for_job(Assembly((Protein("AA", ids="A"),)), rng=np.random.RandomState(2))
-        pad_f = pm_inf.pad_features(base.features, tokens=4, atoms=base.n_allocated_atom + 32)
+    if port_name in ("promera", "promera2"):
+        PORT_MAP[port_name].get()
+        model = PORT_MAP[port_name].model()
+        inf = pm_inf if port_name == "promera" else pm2_inf
+        base = inf.features_for_job(Assembly((Protein("AA", ids="A"),)), rng=np.random.RandomState(2))
+        pad_f = inf.pad_features(base.features, tokens=4, atoms=base.n_allocated_atom + 32)
         feats, _, a2t = _gap_2res(pad_f, base.n_atom, "token_pad_mask", "atom_pad_mask", "atom_to_token")
         feats |= {
             "frames_mask": np.array([1, 0, 1, 0], np.int32),
             "token_to_rep_atom": np.array([0, 0, int(np.flatnonzero(a2t == 2)[0]), 0], np.int32),
         }
-        gapped = pm_inf.JobFeatures(feats, base.atom_array, base.structure, base.host, components=base.components)
-        stats = patch_fake_stages(monkeypatch, pm_inf, "_compiled", pos=1)
-        cfg = pm_inf.InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=2)
-        out = pm_inf.predict(
+        gapped = inf.JobFeatures(feats, base.atom_array, base.structure, base.host, components=base.components)
+        stats = patch_fake_stages(monkeypatch, inf, "_compiled", pos=1)
+        cfg = inf.InferenceConfig(recycling_steps=0, diffusion_steps=2, diffusion_samples=2)
+        extra_kw: dict[str, Any] = {"lm_hidden_states": pm2_lm_states(4)} if port_name == "promera2" else {}
+        out = inf.predict(
             model,
             gapped,
             cfg=cfg,
@@ -637,12 +707,14 @@ def test_non_prefix_masks_compact_outputs_and_metadata(port_name: str, monkeypat
             precision="fp32",
             keep_confidence_logits=True,
             pad_to=PadTo(6, gapped.n_allocated_atom + 32),
+            **extra_kw,
         )
-        assert out.confidence.plddt_logits is not None
-        assert (out.confidence.plddt_logits.shape[:2], out.distogram_distribution.token_mask.tolist()) == (
-            (2, 2),
-            [True, True],
-        )
+        if port_name == "promera":
+            assert out.confidence.plddt_logits is not None
+            assert out.confidence.plddt_logits.shape[:2] == (2, 2)
+        else:
+            assert out.confidence.plddt_logits is None
+        assert out.distogram_distribution.token_mask.tolist() == [True, True]
         assert (len(out.samples()), out.samples()[0].n_atom) == (2, base.n_atom)
         n_atom = base.n_atom
     else:
@@ -689,7 +761,7 @@ def test_non_prefix_masks_compact_outputs_and_metadata(port_name: str, monkeypat
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("port_name", ["boltz2", "promera"])
+@pytest.mark.parametrize("port_name", ["boltz2", "promera", "promera2"])
 def test_masked_centering_keeps_rollout_invariant_to_atom_padding(port_name: str) -> None:
     p = PORT_MAP[port_name]
     job, model = p.get(), p.model()
@@ -701,7 +773,13 @@ def test_masked_centering_keeps_rollout_invariant_to_atom_padding(port_name: str
         base.rotation,
         base.translation,
     )
-    run = _run_boltz2 if port_name == "boltz2" else _run_promera
+    if port_name == "promera2":
+        lm = pm2_lm_states(n)
+
+        def run(m_, f_, d_, *, masked):
+            return _run_promera2(m_, f_, lm, d_, masked=masked)
+    else:
+        run = _run_boltz2 if port_name == "boltz2" else _run_promera
     m0 = run(model, job.features, base, masked=True)["coords"][:, :a_real]
     m1 = run(model, padded, noisy, masked=True)["coords"][:, :a_real]
     u0 = run(model, job.features, base, masked=False)["coords"][:, :a_real]

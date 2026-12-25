@@ -42,7 +42,7 @@ from mufold.design.validation import (
     check_native_parity,
     tangent_direction,
 )
-from mufold.models import bioemu2, boltz2, esmfold2, opendde, promera, protenix2, simplefold2
+from mufold.models import bioemu2, boltz2, esmfold2, opendde, promera, promera2, protenix2, simplefold2
 from mufold.models.bioemu2 import config as b2_cfg
 from mufold.models.bioemu2 import data as b2_data
 from mufold.models.bioemu2 import design as b2_des
@@ -74,6 +74,10 @@ from mufold.models.promera import design_features as pm_df
 from mufold.models.promera import inference as pm_inf
 from mufold.models.promera.data import ccd as pm_ccd
 from mufold.models.promera.tests import _tiny as pm_tiny
+from mufold.models.promera2 import design as pm2_des
+from mufold.models.promera2 import design_features as pm2_df
+from mufold.models.promera2 import inference as pm2_inf
+from mufold.models.promera2.tests import _tiny as pm2_tiny
 from mufold.models.protenix2 import design as px_des
 from mufold.models.protenix2 import design_features as px_df
 from mufold.models.protenix2 import inputs as px_in
@@ -181,6 +185,7 @@ def _store_ok(port: str) -> bool:
             "opendde": od_tiny.store_available,
             "protenix2": px_tiny.store_available,
             "promera": pm_tiny.store_available,
+            "promera2": pm2_tiny.store_available,
             "esmfold2": _ef_store_ok,
         }[port]()
     )
@@ -204,6 +209,8 @@ def _model(port: str, variant: str = "default") -> Any:
         return od_tiny.tiny_model(seed=10)
     if port == "promera":
         return pm_inf.prepare(pm_tiny.tiny_model(seed=10, contact_pairformer=pm_cfg.PairformerConfig(num_blocks=0)))
+    if port == "promera2":
+        return pm2_inf.prepare(pm2_tiny.tiny_model(seed=10, esmc=True))
     if port == "esmfold2":
         kind = "release" if variant == "release" else "experimental"
         return randomize_tree(ef_fx.tiny_model(kind, esmc=True), jax.random.key(3), scale=0.1, only_zeros=True)
@@ -230,6 +237,7 @@ def _tmpl(port: str) -> Any:
         "protenix2": px_df.build_atom_templates,
         "opendde": od_df.build_atom_templates,
         "promera": pm_df.build_atom_templates,
+        "promera2": pm2_df.build_atom_templates,
         "esmfold2": lambda: ef_df.build_atom_templates(_ef_ccd()),
         "simplefold2": sf_df.build_atom_templates,
     }[port]()
@@ -244,9 +252,10 @@ def _job(port: str, binder: str | None = None, **kw):
         )
     if port == "opendde":
         return opendde.features_for_job(Assembly((Protein("DC", unpaired_msa=kw.get("msa")), Protein(binder or "WWW"))))
-    if port == "promera":
+    if port in ("promera", "promera2"):
         asm = Assembly((Protein("DC", ids="T", unpaired_msa=""), Protein(binder or "WWW", ids="B", unpaired_msa="")))
-        b = promera.features_for_job(asm, rng=_CenteredRNG())  # ty: ignore[invalid-argument-type]
+        fn = promera.features_for_job if port == "promera" else promera2.features_for_job
+        b = fn(asm, rng=_CenteredRNG())  # ty: ignore[invalid-argument-type]
         return b.features, b.host
     if port == "bioemu2":
         pair = Assembly((Protein(kw.get("target", "DC"), ids="T"), Protein(binder or "GW", ids="B")))
@@ -259,14 +268,23 @@ def _job(port: str, binder: str | None = None, **kw):
 
 
 def _df(port: str, binder: str | None = None, *, st: tuple[str, ...] = (), **kw):
-    if port == "promera":
+    if port in ("promera", "promera2"):
         f, h = _job(port, binder)
-        return pm_df.PromeraDesignFeatures(
+        if port == "promera":
+            return pm_df.PromeraDesignFeatures(
+                f,
+                np.arange(2, len(f["restype"])),
+                atom_names=h["ref_atom_name"],
+                templates=_tmpl(port),
+                straight_through=st,
+            )
+        return pm2_df.Promera2DesignFeatures(
             f,
             np.arange(2, len(f["restype"])),
             atom_names=h["ref_atom_name"],
             templates=_tmpl(port),
             straight_through=st,
+            detached=(),
         )
     base = _job(port, binder or ("GGGGG" if port in ("esmfold2", "simplefold2") else None), **kw)
     if port == "protenix2":
@@ -313,6 +331,7 @@ PORTS: dict[str, _Port] = {
     "protenix2": _Port("AGWD", "GWAK", _mix, fd_eps=0.03, fd_rtol=0.01),
     "opendde": _Port("AGW", "GWA", _mix, fd_eps=0.03, fd_rtol=0.01),
     "promera": _Port("AGW", "GWA", _mix),
+    "promera2": _Port("AGW", "GWA", _mix),
     "esmfold2": _Port("WARCK", "GKWAR", _mix, b_rtol=1e-4, b_atol=5e-6),
     "bioemu2": _Port("GW", "WA", BinderTargetContact, b_rtol=3e-5, b_atol=2e-6, fd_atol=2e-5),
     "simplefold2": _Port("WARCK", "KLMNP", _sf2_obj, fd_eps=1e-3, fd_rtol=0.02, fd_atol=1e-3),
@@ -363,6 +382,18 @@ def _loss(port: str, obj: OutputLoss, **o):
         return pm_des.PromeraDesignLoss(
             _model(port), _df(port, st=st), target_rows=tr, ligand_context=lc, augment_geometry=False, **c
         )
+    if port == "promera2":
+        return pm2_des.Promera2DesignLoss(
+            _model(port),
+            _df(port, st=st),
+            target_rows=tr,
+            ligand_context=lc,
+            augment_geometry=False,
+            kernel="xla",
+            trunk_precision="fp32",
+            lm_input="soft",
+            **c,
+        )
     if port == "esmfold2":
         return ef_des.ESMFold2DesignLoss(
             _model(port, o.get("variant", "default")),
@@ -393,7 +424,15 @@ def _loss(port: str, obj: OutputLoss, **o):
 
 
 @pytest.mark.parametrize(
-    ("port", "msa"), [("boltz2", False), ("protenix2", True), ("opendde", False), ("opendde", True), ("promera", False)]
+    ("port", "msa"),
+    [
+        ("boltz2", False),
+        ("protenix2", True),
+        ("opendde", False),
+        ("opendde", True),
+        ("promera", False),
+        ("promera2", False),
+    ],
 )
 def test_straight_through_reads_rounded_sequence_with_soft_gradient(port, msa):
     _require(port)
@@ -408,14 +447,14 @@ def test_straight_through_reads_rounded_sequence_with_soft_gradient(port, msa):
     else:
         keys = (
             {"residues": "restype_probabilities", "alignment": "msa_probabilities", "profile": "profile"}
-            if port == "promera"
+            if port in ("promera", "promera2")
             else {"residues": "restype", "alignment": "msa", "profile": "profile"}
         )
         kw, n = ({"msa": MSA_DC if msa else None} if port == "opendde" else {}), (4 if port == "protenix2" else 3)
 
         def build(names):
             df = _df(port, st=names, **kw)
-            return df if port == "promera" else df.sequence_features
+            return df if port in ("promera", "promera2") else df.sequence_features
 
     p = jax.nn.softmax(jax.random.normal(K0, (n, 20)), -1)
     plain = build(())
@@ -461,6 +500,15 @@ _ATOM_COLS = {
         "atom_to_token",
         "ref_space_uid",
     ),
+    "promera2": (
+        "ref_pos",
+        "ref_element",
+        "ref_charge",
+        "ref_hydrogens",
+        "ref_atom_name_chars",
+        "atom_to_token",
+        "ref_space_uid",
+    ),
     "esmfold2": ("ref_pos", "ref_element", "ref_charge", "ref_atom_name_chars", "ref_space_uid", "atom_to_token"),
     "bioemu2": ("template_coords", "element", "charge", "name_encoding", "token_idx_at_atom", "ref_space_uid"),
     "simplefold2": (
@@ -482,6 +530,7 @@ _ATOM_COLS = {
         ("opendde", None),
         ("opendde", MSA_DC),
         ("promera", None),
+        ("promera2", None),
         ("esmfold2", False),
         ("esmfold2", True),
         ("bioemu2", "AGW"),
@@ -547,7 +596,7 @@ def test_atom_refresh_and_native_trunk_parity(port, extra):
             )
 
         check_native_parity(*od_cmp(loss, nf))
-    elif port == "promera":
+    elif port in ("promera", "promera2"):
         df, (nat, exp) = _df(port, "W" * 20), _job(port, AMINO_ACIDS)
         f, n = eqx.filter_jit(lambda d, p: d(p))(df, _oh(AMINO_ACIDS)), len(exp["ref_pos"])
         assert f["atom_pad_mask"].sum() == n
@@ -560,7 +609,10 @@ def test_atom_refresh_and_native_trunk_parity(port, extra):
         act, ref = eqx.filter_jit(
             lambda m, i: (m.trunk(_oh("AGW"), key=K0)[1], m.model.pairformer_forward(i, 1, key=K0, kernel="xla"))
         )(_loss(port, BinderTargetContact()), nf)
-        check_native_parity(act, ref)
+        if port == "promera2":
+            check_native_parity(act, ref, rtol=1e-4, atol=5e-5)
+        else:
+            check_native_parity(act, ref)
     elif port == "esmfold2":
         seq = AMINO_ACIDS + "W"
         df, nat = _df(port, "G" * len(seq), bf=extra), _job(port, seq, bf=extra)
@@ -698,7 +750,7 @@ def test_batch_independence_and_directional_gradient(port, monkeypatch):
         rtol=spec.fd_rtol,
         atol=spec.fd_atol,
     )
-    if port in ("promera", "simplefold2"):
+    if port in ("promera", "promera2", "simplefold2"):
         for out in batched_simplex_APGM(loss_function=loss, x=x, n_steps=2, stepsize=0.1, key=jax.random.key(9))[:2]:
             assert np.isfinite(np.asarray(out)).all()
             np.testing.assert_allclose(np.asarray(out.sum(-1)), 1.0, atol=1e-5)
@@ -708,6 +760,7 @@ _NO_SAMPLE = {
     "boltz2": ((bz_des, "sample"), (TinyBoltz, "confidence")),
     "opendde": ((od_des.OpenDDEDesignLoss, "sample_coordinates"),),
     "promera": ((pm_des.PromeraDesignLoss, "sample"),),
+    "promera2": ((pm2_des.Promera2DesignLoss, "sample"),),
     "esmfold2": (
         (ef_des.ESMFold2DesignLoss, "sample"),
         (ef_exp.ESMFold2Experimental, "score"),
@@ -760,7 +813,7 @@ def test_only_requested_outputs_run(port, term):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("port", ["boltz2", "protenix2", "opendde", "promera", "esmfold2", "simplefold2"])
+@pytest.mark.parametrize("port", ["boltz2", "protenix2", "opendde", "promera", "promera2", "esmfold2", "simplefold2"])
 def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch):
     _require(port)
     if port == "boltz2":
@@ -792,13 +845,14 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
         return
 
     terms = (
-        PLDDTLoss(),
+        *((PLDDTLoss(),) if port != "promera2" else ()),
         BinderTargetPAE(),
         IPTMLoss(),
         *((BinderTargetIPSAE(32), TargetBinderIPSAE(32)) if port == "opendde" else ()),
     )
     obj = functools.reduce(lambda a, b: a + b, terms)
-    loss, p = _loss(port, obj), _soft(PORTS[port].seq_a)
+    extra = {"confidence_source": "sample"} if port == "promera2" else {}
+    loss, p = _loss(port, obj, ex=extra), _soft(PORTS[port].seq_a)
     xyz = 5.0 * jax.random.normal(jax.random.key(42), (loss.features.atom_capacity, 3))
 
     def score(m, q, c):
@@ -820,7 +874,7 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
             rtol=0.05,
             atol=1e-3,
         )
-    live = _loss(port, obj, cg=True)
+    live = _loss(port, obj, cg=True, ex=extra)
     if port == "opendde":
         check_gradient_boundary(
             eqx.Partial(lambda m, q, c: score(m, q, c)[0].sum(), loss, p),
@@ -841,7 +895,7 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
         np.testing.assert_array_equal(c_out.plddt_token, c_out.plddt_contact_rep)
 
 
-@pytest.mark.parametrize("port", ["boltz2", "opendde", "promera", "esmfold2", "bioemu2", "simplefold2"])
+@pytest.mark.parametrize("port", ["boltz2", "opendde", "promera", "promera2", "esmfold2", "bioemu2", "simplefold2"])
 def test_sampling_masks_multi_sample_and_coordinate_gradients(port, monkeypatch):
     _require(port)
     if port == "boltz2":
@@ -915,9 +969,11 @@ def test_sampling_masks_multi_sample_and_coordinate_gradients(port, monkeypatch)
     np.testing.assert_array_equal(grad, 0)
     grad_live = batch_value_and_grad(_loss(port, BackboneLoss(), cg=True, remat=True), x, keys)[1]
     _assert_grad(grad_live)
-    if port in ("promera", "esmfold2"):
+    if port in ("promera", "promera2", "esmfold2"):
         grad_plain = batch_value_and_grad(_loss(port, BackboneLoss(), cg=True, remat=False), x, keys)[1]
-        assert np.linalg.norm(grad_live - grad_plain) < 1e-3 * np.linalg.norm(grad_plain)
+        # Promera-2's high-frequency 3D RoPE amplifies FP32 ULP drift across the 2-step sigma=2560 alignment to ~1e-3.
+        tol = 5e-3 if port == "promera2" else 1e-3
+        assert np.linalg.norm(grad_live - grad_plain) < tol * np.linalg.norm(grad_plain)
     reqs = stopped.terms.requirements | OutputRequirements(coordinates=True)
     out = eqx.filter_jit(
         lambda m, p: m.output((st := m.trunk(p, key=keys[0])), m.sample(st, key=keys[0])[0], requirements=reqs)
@@ -927,7 +983,7 @@ def test_sampling_masks_multi_sample_and_coordinate_gradients(port, monkeypatch)
     assert out.plddt_token is None
 
 
-@pytest.mark.parametrize("port", ["opendde", "promera", "esmfold2"])
+@pytest.mark.parametrize("port", ["opendde", "promera", "promera2", "esmfold2"])
 def test_stopped_recycles_and_checkpointing(port):
     x, keys = _soft(PORTS[port].seq_a)[None], jax.random.split(K0, 1)
     steps = 2 if port == "esmfold2" else 1
@@ -982,23 +1038,29 @@ def test_unbound_target_rows_and_early_validation(port):
         ):
             with pytest.raises(ValueError, match=msg):
                 od_df.OpenDDEDesignFeatures(j, rows, templates=_tmpl(port))
-    elif port == "promera":
+    elif port in ("promera", "promera2"):
         for empty in ([], np.array([], dtype=int)):
             assert _loss(port, WithinBinderContact(), tr=empty).target_rows.shape == (0,)
-        for kw, msg in (({"tr": np.array([999])}, "unique and in range"), ({}, "plddt_ca")):
+        bad_cases: tuple[tuple[dict[str, Any], OutputLoss, str], ...] = (
+            ({"tr": np.array([999])}, WithinBinderContact(), "unique and in range"),
+            ({}, _CALoss(), "plddt_ca"),
+            *((({}, PLDDTLoss(), "plddt"),) if port == "promera2" else ()),
+        )
+        for kw, obj, msg in bad_cases:
             with pytest.raises(ValueError, match=msg):
-                _loss(port, WithinBinderContact() if kw else _CALoss(), **kw)
+                _loss(port, obj, **kw)
         f, h = _job(port)
         kw = {"atom_names": h["ref_atom_name"], "templates": _tmpl(port)}
         bp, bm = f | {"profile": f["profile"].copy()}, f | {"msa": f["msa"].copy()}
         bp["profile"][2], bm["msa"][0, 2] = 1 / 34, 2
+        df_cls = pm_df.PromeraDesignFeatures if port == "promera" else pm2_df.Promera2DesignFeatures
         for inp, rows, msg in (
             (f, np.array([2, 4]), "complete"),
             (bp, np.arange(2, 5), "query-only"),
             (bm, np.arange(2, 5), "binder MSA"),
         ):
             with pytest.raises(ValueError, match=msg):
-                pm_df.PromeraDesignFeatures(inp, rows, **kw)
+                df_cls(inp, rows, **kw)
     elif port == "esmfold2":
         for empty in ([], np.array([], dtype=int)):
             assert _loss(port, PLDDTLoss(), tr=empty, variant="release").target_rows.shape == (0,)
@@ -1018,7 +1080,7 @@ def test_unbound_target_rows_and_early_validation(port):
             _loss(port, BackboneLoss(), cg=False, wc=False)
 
 
-@pytest.mark.parametrize("port", ["opendde", "promera"])
+@pytest.mark.parametrize("port", ["opendde", "promera", "promera2"])
 @pytest.mark.parametrize("sugars", [True, False])
 def test_fixed_sugar_context_survives_rounded_atom_refresh(port, sugars):
     ctx = (
@@ -1041,7 +1103,7 @@ def test_fixed_sugar_context_survives_rounded_atom_refresh(port, sugars):
         np.testing.assert_array_equal(ev(moved, _oh("AGW")).ligand_context.coordinates, ctx.coordinates + 10)
 
 
-@pytest.mark.parametrize("port", ["opendde", "promera", "esmfold2", "bioemu2"])
+@pytest.mark.parametrize("port", ["opendde", "promera", "promera2", "esmfold2", "bioemu2"])
 def test_sidechain_context_tracks_atom_templates_and_coordinates(port):
     _require(port)
     if port == "bioemu2":
@@ -1077,7 +1139,7 @@ def test_sidechain_context_tracks_atom_templates_and_coordinates(port):
     assert counts == ([33, 6] if port == "opendde" else [31, 4])
 
 
-@pytest.mark.parametrize("port", ["boltz2", "opendde", "promera"])
+@pytest.mark.parametrize("port", ["boltz2", "opendde", "promera", "promera2"])
 @pytest.mark.parametrize("aas", ["DE", "KR"])
 def test_proximity_recovery_changes_per_sample_and_reuses_gradient(port, aas, monkeypatch):
     _require(port)
@@ -1104,7 +1166,7 @@ def test_proximity_recovery_changes_per_sample_and_reuses_gradient(port, aas, mo
         cls, attr = (
             (od_des.OpenDDEDesignLoss, "sample_coordinates")
             if port == "opendde"
-            else (pm_des.PromeraDesignLoss, "sample")
+            else ((pm_des.PromeraDesignLoss, "sample") if port == "promera" else (pm2_des.Promera2DesignLoss, "sample"))
         )
         monkeypatch.setattr(cls, attr, samples)
     pref, a_idx = min(AMINO_ACIDS.index(a) for a in aas), AMINO_ACIDS.index("A")
@@ -1168,7 +1230,7 @@ def test_design_rejects_nucleic_acids_modified_residues_and_binder_bonds(port):
         assert np.all(np.asarray(acc(_oh("A"))["frame_atom_index"][-1]) == -1)
 
 
-@pytest.mark.parametrize("port", ["boltz2", "promera"])
+@pytest.mark.parametrize("port", ["boltz2", "promera", "promera2"])
 def test_unpadded_job_skips_pair_masks_exactly(port):
     if port == "boltz2":
         _require("boltz2_store")
@@ -1200,9 +1262,10 @@ def test_unpadded_job_skips_pair_masks_exactly(port):
             )(m, f)
 
         keys = ("s", "z", "pdistogram")
+        conf_keys: tuple[str, ...] = ("plddt", "pae")
     else:
-        _require("promera")
-        m, f = _model("promera"), jax.tree.map(jnp.asarray, _job("promera")[0])
+        _require(port)
+        m, f = _model(port), jax.tree.map(jnp.asarray, _job(port)[0])
         x = 4.0 * jax.random.normal(jax.random.key(1), (f["atom_pad_mask"].shape[0], 3))
 
         def run(padded: bool):
@@ -1213,10 +1276,11 @@ def test_unpadded_job_skips_pair_masks_exactly(port):
                 )
             )(m, f)
 
-        keys = ("s", "z", "distogram_logits")
+        keys = ("s", "z", "distogram_logits") if port == "promera" else ("z", "distogram_logits")
+        conf_keys = ("plddt", "pae") if port == "promera" else ("pae",)
 
     (m_t, m_c), (u_t, u_c) = run(True), run(False)
     for k in keys:
         np.testing.assert_allclose(getattr(u_t, k), getattr(m_t, k), rtol=1e-6, atol=1e-6, err_msg=k)
-    for k in ("plddt", "pae"):
+    for k in conf_keys:
         np.testing.assert_allclose(u_c[k], m_c[k], rtol=1e-6, atol=1e-6, err_msg=k)

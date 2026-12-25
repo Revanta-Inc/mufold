@@ -103,6 +103,13 @@ token instead.
 | `opendde2:co` | OpenDDE v2 (co) | yes |
 | `mol1` | Mol-1 | yes |
 | `promera` | Promera | yes |
+| `promera2` | Promera-2 (score_a52k) | yes |
+| `promera2:score-a52k` | Promera-2 Score A52k | yes |
+| `promera2:score-a40k` | Promera-2 Score A40k | yes |
+| `promera2:score-b40k` | Promera-2 Score B40k | yes |
+| `promera2:score-c40k` | Promera-2 Score C40k | yes |
+| `promera2:design-50k` | Promera-2 Design 50k | yes |
+| `promera2:design-54k` | Promera-2 Design 54k | yes |
 | `esmfold2` | ESMFold2.1 | yes |
 | `esmfold2:fast` | ESMFold2.1 Fast | no |
 | `esmfold2:experimental` | ESMFold2 Experimental | yes |
@@ -120,8 +127,8 @@ Each run writes a folder `<out>/<name>/`:
 ```text
 run.yaml        the job input, as the Mu API takes it
 result.yaml     the job, with each sample's scores
-a0001.bcif      structures, best first; B-factors hold pLDDT
-a0001_pae.npz   PAE, pLDDT and PDE arrays
+a0001.bcif      structures, best first; B-factors hold pLDDT (0 when the model has no pLDDT head)
+a0001_pae.npz   whichever confidence arrays the model outputs (PAE, pLDDT, PDE)
 msa/            MSAs, with --msa
 ```
 

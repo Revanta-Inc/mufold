@@ -1,5 +1,7 @@
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
+from typing import Protocol
 
 import numpy as np
 from scipy.special import expit
@@ -9,6 +11,11 @@ from mufold.nn.alphafold3.confidence import compute_iptm, compute_ptm
 __all__ = ["ContactStats", "Summary", "compute_contact_stats", "compute_ipsae", "rank_samples", "summarize_sample"]
 
 type ChainPair = tuple[str, str]
+
+
+class RankedSummary(Protocol):
+    @property
+    def ranking_score(self) -> float: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +60,7 @@ class Summary:
         }
 
 
-def rank_samples(summaries: "list[Summary] | tuple[Summary, ...]") -> np.ndarray:
+def rank_samples(summaries: Sequence[RankedSummary]) -> np.ndarray:
     """Sample indices, best first; ties keep sample order."""
     return np.argsort(-np.asarray([s.ranking_score for s in summaries], np.float64), kind="stable")
 

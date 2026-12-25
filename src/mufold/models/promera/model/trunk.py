@@ -1,4 +1,5 @@
-from typing import Any, ClassVar
+from collections.abc import Sequence
+from typing import Any, ClassVar, Protocol
 
 import equinox as eqx
 import jax
@@ -8,7 +9,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 from mufold.models.promera.config import NUM_TOKENS, Dims, MSAConfig, PairformerConfig
 from mufold.models.promera.model.encoders import AtomAttentionEncoder
 from mufold.nn.attention import AttentionPairBias
-from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
+from mufold.nn.kernels import TriangleKernel, TriangleKernelSpec, split_triangle_kernels
 from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
@@ -30,9 +31,26 @@ __all__ = [
 type Feats = dict[str, Array]
 
 
+class PairTransition(Protocol):
+    def __call__(
+        self,
+        x: Float[Array, "... d"],
+        *,
+        kernel: TriangleKernel = ...,
+        residual: bool = ...,
+        update: Float[Array, "... d"] | None = ...,
+        chunk_size: int | None = ...,
+    ) -> Float[Array, "... d"]: ...
+
+
+class PairLayer(Protocol):
+    tri_mul_out: TriangleMultiplication
+    tri_mul_in: TriangleMultiplication
+
+
 def _plan_pair_layer(
-    sample: "MSALayer | PairformerLayer",
-    transition: Transition,
+    sample: PairLayer,
+    transition: PairTransition,
     z: Any,
     kernel: TriangleKernelSpec,
 ) -> Any:
@@ -40,8 +58,8 @@ def _plan_pair_layer(
         z,
         tri_mul_out=sample.tri_mul_out,
         tri_mul_in=sample.tri_mul_in,
-        tri_att_start=sample.tri_att_start,
-        tri_att_end=sample.tri_att_end,
+        tri_att_start=getattr(sample, "tri_att_start", None),
+        tri_att_end=getattr(sample, "tri_att_end", None),
         transition=transition,
         kernel=kernel,
         check_small_fp32=True,
@@ -50,16 +68,16 @@ def _plan_pair_layer(
 
 
 def _prepare_pair_layer(
-    layer: "MSALayer | PairformerLayer",
-    transition: Transition,
+    layer: PairLayer,
+    transition: PairTransition,
     plan: Any,
 ) -> Any:
     return prepare_pair_block(
         plan,
         tri_mul_out=layer.tri_mul_out,
         tri_mul_in=layer.tri_mul_in,
-        tri_att_start=layer.tri_att_start,
-        tri_att_end=layer.tri_att_end,
+        tri_att_start=getattr(layer, "tri_att_start", None),
+        tri_att_end=getattr(layer, "tri_att_end", None),
         transition=transition,
     )
 
@@ -105,8 +123,8 @@ class InputEmbedder(eqx.Module):
 
 
 def _pair_stack(
-    layer: "MSALayer | PairformerLayer",
-    transition: Transition,
+    layer: PairLayer,
+    transition: PairTransition,
     z: Array,
     pair_mask: Array | None,
     kernel: TriangleKernelSpec,
@@ -124,9 +142,14 @@ def _pair_stack(
         return u.astype(z_dt) if z_dt == jnp.bfloat16 else dropout_residual(u)
 
     z = z + _res(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
-    z = z + _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
-    z = z + _res(layer.tri_att_start(z, pair_mask, kernel=ta_k))
-    out = transition(z, kernel=tm_k, residual=True, update=_res(layer.tri_att_end(z, pair_mask, kernel=ta_k)))
+    tri_att_start = getattr(layer, "tri_att_start", None)
+    tri_att_end = getattr(layer, "tri_att_end", None)
+    if tri_att_start is not None and tri_att_end is not None:
+        z = z + _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
+        z = z + _res(tri_att_start(z, pair_mask, kernel=ta_k))
+        out = transition(z, kernel=tm_k, residual=True, update=_res(tri_att_end(z, pair_mask, kernel=ta_k)))
+    else:
+        out = transition(z, kernel=tm_k, residual=True, update=_res(layer.tri_mul_in(z, pair_mask, kernel=tm_k)))
     return out.astype(z_dt) if out.dtype != z_dt else out
 
 
@@ -181,8 +204,25 @@ class MSALayer(eqx.Module):
         return z, m
 
 
+class MSALayerBlock(PairLayer, Protocol):
+    z_transition: Transition
+
+    def __call__(
+        self,
+        z: Array,
+        m: Array,
+        token_mask: Array | None,
+        msa_mask: Array,
+        *,
+        kernel: TriangleKernelSpec = ...,
+        pair_plan: Any = ...,
+        prepared_pair: Any = ...,
+        num_mask: Array | None = ...,
+    ) -> tuple[Array, Array]: ...
+
+
 def _prepare_pair_stack(
-    layers: list | Stacked,
+    layers: Sequence[PairLayer] | Stacked,
     what: str,
     transition_attr: str,
     z: Any,
@@ -194,22 +234,25 @@ def _prepare_pair_stack(
         return None
     z_spec = jax.ShapeDtypeStruct(z.shape, jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32)
     stacked, static = stack_blocks(layers, what)
+    assert isinstance(stacked, eqx.Module)
     sample = eqx.combine(jax.tree.map(lambda a: a[0], stacked), static)
     plan = _plan_pair_layer(sample, getattr(sample, transition_attr), z_spec, kernel)
     prepared = None
     if plan is not None:
         prepared = _prepare_pair_layer(stacked, getattr(stacked, transition_attr), plan)
     else:
-        stacked = cast_stacked_bf16(
-            stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", transition_attr
-        )
+        attrs = ["tri_mul_out", "tri_mul_in"]
+        if getattr(sample, "tri_att_start", None) is not None:
+            attrs.extend(("tri_att_start", "tri_att_end"))
+        attrs.append(transition_attr)
+        stacked = cast_stacked_bf16(stacked, *attrs)
     return stacked, static, plan, prepared
 
 
 class MSAModule(eqx.Module):
     s_proj: Linear
     msa_proj: Linear
-    layers: list[MSALayer] | Stacked
+    layers: Sequence[MSALayerBlock] | Stacked
 
     def __init__(self, token_z: int, s_input_dim: int, cfg: MSAConfig, *, key: PRNGKeyArray) -> None:
         keys = jax.random.split(key, 2 + cfg.msa_blocks)

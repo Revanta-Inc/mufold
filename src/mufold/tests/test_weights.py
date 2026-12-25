@@ -189,6 +189,8 @@ def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
     from mufold.models.esmfold2.catalog import CATALOG as ESM_CAT
     from mufold.models.mol1.catalog import CATALOG as MOL_CAT
     from mufold.models.opendde.catalog import CATALOG as DDE_CAT
+    from mufold.models.promera2.catalog import CATALOG as P2_CAT
+    from mufold.models.promera2.catalog import DEFAULT_WEIGHTS as P2_DEFAULT
     from mufold.models.simplefold2.catalog import CATALOG as SF_CAT
     from mufold.weights import resolve_catalog_checkpoint
 
@@ -198,6 +200,8 @@ def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
         (" OPENDDE-V2-CO ", "opendde", DDE_CAT, "opendde-v1", "opendde-v2-co"),
         ("simplefold2:3b-pdbonly", "simplefold2", SF_CAT, "simplefold2_3b", "simplefold2_3b_pdbonly"),
         ("mol1", "mol1", MOL_CAT, "mol-1-base", "mol-1-base"),
+        ("promera2", "promera2", P2_CAT, P2_DEFAULT, "promera2_score_a52k"),
+        ("promera2:design-54k", "promera2", P2_CAT, P2_DEFAULT, "promera2_design_54k"),
     ):
         entry, _ = resolve_catalog_checkpoint(spec, family=fam, catalog=cat, default=default)
         assert entry is not None
@@ -206,6 +210,7 @@ def test_resolve_catalog_checkpoint_aliases_paths_and_errors(tmp_path):
         ("opendde2:typo", "opendde", DDE_CAT, "opendde-v1"),
         ("", "opendde", DDE_CAT, "opendde-v1"),
         ("esmfold2-fast", "esmfold2", ESM_CAT, "esmfold2"),
+        ("promera2:typo", "promera2", P2_CAT, P2_DEFAULT),
     ):
         with pytest.raises(ValueError, match=f"unknown {fam} checkpoint"):
             resolve_catalog_checkpoint(bad, family=fam, catalog=cat, default=default)
