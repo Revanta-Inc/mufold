@@ -19,6 +19,7 @@ from .basis import AABasis
 
 __all__ = [
     "BasinMPNNFit",
+    "FieldPosterior",
     "MPNNFieldResult",
     "fit_and_sample_mpnn_field",
 ]
@@ -29,6 +30,22 @@ _LOGP_CLIP = 8.0
 def _norm_logp(logp: np.ndarray) -> np.ndarray:
     """Clip and normalize dense ``log_softmax`` into ``[-1, 0]`` preserving tail resolution."""
     return np.clip(logp, -_LOGP_CLIP, 0.0) / _LOGP_CLIP
+
+
+@dataclass
+class FieldPosterior:
+    """1-body field whose uncertainty is the weighted spread of the evaluations that it averages."""
+
+    mean: np.ndarray  # float64[L, 20]
+    spread: np.ndarray  # float64[A, L, 20]
+    offset: float = 0.0
+
+    def draw(self, seqs: np.ndarray, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+        """``[S, N]`` draws of the field's total over sequences ``[N, L]``."""
+        sites = np.arange(seqs.shape[1])[None, :]
+        total = self.offset + np.sum(self.mean[sites, seqs], axis=1)
+        spread = np.stack([np.sum(part[sites, seqs], axis=1) for part in self.spread])
+        return total + rng.standard_normal((n_draws, spread.shape[0])) @ spread
 
 
 @dataclass
@@ -56,6 +73,7 @@ class MPNNFieldResult:
     betas: list[float]
     beta_logps: list[float]
     primary_fit: BasinMPNNFit
+    posterior: FieldPosterior | None = None  # of the recovery term's total, around the primary basin
 
 
 def _basin_weights(
@@ -293,4 +311,15 @@ def fit_and_sample_mpnn_field(
         betas=[f.beta for f in fits],
         beta_logps=[f.beta_logp for f in fits],
         primary_fit=p0,
+        posterior=_mpnn_posterior(p0, act, eff_act, -w_if * inv_L, -w_if * p0.c0),
     )
+
+
+def _mpnn_posterior(
+    fit: BasinMPNNFit, act: np.ndarray, eff_act: np.ndarray, scale: float, offset: float
+) -> FieldPosterior:
+    mean = fit.beta * fit.T_bar.astype(np.float64)
+    if fit.L_tilde_bar is not None and fit.beta_logp > 0.0:
+        mean = mean + fit.beta_logp * fit.L_tilde_bar.astype(np.float64)
+    spread = np.sqrt(fit.alpha[act])[:, None, None] * (eff_act - mean[None])
+    return FieldPosterior(scale * mean, scale * spread, offset)

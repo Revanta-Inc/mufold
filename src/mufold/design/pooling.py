@@ -16,6 +16,7 @@ from .structure import (
     ESMFoldInterContact,
     HelixLoss,
     OutputCombination,
+    OutputConstraint,
     OutputLoss,
     StructureOutput,
     WithinBinderContact,
@@ -244,6 +245,9 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
     binder_length = None
     representatives = (grid[:-2] + grid[1:-1]) / 2
     for path, term, weight in _leaves(loss):
+        if isinstance(term, OutputConstraint):
+            routes["member"].append(path)  # every member has to meet the bound, not their average
+            continue
         required = term.requirements
         if required == OutputRequirements():
             route = "sequence"

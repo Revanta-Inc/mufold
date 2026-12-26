@@ -240,7 +240,6 @@ def test_gibbs_respects_fixed_mask_letter_mask_trust_ball_and_scale_invariance()
             jnp.asarray(anchor),
             jnp.asarray(H_base * scale),
             jnp.asarray(J_base * scale),
-            jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
             jnp.zeros((L_pad, 20, T_max), dtype=jnp.float32),
             jnp.zeros((1, 1, T_max), dtype=jnp.float32),
             jnp.ones((1,), dtype=jnp.float32),
@@ -765,7 +764,6 @@ def test_gibbs_batched_global_delta_and_all_fixed_mask_is_finite():
         anchor,
         jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
         jnp.zeros((1, L_pad, 8, 20, 20), dtype=jnp.float32),
-        jnp.zeros((1, L_pad, 20), dtype=jnp.float32),
         jnp.zeros((L_pad, 20, T_max), dtype=jnp.float32),
         jnp.zeros((1, 1, T_max), dtype=jnp.float32),
         jnp.ones((1,), dtype=jnp.float32),
@@ -790,8 +788,8 @@ def test_gibbs_batched_global_delta_and_all_fixed_mask_is_finite():
     np.testing.assert_array_equal(np.asarray(xs[0]), np.asarray(anchor[0]))
 
 
-def test_scalar_gp_predict_is_psd_and_consistent_with_interior_fixed_sites():
-    from mufold.design.bo.scalar_gp import fit_and_sample_scalar_gp, matern52_gp_predict
+def test_scalar_gp_joint_is_psd_and_consistent_with_interior_fixed_sites():
+    from mufold.design.bo.scalar_gp import GramBlocks, draw_scalar_gp, fit_and_sample_scalar_gp, scalar_gp_joint
 
     rng = np.random.default_rng(17)
     L, L_pad, T, T_max = 10, 16, 12, 16
@@ -833,12 +831,16 @@ def test_scalar_gp_predict_is_psd_and_consistent_with_interior_fixed_sites():
     assert np.all(np.isfinite(gp.pred_mean_train_raw))
     assert np.all(gp.pred_std_train_raw > 0.0)
     free_idx = np.flatnonzero(free_pad)
-    U_t = basis.phi1[seqs_pad[:T]][:, free_idx, :].reshape(T, -1).astype(np.float64)
-    mu_p, std_p = matern52_gp_predict(U_t, y_raw[:, None], U_t, L_free=len(free_idx), ell=1.5)
-    assert mu_p.shape == (T, 1)
-    assert std_p.shape == (T,)
-    assert np.all(np.isfinite(mu_p))
-    assert np.all(std_p > 0.0)
+    U_t = basis.phi1[seqs_pad[:T]][:, free_idx, :].reshape(T, -1)
+    U_new = basis.phi1[rng.integers(0, 20, size=(5, L))][:, free_idx, :].reshape(5, -1)
+    gram = GramBlocks.build(U_t, np.concatenate([U_t, U_new]), len(free_idx))
+    mean, cov = scalar_gp_joint(gp, gram, crn[:T, :T])
+    # The host posterior agrees with the one that ranks incumbents, and is a covariance at unseen sequences too.
+    np.testing.assert_allclose(invert_asinh_warp(mean[:T], gp.q50, gp.scale), gp.pred_mean_train_raw, atol=1e-3)
+    assert np.linalg.eigvalsh(cov).min() > -1e-9
+    assert np.diag(cov)[T:].min() > np.diag(cov)[:T].max()
+    draws = draw_scalar_gp(gp, gram, crn[:T, :T], 4000, rng)
+    np.testing.assert_allclose(np.median(draws, axis=0), invert_asinh_warp(mean, gp.q50, gp.scale), atol=0.15)
 
 
 def test_pareto_small_scale_invariance_and_incumbent_tracker_no_double_count():
@@ -1556,26 +1558,30 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
     assert prop_src[0, 5] == 11
     assert prop_src[0, 2] == 5
 
-    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True skips soft phase from step 0.
+    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True starts with a fixed soft phase, and
+    #    soft_frac=0.0 keeps every input strictly one-hot from step 0.
     binder_loss = TinyAdapter(
         PLDDTLoss() + BinderTargetContact(),
         evaluation=EvaluationOptions(num_samples=1, batch_size=None),
     )
-    traj_b: list[dict[str, Any]] = []
-    seen_step0: list[np.ndarray] = []
-    res_b = bayesian_optimize(
-        binder_loss,
-        n_steps=6,
-        batch_size=4,
-        key=jax.random.key(3),
-        use_gradients=True,
-        config=_fast_config(enable_layer3_tournament=False),
-        trajectory_fn=lambda m, ev: (traj_b.append(m), seen_step0.append(np.asarray(ev))),
-    )
-    assert res_b.mode == "pareto"
-    assert traj_b[0]["phase"] == "discrete"
-    # All 4 step-0 inputs are strictly one-hot (no wasted soft slots before cancelling).
-    np.testing.assert_allclose(np.max(seen_step0[0], axis=-1), 1.0)
+    for soft_frac, n_soft in ((None, 2), (0.0, 0)):
+        traj_b: list[dict[str, Any]] = []
+        seen_b: list[np.ndarray] = []
+        res_b = bayesian_optimize(
+            binder_loss,
+            n_steps=10,
+            batch_size=4,
+            key=jax.random.key(3),
+            use_gradients=True,
+            config=_fast_config(soft_frac=soft_frac, enable_layer3_tournament=False),
+            trajectory_fn=lambda m, ev, t=traj_b, s=seen_b: (t.append(m), s.append(np.asarray(ev))),
+        )
+        assert res_b.mode == "pareto"
+        assert [m["phase"] for m in traj_b] == ["soft"] * n_soft + ["discrete"] * (11 - n_soft)
+        peaks = np.stack([ev.max(-1).min(-1) for ev in seen_b])  # [step, slot], one for a one-hot design
+        assert (peaks[:n_soft, :3] < 0.99).all()
+        np.testing.assert_allclose(peaks[:n_soft, 3], 1.0)
+        np.testing.assert_allclose(peaks[n_soft:], 1.0)
 
     # 3) Monomer with grad_channel_split=True, soft_frac=0.0 resolves statically to "structured" before step 0,
     #    so step 0 never runs channel-split gradients (which would zero half the slots on a monomer).
@@ -1635,8 +1641,7 @@ def test_review_fix_constant_objective_pareto_scaling_and_interface_only():
 def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
     from mufold.design import OffTargetIPTM
 
-    # 1) OffTargetIPTM(ceiling=0.99) starts at exact 0.0 on step 0, yet static channel introspection
-    #    must still select 3-objective Pareto (Fold, On-target, Off-target).
+    # 1) OffTargetIPTM(ceiling=0.99) is a constraint on its raw ipTM, so the Pareto axes are (Fold, On-target) alone.
     on_target = TinyAdapter(
         PLDDTLoss() + BinderTargetContact(),
         evaluation=EvaluationOptions(num_samples=1, batch_size=None),
@@ -1660,7 +1665,10 @@ def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
     )
     assert res_off.mode == "pareto"
     assert len(res_off.pareto_front) >= 1
-    assert all(len(pt.objectives) == 3 for pt in res_off.pareto_front)
+    assert all(len(pt.objectives) == 2 for pt in res_off.pareto_front)
+    assert res_off.constraint_names == ("OffTargetIPTM",)
+    assert res_off.feasible
+    assert 0.0 < res_off.constraint_values[0] < res_off.constraint_upper[0] == pytest.approx(0.99)
 
     # 2) Subclass of BinderTargetContact overriding ONLY __call__ must NOT be silently replaced by parent's
     #    per_residue_score.
@@ -1765,8 +1773,12 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
         h_ch_mean=[np.zeros((runner.L_pad, 20), dtype=np.float32), np.zeros((runner.L_pad, 20), dtype=np.float32)],
         sigma_obs_iface=0.1,
     )
-    proposed, _ = runner._propose_batch(surr, scout_seq_pad=None, step=2)
+    proposed, slot_basins = runner._propose_batch(surr, runner._judge(), step=2)
     np.testing.assert_array_equal(proposed[2, : runner.L], verify_target[: runner.L])
+    assert slot_basins[2] == 0
+    others = {tuple(proposed[s, : runner.L]) for s in (0, 1, 3)}
+    assert len(others) == 3
+    assert tuple(verify_target[: runner.L]) not in others
 
 
 def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
@@ -1806,7 +1818,8 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
     assert res_mix.mode == "pareto"
     assert np.isfinite(res_mix.best_loss)
 
-    # 3) Per-channel scalar Pareto + pareto_select="knee" is invariant to rescaling channel 1 by 100x.
+    # 3) Per-channel scalar Pareto + pareto_select="knee" is invariant to rescaling channel 1 by 100x. Re-verification
+    #    and the tournament rank by the weighted total, which is not, so both are off.
     L, B = 8, 4
     basis = build_aa_basis(r_epistasis=3)
     rng = np.random.default_rng(71)
@@ -1832,7 +1845,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
     )
     res_100x = bayesian_optimize(
         make_scalar_pareto(100.0),
@@ -1840,7 +1853,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
     )
     assert res_1x.mode == "pareto"
     assert res_100x.mode == "pareto"
@@ -1875,7 +1888,7 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
             continue
         if issubclass(sub, _CompositeOutputLoss) or sub is _TelemetryOutputLoss:
             continue
-        if sub.channel not in ("fold", "interface", "mpnn", "dynamic"):
+        if sub.channel not in ("fold", "interface", "mpnn", "dynamic", "constraint"):
             builtin_missing.append(f"{mod}.{sub.__name__} (channel={sub.channel!r})")
     assert not builtin_missing, f"Built-in OutputLoss classes missing explicit channel: {builtin_missing}"
     assert AcidOnLoss.channel == "interface"

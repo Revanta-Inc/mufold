@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 from .basis import AABasis
-from .mpnn import _basin_weights
+from .mpnn import FieldPosterior, _basin_weights
 
 __all__ = [
     "BasinGradFit",
@@ -56,6 +56,7 @@ class GradFieldResult:
     betas: list[float]
     r_loos: list[float]
     primary_fit: BasinGradFit
+    posterior: FieldPosterior | None = None  # of the prior total, around the primary basin
 
 
 def preprocess_struct_grad(
@@ -237,6 +238,7 @@ def fit_and_sample_grad_field(
     prior_per_res = (p0.beta * (float(L) if loss_is_mean else 1.0)) * g0_obs
     prior_tot = p0.beta * np.sum(g0_obs, axis=1)
 
+    posterior = None
     pred_std = np.zeros(N_eval, dtype=np.float64)
     if p0.beta > 1e-6 and N_eval > 0:
         act = np.flatnonzero(p0.alpha_cal > 1e-4)
@@ -244,6 +246,10 @@ def fit_and_sample_grad_field(
         g_act = grads_clean[act]
         g_cal_sum = np.sum(p0.g_bar_cal[i_idx, seqs_eval].astype(np.float64), axis=1)
         sqrt_a = np.sqrt(p0.alpha_cal[act])
+        posterior = FieldPosterior(
+            p0.beta * p0.g_bar_loc.astype(np.float64),
+            p0.beta * sqrt_a[:, None, None] * (g_act - p0.g_bar_cal.astype(np.float64)[None]),
+        )
         for start in range(0, N_eval, 64):
             end = min(start + 64, N_eval)
             diff = np.sum(g_act[:, i_idx, seqs_eval[start:end]], axis=2).T - g_cal_sum[start:end, None]
@@ -258,6 +264,7 @@ def fit_and_sample_grad_field(
         betas=[f.beta for f in fits],
         r_loos=[f.r_loo for f in fits],
         primary_fit=p0,
+        posterior=posterior,
     )
 
 

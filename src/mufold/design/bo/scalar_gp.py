@@ -3,16 +3,18 @@
 Serves three roles:
   1. Residual surrogate for non-decomposable scalar terms alongside structured Woodbury channels.
   2. Standalone surrogate for black-box scalar objectives without per-residue telemetry.
-  3. Shared ``matern52_gp_predict`` helper for global scout candidate scoring.
+  3. One surrogate per constraint, fitted to its raw metric.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.linalg import solve_triangular
 
 from .basis import (
     AABasis,
@@ -24,10 +26,12 @@ from .basis import (
 )
 
 __all__ = [
+    "GramBlocks",
     "ScalarGPPosterior",
+    "draw_scalar_gp",
     "fit_and_sample_scalar_gp",
     "fit_scalar_gp",
-    "matern52_gp_predict",
+    "scalar_gp_joint",
     "unpack_scalar_theta",
 ]
 
@@ -126,8 +130,7 @@ class ScalarGPPosterior(NamedTuple):
     """Fitted warped scalar GP posterior collapsed into 1-body Potts + Matérn-5/2 global terms."""
 
     theta: jax.Array
-    L_C: jax.Array  # [T_max, T_max]
-    alpha_mean: jax.Array  # [T_max]
+    y_warp: np.ndarray  # [T]
     q50: float
     scale: float
     kappa: float
@@ -230,8 +233,7 @@ def fit_and_sample_scalar_gp(
 
     return ScalarGPPosterior(
         theta=best_th,
-        L_C=L_C,
-        alpha_mean=alpha_mean,
+        y_warp=y_w_sub,
         q50=q50,
         scale=scale,
         kappa=asinh_kappa,
@@ -247,34 +249,63 @@ def fit_and_sample_scalar_gp(
     )
 
 
-def matern52_gp_predict(
-    U_train: np.ndarray,  # [N, D]
-    y_train_cols: np.ndarray,  # [N, M]
-    U_pool: np.ndarray,  # [P, D]
-    *,
-    L_free: float,
-    ell: float = 1.5,
-    noise: float = 0.05,
-    k1_weight: float = 0.5,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Multi-output 1-body + Matérn-5/2 GP posterior ``(mu[P, M], std[P])`` for scout scoring."""
-    N = U_train.shape[0]
-    inv_Lf = 1.0 / max(float(L_free), 1.0)
-    n_tr = np.sum(U_train * U_train, axis=1)
-    n_pl = np.sum(U_pool * U_pool, axis=1)
+def matern52(d2: np.ndarray) -> np.ndarray:
+    """Matérn-5/2 kernel from squared scaled distances, on the host."""
+    s5r = np.sqrt(5.0 * np.maximum(d2, 0.0))
+    return (1.0 + s5r + s5r * s5r / 3.0) * np.exp(-s5r)
 
-    def _k(d2: np.ndarray) -> np.ndarray:
-        r = np.sqrt(np.maximum(d2, 0.0)) / ell
-        s5r = np.sqrt(5.0) * r
-        return (1.0 + s5r + (5.0 / 3.0) * r * r) * np.exp(-s5r)
 
-    d2_tt = np.maximum(n_tr[:, None] + n_tr[None, :] - 2.0 * (U_train @ U_train.T), 0.0) * inv_Lf
-    d2_pt = np.maximum(n_pl[:, None] + n_tr[None, :] - 2.0 * (U_pool @ U_train.T), 0.0) * inv_Lf
-    k1_s = k1_weight * inv_Lf
-    K_tt = _k(d2_tt) + k1_s * (U_train @ U_train.T)
-    K_pt = _k(d2_pt) + k1_s * (U_pool @ U_train.T)
-    k_pp = 1.0 + k1_s * n_pl
-    L_mat = np.linalg.cholesky(K_tt + noise * np.eye(N))
-    alpha = np.linalg.solve(L_mat.T, np.linalg.solve(L_mat, y_train_cols))
-    V = np.linalg.solve(L_mat, K_pt.T)
-    return K_pt @ alpha, np.sqrt(np.maximum(k_pp - np.sum(V * V, axis=0), 1e-6))
+@dataclass(frozen=True)
+class GramBlocks:
+    """Per-site inner products and squared distances between ``T`` observed and ``N`` query sequences."""
+
+    k1_tt: np.ndarray
+    k1_qt: np.ndarray
+    k1_qq: np.ndarray
+    d2_tt: np.ndarray
+    d2_qt: np.ndarray
+    d2_qq: np.ndarray
+
+    @classmethod
+    def build(cls, U_t: np.ndarray, U_q: np.ndarray, n_free: int) -> GramBlocks:
+        """From flattened free-site features ``U_t[T, D]`` and ``U_q[N, D]``."""
+
+        def pair(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            k1 = (a @ b.T) / max(n_free, 1)
+            sq_a, sq_b = (np.einsum("nd,nd->n", u, u) / max(n_free, 1) for u in (a, b))
+            return k1, np.maximum(sq_a[:, None] + sq_b[None, :] - 2.0 * k1, 0.0)
+
+        U_t, U_q = U_t.astype(np.float64), U_q.astype(np.float64)
+        (k1_tt, d2_tt), (k1_qt, d2_qt), (k1_qq, d2_qq) = pair(U_t, U_t), pair(U_q, U_t), pair(U_q, U_q)
+        return cls(k1_tt, k1_qt, k1_qq, d2_tt, d2_qt, d2_qq)
+
+
+def scalar_gp_joint(gp: ScalarGPPosterior, gram: GramBlocks, crn_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Exact joint posterior ``(mean[N], cov[N, N])`` of the warped latent function at the query sequences."""
+    s0, s1, s3, ell, sind, skey = (float(v) for v in unpack_scalar_theta(gp.theta))
+
+    def kernel(k1: np.ndarray, d2: np.ndarray) -> np.ndarray:
+        return s0 * s0 + s1 * s1 * k1 + s3 * s3 * matern52(d2 / (ell * ell))
+
+    T = gram.k1_tt.shape[0]
+    noise = (sind * sind + 1e-5) * np.eye(T) + skey * skey * crn_mat
+    L = np.linalg.cholesky(kernel(gram.k1_tt, gram.d2_tt) + noise)
+    V = solve_triangular(L, kernel(gram.k1_qt, gram.d2_qt).T, lower=True)
+    mean = V.T @ solve_triangular(L, gp.y_warp, lower=True)
+    return mean, kernel(gram.k1_qq, gram.d2_qq) - V.T @ V
+
+
+def draw_scalar_gp(
+    gp: ScalarGPPosterior, gram: GramBlocks, crn_mat: np.ndarray, n_draws: int, rng: np.random.Generator
+) -> np.ndarray:
+    """``[S, N]`` joint posterior draws at the query sequences, in the units of the observations."""
+    mean, cov = scalar_gp_joint(gp, gram, crn_mat)
+    top = max(float(np.max(np.diag(cov))), 1e-12)
+    for jitter in (1e-6, 1e-4, 1e-2):  # copies of a sequence leave the covariance singular
+        try:
+            L = np.linalg.cholesky(cov + jitter * top * np.eye(len(mean)))
+            break
+        except np.linalg.LinAlgError:
+            if jitter == 1e-2:
+                raise
+    return invert_asinh_warp(mean + rng.standard_normal((n_draws, len(mean))) @ L.T, gp.q50, gp.scale, gp.kappa)

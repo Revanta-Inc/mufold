@@ -1,5 +1,7 @@
 import os
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +15,23 @@ def fp32_reference() -> Iterator[None]:
 
     with autocast(jnp.float32):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _bounded_compiled_code() -> Iterator[None]:
+    """Drop JAX's compiled code before the process runs out of memory maps.
+
+    Every XLA CPU executable holds several. Linux allows a process 65,530, and a worker that reaches the limit fails to
+    compile in whichever test comes next.
+    """
+    yield
+    maps = Path("/proc/self/maps")
+    if "jax" not in sys.modules or not maps.exists():
+        return
+    with maps.open() as lines:
+        crowded = sum(1 for _ in lines) > 30_000
+    if crowded:
+        sys.modules["jax"].clear_caches()
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
