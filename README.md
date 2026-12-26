@@ -237,11 +237,11 @@ from mufold.design import bayesian_optimize
 res = bayesian_optimize(loss, n_steps=60, batch_size=4, key=jax.random.key(0))
 print(res.best_sequence, res.best_loss, len(res.pareto_front))
 
-# Gradient-accelerated adaptive Soft-to-Hard BO on differentiable models (Boltz-2, Mol-1, OpenDDE)
+# Gradient-accelerated Soft-to-Hard BO on differentiable models (Boltz-2, Mol-1, OpenDDE)
 res_grad = bayesian_optimize(loss, n_steps=60, batch_size=4, key=jax.random.key(0), use_gradients=True)
 ```
 
-`bayesian_optimize` accepts any `StructureDesignLoss`, `Combination` (including cross-species `human + cyno` or negative design with `OffTargetIPTM`), `BatchLoss`, or custom callable, and shares `fixed_mask` and `letter_mask` semantics with `batched_simplex_APGM`. Pass `pareto=False` to optimize the scalarized weighted sum as a single objective.
+`bayesian_optimize` accepts any `StructureDesignLoss`, `Combination` (including cross-species `human + cyno` or negative design with `OffTargetIPTM`), `BatchLoss`, or custom callable, and shares `fixed_mask` and `letter_mask` semantics with `batched_simplex_APGM`. Pass `pareto=False` to optimize the scalarized weighted sum as a single objective. With gradients, a Pareto run spends its first fifth on continuous designs, and other runs adapt that length. `BOConfig(soft_frac=0)` stays discrete throughout.
 
 #### Constraints
 

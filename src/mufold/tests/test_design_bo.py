@@ -1558,26 +1558,30 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
     assert prop_src[0, 5] == 11
     assert prop_src[0, 2] == 5
 
-    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True skips soft phase from step 0.
+    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True starts with a fixed soft phase, and
+    #    soft_frac=0.0 keeps every input strictly one-hot from step 0.
     binder_loss = TinyAdapter(
         PLDDTLoss() + BinderTargetContact(),
         evaluation=EvaluationOptions(num_samples=1, batch_size=None),
     )
-    traj_b: list[dict[str, Any]] = []
-    seen_step0: list[np.ndarray] = []
-    res_b = bayesian_optimize(
-        binder_loss,
-        n_steps=6,
-        batch_size=4,
-        key=jax.random.key(3),
-        use_gradients=True,
-        config=_fast_config(enable_layer3_tournament=False),
-        trajectory_fn=lambda m, ev: (traj_b.append(m), seen_step0.append(np.asarray(ev))),
-    )
-    assert res_b.mode == "pareto"
-    assert traj_b[0]["phase"] == "discrete"
-    # All 4 step-0 inputs are strictly one-hot (no wasted soft slots before cancelling).
-    np.testing.assert_allclose(np.max(seen_step0[0], axis=-1), 1.0)
+    for soft_frac, n_soft in ((None, 2), (0.0, 0)):
+        traj_b: list[dict[str, Any]] = []
+        seen_b: list[np.ndarray] = []
+        res_b = bayesian_optimize(
+            binder_loss,
+            n_steps=10,
+            batch_size=4,
+            key=jax.random.key(3),
+            use_gradients=True,
+            config=_fast_config(soft_frac=soft_frac, enable_layer3_tournament=False),
+            trajectory_fn=lambda m, ev, t=traj_b, s=seen_b: (t.append(m), s.append(np.asarray(ev))),
+        )
+        assert res_b.mode == "pareto"
+        assert [m["phase"] for m in traj_b] == ["soft"] * n_soft + ["discrete"] * (11 - n_soft)
+        peaks = np.stack([ev.max(-1).min(-1) for ev in seen_b])  # [step, slot], one for a one-hot design
+        assert (peaks[:n_soft, :3] < 0.99).all()
+        np.testing.assert_allclose(peaks[:n_soft, 3], 1.0)
+        np.testing.assert_allclose(peaks[n_soft:], 1.0)
 
     # 3) Monomer with grad_channel_split=True, soft_frac=0.0 resolves statically to "structured" before step 0,
     #    so step 0 never runs channel-split gradients (which would zero half the slots on a monomer).
