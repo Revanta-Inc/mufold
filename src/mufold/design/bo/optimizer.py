@@ -269,6 +269,8 @@ class BOResult:
     With constraints, the best design is the best feasible one, or the least violating one while none is feasible.
     ``best_loss`` then covers the objectives alone, and ``history_best`` is infinite until a design is feasible.
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
+    On a noisy objective the last two steps repeat the leading designs, and only a design evaluated at least twice can
+    win. ``pareto_front`` points, and the winner of a run that stops before then, may rest on one evaluation.
     """
 
     best_one_hot: jax.Array
@@ -1749,7 +1751,7 @@ class _Runner:
                 metrics["stopped_early"] = (stop or wall_hit) and step < n_steps
             if trajectory_fn is not None:
                 trajectory.append(trajectory_fn(metrics, evaluated))
-            if stop or wall_hit or final_tournament_done or step >= n_steps:
+            if stop or wall_hit or step >= n_steps:
                 break
 
             t_bo0 = time.perf_counter()
@@ -2148,20 +2150,27 @@ class _Runner:
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
             noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
-            if cfg.enable_layer3_tournament and noise_l3 and step == n_steps - 1 and step >= 3:
-                pol_anc = (
-                    self.portfolio.basins[0].anchor
-                    if (self.active_mode == "pareto" and self.portfolio.basins)
-                    else self.tracker.best_raw()[2]
-                )
-                pol_s, _ = self._run_potts(
-                    surr,
-                    jnp.asarray([0], jnp.int32),
-                    jnp.asarray(pol_anc[None], jnp.int32),
-                    jnp.asarray([self.portfolio.rho_min], jnp.float32),
-                )
+            # Constraints get a second round, so that whichever designs replace the failed finalists are checked too.
+            rounds = 2 if self.n_constraints else 1
+            if final_tournament_done or (
+                cfg.enable_layer3_tournament and noise_l3 and step >= max(3, n_steps - rounds)
+            ):
+                polish_cand = None
+                if not final_tournament_done:
+                    pol_anc = (
+                        self.portfolio.basins[0].anchor
+                        if (self.active_mode == "pareto" and self.portfolio.basins)
+                        else self.tracker.best_raw()[2]
+                    )
+                    pol_s, _ = self._run_potts(
+                        surr,
+                        jnp.asarray([0], jnp.int32),
+                        jnp.asarray(pol_anc[None], jnp.int32),
+                        jnp.asarray([self.portfolio.rho_min], jnp.float32),
+                    )
+                    polish_cand = np.asarray(pol_s[0], jnp.int32)
                 self.cur_seqs_pad = self.tracker.build_final_tournament(
-                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
+                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=polish_cand
                 )
                 if self.active_mode == "pareto" and self.portfolio.basins and B >= 2:
                     seen_fin, rpos = {tuple(self.cur_seqs_pad[0, :L].tolist())}, B - 1
@@ -2174,7 +2183,7 @@ class _Runner:
                 self.cur_eval_keys = jnp.broadcast_to(k_fin[None], (B, *k_fin.shape))
                 self.cur_key_ids = np.full(B, self.next_key_id, dtype=np.int32)
                 self.next_key_id += 1
-                final_tournament_done = True
+                final_tournament_done, has_prev_step = True, False
                 bo_overhead_s += time.perf_counter() - t_bo0
                 continue
 
@@ -2201,17 +2210,15 @@ class _Runner:
             bo_overhead_s += time.perf_counter() - t_bo0
 
         self._judge()  # measures violations over the whole history
-        best_loss, _, best_pad = self.tracker.best_raw()
-        best_tokens = best_pad[:L].copy()
-        if final_tournament_done:
-            finalist, score = self.tracker.select_final_winner(
+        # One lucky draw can pass a bound, so after a tournament a constrained winner needs a second evaluation.
+        min_evals = 2 if final_tournament_done and self.n_constraints else 1
+        if final_tournament_done and not self.n_constraints:
+            best_tokens, best_loss = self.tracker.select_final_winner(
                 self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
             )
-            # The finalists share one draw, which can fail the good ones while another design holds up.
-            gap = self.tracker.violation(finalist) - self.tracker.violation(best_tokens)
-            again = np.any(np.all(self.cur_seqs_pad == best_pad, axis=1))
-            if gap < 0.0 or (gap == 0.0 and (again or score <= best_loss + 2.0 * last_sigma_obs)):
-                best_tokens, best_loss = finalist, score
+        else:
+            best_loss, _, best_pad = self.tracker.best_raw(min_evals)
+            best_tokens = best_pad[:L].copy()
 
         pareto_front: tuple[ParetoPoint, ...] = ()
         if self.active_mode == "pareto" and self.T > 0:
@@ -2241,11 +2248,11 @@ class _Runner:
                 )
                 for i in ff
             )
-            if cfg.pareto_select == "knee" and np.any(judged.feasible):
-                front_objs = np.array([pt.objectives for pt in pareto_front], dtype=np.float64)
-                knee_idx = int(np.argmin(utopia_distance(front_objs, *self._objective_bounds())))
-                best_tokens = pareto_front[knee_idx].tokens.copy()
-                best_loss = pareto_front[knee_idx].total
+            checked = [pt for pt in pareto_front if self.tracker.n_evals(self.seqs_hist_pad[pt.eval_idx]) >= min_evals]
+            if cfg.pareto_select == "knee" and np.any(judged.feasible) and checked:
+                front_objs = np.array([pt.objectives for pt in checked], dtype=np.float64)
+                knee = checked[int(np.argmin(utopia_distance(front_objs, *self._objective_bounds())))]
+                best_tokens, best_loss = knee.tokens.copy(), knee.total
 
         return BOResult(
             best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),

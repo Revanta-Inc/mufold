@@ -274,8 +274,7 @@ def test_tracker_holds_a_design_to_its_worst_evaluation():
     tracker.record(seqs[:1], np.array([1.0]), start_idx=3, constraints=(np.array([[0.7, 4.0]]), upper[:1]), **kwargs)
     assert tracker.constraint_values(seqs[0]) == (0.7, 5.0)
     np.testing.assert_array_equal(tracker.best_raw()[2], seqs[1])
-    best, _ = tracker.select_final_winner(seqs, np.array([0.0, 0.0, -9.0]), 0.1)
-    np.testing.assert_array_equal(best, seqs[1])
+    np.testing.assert_array_equal(tracker.best_raw(min_evals=2)[2], seqs[0])
 
 
 # --- inside a step ---
@@ -395,28 +394,32 @@ def test_unreachable_bounds_fall_back_to_the_smallest_violation():
     assert raw[-2 * B :].mean() < raw[: 2 * B].mean() - 2 * raw[: 2 * B].std() / np.sqrt(B)
 
 
-def test_a_tournament_that_fails_every_finalist_still_returns_a_feasible_design():
-    calls, metrics = [], []
+@pytest.mark.parametrize("select", ["total", "knee"])
+@pytest.mark.parametrize("failing_rounds", [1, 2])
+def test_a_constrained_winner_needs_a_second_evaluation(failing_rounds, select):
+    seen = []
 
     def evaluate(x, *, key):
-        calls.append(1)
-        # The finalists share one key, and it is an unlucky one.
-        raw = _distance(x, 3) + (10.0 if len(calls) == 11 else 0.0)
-        y = _distance(x, 0) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key), dtype=np.float64)
-        return TelemetryBatch(total=y, constraint_values=raw[:, None], constraint_upper=np.array([0.95]))
+        seen.append(np.asarray(x).argmax(-1))
+        # The finalists of a round share one key. An unlucky one fails them all, at calls 10 and 11 of 11.
+        raw = _distance(x, 3) + (10.0 if 10 <= len(seen) < 10 + failing_rounds else 0.0)
+        fold, interface = (_distance(x, k) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key)) for k in (0, 1))
+        return TelemetryBatch(
+            total=fold + interface,
+            fold_total=fold,
+            interface_total=interface,
+            constraint_values=raw[:, None],
+            constraint_upper=np.array([0.95]),
+        )
 
-    result = bayesian_optimize(
-        evaluate,
-        length=L,
-        n_steps=10,
-        key=jax.random.key(0),
-        config=_fast(enable_layer3_tournament=True),
-        trajectory_fn=lambda m, _: metrics.append(m),
-    )
-    assert not metrics[-1]["feasible"].any()
-    assert metrics[-1]["n_feasible"] > 0
-    assert result.feasible
-    assert result.constraint_values[0] <= 0.95
+    config = _fast(enable_layer2_verify=False, enable_layer3_tournament=True, pareto_select=select)
+    result = bayesian_optimize(evaluate, length=L, n_steps=10, key=jax.random.key(0), config=config)
+    assert len(seen) == 11
+    assert (np.concatenate(seen) == result.best_tokens).all(-1).sum() >= 2
+    # Designs that passed their only evaluation are left either way, and they never win.
+    assert any(point.feasible for point in result.pareto_front)
+    assert result.feasible == (failing_rounds == 1)
+    assert (result.constraint_values[0] <= 0.95) == result.feasible
 
 
 @pytest.mark.parametrize("shift", [0.0, -5.0])

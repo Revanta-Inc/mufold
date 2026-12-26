@@ -645,8 +645,12 @@ class IncumbentTracker:
     def _raw_rank(self, info: dict[str, Any]) -> tuple[float, float]:
         return self._violation(info), self._score(info)
 
-    def best_raw(self) -> tuple[float, tuple[int, int], np.ndarray]:
-        best_h = min(self.by_hash, key=lambda h: self._raw_rank(self.by_hash[h]))
+    def n_evals(self, seq_pad: np.ndarray) -> int:
+        return len(self.by_hash[seq_hash_pair(seq_pad, self.L)]["ys"])
+
+    def best_raw(self, min_evals: int = 1) -> tuple[float, tuple[int, int], np.ndarray]:
+        checked = [h for h, info in self.by_hash.items() if len(info["ys"]) >= min_evals]
+        best_h = min(checked, key=lambda h: self._raw_rank(self.by_hash[h]))
         return float(np.mean(self.by_hash[best_h]["ys"])), best_h, self.by_hash[best_h]["seq"].copy()
 
     def build_final_tournament(
@@ -689,7 +693,7 @@ class IncumbentTracker:
     def select_final_winner(
         self, finalists_pad: np.ndarray, y_ver: np.ndarray, sigma_obs_raw: float, *, already_recorded: bool = True
     ) -> tuple[np.ndarray, float]:
-        best_rank, best_score, best_seq = (float("inf"), float("inf")), float("inf"), finalists_pad[0].copy()
+        best_score, best_seq = float("inf"), finalists_pad[0].copy()
         for b, yv_raw in enumerate(y_ver):
             seq, yv = finalists_pad[b], float(yv_raw)
             h = seq_hash_pair(seq, self.L)
@@ -701,9 +705,8 @@ class IncumbentTracker:
                 score = (n_u * y_bar + yv) / (n_u + 1.0) if yv <= y_bar + 2.0 * max(sigma_obs_raw, 1e-12) else yv
             else:
                 score = yv
-            rank = (self._violation(self.by_hash[h]) if h in self.by_hash else 0.0, score)
-            if rank < best_rank:
-                best_rank, best_score, best_seq = rank, score, seq.copy()
+            if score < best_score:
+                best_score, best_seq = score, seq.copy()
         return best_seq[: self.L].copy(), best_score
 
 
