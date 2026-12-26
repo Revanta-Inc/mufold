@@ -403,16 +403,17 @@ def test_unreachable_bounds_fall_back_to_the_smallest_violation():
 
 
 @pytest.mark.parametrize("select", ["total", "knee"])
-@pytest.mark.parametrize("failing_calls", [(), (10,), (11,), (10, 11)])
-def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_calls, select):
+@pytest.mark.parametrize(("failing_calls", "noise"), [((), 0.1), ((10,), 0.1), ((11,), 0.1), ((11,), 0.0)])
+def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_calls, noise, select):
     seen, keys = [], []
 
     def evaluate(x, *, key):
         seen.append(np.asarray(x).argmax(-1))
         keys.append(np.asarray(jax.random.key_data(key)))
-        # Call 10 of 11 is the tournament, on one draw for all, and call 11 is the check.
+        # Call 10 of 11 is the tournament, on one draw for all, and call 11 is the check. A noiseless loss skips the
+        # tournament alone, as the constraint may still be noisy.
         raw = _distance(x, 3) + (10.0 if len(seen) in failing_calls else 0.0)
-        fold, interface = (_distance(x, k) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key)) for k in (0, 1))
+        fold, interface = (_distance(x, k) + noise * np.asarray(jax.vmap(jax.random.normal)(key)) for k in (0, 1))
         return TelemetryBatch(
             total=fold + interface,
             fold_total=fold,
@@ -424,7 +425,7 @@ def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_call
     config = _fast(enable_layer2_verify=False, enable_layer3_tournament=True, pareto_select=select)
     result = bayesian_optimize(evaluate, length=L, n_steps=10, key=jax.random.key(0), config=config)
     assert len(seen) == 11
-    assert len(np.unique(keys[-2], axis=0)) == 1
+    assert (len(np.unique(keys[-2], axis=0)) == 1) == (noise > 0.0)
     assert len(np.unique(keys[-1], axis=0)) == B
     np.testing.assert_array_equal(seen[-1], np.repeat(result.best_tokens[None], B, axis=0))
     # Other designs passed their only evaluation, but the claim is about this one.

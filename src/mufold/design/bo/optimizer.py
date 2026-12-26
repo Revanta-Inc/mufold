@@ -269,9 +269,9 @@ class BOResult:
     With constraints, the best design is the best feasible one, or the least violating one while none is feasible.
     ``best_loss`` then covers the objectives alone, and ``history_best`` is infinite until a design is feasible.
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
-    On a noisy objective, a constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That
-    design is the result, and ``feasible`` says whether it met every bound every time. ``pareto_front`` points, and the
-    result of a run that stops early or runs without the tournament, may rest on a single evaluation.
+    A constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That design is the result,
+    and ``feasible`` says whether it met every bound every time. ``pareto_front`` points, and the result of a run that
+    stops early or has ``enable_layer3_tournament`` off, may rest on a single evaluation.
     """
 
     best_one_hot: jax.Array
@@ -2168,16 +2168,17 @@ class _Runner:
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
             noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
-            noisy = cfg.enable_layer3_tournament and step >= 3 and (noise_l3 or final_tournament_done)
-            if noisy and self.n_constraints and step == n_steps - 1:
+            closing = cfg.enable_layer3_tournament and step >= 3
+            if closing and self.n_constraints and step == n_steps - 1:
                 # Feasibility is claimed for one design, on fresh draws. The finalists below all share a draw, which can
-                # pass or fail them together, and a design that sat it out would win by default.
+                # pass or fail them together, and a design that sat it out would win by default. A quiet loss does not
+                # skip this: the constraint can be noisy on its own.
                 self.checked = self._pick_leader(judged)
                 self.cur_seqs_pad, has_prev_step = np.repeat(self.checked[None], B, axis=0), False
                 self._next_keys(False)
                 bo_overhead_s += time.perf_counter() - t_bo0
                 continue
-            if noisy and step == n_steps - (2 if self.n_constraints else 1):
+            if closing and noise_l3 and step == n_steps - (2 if self.n_constraints else 1):
                 pol_anc = (
                     self.portfolio.basins[0].anchor
                     if (self.active_mode == "pareto" and self.portfolio.basins)
