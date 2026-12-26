@@ -645,12 +645,16 @@ class IncumbentTracker:
     def _raw_rank(self, info: dict[str, Any]) -> tuple[float, float]:
         return self._violation(info), self._score(info)
 
-    def n_evals(self, seq_pad: np.ndarray) -> int:
-        return len(self.by_hash[seq_hash_pair(seq_pad, self.L)]["ys"])
+    def leader(self) -> np.ndarray:
+        """The best design, preferring repeated ones: a single evaluation can meet a bound by luck."""
+        best = min(self.by_hash.values(), key=lambda v: (self._violation(v), len(v["ys"]) < 2, self._score(v)))
+        return best["seq"].copy()
 
-    def best_raw(self, min_evals: int = 1) -> tuple[float, tuple[int, int], np.ndarray]:
-        checked = [h for h, info in self.by_hash.items() if len(info["ys"]) >= min_evals]
-        best_h = min(checked, key=lambda h: self._raw_rank(self.by_hash[h]))
+    def mean_loss(self, seq_pad: np.ndarray) -> float:
+        return self._score(self.by_hash[seq_hash_pair(seq_pad, self.L)])
+
+    def best_raw(self) -> tuple[float, tuple[int, int], np.ndarray]:
+        best_h = min(self.by_hash, key=lambda h: self._raw_rank(self.by_hash[h]))
         return float(np.mean(self.by_hash[best_h]["ys"])), best_h, self.by_hash[best_h]["seq"].copy()
 
     def build_final_tournament(

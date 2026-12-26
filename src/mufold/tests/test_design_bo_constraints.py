@@ -267,6 +267,7 @@ def test_tracker_holds_a_design_to_its_worst_evaluation():
     raw = np.array([[0.45, 5.0], [0.4, 21.0], [0.6, 5.0]])
     tracker.record(seqs, np.array([1.0, 0.0, -1.0]), start_idx=0, constraints=(raw, upper), **kwargs)
     assert tracker.best_raw()[0] == 1.0
+    np.testing.assert_array_equal(tracker.leader(), seqs[0])
     assert tracker.violation(seqs[1]) == pytest.approx(0.1)  # 1 over, in units of 10
     assert tracker.violation(seqs[2]) == pytest.approx(1.0)  # 0.1 over, in units of 0.1
 
@@ -274,7 +275,14 @@ def test_tracker_holds_a_design_to_its_worst_evaluation():
     tracker.record(seqs[:1], np.array([1.0]), start_idx=3, constraints=(np.array([[0.7, 4.0]]), upper[:1]), **kwargs)
     assert tracker.constraint_values(seqs[0]) == (0.7, 5.0)
     np.testing.assert_array_equal(tracker.best_raw()[2], seqs[1])
-    np.testing.assert_array_equal(tracker.best_raw(min_evals=2)[2], seqs[0])
+
+    # Among designs within bounds, one that held up twice leads one that scored better once.
+    twice, once = np.full((2, 3), 3, dtype=np.int32), np.full((1, 3), 4, dtype=np.int32)
+    held = np.array([[0.4, 5.0]] * 2)
+    tracker.record(twice, np.array([2.0, 2.0]), start_idx=4, constraints=(held, upper[:2]), **kwargs)
+    tracker.record(once, np.array([1.0]), start_idx=6, constraints=(held[:1], upper[:1]), **kwargs)
+    np.testing.assert_array_equal(tracker.best_raw()[2], once[0])
+    np.testing.assert_array_equal(tracker.leader(), twice[0])
 
 
 # --- inside a step ---
@@ -395,14 +403,15 @@ def test_unreachable_bounds_fall_back_to_the_smallest_violation():
 
 
 @pytest.mark.parametrize("select", ["total", "knee"])
-@pytest.mark.parametrize("failing_rounds", [1, 2])
-def test_a_constrained_winner_needs_a_second_evaluation(failing_rounds, select):
-    seen = []
+@pytest.mark.parametrize("failing_calls", [(), (10,), (11,), (10, 11)])
+def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_calls, select):
+    seen, keys = [], []
 
     def evaluate(x, *, key):
         seen.append(np.asarray(x).argmax(-1))
-        # The finalists of a round share one key. An unlucky one fails them all, at calls 10 and 11 of 11.
-        raw = _distance(x, 3) + (10.0 if 10 <= len(seen) < 10 + failing_rounds else 0.0)
+        keys.append(np.asarray(jax.random.key_data(key)))
+        # Call 10 of 11 is the tournament, on one draw for all, and call 11 is the check.
+        raw = _distance(x, 3) + (10.0 if len(seen) in failing_calls else 0.0)
         fold, interface = (_distance(x, k) + 0.1 * np.asarray(jax.vmap(jax.random.normal)(key)) for k in (0, 1))
         return TelemetryBatch(
             total=fold + interface,
@@ -415,10 +424,12 @@ def test_a_constrained_winner_needs_a_second_evaluation(failing_rounds, select):
     config = _fast(enable_layer2_verify=False, enable_layer3_tournament=True, pareto_select=select)
     result = bayesian_optimize(evaluate, length=L, n_steps=10, key=jax.random.key(0), config=config)
     assert len(seen) == 11
-    assert (np.concatenate(seen) == result.best_tokens).all(-1).sum() >= 2
-    # Designs that passed their only evaluation are left either way, and they never win.
+    assert len(np.unique(keys[-2], axis=0)) == 1
+    assert len(np.unique(keys[-1], axis=0)) == B
+    np.testing.assert_array_equal(seen[-1], np.repeat(result.best_tokens[None], B, axis=0))
+    # Other designs passed their only evaluation, but the claim is about this one.
     assert any(point.feasible for point in result.pareto_front)
-    assert result.feasible == (failing_rounds == 1)
+    assert result.feasible == (11 not in failing_calls)
     assert (result.constraint_values[0] <= 0.95) == result.feasible
 
 

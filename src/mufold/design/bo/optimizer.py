@@ -269,8 +269,9 @@ class BOResult:
     With constraints, the best design is the best feasible one, or the least violating one while none is feasible.
     ``best_loss`` then covers the objectives alone, and ``history_best`` is infinite until a design is feasible.
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
-    On a noisy objective the last two steps repeat the leading designs, and only a design evaluated at least twice can
-    win. ``pareto_front`` points, and the winner of a run that stops before then, may rest on one evaluation.
+    On a noisy objective, a constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That
+    design is the result, and ``feasible`` says whether it met every bound every time. ``pareto_front`` points, and the
+    result of a run that stops early or runs without the tournament, may rest on a single evaluation.
     """
 
     best_one_hot: jax.Array
@@ -671,6 +672,7 @@ class _Runner:
         )
         self.in_soft_phase = self.soft_cont is not None
         self.constraint_gps: list[ScalarGPPosterior] = []
+        self.checked: np.ndarray | None = None  # the constrained winner, once the last step has gone to checking it
         self.next_key_id = self.B
         self.cur_key_ids = np.arange(self.B, dtype=np.int32)
         self.jax_key, k0 = jax.random.split(self.jax_key)
@@ -722,6 +724,22 @@ class _Runner:
         bounds = self._objective_bounds() if self.n_constraints else None
         front, _, _ = self.portfolio.sync_pareto_from_history(self.seqs_hist_pad[: self.T], merits, step, bounds=bounds)
         return front, merits[front].copy()
+
+    def _front_rows(self, judged: _Judgement) -> np.ndarray:
+        """Rows on the frontier of the feasible designs. With none, violation is traded off as one more objective."""
+        objs = self.objs_hist[: self.T, : self.n_objs]
+        if not np.any(judged.feasible):
+            return pareto_front_indices(np.column_stack([objs, judged.violation]))
+        rows = np.flatnonzero(judged.feasible)
+        return rows[pareto_front_indices(objs[rows])]
+
+    def _knee_row(self, rows: np.ndarray) -> int:
+        return int(rows[np.argmin(utopia_distance(self.objs_hist[rows, : self.n_objs], *self._objective_bounds()))])
+
+    def _pick_leader(self, judged: _Judgement) -> np.ndarray:
+        if self.cfg.pareto_select == "knee" and self.active_mode == "pareto" and np.any(judged.feasible):
+            return self.seqs_hist_pad[self._knee_row(self._front_rows(judged))].copy()
+        return self.tracker.leader()
 
     def _compact_history(self, n_rec: int) -> None:
         """Keep top elites (plus Pareto frontier) and most recent rows within the ``T_max`` cap."""
@@ -2150,27 +2168,29 @@ class _Runner:
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
             noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
-            # Constraints get a second round, so that whichever designs replace the failed finalists are checked too.
-            rounds = 2 if self.n_constraints else 1
-            if final_tournament_done or (
-                cfg.enable_layer3_tournament and noise_l3 and step >= max(3, n_steps - rounds)
-            ):
-                polish_cand = None
-                if not final_tournament_done:
-                    pol_anc = (
-                        self.portfolio.basins[0].anchor
-                        if (self.active_mode == "pareto" and self.portfolio.basins)
-                        else self.tracker.best_raw()[2]
-                    )
-                    pol_s, _ = self._run_potts(
-                        surr,
-                        jnp.asarray([0], jnp.int32),
-                        jnp.asarray(pol_anc[None], jnp.int32),
-                        jnp.asarray([self.portfolio.rho_min], jnp.float32),
-                    )
-                    polish_cand = np.asarray(pol_s[0], jnp.int32)
+            noisy = cfg.enable_layer3_tournament and step >= 3 and (noise_l3 or final_tournament_done)
+            if noisy and self.n_constraints and step == n_steps - 1:
+                # Feasibility is claimed for one design, on fresh draws. The finalists below all share a draw, which can
+                # pass or fail them together, and a design that sat it out would win by default.
+                self.checked = self._pick_leader(judged)
+                self.cur_seqs_pad, has_prev_step = np.repeat(self.checked[None], B, axis=0), False
+                self._next_keys(False)
+                bo_overhead_s += time.perf_counter() - t_bo0
+                continue
+            if noisy and step == n_steps - (2 if self.n_constraints else 1):
+                pol_anc = (
+                    self.portfolio.basins[0].anchor
+                    if (self.active_mode == "pareto" and self.portfolio.basins)
+                    else self.tracker.best_raw()[2]
+                )
+                pol_s, _ = self._run_potts(
+                    surr,
+                    jnp.asarray([0], jnp.int32),
+                    jnp.asarray(pol_anc[None], jnp.int32),
+                    jnp.asarray([self.portfolio.rho_min], jnp.float32),
+                )
                 self.cur_seqs_pad = self.tracker.build_final_tournament(
-                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=polish_cand
+                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
                 )
                 if self.active_mode == "pareto" and self.portfolio.basins and B >= 2:
                     seen_fin, rpos = {tuple(self.cur_seqs_pad[0, :L].tolist())}, B - 1
@@ -2210,26 +2230,20 @@ class _Runner:
             bo_overhead_s += time.perf_counter() - t_bo0
 
         self._judge()  # measures violations over the whole history
-        # One lucky draw can pass a bound, so after a tournament a constrained winner needs a second evaluation.
-        min_evals = 2 if final_tournament_done and self.n_constraints else 1
-        if final_tournament_done and not self.n_constraints:
+        if self.checked is not None:
+            best_tokens, best_loss = self.checked[:L].copy(), self.tracker.mean_loss(self.checked)
+        elif final_tournament_done and not self.n_constraints:
             best_tokens, best_loss = self.tracker.select_final_winner(
                 self.cur_seqs_pad, self.y_tot_hist[self.T - B : self.T], last_sigma_obs
             )
         else:
-            best_loss, _, best_pad = self.tracker.best_raw(min_evals)
+            best_loss, _, best_pad = self.tracker.best_raw()
             best_tokens = best_pad[:L].copy()
 
         pareto_front: tuple[ParetoPoint, ...] = ()
         if self.active_mode == "pareto" and self.T > 0:
             judged = self._judge()
-            objs = self.objs_hist[: self.T, : self.n_objs]
-            if np.any(judged.feasible):
-                candidates = np.flatnonzero(judged.feasible)
-                ff = candidates[pareto_front_indices(objs[candidates])]
-            else:
-                # Nothing is feasible: trade violation off as one more objective.
-                ff = pareto_front_indices(np.column_stack([objs, judged.violation]))
+            objs, ff = self.objs_hist[: self.T, : self.n_objs], self._front_rows(judged)
             ff = ff[
                 np.argsort(
                     self.objs_hist[ff, 1]
@@ -2248,11 +2262,9 @@ class _Runner:
                 )
                 for i in ff
             )
-            checked = [pt for pt in pareto_front if self.tracker.n_evals(self.seqs_hist_pad[pt.eval_idx]) >= min_evals]
-            if cfg.pareto_select == "knee" and np.any(judged.feasible) and checked:
-                front_objs = np.array([pt.objectives for pt in checked], dtype=np.float64)
-                knee = checked[int(np.argmin(utopia_distance(front_objs, *self._objective_bounds())))]
-                best_tokens, best_loss = knee.tokens.copy(), knee.total
+            if cfg.pareto_select == "knee" and np.any(judged.feasible) and self.checked is None:
+                knee = self._knee_row(ff)
+                best_tokens, best_loss = self.seqs_hist_pad[knee, :L].copy(), float(self.y_tot_hist[knee])
 
         return BOResult(
             best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),
