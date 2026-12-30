@@ -271,6 +271,39 @@ def test_select_batch_caps_group_picks_and_falls_back_when_uncapped_exhausted():
     assert {3, 4}.issubset(picks4)
 
 
+def test_qlognehvi_preserves_variance_when_dominated_and_diversifies_correlated_constraints():
+    # 1) Dominated candidates with identical mean (0.8, 0.8) behind front (0.4, 0.4): higher variance must win!
+    rng = np.random.default_rng(7)
+    S = 64
+    front = np.full((S, 1, 2), 0.4)
+    cands = np.full((S, 2, 2), 0.8)
+    z = rng.standard_normal((S, 2))
+    z -= z.mean(axis=0, keepdims=True)
+    cands[:, 0] += 0.01 * z  # tiny variance
+    cands[:, 1] += 0.15 * z  # larger variance (same mean)
+    picks, scores = select_batch(cands, front, None, eligible=np.ones(2, bool), n_select=1, rng=rng)
+    assert picks == [1]
+    assert scores[1] > scores[0]
+
+    # 2) Correlated constraints + joint draws: candidates 0 and 1 are identical objectives and 0.99-correlated
+    #    constraints (50% feasible); candidate 2 has slightly worse objective but independent constraint.
+    #    Once 0 is picked, 1 only wins in the draws where 0 already joined the front, so 2 must win pick #2.
+    cands_c = np.repeat(np.array([[[0.2, 0.2], [0.2, 0.2], [0.25, 0.25]]]), S, axis=0)
+    front_c = np.full((S, 1, 2), 0.9)
+    cov_c = np.array([[[1.0, 0.99, 0.0], [0.99, 1.0, 0.0], [0.0, 0.0, 1.0]]])
+    post_c = ConstraintPosterior(np.array([[0.0, 0.0, 0.0]]), cov_c, np.array([1e-4]), np.zeros(1))
+    picks_c, _ = select_batch(cands_c, front_c, post_c, eligible=np.ones(3, bool), n_select=2, rng=rng)
+    assert picks_c[0] in (0, 1) and picks_c[1] == 2
+
+    # 3) SCBO violation qLogNEI ranks smaller violation first even far above an unreachable bound.
+    mean_v = np.array([[5.0, 3.0, 4.0, 6.0]])  # incumbent 0 has violation 5; pool [1,2,3] have violations 3,4,6
+    post_v = ConstraintPosterior(mean_v, np.eye(4)[None] * 0.25, np.array([1e-4]), np.zeros(1))
+    picks_v, _ = select_batch(
+        None, None, post_v, eligible=np.ones(3, bool), n_select=2, rng=rng, n_inc=1, n_draws=64
+    )
+    assert picks_v == [0, 1]
+
+
 # --- feasibility bookkeeping ---
 
 

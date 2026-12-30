@@ -16,9 +16,8 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import solve_triangular
 from scipy.optimize import minimize
-from scipy.special import ndtri
-from scipy.stats.qmc import Sobol
 
+from .acquisition import _qmc_antithetic_normals
 from .basis import (
     AABasis,
     asinh_warp,
@@ -366,25 +365,6 @@ def scalar_gp_joint(gp: ScalarGPPosterior, gram: GramBlocks, crn_mat: np.ndarray
     V = solve_triangular(L, kernel(gram.k1_qt, gram.d2_qt).T, lower=True)
     mean = V.T @ solve_triangular(L, gp.y_warp, lower=True)
     return mean, kernel(gram.k1_qq, gram.d2_qq) - V.T @ V
-
-
-def _qmc_antithetic_normals(n_draws: int, dim: int, rng: np.random.Generator, *, max_qmc_dim: int = 32) -> np.ndarray:
-    """Sobol QMC normals on leading variance modes + antithetic normals on tail modes."""
-    if dim == 0 or n_draws == 0:
-        return np.zeros((n_draws, dim), dtype=np.float64)
-    q_dim = min(dim, max_qmc_dim)
-    m = int(np.ceil(np.log2(max(n_draws, 1))))
-    u = Sobol(q_dim, scramble=True, seed=rng).random_base2(m)[:n_draws]
-    z_qmc = ndtri(np.clip(u, 1e-6, 1.0 - 1e-6))
-    if q_dim == dim:
-        return z_qmc
-    rem = dim - q_dim
-    half = n_draws // 2
-    z_half = rng.standard_normal((half, rem))
-    parts = [z_half, -z_half]
-    if n_draws % 2:
-        parts.append(rng.standard_normal((1, rem)))
-    return np.concatenate([z_qmc, np.concatenate(parts, axis=0)], axis=1)
 
 
 def draw_scalar_gp(

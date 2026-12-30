@@ -106,7 +106,6 @@ __all__ = ["BOConfig", "BOResult", "bayesian_optimize"]
 _N_INCUMBENTS = 48  # incumbents nearest the front, which improvement is measured against
 _N_WAVES = 3  # Potts-Gibbs waves per step; each pairs the posterior draws with another basin
 _MC_FEATURES = 256
-_REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spreads of the metric
 
 # Internal surrogate & solver defaults (derived sizes like D_adj=2*_D_MAX, C_max=D_adj+1 are computed from these).
 _D_MAX = 8
@@ -1400,23 +1399,6 @@ class _Runner:
         )
         return np.concatenate([*pools, scouts]), np.concatenate([*origins, np.full(len(scouts), -1)])
 
-    def _reachable_bounds(self, judged: _Judgement) -> np.ndarray:
-        """Bounds no further than ``_REACH`` below the least violating design, in each GP's warped units.
-
-        Against a bound far below every prediction, the probability of meeting it only rewards uncertainty.
-        """
-        best = int(np.argmin(judged.merit))
-        margin = self.constraint_raw_hist[best] - self.constraint_upper_hist[best]
-        return np.array(
-            [
-                max(
-                    float(apply_asinh_warp(0.0, gp.q50, gp.scale, gp.kappa)),
-                    float(apply_asinh_warp(margin[k], gp.q50, gp.scale, gp.kappa)) - _REACH,
-                )
-                for k, gp in enumerate(self.constraint_gps)
-            ]
-        )
-
     def _incumbents(self, judged: _Judgement, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Unique feasible designs nearest the front: ``(rep_rows, mean_targets)``."""
         by_hash: dict[tuple[int, int], list[int]] = {}
@@ -1440,7 +1422,7 @@ class _Runner:
         n_select: int,
         scouts: np.ndarray | None = None,
     ) -> tuple[list[int], np.ndarray]:
-        """Pick ``n_select`` of ``pool`` by feasibility-weighted improvement, with every candidate's score."""
+        """Pick ``n_select`` of ``pool`` by qLogNEI / qLogNEHVI with joint correlated constraints."""
         pareto = self.active_mode == "pareto"
         targets = self.objs_hist[: self.T, : self.n_objs] if pareto else self.y_tot_hist[: self.T, None]
         if pareto:
@@ -1451,9 +1433,26 @@ class _Runner:
         lo, scale, ref = compute_objective_scales(targets)
         active = np.flatnonzero(scale > 1e-10 * max(float(np.max(scale)), 1e-300))
         if not np.any(judged.feasible) or (len(active) == 0 and self.constraint_gps):
+            if not np.any(judged.feasible) and self.constraint_gps:
+                # SCBO violation qLogNEI over the least-violating unique designs and the candidate pool.
+                by_h: dict[tuple[int, int], int] = {}
+                for t in np.argsort(judged.violation, kind="stable"):
+                    by_h.setdefault(seq_hash_pair(self.seqs_hist_pad[int(t)], self.L), int(t))
+                    if len(by_h) >= 8:
+                        break
+                inc_rows = np.fromiter(by_h.values(), dtype=np.int64)
+                constraints = self._constraint_posterior(np.concatenate([self.seqs_hist_pad[inc_rows], pool]))
+                return select_batch(
+                    None,
+                    None,
+                    constraints,
+                    eligible=eligible,
+                    n_select=n_select,
+                    rng=self.rng,
+                    n_inc=len(inc_rows),
+                    n_draws=self._n_mc_samples,
+                )
             constraints = self._constraint_posterior(pool)
-            if constraints is not None and not np.any(judged.feasible):
-                constraints = replace(constraints, upper=self._reachable_bounds(judged))
             return select_batch(None, None, constraints, eligible=eligible, n_select=n_select, rng=self.rng)
 
         rows, inc_targets = self._incumbents(judged, targets)
@@ -1480,7 +1479,12 @@ class _Runner:
         denom = np.maximum(ref - lo, 1e-300)[:, None]
         inc_norm = np.moveaxis(((inc_draws - lo[:, None]) / denom)[:, active], 1, 2)
         pool_norm = np.moveaxis(((pool_draws - lo[:, None]) / denom)[:, active], 1, 2)
-        constraints = self._constraint_posterior(pool)
+        # Joint constraint posterior over [unique incumbents, pool] so noisy incumbents and candidates share draws.
+        constraints = (
+            self._constraint_posterior(np.concatenate([self.seqs_hist_pad[rows], pool]))
+            if self.constraint_gps
+            else None
+        )
         max_scouts = max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
         return select_batch(
             pool_norm,

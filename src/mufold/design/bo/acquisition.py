@@ -1,9 +1,10 @@
-"""Greedy batch selection from a discrete candidate pool by feasibility-weighted Monte Carlo improvement.
+"""Greedy batch selection by log-space Monte Carlo improvement (qLogNEI / qLogNEHVI) and joint constraints.
 
-Objectives enter as joint posterior draws over the pool and the incumbents, normalized so that improvement is
-measured below ``1`` on every axis: hypervolume for ``M >= 2`` (qEHVI) and the plain gap for ``M = 1`` (qEI).
-Constraints enter as Gaussian posteriors, whose feasibility is summed in log space so that a pool far from feasible
-is still ranked.
+Objectives enter as joint posterior draws over the pool and incumbents, normalized so improvement is measured below
+``1`` on every axis: exact 2D box decomposition for ``M = 2``, Sobol QMC probes for ``M >= 3``, and the plain gap for
+``M = 1``, all evaluated smoothly in log space so dominated regions still retain posterior variance. Constraints enter
+as joint Gaussian posteriors sampled jointly across incumbents and candidates (correlated feasibility per draw), or
+ranked by SCBO violation qLogNEI while no feasible design has been found.
 """
 
 from __future__ import annotations
@@ -11,18 +12,44 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.special import log_ndtr
+from scipy.special import log_ndtr, logsumexp, ndtri
 from scipy.stats.qmc import Sobol
 
 __all__ = ["ConstraintPosterior", "hypervolume_improvement", "select_batch"]
 
-# Ranks candidates by their distance to the front where no draw improves on it.
-_TIE_BREAK = 1e-6
+_TAU_HVI = 1e-2  # smooth log-softplus temperature for qLogNEI / qLogNEHVI (in normalized objective units)
+_TAU_CON = 5e-2  # smooth log-sigmoid temperature for constraint feasibility (in warped GP units)
+
+
+def _qmc_antithetic_normals(n_draws: int, dim: int, rng: np.random.Generator, *, max_qmc_dim: int = 32) -> np.ndarray:
+    """Sobol QMC normals on leading variance modes + antithetic normals on tail modes."""
+    if dim == 0 or n_draws == 0:
+        return np.zeros((n_draws, dim), dtype=np.float64)
+    q_dim = min(dim, max_qmc_dim)
+    m = int(np.ceil(np.log2(max(n_draws, 1))))
+    u = Sobol(q_dim, scramble=True, seed=rng).random_base2(m)[:n_draws]
+    z_qmc = ndtri(np.clip(u, 1e-6, 1.0 - 1e-6))
+    if q_dim == dim:
+        return z_qmc
+    rem = dim - q_dim
+    half = n_draws // 2
+    z_half = rng.standard_normal((half, rem))
+    parts = [z_half, -z_half]
+    if n_draws % 2:
+        parts.append(rng.standard_normal((1, rem)))
+    return np.concatenate([z_qmc, np.concatenate(parts, axis=0)], axis=1)
+
+
+def _log_softplus(x: np.ndarray, tau: float = _TAU_HVI) -> np.ndarray:
+    """Stable ``log(tau * log(1 + exp(x / tau)))``; linear in ``x`` for ``x << 0`` so it never underflows."""
+    z = np.clip(x / tau, -1e100, 1e100)
+    mid = np.log(tau) + np.log(np.maximum(np.logaddexp(0.0, np.clip(z, -30.0, 30.0)), 1e-300))
+    return np.where(z > 30.0, np.log(np.maximum(x, 1e-300)), np.where(z < -30.0, np.log(tau) + z, mid))
 
 
 @dataclass
 class ConstraintPosterior:
-    """Independent Gaussian posteriors of ``K`` constraint metrics over ``P`` candidates; feasible at ``<= upper``."""
+    """Independent Gaussian posteriors of ``K`` constraint metrics over ``P`` designs; feasible at ``<= upper``."""
 
     mean: np.ndarray  # [K, P]
     cov: np.ndarray  # [K, P, P]
@@ -37,6 +64,21 @@ class ConstraintPosterior:
     def log_feasible(self) -> np.ndarray:
         """Log probability ``[P]`` that an evaluation meets all of them."""
         return self.log_met().sum(axis=0)
+
+    def sample_joint(self, n_draws: int, rng: np.random.Generator) -> np.ndarray:
+        """Draw ``[S, K, P]`` joint latent samples across all designs using descending-eigenvalue QMC."""
+        K, P = self.mean.shape
+        out = np.empty((n_draws, K, P), dtype=np.float64)
+        for k in range(K):
+            vals, vecs = np.linalg.eigh(0.5 * (self.cov[k] + self.cov[k].T))
+            top = max(float(vals[-1]) if len(vals) else 0.0, 1e-12)
+            keep = np.flatnonzero(vals > 1e-10 * top)[::-1]
+            if len(keep) == 0:
+                out[:, k, :] = self.mean[k][None, :]
+            else:
+                z = _qmc_antithetic_normals(n_draws, len(keep), rng)
+                out[:, k, :] = self.mean[k] + (z * np.sqrt(vals[keep])) @ vecs[:, keep].T
+        return out
 
     def believe(self, j: int) -> ConstraintPosterior:
         """Condition on candidate ``j`` landing on its mean, or on its bounds where that would make it feasible.
@@ -103,10 +145,54 @@ def hypervolume_improvement(
     return np.mean(_dominated(candidates, probes) & open_probes[:, None], axis=-1)
 
 
-def _front_margin(candidates: np.ndarray, front: np.ndarray) -> np.ndarray:
-    """How far each candidate mean ``[P, M]`` clears the front ``[N, M]``; negative when dominated or out of the box."""
-    clears_front = np.min(np.max(front[None] - candidates[:, None], axis=-1), axis=1)
-    return np.minimum(clears_front, np.min(1.0 - candidates, axis=1))
+def _log_hvi_2d(candidates: np.ndarray, front: np.ndarray, tau: float = _TAU_HVI) -> np.ndarray:
+    """Smooth log-space ``[S, P]`` 2D hypervolume improvement below ``(1, 1)`` (qLogNEHVI)."""
+    order = np.argsort(front[..., 0], axis=1)
+    x = np.minimum(np.take_along_axis(front[..., 0], order, axis=1), 1.0)
+    y = np.minimum.accumulate(np.minimum(np.take_along_axis(front[..., 1], order, axis=1), 1.0), axis=1)
+    ends = np.full((front.shape[0], 1), 1.0)
+    left = np.concatenate([np.full_like(ends, -np.inf), x], axis=1)
+    right = np.concatenate([x, ends], axis=1)
+    ceiling = np.concatenate([ends, y], axis=1)
+    valid = right > left + 1e-12
+    w_raw = right[:, None, :] - np.maximum(left[:, None, :], candidates[..., 0, None])
+    h_raw = ceiling[:, None, :] - candidates[..., 1, None]
+    log_area = _log_softplus(w_raw, tau) + _log_softplus(h_raw, tau)
+    log_area = np.where(valid[:, None, :], log_area, -np.inf)
+    return logsumexp(log_area, axis=-1)
+
+
+def _log_hvi_nd(
+    candidates: np.ndarray,
+    front: np.ndarray,
+    covered: np.ndarray,
+    open_probes: np.ndarray,
+    tau: float = _TAU_HVI,
+) -> np.ndarray:
+    """Smooth log-space ``[S, P]`` hypervolume improvement for ``M >= 3`` via Sobol probes + per-draw fallback."""
+    S, P, _ = candidates.shape
+    n_probes = max(open_probes.shape[1], 1)
+    hvi = np.mean(covered & open_probes[:, None], axis=-1)  # [S, P]
+    need = hvi <= 0.0
+    out = np.where(need, 0.0, np.log(np.maximum(hvi, 1e-300)))
+    if np.any(need):
+        # Compute per-draw front clearance only for draws/candidates that missed every open probe.
+        log_z = np.log(float(n_probes))
+        for s in range(S):
+            miss = np.flatnonzero(need[s])
+            if not len(miss):
+                continue
+            c_s = candidates[s, miss]  # [p_miss, M]
+            f_s = front[s]  # [N, M]
+            in_box = np.min(1.0 - c_s, axis=1)
+            fin = np.all(np.isfinite(f_s), axis=1)
+            if np.any(fin):
+                clears = np.min(np.max(f_s[fin][None] - c_s[:, None], axis=-1), axis=1)
+                margin = np.minimum(clears, in_box)
+            else:
+                margin = in_box
+            out[s, miss] = _log_softplus(margin, tau) - log_z
+    return out
 
 
 def _best(score: np.ndarray, open_: np.ndarray) -> int:
@@ -129,6 +215,33 @@ def _select_feasible_first(
     return picks, first
 
 
+def _select_min_violation(
+    constraints: ConstraintPosterior,
+    eligible: np.ndarray,
+    n_select: int,
+    *,
+    n_inc: int,
+    n_draws: int,
+    rng: np.random.Generator,
+) -> tuple[list[int], np.ndarray]:
+    """SCBO-style batch qLogNEI minimizing total constraint violation over joint posterior draws."""
+    P = constraints.mean.shape[1] - n_inc
+    c_draws = constraints.sample_joint(n_draws, rng)  # [S, K, n_inc + P]
+    viol = np.sum(np.maximum(c_draws - constraints.upper[None, :, None], 0.0), axis=1)  # [S, n_inc + P]
+    v_best = np.min(viol[:, :n_inc], axis=1)  # [S]
+    v_pool = viol[:, n_inc:]  # [S, P]
+    log_s = np.log(float(n_draws))
+    open_, picks, first = eligible.copy(), [], np.zeros(P)
+    for _ in range(min(n_select, int(eligible.sum()))):
+        score = logsumexp(_log_softplus(v_best[:, None] - v_pool, _TAU_HVI), axis=0) - log_s
+        first = score if not picks else first
+        j = _best(score, open_)
+        picks.append(j)
+        open_[j] = False
+        v_best = np.minimum(v_best, v_pool[:, j])
+    return picks, first
+
+
 def select_batch(
     candidates: np.ndarray | None,  # [S, P, M] normalized draws
     front: np.ndarray | None,  # [S, N, M] draws at the feasible incumbents, on the same axes
@@ -140,34 +253,55 @@ def select_batch(
     n_probes: int = 512,
     capped: np.ndarray | None = None,  # bool[P] optional group limited to at most max_capped picks
     max_capped: int | None = None,
+    n_inc: int = 0,  # leading incumbent rows in constraints when candidates is None (SCBO violation qLogNEI)
+    n_draws: int = 64,
 ) -> tuple[list[int], np.ndarray]:
-    """Greedily pick ``n_select`` candidates; also returns every candidate's log score ``[P]`` for the first pick.
+    """Greedily pick ``n_select`` candidates by qLogNEI / qLogNEHVI with joint correlated constraints.
 
-    A candidate scores the improvement it adds to the front and the picks before it, times its probability of being
-    feasible. Without objectives, or with no feasible incumbent (``front`` is None), that probability is the score.
+    Returns ``(picks, first_pick_log_scores[P])``. When ``candidates`` or ``front`` is None, ranks by SCBO violation
+    qLogNEI if ``n_inc > 0`` else by joint log feasibility probability.
     """
     if candidates is None or front is None:
         if constraints is None:
             raise ValueError("a pool without objectives needs constraints to rank it")
+        if n_inc > 0:
+            return _select_min_violation(constraints, eligible, n_select, n_inc=n_inc, n_draws=n_draws, rng=rng)
         return _select_feasible_first(constraints, eligible, n_select)
 
     S, P, M = candidates.shape
+    N = front.shape[1]
+    c_pool: np.ndarray | None = None
+    log_feas_s = np.zeros((S, P), dtype=np.float64)
+    if constraints is not None:
+        c_draws = constraints.sample_joint(S, rng)  # [S, K, P_c]
+        upper = constraints.upper[None, :, None]
+        if c_draws.shape[2] == N + P:
+            # Drop incumbents that violate any constraint in draw s (exact noisy-incumbent qLogNEHVI).
+            inc_ok = np.all(c_draws[:, :, :N] <= upper, axis=1)  # [S, N]
+            front = np.where(inc_ok[:, :, None], front, np.inf)
+            c_pool = c_draws[:, :, N:]
+        else:
+            c_pool = c_draws
+        z_c = np.clip((c_pool - upper) / _TAU_CON, -1e100, 1e100)
+        log_feas_s = -np.sum(np.logaddexp(0.0, z_c), axis=1)  # [S, P]
+
     probes = _probes(candidates[:, eligible], front, n_probes, rng) if M >= 3 and np.any(eligible) else None
-    mean, front_mean = candidates.mean(axis=0), front.mean(axis=0)
     covered = None if probes is None else _dominated(candidates, probes)
     open_probes = None if probes is None else ~_dominated(front, probes).any(axis=1)
+    log_s = np.log(float(S))
 
     open_, picks, first, n_capped = eligible.copy(), [], np.zeros(P), 0
     for _ in range(min(n_select, int(eligible.sum()))):
-        log_feasible = np.zeros(P) if constraints is None else constraints.log_feasible()
-        if covered is None:
-            improvement = hypervolume_improvement(candidates, front).mean(axis=0)
+        if M == 1:
+            best = np.minimum(front[..., 0].min(axis=1, initial=1.0), 1.0)
+            log_hvi = _log_softplus(best[:, None] - candidates[..., 0], _TAU_HVI)
+        elif M == 2:
+            log_hvi = _log_hvi_2d(candidates, front, _TAU_HVI)
         else:
-            assert open_probes is not None
-            improvement = np.mean(covered & open_probes[:, None], axis=(0, 2))
-        margin = _front_margin(mean, front_mean)
-        tie = _TIE_BREAK * np.exp(np.clip(margin / 0.2, -300.0, 20.0))
-        score = np.log(improvement + tie) + log_feasible
+            assert covered is not None and open_probes is not None
+            log_hvi = _log_hvi_nd(candidates, front, covered, open_probes, _TAU_HVI)
+
+        score = logsumexp(log_hvi + log_feas_s, axis=0) - log_s
         first = score if not picks else first
         if capped is not None and max_capped is not None and n_capped >= max_capped:
             pool_open = open_ & ~capped
@@ -180,16 +314,14 @@ def select_batch(
         open_[j] = False
         if capped is not None and bool(capped[j]):
             n_capped += 1
-        # The pick joins the front only in the draws where it turns out feasible, and conditions
-        # subsequent correlated candidates on its constraint outcome.
-        lands = np.log(rng.random(S)) < log_feasible[j]
+        # Correlated feasibility indicator: pick j joins draw s's front iff j is feasible in draw s.
+        lands = (
+            np.all(c_pool[:, :, j] <= constraints.upper[None, :], axis=1)
+            if (c_pool is not None and constraints is not None)
+            else np.ones(S, dtype=bool)
+        )
         point = np.where(lands[:, None], candidates[:, j], np.inf)
-        if covered is None:
-            front = np.concatenate([front, point[:, None]], axis=1)
-        else:
-            assert open_probes is not None
+        front = np.concatenate([front, point[:, None]], axis=1)
+        if covered is not None and open_probes is not None:
             open_probes &= ~(covered[:, j] & lands[:, None])
-        front_mean = np.vstack([front_mean, mean[j]])
-        if constraints is not None:
-            constraints = constraints.believe(j)
     return picks, first
