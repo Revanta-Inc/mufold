@@ -273,7 +273,6 @@ class _StepSurrogate:
     pred_std_raw_tr: np.ndarray
     sigma_obs_tot: float
     h_ch_mean: list[np.ndarray] = field(default_factory=list)
-    sigma_obs_iface: float | None = None
     # Draws [S, N] of each additive part at a query, with the objective it belongs to (None: shared by all of them).
     parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = field(default_factory=list)
     # Constraint-only 1-body delta and count of trailing global constraint terms (for SCBO wave bracketing).
@@ -669,8 +668,8 @@ class _Runner:
     def _merit_objs(self, judged: _Judgement) -> np.ndarray:
         return constrained_merit(self.objs_hist[: self.T, : self.n_objs], judged.violation)
 
-    def _sync_pareto(self, judged: _Judgement, step: int) -> tuple[np.ndarray, np.ndarray]:
-        """Refresh the frontier and its basins; returns ``(front rows, their merits)``."""
+    def _sync_pareto(self, judged: _Judgement, step: int) -> list[tuple[int, int]]:
+        """Refresh the frontier and its basins; returns sequence hashes of the current front."""
         merits = self._merit_objs(judged)
         bounds = self._objective_bounds() if self.n_constraints else None
         bridge_idx: int | None = None
@@ -694,7 +693,7 @@ class _Runner:
             bounds=bounds,
             bridge_idx=bridge_idx,
         )
-        return front, merits[front].copy()
+        return [seq_hash_pair(self.seqs_hist_pad[int(i)], self.L) for i in front]
 
     def _aggregated_history(
         self, judged: _Judgement
@@ -1108,7 +1107,7 @@ class _Runner:
         h_all = jnp.zeros((B, self.L_pad, 20), jnp.float32)
         j_all = jnp.zeros((B, self.L_pad, self._D_adj, 20, 20), jnp.float32)
         pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
-        sig_sq, sig_if = 0.0, None
+        sig_sq = 0.0
         h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
         g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
@@ -1146,6 +1145,7 @@ class _Runner:
                     n_steps=self._lml_init_steps if step <= 2 else self._lml_steps,
                     site_het=site_het_j,
                     multi_start=(step <= 4 or step % 4 == 0),
+                    n_free=len(self.free_idx),
                 )
 
             ch = self._sample_channel(
@@ -1190,8 +1190,6 @@ class _Runner:
                 * float(np.sqrt(ch["s_gind"] ** 2 + ch["s_gkey"] ** 2 + (ch["s_loc"] ** 2) / max(L, 1)))
                 * (1.0 if self.loss_is_mean else L)
             )
-            if c == (1 if self.pareto_has_fold else 0):
-                sig_if = sig_c
             sig_sq += sig_c * sig_c
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
@@ -1217,7 +1215,6 @@ class _Runner:
 
         lml_extra = self._lml_steps if (step <= 2 or step % _FIT_EVERY == 0) else 0
         if self.active_mode == "pareto":
-            if_c_idx = 1 if self.pareto_has_fold else 0
             for c in range(n_ch):
                 dec_c = agg(y_ch_fit[c], axis=1) + (
                     np.mean(y_if_valid, axis=1) if (c == 0 and self.pareto_has_fold and y_if_valid is not None) else 0.0
@@ -1240,8 +1237,6 @@ class _Runner:
                 w_b = None if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
                 parts.append((c, self._scalar_part(ex_c)))
                 _accum_scalar(ex_c, w_b)
-                if c == if_c_idx:
-                    sig_if = float(np.sqrt((sig_if or 0.0) ** 2 + ex_c.obs_noise_raw**2))
             extra = y_tot_fit - np.sum(objs_cur, axis=1)
             if y_if_valid is not None and not self.pareto_has_fold:
                 extra = extra - np.mean(y_if_valid, axis=1)
@@ -1270,7 +1265,7 @@ class _Runner:
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, self._n_rff)
-        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, h_ch_mean, sig_if, parts)
+        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, h_ch_mean, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
@@ -1301,7 +1296,7 @@ class _Runner:
         """Fit an independent GP to each constraint's raw margin ``raw - upper``."""
         state = self.state
         while len(state.thetas_constraint) < self.n_constraints:
-            state.thetas_constraint.append(_SurrogateState().theta_scalar)
+            state.thetas_constraint.append(SCALAR_THETA_INIT)
         lml_steps = self._lml_init_steps if step <= 2 else self._lml_steps
         margins = self.constraint_raw_hist[: self.T] - self.constraint_upper_hist[: self.T]
         self.constraint_gps = [
@@ -1323,10 +1318,23 @@ class _Runner:
             return None
         gram = self._gram(self._site_features(seqs_pad))
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
-        means, covs = zip(*(scalar_gp_joint(gp, gram, crn) for gp in self.constraint_gps), strict=True)
-        noise = [sum(float(v) ** 2 for v in unpack_scalar_theta(gp.theta)[4:]) for gp in self.constraint_gps]
-        # The warp is monotone, so the bound moves with the metric.
-        upper = [apply_asinh_warp(0.0, gp.q50, gp.scale, gp.kappa) for gp in self.constraint_gps]
+        N = len(seqs_pad)
+        means, covs, noise, upper = [], [], [], []
+        for gp in self.constraint_gps:
+            if np.ptp(gp.y_warp) == 0.0:
+                # Constant margin so far: emit exact zero-variance constant so prior noise and 1/1e-12 warp
+                # scaling cannot corrupt SCBO violation qLogNEI or feasible-first ranking.
+                means.append(np.zeros(N, dtype=np.float64))
+                covs.append(np.zeros((N, N), dtype=np.float64))
+                noise.append(0.0)
+                upper.append(1.0 if gp.q50 <= 0.0 else -1.0)
+            else:
+                m, c = scalar_gp_joint(gp, gram, crn)
+                means.append(m)
+                covs.append(c)
+                noise.append(sum(float(v) ** 2 for v in unpack_scalar_theta(gp.theta)[4:]))
+                # The warp is monotone, so the bound moves with the metric.
+                upper.append(float(apply_asinh_warp(0.0, gp.q50, gp.scale, gp.kappa)))
         return ConstraintPosterior(np.stack(means), np.stack(covs), np.array(noise), np.array(upper, dtype=np.float64))
 
     def _steer_to_feasible(
@@ -1574,15 +1582,9 @@ class _Runner:
         last_grad_r_loo: float | None = None
         last_grad_beta_ch: list[float | None] = [None] * max(self.n_objs, 2)
         last_grad_r_loo_ch: list[float | None] = [None] * max(self.n_objs, 2)
-        prev_front_objs = np.empty((0, self.n_objs), dtype=np.float64)
+        prev_front_hashes: list[tuple[int, int]] = []
         last_slot_basins, has_prev_step, final_tournament_done, adaptive_next_grad = [0] * B, False, False, True
-        last_best_y, prev_disc_min, last_sigma_obs, last_sigma_iface, y_scale_cur = (
-            float("inf"),
-            float("inf"),
-            0.0,
-            None,
-            1.0,
-        )
+        last_best_y, prev_disc_min, last_sigma_obs, y_scale_cur = float("inf"), float("inf"), 0.0, 1.0
         final_evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
 
         for step in range(n_steps + 1):
@@ -1862,7 +1864,7 @@ class _Runner:
             # 4b) Step 0 warmup OR Phase-2 seeding OR TuRBO basin updates.
             if step == 0:
                 if self.active_mode == "pareto":
-                    _, prev_front_objs = self._sync_pareto(judged, step)
+                    prev_front_hashes = self._sync_pareto(judged, step)
                 else:
                     self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], judged.merit)
                 next_seqs: np.ndarray | None = None
@@ -1914,7 +1916,7 @@ class _Runner:
 
             if step == phase2_start and phase2_start > 0:
                 if self.active_mode == "pareto":
-                    _, prev_front_objs = self._sync_pareto(judged, step)
+                    prev_front_hashes = self._sync_pareto(judged, step)
                 else:
                     self.portfolio.seed_from_initial(self.seqs_hist_pad[:T], judged.merit)
 
@@ -1923,15 +1925,20 @@ class _Runner:
                 if self.active_mode == "pareto"
                 else (np.zeros(1), np.ones(1), np.ones(1))
             )
-            if self.n_constraints:
+            merit_by_h: dict[tuple[int, int], np.ndarray] = {}
+            if self.n_constraints or self.active_mode == "pareto":
                 merits = self._merit_objs(judged) if self.active_mode == "pareto" else judged.merit[:, None]
                 by_h: dict[tuple[int, int], list[int]] = {}
                 for t in range(T):
                     by_h.setdefault(seq_hash_pair(self.seqs_hist_pad[t], L), []).append(t)
-                rows = {h: np.mean(merits[idxs], axis=0) for h, idxs in by_h.items()}
-                self.portfolio.restate(lambda anchor, rows=rows: rows.get(seq_hash_pair(anchor, L)))
+                merit_by_h = {h: np.mean(merits[idxs], axis=0) for h, idxs in by_h.items()}
+                if self.n_constraints:
+                    self.portfolio.restate(lambda anchor, rows=merit_by_h: rows.get(seq_hash_pair(anchor, L)))
             if self.active_mode == "pareto":
-                prev_f = prev_front_objs if prev_front_objs.shape[1] == self.n_objs else np.empty((0, self.n_objs))
+                prev_rows = [merit_by_h[h] for h in prev_front_hashes if h in merit_by_h]
+                prev_f = (
+                    np.stack(prev_rows, axis=0) if prev_rows else np.empty((0, self.n_objs), dtype=np.float64)
+                )
                 if has_prev_step:
                     for bi in sorted(set(last_slot_basins)):
                         if 0 <= bi < len(self.portfolio.basins):
@@ -1947,7 +1954,7 @@ class _Runner:
                                 ref=pareto_ref,
                                 prev_front_objs=prev_f,
                             )
-                _, prev_front_objs = self._sync_pareto(judged, step)
+                prev_front_hashes = self._sync_pareto(judged, step)
             elif has_prev_step:
                 for bi in sorted(set(last_slot_basins)):
                     if 0 <= bi < len(self.portfolio.basins):
@@ -2119,6 +2126,7 @@ class _Runner:
                     y_tot_fit = self.y_tot_hist[:T] - grad_prior_tot
                     y_res_fit = self.y_res_hist[:T] - grad_res.prior_per_res_train
 
+            fit_step = max(step - phase2_start, 0)
             surr = self._fit_surrogate(
                 seqs_pad_j,
                 d2_global_j,
@@ -2130,7 +2138,7 @@ class _Runner:
                 self.y_if_res_hist[:T] if has_mpnn_ch else None,
                 pareto_raw_w if self.active_mode == "pareto" else None,
                 judged.merit,
-                step,
+                fit_step,
                 objs_fit=objs_fit,
             )
 
@@ -2207,7 +2215,7 @@ class _Runner:
                 if posterior is not None:
                     draw = functools.partial(posterior.draw, n_draws=self._n_mc_samples, rng=self.rng)
                     surr.parts.append((c, lambda q, draw=draw: draw(q.seqs_pad[:, :L])))
-            self._fit_constraints(seqs_pad_j, d2_global_j, crn_j, step)
+            self._fit_constraints(seqs_pad_j, d2_global_j, crn_j, fit_step)
             loss_scale = (
                 pareto_raw_w @ pareto_scales
                 if pareto_raw_w is not None
@@ -2221,7 +2229,7 @@ class _Runner:
                 bool(np.any(judged.feasible)),
             )
 
-            last_sigma_obs, last_sigma_iface = surr.sigma_obs_tot, surr.sigma_obs_iface
+            last_sigma_obs = surr.sigma_obs_tot
             ranked_ucb = self.tracker.rank_ucb_inc(
                 surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs, active_seqs_pad=self.seqs_hist_pad[:T]
             )
@@ -2420,7 +2428,8 @@ def bayesian_optimize(
     letter_mask:
         Optional boolean ``[20]`` mask forbidding amino acids (in ``AMINO_ACIDS`` order) at free positions.
     config:
-        Optional :class:`BOConfig` overriding kernel, Gibbs solver, MPNN, or gradient hyperparameters.
+        Optional :class:`BOConfig` controlling Pareto selection, gradient usage, soft-phase budget, final
+        verification, and history window size.
     pareto:
         When ``True`` (default), optimize multi-channel objectives as an $M$-objective Pareto frontier.
         Set ``False`` to optimize the scalarized weighted sum as a single objective.

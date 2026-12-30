@@ -128,11 +128,14 @@ def fit_lml_lbfgs(
         v0, _ = val_and_grad_fn(theta_init)
         return theta_init, float(v0)
 
+    # Sentinel larger than any finite NLL so NaN/Inf evaluations are never accepted as improvements.
+    _BAD = 1e30
+
     def _obj(x: np.ndarray) -> tuple[float, np.ndarray]:
         v, g = val_and_grad_fn(jnp.asarray(x, dtype=jnp.float32))
         vf, gn = float(v), np.asarray(g, dtype=np.float64)
         if not (np.isfinite(vf) and np.all(np.isfinite(gn))):
-            return 1e12, np.zeros_like(x)
+            return _BAD, np.zeros_like(x)
         return vf, gn
 
     lo = np.array([b[0] for b in bounds], dtype=np.float64)
@@ -147,7 +150,7 @@ def fit_lml_lbfgs(
     opts = {"maxiter": int(maxiter), "maxfun": int(maxiter) + 6, "maxls": 6, "ftol": 1e-4, "gtol": 1e-3}
     for x0 in starts:
         res = minimize(_obj, x0, jac=True, method="L-BFGS-B", bounds=bounds, options=opts)
-        if np.isfinite(res.fun) and float(res.fun) < best_f:
+        if np.isfinite(res.fun) and float(res.fun) < 1e29 and float(res.fun) < best_f:
             best_x, best_f = np.asarray(res.x, dtype=np.float64), float(res.fun)
     if not np.isfinite(best_f):
         return theta_init, float("inf")
@@ -166,26 +169,30 @@ def fit_scalar_gp(
     *,
     n_steps: int = 12,
     multi_start: bool = False,
+    n_free: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Fixed-shape warped scalar GP LML fit via L-BFGS-B returning ``(theta, L_C, K_train, R_train)``."""
-    L_free = max(float(jnp.sum(free_mask)), 1.0)
-    ell_min = float(np.clip(np.sqrt(2.0 / L_free), 0.10, 0.50))
-    bounds = [
-        (-6.0, 2.0),
-        (-6.0, 2.0),
-        (-6.0, 2.0),
-        (float(np.log(ell_min)), float(np.log(10.0))),
-        (-6.0, 1.0),
-        (-6.0, 1.0),
-    ]
     k1 = _scalar_k1(seqs_pad, phi1, free_mask, valid_mask)
-    best_th, _ = fit_lml_lbfgs(
-        lambda th: _scalar_nll_and_grad(th, k1, d2_global, crn_mat, y_warp, valid_mask),
-        theta_init,
-        bounds,
-        maxiter=n_steps,
-        alt_start=_SCALAR_ALT_INIT if multi_start else None,
-    )
+    if n_steps <= 0:
+        best_th = theta_init
+    else:
+        L_free = max(float(jnp.sum(free_mask) if n_free is None else n_free), 1.0)
+        ell_min = float(np.clip(np.sqrt(2.0 / L_free), 0.10, 0.50))
+        bounds = [
+            (-6.0, 2.0),
+            (-6.0, 2.0),
+            (-6.0, 2.0),
+            (float(np.log(ell_min)), float(np.log(10.0))),
+            (-6.0, 1.0),
+            (-6.0, 1.0),
+        ]
+        best_th, _ = fit_lml_lbfgs(
+            lambda th: _scalar_nll_and_grad(th, k1, d2_global, crn_mat, y_warp, valid_mask),
+            theta_init,
+            bounds,
+            maxiter=n_steps,
+            alt_start=_SCALAR_ALT_INIT if multi_start else None,
+        )
     L_C, K_j, R_j = _scalar_factorize(best_th, k1, d2_global, crn_mat, y_warp, valid_mask)
     return best_th, L_C, K_j, R_j
 
@@ -237,6 +244,10 @@ def fit_and_sample_scalar_gp(
     y_warp_full[:T] = y_w_sub.astype(np.float32)
     y_warp_j = jnp.asarray(y_warp_full)
 
+    fm_np = np.asarray(free_mask, dtype=bool)
+    free_idx = np.flatnonzero(fm_np)
+    L_free = max(float(len(free_idx)), 1.0)
+
     best_th, L_C, K_j, R_j = fit_scalar_gp(
         theta_init,
         seqs_pad,
@@ -248,10 +259,8 @@ def fit_and_sample_scalar_gp(
         valid_mask,
         n_steps=lml_steps,
         multi_start=multi_start,
+        n_free=len(free_idx),
     )
-    fm_np = np.asarray(free_mask, dtype=bool)
-    free_idx = np.flatnonzero(fm_np)
-    L_free = max(float(len(free_idx)), 1.0)
     s0, s1, s3, ell, sind, skey = (float(v) for v in unpack_scalar_theta(best_th))
 
     alpha_mean = jax.scipy.linalg.cho_solve((L_C, True), jnp.where(valid_mask, y_warp_j, 0.0))

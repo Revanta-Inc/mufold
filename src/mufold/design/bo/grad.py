@@ -351,6 +351,8 @@ class SoftSimplexContinuation:
         rng: np.random.Generator,
     ) -> None:
         B, L = init_seqs_L.shape
+        if B < 2:
+            raise ValueError("SoftSimplexContinuation requires batch_size >= 2")
         self.B, self.L = B, L
         self.K = max(1, min(n_soft_slots, B - 1))
         self.n_soft_steps = max(1, int(n_soft_steps))
@@ -386,7 +388,7 @@ class SoftSimplexContinuation:
         self.soft_stall = np.zeros(self.K, dtype=np.int32)
         self.sharpen_active = np.zeros(self.K, dtype=bool)
         self.sharpen_conc_hist: list[list[float]] = [[] for _ in range(self.K)]
-        self.last_probe_step = np.full(self.K, -100, dtype=np.int32)
+        self.last_probe_step = np.zeros(self.K, dtype=np.int32)
         self.disc_best_y = np.full(self.K, float("inf"), dtype=np.float64)
         self.last_disc_track, self.best_disc_overall, self.disc_stall = 0, float("inf"), 0
         self.rounding_gap, self._obs_ys = float("inf"), []
@@ -467,9 +469,11 @@ class SoftSimplexContinuation:
         self.last_eval_P = probe.copy()
 
         if np.any(np.isfinite(self.best_soft_y)):
-            concs, ys_sc = self.track_concentrations(), self._loss_scale()
+            concs = self._norm_conc(self.track_concentrations())
+            ys_sc = self._loss_scale()
             age = step_idx - self.last_probe_step
-            if int(np.max(age)) >= self.K + 1:
+            starve = min(self.K + 1, 5)
+            if step_idx >= starve and int(np.max(age)) >= starve:
                 k_best = int(np.argmax(age))
             else:
                 cur_y = self.prev_y if self.has_prev else self.best_soft_y
@@ -478,7 +482,7 @@ class SoftSimplexContinuation:
                         0.5 * cur_y[k]
                         + 0.5 * self.best_soft_y[k]
                         - 0.25 * ys_sc * concs[k]
-                        - 0.10 * ys_sc * min(int(age[k]), self.K + 1)
+                        - 0.10 * ys_sc * min(int(age[k]), starve)
                         for k in range(self.K)
                     ]
                 )
@@ -605,11 +609,14 @@ class SoftSimplexContinuation:
         for k in range(self.K):
             if self.sharpen_active[k]:
                 self.sharpen_conc_hist[k].append(float(post_nconcs[k]))
-        # A genuine soft-interior decoy resists sharpening: median concentration fails to grow under sc > 1.
-        tried = [k for k in range(self.K) if len(self.sharpen_conc_hist[k]) >= 3]
+        # A genuine soft-interior decoy resists sharpening: median concentration fails to grow over a
+        # budget-scaled sharpening window even under sc > 1.
+        lag = max(2, min(5, round(0.15 * self.n_soft_steps)))
+        tried = [k for k in range(self.K) if len(self.sharpen_conc_hist[k]) >= lag + 1]
         stuck_interior = (
             len(tried) >= max(1, (self.K + 1) // 2)
-            and float(np.median([self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-3] for k in tried])) < 0.05
+            and float(np.median([self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-1 - lag] for k in tried]))
+            < 0.04
             and float(np.median(post_nconcs[tried])) < 0.65
         )
         if (

@@ -315,11 +315,14 @@ def select_batch(
         if capped is not None and bool(capped[j]):
             n_capped += 1
         # Correlated feasibility indicator: pick j joins draw s's front iff j is feasible in draw s.
-        lands = (
-            np.all(c_pool[:, :, j] <= constraints.upper[None, :], axis=1)
-            if (c_pool is not None and constraints is not None)
-            else np.ones(S, dtype=bool)
-        )
+        # If marginally infeasible in every draw, land j on the top half of draws closest to feasible so picks 2..B
+        # still diversify rather than collapsing onto duplicates of j.
+        if c_pool is not None and constraints is not None:
+            lands = np.all(c_pool[:, :, j] <= constraints.upper[None, :], axis=1)
+            if not np.any(lands):
+                lands = log_feas_s[:, j] >= float(np.median(log_feas_s[:, j]))
+        else:
+            lands = np.ones(S, dtype=bool)
         point = np.where(lands[:, None], candidates[:, j], np.inf)
         front = np.concatenate([front, point[:, None]], axis=1)
         if covered is not None and open_probes is not None:

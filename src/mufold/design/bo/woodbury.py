@@ -222,17 +222,18 @@ def fit_sfp_lml_analytical(
     n_steps: int,
     site_het: jax.Array | None = None,
     multi_start: bool = False,
+    n_free: int | None = None,
 ) -> tuple[jax.Array, float]:
     """Bounded L-BFGS-B Sylvester LML optimizer calling a single JIT-compiled value_and_grad."""
-    n_sites = max(float(jnp.sum(site_mask)), 1.0)
-    ell_min = float(np.clip(np.sqrt(2.0 / n_sites), 0.10, 0.50))
+    L_free = max(float(jnp.sum(site_mask) if n_free is None else n_free), 1.0)
+    ell_min = float(np.clip(np.sqrt(2.0 / L_free), 0.10, 0.50))
     bounds = [
         (-6.0, 2.0),
         (-6.0, 2.0),
         (-6.0, 2.0),
         (-6.0, 2.0),
         (float(np.log(ell_min)), float(np.log(10.0))),
-        (-5.5, 1.5),
+        (-4.0, 1.5),
         (-6.0, 1.0),
         (-6.0, 1.0),
     ]

@@ -303,6 +303,27 @@ def test_qlognehvi_preserves_variance_when_dominated_and_diversifies_correlated_
     )
     assert picks_v == [0, 1]
 
+    # 4) Constant infeasible constraint in _constraint_posterior produces finite zero-variance upper=-1 (no -1e12).
+    runner = _runner(Problem(1, (0.5,)), n_steps=2)
+    runner.T = 4
+    runner.seqs_hist_pad[:4, :L] = np.arange(4)[:, None]
+    runner.constraint_raw_hist = np.full((runner.T_max, 1), 1.5)
+    runner.constraint_upper_hist = np.full((runner.T_max, 1), 0.5)
+    runner.valid_mask_j = jnp.arange(runner.T_max) < 4
+    d2_g, _ = bo_optimizer.compute_d2_tables(
+        jnp.asarray(runner.seqs_hist_pad, jnp.int32),
+        runner.phi1_j,
+        runner.dist_aa_j,
+        runner.free_mask_j,
+        runner.valid_mask_j,
+    )
+    runner._fit_constraints(jnp.asarray(runner.seqs_hist_pad, jnp.int32), d2_g, jnp.eye(runner.T_max, dtype=jnp.float32), 0)
+    post_const = runner._constraint_posterior(runner.seqs_hist_pad[:4])
+    assert post_const is not None
+    np.testing.assert_array_equal(post_const.upper, [-1.0])
+    np.testing.assert_array_equal(post_const.cov, 0.0)
+    np.testing.assert_array_equal(post_const.noise_var, 0.0)
+
 
 # --- feasibility bookkeeping ---
 

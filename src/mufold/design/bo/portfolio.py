@@ -424,38 +424,47 @@ class Portfolio:
             b_obj = np.mean(objs_hist[by_hash[b_hash]], axis=0)
             desired.append(("bridge", int(bridge_idx), b_obj))
 
-        while len(self.basins) < len(desired):
-            role, idx, o = desired[len(self.basins)]
-            self.basins.append(
-                Basin(anchor=seqs_hist_pad[idx].copy(), rho=self.rho_init, best_y=float(np.sum(o)), last_improve_step=step)
-            )
-            self.roles.append(role)
-            self.basin_objs.append(o.copy())
-        if len(self.basins) > len(desired):
-            self.basins = self.basins[: len(desired)]
-            self.roles = self.roles[: len(desired)]
-            self.basin_objs = self.basin_objs[: len(desired)]
-
-        for k, (role, idx, cand_obj) in enumerate(desired):
+        # Match desired centers to existing basins by nearest chemical anchor (< sep_dist) so TuRBO state
+        # (rho, n_fail, n_succ, tunnel_steps_left) stays attached to its basin when HVC rank order permutes.
+        new_basins: list[Basin] = []
+        new_roles: list[str] = []
+        new_objs: list[np.ndarray] = []
+        used_old: set[int] = set()
+        for role, idx, cand_obj in desired:
             cand_seq = seqs_hist_pad[idx]
-            d_move = norm_chem_dist(cand_seq, self.basins[k].anchor, self.dist_aa, self.free_mask)
-            self.roles[k] = role
-            if d_move > 1e-6:
-                old_obj = self.basin_objs[k]
-                better = (
-                    float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref))[0])
-                    < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref))[0]) - 1e-4
-                )
-                self.basins[k].anchor = cand_seq.copy()
-                self.basin_objs[k] = cand_obj.copy()
-                self.basins[k].best_y = float(np.sum(cand_obj))
-                if better:
-                    self.basins[k].n_fail, self.basins[k].last_improve_step = 0, step
-                if d_move >= self.sep_dist:
-                    self.basins[k].rho = max(self.basins[k].rho, self.rho_init)
-                    self.basins[k].n_succ = 0
+            best_old, best_d = -1, float("inf")
+            for j, old_b in enumerate(self.basins):
+                if j in used_old:
+                    continue
+                d = norm_chem_dist(cand_seq, old_b.anchor, self.dist_aa, self.free_mask)
+                if d < best_d:
+                    best_old, best_d = j, d
+            if best_old >= 0 and best_d < self.sep_dist:
+                used_old.add(best_old)
+                basin = self.basins[best_old]
+                if best_d > 1e-6:
+                    old_obj = self.basin_objs[best_old]
+                    better = (
+                        float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref))[0])
+                        < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref))[0]) - 1e-4
+                    )
+                    basin.anchor = cand_seq.copy()
+                    basin.best_y = float(np.sum(cand_obj))
+                    if better:
+                        basin.n_fail, basin.last_improve_step = 0, step
+                new_basins.append(basin)
             else:
-                self.basin_objs[k] = cand_obj.copy()
+                new_basins.append(
+                    Basin(
+                        anchor=cand_seq.copy(),
+                        rho=self.rho_init,
+                        best_y=float(np.sum(cand_obj)),
+                        last_improve_step=step,
+                    )
+                )
+            new_roles.append(role)
+            new_objs.append(cand_obj.copy())
+        self.basins, self.roles, self.basin_objs = new_basins, new_roles, new_objs
         return front_idx, lo, ref
 
     def update_basin(
