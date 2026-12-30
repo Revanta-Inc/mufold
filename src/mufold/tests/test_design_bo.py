@@ -684,8 +684,6 @@ def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
     full_terms = fold_terms + iface_terms + 0.5 * mpnn_term
 
     loss_full = TinyAdapter(full_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
-    loss_fold = TinyAdapter(fold_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
-    loss_iface = TinyAdapter(iface_terms, evaluation=EvaluationOptions(num_samples=2, batch_size=None))
     x, keys = inputs(batch=2)
 
     ref_full_vals, _ = loss_full(x, key=keys)
@@ -2081,7 +2079,8 @@ def test_woodbury_clustered_extreme_theta_finite():
         jnp.array([2.0, 1.0, 1.0, 1.0, 0.0, -3.0, -6.0, -6.0], jnp.float32),
     ):
         v, g = sylvester_nll_and_grad(th, Phi, G0, R, d2_g, crn, mm, valid_mask, free_mask, basis.r1, 3, basis.re)
-        assert bool(jnp.isfinite(v)) and bool(jnp.all(jnp.isfinite(g)))
+        assert bool(jnp.isfinite(v))
+        assert bool(jnp.all(jnp.isfinite(g)))
         w_m, ag_m, w_s, ag_s = woodbury_posterior_and_matheron(
             th,
             Phi,
@@ -2164,7 +2163,7 @@ def test_portfolio_extreme_geometry_allows_mutations():
     assert p4.sep_dist > d_med / 4.0
 
 
-def test_gibbs_large_L_coloring_and_mpnn_epistemic_shrinkage():
+def test_gibbs_large_l_coloring_and_mpnn_epistemic_shrinkage():
     """Chromatic coloring scales to L=256 without bucket starvation, and MPNN epistemic std shrinks with T."""
     layout = build_contact_graph_and_layout(
         None, L=256, L_pad=256, free_mask=np.ones(256, dtype=bool), d_max=6, D_adj=12, C_max=16
@@ -2234,3 +2233,39 @@ def test_b1_sequential_bo_and_log_hvi_nd_bound():
     open_p = np.ones((2, n_probes), dtype=bool)
     vals = _log_hvi_nd(cands, front, covered, open_p)
     assert np.all(vals < -np.log(float(n_probes)))
+
+
+def test_entropy_targeted_mirror_descent_alphabet_invariant():
+    """Entropy-targeted mirror descent anneals H(P)/log(A) cleanly to ~0 for both A=2 and A=20."""
+    from mufold.design.bo.grad import SoftSimplexContinuation
+
+    for n_allow in (2, 20):
+        rng = np.random.default_rng(13 + n_allow)
+        lm = np.ones(20, dtype=bool)
+        lm[:n_allow] = False
+        basis = build_aa_basis(letter_mask=lm, r_epistasis=min(3, max(n_allow - 1, 1)))
+        L, B = 10, 4
+        init_seqs = rng.integers(0, n_allow, size=(B, L), dtype=np.int32)
+        w = rng.standard_normal((L, 20))
+        cont = SoftSimplexContinuation(
+            init_seqs, None, np.ones(L, dtype=bool), basis, n_soft_slots=B - 1, n_soft_steps=12, rng=rng
+        )
+        assert float(np.min(cont.track_entropies())) > 0.5
+        for t in range(12):
+            ev, _ = cont.build_batch(t, template_pad=init_seqs[0], has_seen_fn=lambda _: False, rng=rng)
+            ys = np.sum(ev[: cont.K] * w[None], axis=(1, 2))
+            gs = np.broadcast_to(w[None], (cont.K, L, 20))
+            keep = cont.update(t, ys, gs, y_disc=float(np.sum(ev[cont.K] * w)))
+            # Every track's entropy strictly obeys its monotone target ceiling after the mirror step.
+            ents = cont.track_entropies()
+            for k in range(cont.K):
+                h_tgt = float(cont.init_entropy[k]) * max(0.0, 1.0 - (t + 1) / float(cont._track_horizon(k)))
+                assert ents[k] <= h_tgt + 1e-2
+            if not keep:
+                break
+        assert float(np.min(cont.track_entropies())) <= 0.25
+        # Discrete handoff achieves the exact global optimum on linear objective w.
+        best_opt = float(np.sum(np.min(w[:, :n_allow], axis=-1)))
+        hb = cont.build_handoff_batch(init_seqs[0], has_seen_fn=lambda _: False, rng=rng)
+        hb_best = min(float(np.sum(w[np.arange(L), row])) for row in hb)
+        assert min(cont.best_disc_overall, hb_best) <= best_opt + 1e-6
