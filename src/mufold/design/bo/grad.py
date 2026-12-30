@@ -541,17 +541,21 @@ class SoftSimplexContinuation:
             w_sy, w_ss, w_yy = (sum(x[i] for x in self._hermite_win) for i in range(3))
             w_den = float(np.sqrt(max(w_ss, 0.0)) * np.sqrt(max(w_yy, 0.0)))
             self.r_soft = float(np.clip(w_sy / w_den, -1.0, 1.0)) if w_den > 1e-30 else 0.0
-            self.uphill_streak = (self.uphill_streak + 1) if float(np.median(real_dy)) > 1e-4 * ys_sc else 0
-            med_stall = float(np.median(self.soft_stall))
+            min_soft_now = float(np.min(self.best_soft_y))
+            lead = np.flatnonzero(self.best_soft_y <= min_soft_now + 0.25 * ys_sc)
+            lead_idx = lead if len(lead) else np.arange(self.K)
+            lead_stall = int(np.min(self.soft_stall[lead_idx]))
+            self.uphill_streak = (self.uphill_streak + 1) if float(np.min(real_dy[lead_idx])) > 1e-4 * ys_sc else 0
             if len(self._hermite_win) >= 3 and (
-                (self.r_soft < -0.25 and med_stall >= 2.0) or (self.uphill_streak >= 3 and self.r_soft < 0.0)
+                (self.r_soft < -0.25 and lead_stall >= 2) or (self.uphill_streak >= 3 and self.r_soft < 0.0)
             ):
                 return False
 
-        if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and float(np.median(self.soft_stall)) >= 3.0:
-            return False
-
         min_soft = float(np.min(self.best_soft_y))
+        lead_all = np.flatnonzero(self.best_soft_y <= min_soft + 0.25 * ys_sc)
+        lead_idx = lead_all if len(lead_all) else np.arange(self.K)
+        if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and int(np.min(self.soft_stall[lead_idx])) >= 3:
+            return False
         if np.isfinite(self.best_disc_overall) and np.isfinite(min_soft):
             self.rounding_gap = self.best_disc_overall - min_soft
 
@@ -584,7 +588,9 @@ class SoftSimplexContinuation:
             ) or step_idx >= t_force
 
             if self.sharpen_active[k]:
-                base_sc = float(np.clip(np.exp(1.4 / max(self.n_soft_steps - t_start, 3)), 1.04, 1.35))
+                # Shorter target sharpening horizon for higher-q tracks so fast tracks sharpen faster than patient ones.
+                target_len = max(round((0.55 - 0.15 * q) * self.n_soft_steps), 3)
+                base_sc = float(np.clip(np.exp(1.35 / target_len), 1.05, 1.35))
                 lr = self.soft_stepsize * (1.15 - 0.35 * n_concs[k])
                 sc = base_sc + (0.03 * gap_boost if n_concs[k] < 0.85 else 0.0)
                 if n_concs[k] >= 0.92:
@@ -622,7 +628,7 @@ class SoftSimplexContinuation:
         if (
             (step_idx + 1) >= self.min_soft_steps
             and stuck_interior
-            and float(np.median(self.soft_stall)) >= 2.0
+            and int(np.min(self.soft_stall[lead_idx])) >= 2
             and np.isfinite(self.rounding_gap)
             and self.rounding_gap > 1.2 * ys_sc
             and self.disc_stall >= 4
@@ -630,14 +636,12 @@ class SoftSimplexContinuation:
         ):
             return False
         if (step_idx + 1) >= self.min_soft_steps:
-            near = self.best_soft_y <= min_soft + 0.25 * ys_sc
-            near_idx = np.flatnonzero(near) if np.any(near) else np.arange(self.K)
-            best_conc = float(np.max(post_nconcs[near_idx]))
-            settled = float(np.median(self.soft_stall[near_idx])) >= 2.0 or (step_idx + 1) >= self.soft_explore_steps
+            best_conc = float(np.max(post_nconcs[lead_idx]))
+            settled = int(np.min(self.soft_stall[lead_idx])) >= 2 or (step_idx + 1) >= self.soft_explore_steps
             if (best_conc >= 0.92 and settled) or (
                 np.isfinite(self.rounding_gap)
                 and self.rounding_gap <= 0.10 * ys_sc
-                and (best_conc >= 0.75 or float(np.median(self.soft_stall)) >= 2.0)
+                and (best_conc >= 0.75 or int(np.min(self.soft_stall[lead_idx])) >= 2)
             ):
                 return False
         return True

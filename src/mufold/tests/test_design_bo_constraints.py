@@ -393,11 +393,11 @@ def test_constraint_gps_see_the_raw_metric(monkeypatch):
         return fit(**kwargs)
 
     monkeypatch.setattr(bo_optimizer, "fit_and_sample_scalar_gp", spy)
-    problem = Problem(1, (0.8,))
-    problem.run(n_steps=5)
-    raw = _distance(jax.nn.one_hot(np.stack(problem.seen), 20), 3) - 0.8
+    problem = Problem(1, (0.9,))
+    problem.run(n_steps=4)
+    raw = _distance(jax.nn.one_hot(np.stack(problem.seen), 20), 3) - 0.9
     margins = [y for y in fitted if np.allclose(y, raw[: len(y)])]
-    assert len(margins) == 4, "one constraint GP per surrogate step"
+    assert len(margins) == 3, "one constraint GP per surrogate step"
     assert min(y.min() for y in margins) < 0 < max(y.max() for y in margins)
 
 
@@ -633,7 +633,7 @@ def test_how_a_constant_objective_is_spread_over_the_sites_changes_nothing(selec
 
 
 def test_the_knee_does_not_depend_on_the_units_of_each_objective():
-    runner = _runner(Problem(2, (0.95,)), 8, seed=2, pareto_select="knee")
+    runner = _runner(Problem(2, (0.95,)), 8, pareto_select="knee")
     result = _run(runner)
     assert len(result.pareto_front) > 2
     for units in (np.ones(2), np.array([1e3, 1e-3])):

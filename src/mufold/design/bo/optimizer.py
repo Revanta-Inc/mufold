@@ -1360,7 +1360,7 @@ class _Runner:
             v_k = violated[k]
             if active and self.T > 0 and k < self.n_constraints:
                 if bool(np.any(self.constraint_raw_hist[: self.T, k] > self.constraint_upper_hist[: self.T, k])):
-                    v_k = np.maximum(v_k, 0.15)
+                    v_k = np.maximum(v_k, 0.05)
             pull = (_CONSTRAINT_STRENGTH * inv_sqrt_k * v_k) if active else np.zeros(self.B, dtype=np.float64)
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B) % 2 == 0, 2.0, 1.0)
@@ -1393,7 +1393,7 @@ class _Runner:
         """Every Potts-Gibbs chain from every basin across SCBO constraint-pull waves, then the scouts."""
         B, basins = self.B, self.portfolio.basins
         reach = np.array([1.0, *np.geomspace(0.5, 1.4, B - 1)]) if B >= 3 else np.array([1.0, 1.4][:B])
-        wave_mults = (1.0, 0.35, 2.5)
+        wave_mults = (1.0, 0.35, 2.0)
         pools, origins = [], []
         for wave in range(_N_WAVES):
             of_slot = (np.arange(B) + wave) % len(basins)
@@ -1772,6 +1772,7 @@ class _Runner:
                 0.25 * (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0),
                 1e-12,
             )
+            noisy_con = any(gp.obs_noise_raw > 0.12 * max(gp.scale, 1e-12) for gp in self.constraint_gps)
             self.tracker.record(
                 rec_seqs_pad,
                 tot_y_rec,
@@ -1783,6 +1784,7 @@ class _Runner:
                 and step >= 2
                 and step < n_steps - 1,
                 constraints=constraints_rec,
+                noisy_constraint=noisy_con,
             )
             T = T_next
             judged = self._judge()
@@ -2275,7 +2277,7 @@ class _Runner:
                 self.cur_seqs_pad = self.tracker.build_final_tournament(
                     B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
                 )
-                if self.active_mode == "pareto" and self.portfolio.basins and B >= 2:
+                if self.active_mode == "pareto" and cfg.pareto_select == "knee" and self.portfolio.basins and B >= 2:
                     seen_fin = {tuple(row[:L].tolist()) for row in self.cur_seqs_pad}
                     rpos = B - 1
                     for pc in [b.anchor for b in self.portfolio.basins[:2]]:

@@ -282,7 +282,7 @@ class Portfolio:
 
     @property
     def rho_init(self) -> float:
-        return min(max(4.5, 1.15 * np.sqrt(self.n_free) * self._mean_dist), max(0.35 * self._chem_diam, 1.5))
+        return min(max(4.5, 0.80 * np.sqrt(self.n_free) * self._mean_dist), max(0.35 * self._chem_diam, 1.5))
 
     @property
     def rho_max(self) -> float:
@@ -597,6 +597,7 @@ class IncumbentTracker:
         iqr_y: float,
         enable_layer2: bool = True,
         constraints: tuple[np.ndarray, np.ndarray] | None = None,  # (raw, upper), each [len(ys), K]
+        noisy_constraint: bool = False,
     ) -> None:
         best_new_y = min((self._score(v) for v in self.by_hash.values() if self._violation(v) == 0.0), default=np.inf)
         best_new_seq: np.ndarray | None = None
@@ -626,14 +627,11 @@ class IncumbentTracker:
                 if self.pending_verify_hash == h:
                     self.pending_verify_seq = self.pending_verify_hash = None
 
-        if (
-            enable_layer2
-            and best_new_seq is not None
-            and len(self.by_hash) >= 8
-            and sigma_obs > 0.12 * max(iqr_y, 1e-12)
-        ):
-            emp_noise = self.empirical_noise()
-            if emp_noise is None or emp_noise > 0.02 * y_ref:
+        if enable_layer2 and best_new_seq is not None and len(self.by_hash) >= 8:
+            obj_noisy = sigma_obs > 0.12 * max(iqr_y, 1e-12) and (
+                (emp_noise := self.empirical_noise()) is None or emp_noise > 0.02 * y_ref
+            )
+            if obj_noisy or noisy_constraint:
                 self.pending_verify_seq, self.pending_verify_hash = best_new_seq, best_new_hash
 
     def constraint_values(self, seq_pad: np.ndarray) -> tuple[float, ...]:
