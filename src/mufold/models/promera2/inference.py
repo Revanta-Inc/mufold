@@ -296,7 +296,6 @@ def _compiled(model: Promera2Model, arrays: tuple[Any, ...], statics: dict[str, 
         options=stage_compiler_options(4),
         plan=_stage_args,
         token_count=arrays[2]["token_pad_mask"].shape[0],
-        materialize_jax=False,
     )
 
 

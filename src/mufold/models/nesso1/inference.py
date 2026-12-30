@@ -8,6 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, Int
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
@@ -273,7 +274,7 @@ def predict(
     s_inputs, masked_feats, out = trunk_result
     if resolved.network.config.affinity_prediction:
         out = {**out, **run_stage("affinity", affinity, params, (s_inputs, masked_feats, out))}
-    out = jax.device_get(out)
+    out = hpf_jax.to_numpy(out)
     entropy = compute_distogram_entropy(jnp.asarray(out["pdistogram"]), arrays)
     distogram = np.asarray(out["pdistogram"])
     max_dist = resolved.network.config.dims.max_dist

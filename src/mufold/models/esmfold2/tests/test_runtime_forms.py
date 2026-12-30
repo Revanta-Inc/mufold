@@ -10,12 +10,11 @@ from mufold.design import BinderTargetContact, BinderTargetPAE, IPTMLoss, PairCo
 from mufold.design.optimizers import batch_value_and_grad
 from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.design import ESMFold2DesignLoss
-from mufold.models.esmfold2.inference import PadTo, SamplerConfig, embed, predict, prepare, steered_predict
+from mufold.models.esmfold2.inference import SamplerConfig, predict, prepare, steered_predict
 from mufold.models.esmfold2.steering import embed as steer_embed
 from mufold.models.esmfold2.tests import _fixtures as fx_
 from mufold.models.esmfold2.tests._fixtures import CCD_STORE, random_lm_states, tiny_model
 from mufold.steering import SteeringConfig
-from mufold.tests.test_stages import FakeCudaArray, patch_fake_stages
 
 
 @pytest.fixture(scope="module")
@@ -170,34 +169,9 @@ def test_bf16_trunk_stage_keeps_fp32_residuals_below_threshold_and_bf16_above(mo
     assert z_large.dtype == jnp.bfloat16
 
 
-def test_fake_cuda_stage_outputs_and_large_n_steering(monkeypatch):
+def test_large_n_steering_skips_the_input_embeddings(monkeypatch):
     job = features_for_job(Assembly([Protein("MKTAY")]))
     model = tiny_model("release", esmc=True)
-    assert model.esmc is not None
-
-    stats = patch_fake_stages(monkeypatch, predict, "staged_executables", "_executables")
-    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
-    states = embed(model.esmc, job, precision="fp32")
-    res = predict(
-        model,
-        job,
-        key=0,
-        recycling_steps=0,
-        sampler=SamplerConfig(2, 2),
-        pad_to=PadTo(job.n_token + 2, job.n_allocated_atom + 32),
-        lm_hidden_states=FakeCudaArray(states),  # type: ignore[arg-type]
-        keep_confidence_logits=True,
-    )
-    assert stats["calls"] == [1, 1, 1, 2]
-    assert stats["slice_views"] > 0
-    assert isinstance(states, np.ndarray)
-    assert isinstance(res.coords, np.ndarray)
-    assert isinstance(res.distogram_logits, np.ndarray)
-    assert isinstance(res.confidence.plddt_logits, np.ndarray)
-    assert res.coords.shape == (2, job.n_allocated_atom, 3)
-    assert res.distogram_logits.shape[:2] == (job.n_token, job.n_token)
-
-    monkeypatch.undo()
     monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "2")
     features_dev = {k: jnp.asarray(v) for k, v in job.features.items()}
     emb_bf = steer_embed(model, features_dev, precision="bf16")

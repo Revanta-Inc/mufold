@@ -466,6 +466,20 @@ def test_samples_expose_native_coordinates_and_confidences(port: Port) -> None:
 
 
 @pytest.mark.parametrize("port", PORTS, ids=lambda p: p.name)
+def test_offloading_for_large_inputs_keeps_the_prediction(port: Port, monkeypatch: pytest.MonkeyPatch) -> None:
+    port.require()
+    model, prepared = port.model(), port.featurize(Assembly([Protein("ACDE", ids="A")]))
+    opts = port.opts(prepared, num_samples=2)
+    expected = port.mod.predict(model, prepared, key=1, **opts)
+    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
+    monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "1")
+    actual = port.mod.predict(model, prepared, key=1, **opts)
+    np.testing.assert_allclose(_raw_coords(actual), _raw_coords(expected), rtol=1e-3, atol=1e-3)
+    if expected.confidence is not None:
+        np.testing.assert_allclose(actual.confidence.pae, expected.confidence.pae, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("port", PORTS, ids=lambda p: p.name)
 def test_key_determinism_and_int_key_equivalence(port: Port, on_cpu: Any) -> None:
     port.require()
     model, prepared = port.model(), port.featurize(Assembly([Protein("ACDE", ids="A")]))

@@ -201,6 +201,7 @@ def test_resampling_condition_groups_and_batch_boundaries(model, prepared, start
 
 def test_native_sampling_reuses_embeddings_and_supports_distinct_frames(model, prepared, starting, monkeypatch):
     embeddings = embed(model, prepared, recycling_steps=0, kernel="xla")
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(embeddings.trunk))
 
     def no_trunk(*args, **kwargs):
         pytest.fail("reusing embeddings must not rerun the sequence trunk")

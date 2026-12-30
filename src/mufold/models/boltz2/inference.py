@@ -464,21 +464,12 @@ def _run_pass(
             disto = disto[:n_token, :n_token]
         distogram_host = np.asarray(hpf_jax.to_numpy(disto), dtype=np.float32)
         del disto
-        empty_disto = jnp.empty((0,), trunk.pdistogram.dtype)
-        if conf_trunk is trunk:
-            trunk = trunk._replace(pdistogram=empty_disto)
-            conf_trunk = trunk
-        else:
-            trunk = trunk._replace(pdistogram=empty_disto)
-            conf_trunk = conf_trunk._replace(pdistogram=empty_disto)
+        empty = jnp.empty((0,), distogram_host.dtype)
+        trunk, conf_trunk = trunk._replace(pdistogram=empty), conf_trunk._replace(pdistogram=empty)
     pdistogram_ref = None if distogram_host is not None else trunk.pdistogram
     offload_z = not with_affinity and n_tokens > large_n_above(2.0)
-    conf_z_host: np.ndarray | None = None
-    conf_shell: Any = None
     if offload_z:
-        conf_z_host = np.asarray(hpf_jax.to_numpy(conf_trunk.z))
-        conf_shell = conf_trunk._replace(z=jnp.empty((0,), conf_trunk.z.dtype))
-        conf_trunk = None
+        conf_trunk = conf_trunk._replace(z=hpf_jax.to_numpy(conf_trunk.z))
 
     def _run_diffusion() -> jax.Array:
         nonlocal trunk
@@ -494,11 +485,8 @@ def _run_pass(
         total=plan.sampling_steps,
         unit="steps",
     )
-    if conf_z_host is not None:
-        assert conf_shell is not None
-        conf_trunk = conf_shell._replace(z=jnp.asarray(conf_z_host))
-        conf_shell = None
-        del conf_z_host
+    if offload_z:
+        conf_trunk = conf_trunk._replace(z=jnp.asarray(conf_trunk.z))
 
     # Trim padded axes on-device before D2H so padded host arrays are never allocated or pinned by views.
     def _run_conf_chunk(coords_slice: Any, is_last: bool) -> dict[str, Any]:

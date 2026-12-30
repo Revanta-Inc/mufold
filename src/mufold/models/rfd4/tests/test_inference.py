@@ -80,6 +80,13 @@ def test_default_staged_sampling_matches_original_and_caches_executables(tiny_mo
         np.testing.assert_array_equal(actual.atom_mask, expected.atom_mask)
 
 
+def test_samples_are_jax_arrays_on_the_active_backend(tiny_model):
+    cfg = SamplerConfig(num_steps=2, tail_steps=0, recycling_steps=0)
+    run = trajectory(tiny_model, 4, key=jax.random.key(1), cfg=cfg)
+    result = sample(run, *jax.random.split(jax.random.key(7)), precision="fp32")
+    assert all(isinstance(leaf, jax.Array) for leaf in jax.tree.leaves(result))
+
+
 def test_scanned_checkpoint_loads_directly_in_runtime_layout(tmp_path, tiny_model, on_cpu):
     from safetensors.numpy import save_file
 

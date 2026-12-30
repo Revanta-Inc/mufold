@@ -76,7 +76,7 @@ def patch_fake_stages(monkeypatch: Any, target: Any, *attrs: str, pos: int | Non
             while len(stats["calls"]) <= idx:
                 stats["calls"].append(0)
             stats["calls"][idx] += 1
-            return jax.tree.map(wrap_out, fn(*hpf_jax.to_jax(xs)))
+            return jax.tree.map(wrap_out, hpf_jax.to_jax(fn(*hpf_jax.to_jax(xs))))
 
         return wrapped
 
