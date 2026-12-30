@@ -13,10 +13,13 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from .basis import matern52_from_sqdist
+from .scalar_gp import fit_lml_lbfgs
 
 __all__ = [
+    "SFP_THETA_INIT",
     "build_phi_base",
     "channel_totals",
     "compute_d2_tables",
@@ -32,18 +35,16 @@ __all__ = [
     "woodbury_posterior_and_matheron",
 ]
 
+# Log-space LogNormal MAP priors: [log_s1, log_s_ctx, log_s2, log_s_g, log_ell_g, log_s_loc, log_s_gind, log_s_gkey].
+SFP_THETA_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.0, -2.5, -3.5, -4.0], dtype=jnp.float32)
+_SFP_ALT_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.4, -1.5, -1.5, -1.5], dtype=jnp.float32)
+_SFP_PRIOR_SIG = jnp.array([1.2, 1.2, 1.2, 1.2, 0.70, 1.5, 1.5, 1.5], dtype=jnp.float32)
+
 
 def unpack_sfp_theta(theta: jax.Array) -> tuple[jax.Array, ...]:
-    """Unpack 8 unconstrained hyperparameters into positive kernel and noise scales."""
-    s1 = jax.nn.softplus(theta[0]) + 1e-4
-    s_ctx = jax.nn.softplus(theta[1]) + 1e-4
-    s2 = jax.nn.softplus(theta[2]) + 1e-4
-    s_g = jax.nn.softplus(theta[3]) + 1e-4
-    ell_g = jax.nn.softplus(theta[4]) + 0.25
-    s_loc = jax.nn.softplus(theta[5]) + 1e-3
-    s_gind = jax.nn.softplus(theta[6]) + 1e-4
-    s_gkey = jax.nn.softplus(theta[7]) + 1e-5
-    return s1, s_ctx, s2, s_g, ell_g, s_loc, s_gind, s_gkey
+    """Unpack 8 log-space hyperparameters into positive kernel and noise scales."""
+    v = jnp.exp(jnp.clip(theta, -10.0, 4.0))
+    return (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])
 
 
 def _col_scales(
@@ -175,7 +176,7 @@ def sylvester_nll(
     re: int,
     site_het: jax.Array | None = None,
 ) -> jax.Array:
-    """Exact Sylvester negative log marginal likelihood + MAP prior."""
+    """Exact Sylvester negative log marginal likelihood + LogNormal MAP prior."""
     L_pad, T_max, _ = Phi_base.shape
     dtype = Phi_base.dtype
     s1, s_ctx, s2, s_g, ell_g, s_loc, s_gind, s_gkey = unpack_sfp_theta(theta)
@@ -196,24 +197,16 @@ def sylvester_nll(
     alpha = woodbury_apply_batch(R_res[None, :, :], V_all, L_g, L_M, inv_d)[0]
     n_obs = jnp.sum(active_it.astype(dtype))
     nll = 0.5 * (jnp.sum(R_res * alpha) + logdet + n_obs * jnp.log(2.0 * jnp.pi))
-    prior = (
-        0.04 * jnp.sum(theta[:5] ** 2)
-        + 0.15 * (jnp.log(s_loc + 1e-4) + 1.2) ** 2
-        + 0.15 * (jnp.log(s_gind + 1e-4) + 2.0) ** 2
-        + 0.04 * (theta[7] ** 2)
-    )
+    prior = 0.5 * jnp.sum(((theta - SFP_THETA_INIT.astype(dtype)) / _SFP_PRIOR_SIG.astype(dtype)) ** 2)
     return nll + prior
 
 
 sylvester_nll_and_grad = jax.value_and_grad(sylvester_nll)
+_sylvester_nll_and_grad_jit = functools.partial(jax.jit, static_argnames=("r1", "d_max", "re"))(sylvester_nll_and_grad)
 
 
-@functools.partial(jax.jit, static_argnames=("r1", "d_max", "re"))
 def fit_sfp_lml_analytical(
     theta_init: jax.Array,
-    m_adam_init: jax.Array,
-    v_adam_init: jax.Array,
-    step_count_init: jax.Array,
     Phi_base: jax.Array,
     G0_base_unit: jax.Array,
     R_res: jax.Array,
@@ -222,22 +215,29 @@ def fit_sfp_lml_analytical(
     mismatch_mult: jax.Array,
     valid_mask: jax.Array,
     site_mask: jax.Array,
-    lr: float,
     *,
     r1: int,
     d_max: int,
     re: int,
     n_steps: int,
     site_het: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Persistent-Adam online Sylvester LML optimizer (dynamic ``n_steps``, single XLA compile)."""
-
-    def body(
-        _: jax.Array,
-        carry: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        th, m, v, step_c, best_th, best_val = carry
-        val, g = sylvester_nll_and_grad(
+    multi_start: bool = False,
+) -> tuple[jax.Array, float]:
+    """Bounded L-BFGS-B Sylvester LML optimizer calling a single JIT-compiled value_and_grad."""
+    n_sites = max(float(jnp.sum(site_mask)), 1.0)
+    ell_min = float(np.clip(np.sqrt(2.0 / n_sites), 0.10, 0.50))
+    bounds = [
+        (-6.0, 2.0),
+        (-6.0, 2.0),
+        (-6.0, 2.0),
+        (-6.0, 2.0),
+        (float(np.log(ell_min)), float(np.log(10.0))),
+        (-5.5, 1.5),
+        (-6.0, 1.0),
+        (-6.0, 1.0),
+    ]
+    return fit_lml_lbfgs(
+        lambda th: _sylvester_nll_and_grad_jit(
             th,
             Phi_base,
             G0_base_unit,
@@ -247,28 +247,16 @@ def fit_sfp_lml_analytical(
             mismatch_mult,
             valid_mask,
             site_mask,
-            r1,
-            d_max,
-            re,
+            r1=r1,
+            d_max=d_max,
+            re=re,
             site_het=site_het,
-        )
-        ok = jnp.isfinite(val) & jnp.all(jnp.isfinite(g))
-        g_safe = jnp.where(ok, jnp.clip(g, -20.0, 20.0), 0.0)
-        improved = ok & (val < best_val)
-        best_val = jnp.where(improved, val, best_val)
-        best_th = jnp.where(improved, th, best_th)
-
-        step_next = step_c + 1.0
-        m_next = jnp.where(ok, 0.9 * m + 0.1 * g_safe, m)
-        v_next = jnp.where(ok, 0.999 * v + 0.001 * (g_safe * g_safe), v)
-        m_hat = m_next / (1.0 - 0.9**step_next)
-        v_hat = v_next / (1.0 - 0.999**step_next)
-        th_next = jnp.where(ok, jnp.clip(th - lr * m_hat / (jnp.sqrt(v_hat) + 1e-8), -6.0, 6.0), th)
-        return (th_next, m_next, v_next, step_next, best_th, best_val)
-
-    init_carry = (theta_init, m_adam_init, v_adam_init, step_count_init, theta_init, jnp.asarray(jnp.inf))
-    th_fin, m_fin, v_fin, step_fin, best_th, best_val = jax.lax.fori_loop(0, n_steps, body, init_carry)
-    return jnp.where(jnp.isfinite(best_val) & (n_steps > 1), best_th, th_fin), m_fin, v_fin, step_fin, best_val
+        ),
+        theta_init,
+        bounds,
+        maxiter=n_steps,
+        alt_start=_SFP_ALT_INIT if multi_start else None,
+    )
 
 
 @functools.partial(jax.jit, static_argnames=("r1", "d_max", "re"))

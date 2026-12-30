@@ -19,6 +19,7 @@ from mufold.design import (
     WithinBinderContact,
     bayesian_optimize,
 )
+from mufold.design.bo import optimizer as bo_optimizer
 from mufold.design.bo.basis import (
     asinh_warp,
     build_aa_basis,
@@ -49,19 +50,26 @@ FORBID_CYS = np.zeros(20, dtype=bool)
 FORBID_CYS[CYS] = True
 
 
+@pytest.fixture(autouse=True)
+def _fast_bo_solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use compact surrogate/Gibbs sizes so BO tests run quickly on CPU."""
+    for name, val in (
+        ("_D_MAX", 4),
+        ("_R_EPISTASIS", 3),
+        ("_LML_STEPS", 8),
+        ("_LML_INIT_STEPS", 12),
+        ("_N_RFF", 16),
+        ("_N_RESTARTS", 2),
+        ("_N_GIBBS_SWEEPS", 3),
+        ("_N_MC_SAMPLES", 32),
+        ("_N_SCOUTS", 128),
+        ("_N_HV_PROBES", 128),
+    ):
+        monkeypatch.setattr(bo_optimizer, name, val)
+
+
 def _fast_config(**overrides: Any) -> BOConfig:
-    defaults: dict[str, Any] = {
-        "d_max": 4,
-        "r_epistasis": 3,
-        "lml_steps": 1,
-        "lml_init_steps": 2,
-        "n_rff": 16,
-        "n_restarts": 2,
-        "n_gibbs_sweeps": 3,
-        "D_adj": 8,
-        "C_max": 8,
-        "T_max": 64,
-    }
+    defaults: dict[str, Any] = {"T_max": 64}
     defaults.update(overrides)
     return BOConfig(**defaults)
 
@@ -465,7 +473,7 @@ def test_bayesian_optimize_validation_early_stop_and_nonfinite():
             fixed_mask=np.array([True, False, False, False]),
             letter_mask=FORBID_CYS,
             use_gradients=use_g,
-            config=_fast_config(enable_layer3_tournament=False),
+            config=_fast_config(verify_final=False),
             trajectory_fn=lambda _, ev, out=seen_vhh: out.append(np.asarray(ev)),
         )
         assert r_vhh.best_tokens[0] == CYS
@@ -930,7 +938,7 @@ def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
     assert res_mono.mode == "structured"
     assert np.isfinite(res_mono.best_loss)
 
-    # 5) Edge cases: B=1, B=6, n_steps=0, loss_is_mean=False, 1-allowed letter_mask.
+    # 5) Edge cases: B=1, B=6, n_steps=0, 1-allowed letter_mask.
     one_allowed = np.ones(20, dtype=bool)
     one_allowed[0] = False
     for B_case, steps_case in ((1, 2), (6, 2), (2, 0)):
@@ -941,7 +949,7 @@ def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
             n_steps=steps_case,
             key=jax.random.key(B_case),
             letter_mask=one_allowed if B_case == 1 else None,
-            config=_fast_config(loss_is_mean=False),
+            config=_fast_config(),
         )
         assert np.isfinite(r.best_loss)
         if B_case == 1:
@@ -1043,7 +1051,7 @@ def test_sparse_grad_every_skips_backward_and_fixed_mc_prevents_shape_drift():
         n_steps=8,
         key=jax.random.key(9),
         use_gradients=True,
-        config=_fast_config(grad_every=3, soft_max_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_every=3, soft_max_frac=0.0, verify_final=False),
     )
     assert np.isfinite(res.best_loss)
     # Steps 0..8 -> grad on {0, 1, 3, 6}, forward-only on {2, 4, 5, 7, 8}
@@ -1077,7 +1085,7 @@ def test_latent_mirror_tracker_accelerates_clean_grad_and_disables_on_flipped():
         return QuadAdapter()
 
     x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(4, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
-    cfg_g = _fast_config(grad_every=2, enable_layer3_tournament=False)
+    cfg_g = _fast_config(grad_every=2, verify_final=False)
     res_pure = bayesian_optimize(
         make_adapter(1.0), x=x0, n_steps=10, key=jax.random.key(5), use_gradients=False, config=cfg_g
     )
@@ -1138,7 +1146,7 @@ def test_soft_to_hard_bo_improves_respects_masks_and_aborts_on_flipped_grad():
 
     evals_pos: list[np.ndarray] = []
     traj_pos: list[dict[str, Any]] = []
-    cfg_s2h = _fast_config(soft_max_frac=0.40, grad_every=3, enable_layer3_tournament=False)
+    cfg_s2h = _fast_config(soft_max_frac=0.40, grad_every=3, verify_final=False)
     res_s2h = bayesian_optimize(
         make_adapter(1.0, evals_pos),
         x=x0,
@@ -1220,7 +1228,7 @@ def test_adaptive_sharpening_and_adaptive_voi_grad_every():
                 return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
 
         x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(B, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
-        cfg = _fast_config(grad_every=None, enable_layer3_tournament=False)
+        cfg = _fast_config(grad_every=None, verify_final=False)
         res = bayesian_optimize(
             AdaptObj(),
             x=x0,
@@ -1305,7 +1313,7 @@ def test_scale_invariance_hermite_and_soft_to_hard_bo():
             n_steps=14,
             key=jax.random.key(13),
             use_gradients=True,
-            config=_fast_config(grad_every=None, enable_layer3_tournament=False),
+            config=_fast_config(grad_every=None, verify_final=False),
         )
         norm_losses.append(r.best_loss / c)
     assert max(norm_losses) < 0.20
@@ -1344,7 +1352,7 @@ def test_soft_phase_aborts_after_step0_dip_and_exits_soft_interior_decoy():
         n_steps=20,
         key=jax.random.key(9),
         use_gradients=True,
-        config=_fast_config(soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        config=_fast_config(soft_max_frac=0.60, grad_every=None, verify_final=False),
         trajectory_fn=lambda m, _: traj_flip.append(m),
     )
     assert sum(1 for m in traj_flip if m.get("phase") == "soft") <= 5
@@ -1374,14 +1382,14 @@ def test_soft_phase_aborts_after_step0_dip_and_exits_soft_interior_decoy():
         n_steps=24,
         key=jax.random.key(11),
         use_gradients=True,
-        config=_fast_config(soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        config=_fast_config(soft_max_frac=0.60, grad_every=None, verify_final=False),
         trajectory_fn=lambda m, _: traj_decoy.append(m),
     )
     # Must exit soft decoy well before the 0.60 * 24 = 14 soft-step cap.
     assert sum(1 for m in traj_decoy if m.get("phase") == "soft") < 12
 
 
-def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
+def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad(monkeypatch: pytest.MonkeyPatch):
     rng = np.random.default_rng(83)
     L, B = 10, 4
     basis = build_aa_basis(r_epistasis=3)
@@ -1424,7 +1432,8 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
                 grad=g,
             )
 
-    # 1) use_mpnn_field=False must still keep objs[0] + objs[1] == total (no silent MPNN drop!).
+    # 1) _USE_MPNN_FIELD=False must still keep objs[0] + objs[1] == total (no silent MPNN drop!).
+    monkeypatch.setattr(bo_optimizer, "_USE_MPNN_FIELD", False)
     res = bayesian_optimize(
         ImbalancedParetoAdapter(),
         length=L,
@@ -1433,10 +1442,9 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
         key=jax.random.key(17),
         pareto=True,
         use_gradients=True,
-        config=_fast_config(
-            use_mpnn_field=False, grad_channel_split=False, soft_max_frac=0.0, enable_layer3_tournament=False
-        ),
+        config=_fast_config(grad_channel_split=False, soft_max_frac=0.0, verify_final=False),
     )
+    monkeypatch.setattr(bo_optimizer, "_USE_MPNN_FIELD", True)
     assert res.mode == "pareto"
     assert len(res.pareto_front) >= 1
     for pt in res.pareto_front:
@@ -1453,7 +1461,7 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
         n_steps=14,
         key=jax.random.key(17),
         use_gradients=True,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
         trajectory_fn=lambda m, _: phases.append(m["phase"]),
     )
     assert res.mode == "pareto"
@@ -1484,7 +1492,7 @@ def test_small_batch_b2_and_small_l_free_trust_radii():
         batch_size=2,
         n_steps=16,
         key=jax.random.key(5),
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_b2.best_loss < 0.65 * res_b2.history_best[0]
 
@@ -1505,7 +1513,7 @@ def test_multistate_cross_species_and_off_target_pareto():
         batch_size=4,
         key=jax.random.key(19),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, verify_final=False),
     )
     assert cross_res.mode == "pareto"
     assert len(cross_res.pareto_front) >= 1
@@ -1524,7 +1532,7 @@ def test_multistate_cross_species_and_off_target_pareto():
         batch_size=4,
         key=jax.random.key(23),
         use_gradients=False,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
     )
     assert neg_res.mode == "pareto"
     assert len(neg_res.pareto_front) >= 1
@@ -1586,7 +1594,7 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
         batch_size=4,
         key=jax.random.key(3),
         use_gradients=True,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
         trajectory_fn=lambda m, ev: (traj_b.append(m), seen_b.append(np.asarray(ev))),
     )
     assert res_b.mode == "pareto"
@@ -1611,7 +1619,7 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
         batch_size=4,
         key=jax.random.key(5),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, verify_final=False),
     )
     assert res_m.mode == "structured"
     assert np.isfinite(res_m.best_loss)
@@ -1648,7 +1656,7 @@ def test_review_fix_constant_objective_pareto_scaling_and_interface_only():
         batch_size=4,
         key=jax.random.key(11),
         use_gradients=True,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_if.mode == "structured"
     assert np.isfinite(res_if.best_loss)
@@ -1677,7 +1685,7 @@ def test_review_fix_off_target_iptm_hinge_and_subclassed_output_loss():
         batch_size=4,
         key=jax.random.key(13),
         use_gradients=False,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_off.mode == "pareto"
     assert len(res_off.pareto_front) >= 1
@@ -1721,14 +1729,14 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
         batch_size=4,
         key=jax.random.key(31),
         use_gradients=False,
-        config=_fast_config(T_max=16, enable_layer3_tournament=False),
+        config=_fast_config(T_max=16, verify_final=False),
     )
     assert res_cap.n_steps_completed == 6
     assert res_cap.n_evals == 28
     assert np.isfinite(res_cap.best_loss)
 
-    # 2) enable_layer2_verify places pending_verify_seq into the Pareto proposed batch without deduplicating it away.
-    cfg = _fast_config(use_gradients=False, enable_layer2_verify=True, enable_layer3_tournament=False)
+    # 2) Layer-2 verify places pending_verify_seq into the Pareto proposed batch without deduplicating it away.
+    cfg = _fast_config(use_gradients=False, verify_final=False)
     runner = _Runner(
         binder,
         x=None,
@@ -1761,9 +1769,9 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
         L=runner.L,
         L_pad=runner.L_pad,
         free_mask=runner.free_mask_pad,
-        d_max=cfg.d_max,
-        D_adj=cfg.D_adj,
-        C_max=cfg.C_max,
+        d_max=runner._d_max,
+        D_adj=runner._D_adj,
+        C_max=runner._C_max,
     )
     runner.layout_j = (
         jnp.asarray(runner.layout.adj_idx, jnp.int32),
@@ -1776,12 +1784,12 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
 
     surr = _StepSurrogate(
         h_all=jnp.zeros((4, runner.L_pad, 20), jnp.float32),
-        j_adj_all=jnp.zeros((4, runner.L_pad, cfg.D_adj, 20, 20), jnp.float32),
+        j_adj_all=jnp.zeros((4, runner.L_pad, runner._D_adj, 20, 20), jnp.float32),
         alpha_g_all=jnp.zeros((4, 1, runner.T_max), jnp.float32),
         inv_ell2_all=jnp.ones((1,), jnp.float32),
-        rff_w_all=jnp.zeros((4, 1, runner.L_pad, 20, cfg.n_rff), jnp.float32),
-        rff_b_all=jnp.zeros((4, 1, cfg.n_rff), jnp.float32),
-        rff_c_all=jnp.zeros((4, 1, cfg.n_rff), jnp.float32),
+        rff_w_all=jnp.zeros((4, 1, runner.L_pad, 20, runner._n_rff), jnp.float32),
+        rff_b_all=jnp.zeros((4, 1, runner._n_rff), jnp.float32),
+        rff_c_all=jnp.zeros((4, 1, runner._n_rff), jnp.float32),
         pred_tot_raw_tr=tot,
         pred_std_raw_tr=np.full(4, 0.1),
         sigma_obs_tot=0.1,
@@ -1811,7 +1819,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         batch_size=4,
         key=jax.random.key(41),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, verify_final=False),
     )
     assert res_sp.mode == "pareto"
     assert len(res_sp.pareto_front) >= 1
@@ -1828,7 +1836,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         batch_size=4,
         key=jax.random.key(43),
         use_gradients=False,
-        config=_fast_config(enable_layer3_tournament=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_mix.mode == "pareto"
     assert np.isfinite(res_mix.best_loss)
@@ -1860,7 +1868,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", verify_final=False),
     )
     res_100x = bayesian_optimize(
         make_scalar_pareto(100.0),
@@ -1868,7 +1876,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         n_steps=6,
         key=jax.random.key(55),
         use_gradients=False,
-        config=_fast_config(pareto_select="knee", enable_layer2_verify=False, enable_layer3_tournament=False),
+        config=_fast_config(pareto_select="knee", verify_final=False),
     )
     assert res_1x.mode == "pareto"
     assert res_100x.mode == "pareto"
@@ -1953,7 +1961,7 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
         batch_size=4,
         key=jax.random.key(61),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, verify_final=False),
     )
     assert res_mix_pr.mode == "pareto"
 
@@ -2039,7 +2047,7 @@ def test_pooled_distogram_and_confidence_scored_telemetry():
             batch_size=4,
             key=jax.random.key(67),
             use_gradients=True,
-            config=_fast_config(grad_channel_split=True, enable_layer3_tournament=False),
+            config=_fast_config(grad_channel_split=True, verify_final=False),
         )
         assert res_p.mode == "pareto"
         assert len(res_p.pareto_front) >= 1

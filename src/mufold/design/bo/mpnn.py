@@ -92,7 +92,8 @@ def _basin_weights(
     else:
         d2 = np.zeros(T, dtype=np.float64)
 
-    y_top = np.sort(y_tot_hist)[: min(12, T)]
+    n_elite = max(4, min(T, int(np.ceil(0.15 * T))))
+    y_top = np.sort(y_tot_hist)[:n_elite]
     y_iqr = float(np.subtract(*np.percentile(y_tot_hist, [75, 25]))) if T >= 4 else 0.0
     tau_y = max(float(np.std(y_top)), 0.15 * max(y_iqr, float(np.std(y_tot_hist)), 1e-12), 1e-12)
     log_w = -0.5 * d2 / max(ell_b * ell_b, 0.04) - (y_tot_hist - float(np.min(y_tot_hist))) / tau_y
@@ -113,9 +114,9 @@ def _fit_single_basin_mpnn(
     free_mask_L: np.ndarray,
     *,
     ell_b: float = 0.60,
-    beta_min: float = 0.20,
+    beta_min: float = 0.0,
     beta_prior: float = 0.40,
-    beta_logp_min: float = 0.12,
+    beta_logp_min: float = 0.0,
     beta_logp_prior: float = 0.25,
     n_prior: float = 3.0,
 ) -> BasinMPNNFit:

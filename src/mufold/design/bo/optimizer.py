@@ -67,6 +67,7 @@ from .portfolio import (
     utopia_distance,
 )
 from .scalar_gp import (
+    SCALAR_THETA_INIT,
     GramBlocks,
     ScalarGPPosterior,
     draw_scalar_gp,
@@ -88,6 +89,7 @@ from .telemetry import (
     infer_objective_structure,
 )
 from .woodbury import (
+    SFP_THETA_INIT,
     build_phi_base,
     channel_totals,
     compute_d2_tables,
@@ -106,6 +108,70 @@ _N_WAVES = 3  # Potts-Gibbs waves per step; each pairs the posterior draws with 
 _MC_FEATURES = 256
 _REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spreads of the metric
 
+# Internal surrogate & solver defaults (derived sizes like D_adj=2*_D_MAX, C_max=D_adj+1 are computed from these).
+_D_MAX = 8
+_R_EPISTASIS = 4
+_ISO_FLOOR = 0.25
+_GAMMA_PHYS = 0.35
+_SINKHORN_UNIT_NORM = True
+_ASINH_KAPPA = 1.5
+_LML_STEPS = 12
+_LML_INIT_STEPS = 20
+_FIT_EVERY = 2
+_GRAPH_REBUILD_EVERY = 4
+_MAX_MISMATCH_MULT = 2.5
+_HET_STRENGTH = 0.65
+_N_RFF = 64
+_N_RESTARTS = 4
+_N_GIBBS_SWEEPS = 5
+_N_MC_SAMPLES = 64
+_N_SCOUTS = 512
+_N_HV_PROBES = 512
+_CONSTRAINT_STRENGTH = 2.0
+_ENABLE_LAYER2_VERIFY = True
+_USE_MPNN_FIELD = True
+_SOFT_STEPSIZE = 0.12
+_SOFT_SHARPEN_FRAC = 0.38
+_GRAD_BETA_PRIOR = 0.65
+_GRAD_BETA_MAX = 1.5
+_GRAD_TS_SCALE = 0.65
+_MPNN_BETA_MIN = 0.0
+_MPNN_TS_SCALE = 0.75
+
+
+def _infer_loss_is_mean(batch: TelemetryBatch, disc_slots: slice, L: int) -> bool:
+    """Infer whether per-residue losses are averaged (True) or summed (False) into channel/total losses."""
+    if L <= 1:
+        return True
+    for tot_arr, pr_arr in (
+        (batch.fold_total, batch.fold_per_residue),
+        (batch.interface_total, batch.interface_per_residue),
+        (batch.total, batch.per_residue),
+    ):
+        if tot_arr is None or pr_arr is None:
+            continue
+        t = np.asarray(tot_arr[disc_slots], dtype=np.float64)
+        p = np.asarray(pr_arr[disc_slots], dtype=np.float64)
+        err_mean = float(np.mean(np.abs(t - np.mean(p, axis=1))))
+        err_sum = float(np.mean(np.abs(t - np.sum(p, axis=1))))
+        mag = max(float(np.mean(np.abs(t))), float(np.mean(np.abs(np.sum(p, axis=1)))), 1e-12)
+        if min(err_mean, err_sum) < 0.1 * mag and abs(err_sum - err_mean) > 1e-6 * mag:
+            return err_mean <= err_sum
+    return True
+
+
+def _antithetic_normals(rng: np.random.Generator, shape: tuple[int, ...], *, dtype: Any = np.float64) -> np.ndarray:
+    """Draw standard normals paired antithetically along axis 0 to reduce Monte Carlo variance."""
+    n = shape[0]
+    if n <= 1:
+        return rng.standard_normal(shape).astype(dtype)
+    half = n // 2
+    z_half = rng.standard_normal((half, *shape[1:])).astype(dtype)
+    parts = [z_half, -z_half]
+    if n % 2:
+        parts.append(rng.standard_normal((1, *shape[1:])).astype(dtype))
+    return np.concatenate(parts, axis=0)
+
 
 def _is_rounding(part: np.ndarray, whole: np.ndarray) -> bool:
     """Whether ``part`` of ``whole`` differs between designs (rows) by no more than float32 arithmetic or a trifle."""
@@ -118,137 +184,35 @@ def _is_rounding(part: np.ndarray, whole: np.ndarray) -> bool:
 class BOConfig:
     """Configuration for Gaussian Bayesian sequence optimization."""
 
-    # Biophysical AA RKHS basis & loss warp
-    d_max: int = 8
-    r_epistasis: int = 4
-    iso_floor: float = 0.25
-    gamma_phys: float = 0.35
-    sinkhorn_unit_norm: bool = True
-    asinh_kappa: float = 1.5
-
-    # Structured contact graph & LML optimization
-    use_3d_contacts: bool = True
-    crn_pairs: bool = True
-    fit_lml: bool = True
-    lml_steps: int = 2
-    lml_init_steps: int = 6
-    lml_lr: float = 0.08
-    fit_every: int = 2
-    graph_rebuild_every: int = 4
-    max_mismatch_mult: float = 2.5
-    het_strength: float = 0.65
-
-    # Potts-Gibbs acquisition solver
-    n_rff: int = 64
-    n_restarts: int = 4
-    n_gibbs_sweeps: int = 5
-    D_adj: int = 16
-    C_max: int = 16
-    T_max: int = 384
-    loss_is_mean: bool = True
-
-    # Noise-robust CRN incumbent selection
-    enable_layer2_verify: bool = True
-    enable_layer3_tournament: bool = True
-
-    # Pure-BO MPNN counterfactual-field GP channel
-    use_mpnn_field: bool = True
-    mpnn_ell_b: float = 0.60
-    mpnn_beta_min: float = 0.20
-    mpnn_ts_scale: float = 0.75
-
-    # Self-calibrating gradient GP & adaptive Soft-to-Hard continuation
+    pareto_select: Literal["total", "knee"] = "total"
     use_gradients: bool = False
     grad_every: int | None = None
     grad_channel_split: bool = False
-    soft_max_frac: float = 0.45  # longest share of the steps that the adaptive soft phase may take
-    soft_stepsize: float = 0.12
-    soft_sharpen_frac: float = 0.38
-    grad_ell_cal: float = 0.60
-    grad_ell_loc: float = 0.35
-    grad_beta_prior: float = 0.65
-    grad_beta_max: float = 1.5
-    grad_ts_scale: float = 0.65
-    pareto_select: Literal["total", "knee"] = "total"
-
-    # Batch selection from the pooled candidates
-    n_mc_samples: int = 64
-    n_scouts: int = 512
-    n_hv_probes: int = 512
-    constraint_strength: float = 2.0  # pull of a violated constraint on the generator, relative to the objectives
+    soft_max_frac: float = 0.45  # longest share of steps that the adaptive soft gradient phase may take
+    verify_final: bool = True  # run noise-robust re-verification & final check/tournament
+    T_max: int = 384
 
     def __post_init__(self) -> None:
-        for name in (
-            "d_max",
-            "r_epistasis",
-            "lml_steps",
-            "lml_init_steps",
-            "fit_every",
-            "graph_rebuild_every",
-            "n_restarts",
-            "n_gibbs_sweeps",
-            "D_adj",
-            "C_max",
-            "T_max",
-            "n_mc_samples",
-            "n_scouts",
-            "n_hv_probes",
-        ):
-            v = getattr(self, name)
-            if not isinstance(v, int) or isinstance(v, bool) or v < 1:
-                raise ValueError(f"{name} must be a positive integer")
+        if self.pareto_select not in ("total", "knee"):
+            raise ValueError("pareto_select must be 'total' or 'knee'")
+        if not isinstance(self.use_gradients, bool):
+            raise ValueError("use_gradients must be a boolean")
         if self.grad_every is not None and (
             not isinstance(self.grad_every, int) or isinstance(self.grad_every, bool) or self.grad_every < 1
         ):
             raise ValueError("grad_every must be a positive integer or None")
-        if not isinstance(self.n_rff, int) or isinstance(self.n_rff, bool) or self.n_rff < 0:
-            raise ValueError("n_rff must be a nonnegative integer")
-        for name in (
-            "iso_floor",
-            "gamma_phys",
-            "asinh_kappa",
-            "lml_lr",
-            "max_mismatch_mult",
-            "het_strength",
-            "mpnn_ell_b",
-            "mpnn_beta_min",
-            "mpnn_ts_scale",
-            "soft_max_frac",
-            "soft_stepsize",
-            "soft_sharpen_frac",
-            "grad_ell_cal",
-            "grad_ell_loc",
-            "grad_beta_prior",
-            "grad_beta_max",
-            "grad_ts_scale",
-            "constraint_strength",
-        ):
-            v = getattr(self, name)
-            if isinstance(v, bool) or not np.isfinite(v):
-                raise ValueError(f"{name} must be finite")
-        if self.pareto_select not in ("total", "knee"):
-            raise ValueError("pareto_select must be 'total' or 'knee'")
+        if not isinstance(self.grad_channel_split, bool):
+            raise ValueError("grad_channel_split must be a boolean")
         if (
-            not 0.0 <= self.iso_floor <= 1.0
-            or not 0.0 <= self.gamma_phys <= 1.0
-            or self.asinh_kappa <= 0.0
-            or self.lml_lr <= 0.0
-            or self.max_mismatch_mult < 1.0
-            or self.het_strength < 0.0
-            or self.mpnn_ell_b <= 0.0
-            or self.mpnn_beta_min < 0.0
-            or self.mpnn_ts_scale < 0.0
+            isinstance(self.soft_max_frac, bool)
+            or not np.isfinite(self.soft_max_frac)
             or not 0.0 <= self.soft_max_frac <= 0.85
-            or self.soft_stepsize <= 0.0
-            or not 0.0 <= self.soft_sharpen_frac <= 1.0
-            or self.grad_ell_cal <= 0.0
-            or self.grad_ell_loc <= 0.0
-            or self.grad_beta_prior < 0.0
-            or self.grad_beta_max < 0.0
-            or self.grad_ts_scale < 0.0
-            or self.constraint_strength < 0.0
         ):
-            raise ValueError("invalid BOConfig hyperparameter range")
+            raise ValueError("soft_max_frac must be in [0, 0.85]")
+        if not isinstance(self.verify_final, bool):
+            raise ValueError("verify_final must be a boolean")
+        if not isinstance(self.T_max, int) or isinstance(self.T_max, bool) or self.T_max < 1:
+            raise ValueError("T_max must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -260,7 +224,7 @@ class BOResult:
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
     A constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That design is the result,
     and ``feasible`` says whether its mean evaluation met every bound. ``pareto_front`` points, and the result of a run that
-    stops early or has ``enable_layer3_tournament`` off, may rest on a single evaluation.
+    stops early or has ``verify_final`` off, may rest on a single evaluation.
     """
 
     best_one_hot: jax.Array
@@ -286,26 +250,15 @@ class BOResult:
 @dataclass
 class _SurrogateState:
     thetas_ch: list[jax.Array] = field(default_factory=list)
-    m_adams_ch: list[jax.Array] = field(default_factory=list)
-    v_adams_ch: list[jax.Array] = field(default_factory=list)
-    adam_steps_ch: list[jax.Array] = field(default_factory=list)
     thetas_extra_ch: list[jax.Array] = field(default_factory=list)
     thetas_constraint: list[jax.Array] = field(default_factory=list)
-    theta_scalar: jax.Array = field(
-        default_factory=lambda: jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32)
-    )
+    theta_scalar: jax.Array = field(default_factory=lambda: SCALAR_THETA_INIT)
 
     def ensure_channels(self, n_channels: int) -> None:
-        th = jnp.array([0.0, -0.7, -0.8, 0.0, 0.3, -0.8, -1.5, -1.2], dtype=jnp.float32)
-        th_sc = jnp.array([0.0, 0.0, 0.0, 0.3, -3.0, -3.5], dtype=jnp.float32)
-        z, zero_s = jnp.zeros_like(th), jnp.asarray(0.0, dtype=jnp.float32)
         while len(self.thetas_ch) < n_channels:
-            self.thetas_ch.append(th)
-            self.m_adams_ch.append(z)
-            self.v_adams_ch.append(z)
-            self.adam_steps_ch.append(zero_s)
+            self.thetas_ch.append(SFP_THETA_INIT)
         while len(self.thetas_extra_ch) < n_channels:
-            self.thetas_extra_ch.append(th_sc)
+            self.thetas_extra_ch.append(SCALAR_THETA_INIT)
 
 
 @dataclass
@@ -346,9 +299,10 @@ class _Judgement:
 
 
 def _compute_elite_contacts(
-    contacts_hist: np.ndarray, y_tot_hist: np.ndarray, T: int, max_mismatch_mult: float
+    contacts_hist: np.ndarray, y_tot_hist: np.ndarray, T: int, max_mismatch_mult: float, min_elites: int = 4
 ) -> tuple[np.ndarray, float, np.ndarray]:
-    el_idx = np.argsort(y_tot_hist[:T])[: min(12, T)]
+    n_el = min(T, max(min_elites, int(np.ceil(0.15 * T))))
+    el_idx = np.argsort(y_tot_hist[:T])[:n_el]
     y_el = y_tot_hist[el_idx]
     y_iqr = float(np.subtract(*np.percentile(y_tot_hist[:T], [75, 25]))) if T >= 4 else 0.0
     tau = max(float(np.std(y_el)), 0.15 * max(y_iqr, float(np.std(y_tot_hist[:T])), 1e-12), 1e-12)
@@ -536,12 +490,27 @@ class _Runner:
             if lm_arr.dtype != np.bool_ or lm_arr.shape != (20,) or lm_arr.all():
                 raise ValueError("letter_mask must be bool[20] leaving at least one allowed letter")
 
+        # Snapshot internal solver sizing constants (allows clean monkeypatching in fast unit tests).
+        self._d_max = _D_MAX
+        self._D_adj = 2 * self._d_max
+        self._C_max = self._D_adj + 1
+        self._n_rff = _N_RFF
+        self._n_restarts = _N_RESTARTS
+        self._n_gibbs_sweeps = _N_GIBBS_SWEEPS
+        self._n_mc_samples = _N_MC_SAMPLES
+        self._n_scouts = _N_SCOUTS
+        self._n_hv_probes = _N_HV_PROBES
+        self._lml_steps = _LML_STEPS
+        self._lml_init_steps = _LML_INIT_STEPS
+        self._use_mpnn_field = _USE_MPNN_FIELD
+        self._enable_layer2_verify = _ENABLE_LAYER2_VERIFY and cfg.verify_final
+
         self.basis = build_aa_basis(
             letter_mask=letter_mask,
-            iso_floor=cfg.iso_floor,
-            gamma_phys=cfg.gamma_phys,
-            r_epistasis=cfg.r_epistasis,
-            sinkhorn_unit_norm=cfg.sinkhorn_unit_norm,
+            iso_floor=_ISO_FLOOR,
+            gamma_phys=_GAMMA_PHYS,
+            r_epistasis=_R_EPISTASIS,
+            sinkhorn_unit_norm=_SINKHORN_UNIT_NORM,
         )
         self.rng = np.random.default_rng(int(jax.random.bits(key, dtype=jnp.uint32)))
         self.jax_key = key
@@ -560,7 +529,8 @@ class _Runner:
         raw_t = (n_steps + 2) * self.B
         t_bucket = next((cap for cap in (64, 128, 256, 384, 512, 768, 1024) if raw_t <= cap), raw_t)
         self.T_max = max(min(cfg.T_max, t_bucket), max(2 * self.B, 16))
-        self.scale_factor = (1.0 / max(self.L, 1)) if cfg.loss_is_mean else 1.0
+        self.loss_is_mean = True
+        self.scale_factor = 1.0 / max(self.L, 1)
 
         # Resolve mode statically before step 0 whenever declared channels are available.
         if self.static_struct is not None:
@@ -642,8 +612,8 @@ class _Runner:
                 self.basis,
                 n_soft_slots=self.B - 1,
                 n_soft_steps=self.soft_steps,
-                soft_stepsize=cfg.soft_stepsize,
-                sharpen_frac=cfg.soft_sharpen_frac,
+                soft_stepsize=_SOFT_STEPSIZE,
+                sharpen_frac=_SOFT_SHARPEN_FRAC,
                 rng=self.rng,
             )
             if self.soft_steps > 0
@@ -821,13 +791,12 @@ class _Runner:
     def _next_keys(self, crn_pairs: bool) -> None:
         self.jax_key, k_b = jax.random.split(self.jax_key)
         if crn_pairs and self.B >= 2:
-            raw = jax.random.split(k_b, self.B - 1)
-            self.cur_eval_keys = jnp.concatenate([raw[0:1], raw[0:1], raw[1:]], axis=0)
-            self.cur_key_ids = np.array(
-                [self.next_key_id, self.next_key_id, *range(self.next_key_id + 1, self.next_key_id + self.B - 1)],
-                dtype=np.int32,
-            )
-            self.next_key_id += self.B - 1
+            n_keys = (self.B + 1) // 2
+            raw = jax.random.split(k_b, n_keys)
+            idx = np.arange(self.B) // 2
+            self.cur_eval_keys = raw[jnp.asarray(idx, jnp.int32)]
+            self.cur_key_ids = (self.next_key_id + idx).astype(np.int32)
+            self.next_key_id += n_keys
         else:
             self.cur_eval_keys = jax.random.split(k_b, self.B)
             self.cur_key_ids = np.arange(self.next_key_id, self.next_key_id + self.B, dtype=np.int32)
@@ -867,8 +836,8 @@ class _Runner:
             self.valid_mask_j,
             rhos,
             k_g,
-            n_restarts=self.cfg.n_restarts,
-            n_sweeps=self.cfg.n_gibbs_sweeps,
+            n_restarts=self._n_restarts,
+            n_sweeps=self._n_gibbs_sweeps,
             all_restarts=all_restarts,
         )
         return out_s[:n_req], out_e[:n_req]
@@ -892,7 +861,7 @@ class _Runner:
         het_pad: np.ndarray | None,
     ) -> dict[str, Any]:
         assert self.layout is not None
-        r1, re, d_max = self.basis.r1, self.basis.re, self.cfg.d_max
+        r1, re, d_max = self.basis.r1, self.basis.re, self._d_max
         p_dim, B_m, L_free = r1 + d_max * re + d_max * re * re, max(self.B - 1, 1), max(len(self.free_idx), 1)
         s1, s_ctx, s2, s_g, ell_g, s_loc, s_gind, s_gkey = (float(v) for v in unpack_sfp_theta(theta))
         cs_j = jnp.concatenate(
@@ -903,30 +872,31 @@ class _Runner:
             ]
         )
 
-        # The generator's draws come first, each with its own random features; the scorer's share one richer set.
-        n_mc = self.cfg.n_mc_samples
-        w_prior_np = self.rng.standard_normal((B_m + n_mc, self.L_pad, p_dim), dtype=np.float32)
+        # The generator's draws come first, each with its own random features; the scorer's share one richer set
+        # and are paired antithetically for lower Monte Carlo variance.
+        n_mc = self._n_mc_samples
+        w_gen = self.rng.standard_normal((B_m, self.L_pad, p_dim), dtype=np.float32)
+        w_mc = _antithetic_normals(self.rng, (n_mc, self.L_pad, p_dim), dtype=np.float32)
+        w_prior_np = np.concatenate([w_gen, w_mc], axis=0)
         w_prior_np[:, ~self.free_mask_pad, :] = 0.0
         w_prior_j = jnp.asarray(w_prior_np)
         y_loc_np = np.asarray(local_prior_proj(Phi_base_j, w_prior_j, cs_j), dtype=np.float32)[:, : self.L, : self.T]
 
         Y0 = np.zeros((B_m + n_mc, self.L_pad, self.T_max), dtype=np.float32)
-        rff_W = np.zeros((self.B, self.L_pad, 20, self.cfg.n_rff), dtype=np.float32)
-        rff_b = np.zeros((self.B, self.cfg.n_rff), dtype=np.float32)
-        rff_c = np.zeros((self.B, self.cfg.n_rff), dtype=np.float32)
+        rff_W = np.zeros((self.B, self.L_pad, 20, self._n_rff), dtype=np.float32)
+        rff_b = np.zeros((self.B, self._n_rff), dtype=np.float32)
+        rff_c = np.zeros((self.B, self._n_rff), dtype=np.float32)
         crn_sub = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
         L_Rg = np.linalg.cholesky((s_gind**2) * np.eye(self.T) + (s_gkey**2) * crn_sub + 1e-8 * np.eye(self.T))
         het_sqrt = np.ones((self.L, 1), dtype=np.float32) if het_pad is None else np.sqrt(het_pad[: self.L])[:, None]
 
         n_free = len(self.free_idx)
         for m in range(B_m):
-            if self.cfg.n_rff > 0 and n_free * r1 > 0:
-                W_rff, b_rff = sample_matern52_rff(self.rng, n_free * r1, self.cfg.n_rff, ell_g * np.sqrt(n_free))
-                W_full = np.zeros((self.L_pad, r1, self.cfg.n_rff), dtype=np.float32)
-                W_full[self.free_idx] = W_rff.reshape(n_free, r1, self.cfg.n_rff)
-                c_rff = (s_g * np.sqrt(2.0 / self.cfg.n_rff) * self.rng.standard_normal(self.cfg.n_rff)).astype(
-                    np.float32
-                )
+            if self._n_rff > 0 and n_free * r1 > 0:
+                W_rff, b_rff = sample_matern52_rff(self.rng, n_free * r1, self._n_rff, ell_g * np.sqrt(n_free))
+                W_full = np.zeros((self.L_pad, r1, self._n_rff), dtype=np.float32)
+                W_full[self.free_idx] = W_rff.reshape(n_free, r1, self._n_rff)
+                c_rff = (s_g * np.sqrt(2.0 / self._n_rff) * self.rng.standard_normal(self._n_rff)).astype(np.float32)
                 phase = np.einsum("tlr,lrf->tf", U_tr_f, W_full[self.free_idx]) + b_rff[None, :]
                 g0_tr = (np.cos(phase) @ c_rff).astype(np.float32)
                 if m + 1 < self.B:
@@ -941,14 +911,14 @@ class _Runner:
             Y0[m, : self.L, : self.T] = y_loc_np[m] + g0_tr[None] + eps_loc + eps_g[None]
 
         mc_W, mc_b = sample_matern52_rff(self.rng, max(L_free * r1, 1), _MC_FEATURES, ell_g * np.sqrt(L_free))
-        mc_coef = s_g * np.sqrt(2.0 / _MC_FEATURES) * self.rng.standard_normal((_MC_FEATURES, n_mc))
+        mc_coef = s_g * np.sqrt(2.0 / _MC_FEATURES) * _antithetic_normals(self.rng, (n_mc, _MC_FEATURES)).T
 
         def prior_global(U: np.ndarray) -> np.ndarray:
             return (np.cos(U @ mc_W + mc_b) @ mc_coef).T if U.shape[1] else np.zeros((n_mc, len(U)))
 
-        mc_eps = self.rng.standard_normal((n_mc, self.L, self.T), dtype=np.float32)
+        mc_eps = _antithetic_normals(self.rng, (n_mc, self.L, self.T), dtype=np.float32)
         mc_eps *= (s_loc * het_sqrt * np.sqrt(mm_valid)[None]).astype(np.float32)
-        mc_shared = prior_global(U_tr_f.reshape(self.T, -1)) + self.rng.standard_normal((n_mc, self.T)) @ L_Rg.T
+        mc_shared = prior_global(U_tr_f.reshape(self.T, -1)) + _antithetic_normals(self.rng, (n_mc, self.T)) @ L_Rg.T
         Y0[B_m:, : self.L, : self.T] = y_loc_np[B_m:] + mc_shared[:, None] + mc_eps
 
         R_rhs = np.zeros_like(Y0)
@@ -987,7 +957,7 @@ class _Runner:
                 self.site_mask_j,
                 jnp.asarray(q50, jnp.float32),
                 jnp.asarray(scale, jnp.float32),
-                jnp.asarray(self.cfg.asinh_kappa, jnp.float32),
+                jnp.asarray(_ASINH_KAPPA, jnp.float32),
             )
             return np.asarray(totals, dtype=np.float64)
 
@@ -1009,7 +979,7 @@ class _Runner:
             r1=r1,
             d_max=d_max,
             re=re,
-            D_adj=self.cfg.D_adj,
+            D_adj=self._D_adj,
         )
         K_tt = matern52(d2_global_np / max(ell_g, 1e-4) ** 2)
         return {
@@ -1037,6 +1007,8 @@ class _Runner:
         d2_global_j: jax.Array,
         crn_j: jax.Array,
         lml_steps: int,
+        *,
+        multi_start: bool = False,
     ) -> ScalarGPPosterior:
         return fit_and_sample_scalar_gp(
             theta_init=theta_init,
@@ -1050,11 +1022,11 @@ class _Runner:
             free_mask=self.free_mask_j,
             valid_mask=self.valid_mask_j,
             B=self.B,
-            n_rff=self.cfg.n_rff,
+            n_rff=self._n_rff,
             rng=self.rng,
-            asinh_kappa=self.cfg.asinh_kappa,
+            asinh_kappa=_ASINH_KAPPA,
             lml_steps=lml_steps,
-            lml_lr=self.cfg.lml_lr,
+            multi_start=multi_start,
         )
 
     def _fit_surrogate(
@@ -1072,21 +1044,29 @@ class _Runner:
         step: int,
         objs_fit: np.ndarray | None = None,
     ) -> _StepSurrogate:
-        T, L, B, cfg = self.T, self.L, self.B, self.cfg
+        T, L, B = self.T, self.L, self.B
         if self.active_mode == "scalar":
-            lml_s = (cfg.lml_init_steps + 6 if step <= 2 else cfg.lml_steps + 4) if cfg.fit_lml else 0
-            gp = self._fit_scalar(self.state.theta_scalar, y_tot_fit, seqs_pad_j, d2_global_j, crn_j, lml_s)
+            lml_s = self._lml_init_steps if step <= 2 else self._lml_steps
+            gp = self._fit_scalar(
+                self.state.theta_scalar,
+                y_tot_fit,
+                seqs_pad_j,
+                d2_global_j,
+                crn_j,
+                lml_s,
+                multi_start=(step <= 4 or step % 4 == 0),
+            )
             self.state.theta_scalar = gp.theta
             gp_g = _pack_global_terms(
                 [(gp.alpha_mat_slots, gp.inv_ell2, gp.rff_w_aa_slots, gp.rff_b_slots, gp.rff_coef_slots)],
                 B,
                 self.L_pad,
                 self.T_max,
-                cfg.n_rff,
+                self._n_rff,
             )
             return _StepSurrogate(
                 gp.H_slots,
-                jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32),
+                jnp.zeros((B, self.L_pad, self._D_adj, 20, 20), jnp.float32),
                 *gp_g,
                 gp.pred_mean_train_raw,
                 gp.pred_std_train_raw,
@@ -1102,11 +1082,15 @@ class _Runner:
         mm_j = jnp.asarray(mm_full, jnp.float32)
 
         site_het_j, het_pad = None, None
-        if n_ch >= 2 and cfg.het_strength > 0.0:
-            el = np.argsort(merit)[: min(12, T)]
-            flex = 1.0 - np.clip(np.mean(self.plddt_hist[el], axis=0), 0.0, 1.0)
+        if _HET_STRENGTH > 0.0:
+            n_el = min(T, max(B, int(np.ceil(0.15 * T))))
+            el = np.argsort(merit)[:n_el]
+            plddt_el = np.mean(self.plddt_hist[el], axis=0)
+            if float(np.max(plddt_el)) > 1.5:
+                plddt_el = plddt_el / 100.0
+            flex = 1.0 - np.clip(plddt_el, 0.0, 1.0)
             het_pad = np.ones(self.L_pad, dtype=np.float32)
-            het_pad[:L] = np.clip(np.exp(cfg.het_strength * (flex - np.mean(flex))), 0.5, 2.5).astype(np.float32)
+            het_pad[:L] = np.clip(np.exp(_HET_STRENGTH * (flex - np.mean(flex))), 0.5, 2.5).astype(np.float32)
             site_het_j = jnp.asarray(het_pad, jnp.float32)
 
         nb_j, nbw_j = jnp.asarray(self.layout.neighbors, jnp.int32), jnp.asarray(self.layout.nb_weights, jnp.float32)
@@ -1117,17 +1101,17 @@ class _Runner:
             Phi_base_j, mm_j, self.valid_mask_j, self.site_mask_j, None if site_het_j is None else (1.0 / site_het_j)
         )
 
-        agg = np.mean if cfg.loss_is_mean else np.sum
+        agg = np.mean if self.loss_is_mean else np.sum
 
         U_tr_f = self.basis.phi1[self.seqs_hist_pad[:T]][:, self.free_idx, :]
         h_all = jnp.zeros((B, self.L_pad, 20), jnp.float32)
-        j_all = jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32)
+        j_all = jnp.zeros((B, self.L_pad, self._D_adj, 20, 20), jnp.float32)
         pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
         sig_sq, sig_if = 0.0, None
         h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
         g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
-        per_site = 1.0 / L if cfg.loss_is_mean else 1.0
+        per_site = 1.0 / L if self.loss_is_mean else 1.0
 
         objs_cur = y_tot_fit[:, None]
         if self.active_mode == "pareto":
@@ -1137,19 +1121,16 @@ class _Runner:
                 pred_tot += float(np.mean(agg(yc, axis=1)))
                 continue
             w_b = jnp.ones((B,), jnp.float32) if slot_ch_w is None else jnp.asarray(slot_ch_w[:, c], jnp.float32)
-            yc_w_flat, q50_c, scale_c = asinh_warp(yc.reshape(-1), kappa=cfg.asinh_kappa)
+            yc_w_flat, q50_c, scale_c = asinh_warp(yc.reshape(-1), kappa=_ASINH_KAPPA)
             yc_w = yc_w_flat.reshape(T, L)
             mu_site = np.mean(yc_w, axis=0)
             R_c = np.zeros((self.L_pad, self.T_max), dtype=np.float32)
             R_c[:L, :T] = (yc_w - mu_site[None]).T.astype(np.float32)
 
-            if cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0):
+            if step <= 2 or step % _FIT_EVERY == 0:
                 st = self.state
-                st.thetas_ch[c], st.m_adams_ch[c], st.v_adams_ch[c], st.adam_steps_ch[c], _ = fit_sfp_lml_analytical(
+                st.thetas_ch[c], _ = fit_sfp_lml_analytical(
                     st.thetas_ch[c],
-                    st.m_adams_ch[c],
-                    st.v_adams_ch[c],
-                    st.adam_steps_ch[c],
                     Phi_base_j,
                     G0_unit_j,
                     jnp.asarray(R_c),
@@ -1158,12 +1139,12 @@ class _Runner:
                     mm_j,
                     self.valid_mask_j,
                     self.site_mask_j,
-                    cfg.lml_lr,
                     r1=self.basis.r1,
-                    d_max=cfg.d_max,
+                    d_max=self._d_max,
                     re=self.basis.re,
-                    n_steps=cfg.lml_init_steps if step <= 2 else cfg.lml_steps,
+                    n_steps=self._lml_init_steps if step <= 2 else self._lml_steps,
                     site_het=site_het_j,
+                    multi_start=(step <= 4 or step % 4 == 0),
                 )
 
             ch = self._sample_channel(
@@ -1202,11 +1183,11 @@ class _Runner:
             )
 
             mu_w = mu_site[:, None] + ch["mu_loc_tr"] + ch["mu_g_tr"][None]
-            pred_tot += agg(invert_asinh_warp(mu_w, q50_c, scale_c, cfg.asinh_kappa), axis=0)
+            pred_tot += agg(invert_asinh_warp(mu_w, q50_c, scale_c, _ASINH_KAPPA), axis=0)
             sig_c = (
                 scale_c
                 * float(np.sqrt(ch["s_gind"] ** 2 + ch["s_gkey"] ** 2 + (ch["s_loc"] ** 2) / max(L, 1)))
-                * (1.0 if cfg.loss_is_mean else L)
+                * (1.0 if self.loss_is_mean else L)
             )
             if c == (1 if self.pareto_has_fold else 0):
                 sig_if = sig_c
@@ -1233,7 +1214,7 @@ class _Runner:
             pred_var += ex.pred_std_train_raw**2
             sig_sq += ex.obs_noise_raw**2
 
-        lml_extra = 8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0
+        lml_extra = self._lml_steps if (step <= 2 or step % _FIT_EVERY == 0) else 0
         if self.active_mode == "pareto":
             if_c_idx = 1 if self.pareto_has_fold else 0
             for c in range(n_ch):
@@ -1245,7 +1226,13 @@ class _Runner:
                     pred_tot += float(np.mean(extra_c))
                     continue
                 ex_c = self._fit_scalar(
-                    self.state.thetas_extra_ch[c], extra_c, seqs_pad_j, d2_global_j, crn_j, lml_extra
+                    self.state.thetas_extra_ch[c],
+                    extra_c,
+                    seqs_pad_j,
+                    d2_global_j,
+                    crn_j,
+                    lml_extra,
+                    multi_start=(step <= 4 or step % 4 == 0),
                 )
                 self.state.thetas_extra_ch[c] = ex_c.theta
                 h_ch_mean[c] = h_ch_mean[c] + np.asarray(ex_c.H_slots[0], dtype=np.float32)
@@ -1266,19 +1253,27 @@ class _Runner:
         if _is_rounding(extra, y_tot_fit):
             pred_tot += float(np.mean(extra))
         else:
-            ex = self._fit_scalar(self.state.theta_scalar, extra, seqs_pad_j, d2_global_j, crn_j, lml_extra)
+            ex = self._fit_scalar(
+                self.state.theta_scalar,
+                extra,
+                seqs_pad_j,
+                d2_global_j,
+                crn_j,
+                lml_extra,
+                multi_start=(step <= 4 or step % 4 == 0),
+            )
             self.state.theta_scalar = ex.theta
             parts.append((None, self._scalar_part(ex)))
             _accum_scalar(ex)
 
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
-        g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
+        g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, self._n_rff)
         return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, h_ch_mean, sig_if, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
-        return lambda q: draw_scalar_gp(gp, q.gram, crn, self.cfg.n_mc_samples, self.rng)
+        return lambda q: draw_scalar_gp(gp, q.gram, crn, self._n_mc_samples, self.rng)
 
     def _site_features(self, seqs_pad: np.ndarray) -> np.ndarray:
         return self.basis.phi1[seqs_pad][:, self.free_idx].reshape(len(seqs_pad), -1)
@@ -1303,13 +1298,21 @@ class _Runner:
 
     def _fit_constraints(self, seqs_pad_j: jax.Array, d2_global_j: jax.Array, crn_j: jax.Array, step: int) -> None:
         """Fit an independent GP to each constraint's raw margin ``raw - upper``."""
-        state, cfg = self.state, self.cfg
+        state = self.state
         while len(state.thetas_constraint) < self.n_constraints:
             state.thetas_constraint.append(_SurrogateState().theta_scalar)
-        lml_steps = (cfg.lml_init_steps + 6 if step <= 2 else cfg.lml_steps + 4) if cfg.fit_lml else 0
+        lml_steps = self._lml_init_steps if step <= 2 else self._lml_steps
         margins = self.constraint_raw_hist[: self.T] - self.constraint_upper_hist[: self.T]
         self.constraint_gps = [
-            self._fit_scalar(state.thetas_constraint[k], margins[:, k], seqs_pad_j, d2_global_j, crn_j, lml_steps)
+            self._fit_scalar(
+                state.thetas_constraint[k],
+                margins[:, k],
+                seqs_pad_j,
+                d2_global_j,
+                crn_j,
+                lml_steps,
+                multi_start=(step <= 4 or step % 4 == 0),
+            )
             for k in range(self.n_constraints)
         ]
         state.thetas_constraint = [gp.theta for gp in self.constraint_gps]
@@ -1341,11 +1344,13 @@ class _Runner:
             return
         posterior = self._constraint_posterior(slot_anchors)
         assert posterior is not None
-        violated = -np.expm1(posterior.log_met())
+        violated = -np.expm1(posterior.log_met(include_noise=False))
+        inv_sqrt_k = 1.0 / np.sqrt(len(self.constraint_gps))
         for k, gp in enumerate(self.constraint_gps):
-            if np.ptp(gp.y_warp) == 0.0:
-                continue  # the same for every design so far, so its draws are pure prior noise
-            pull = self.cfg.constraint_strength * violated[k]
+            # Keep every constraint in the static global-terms tensor so G never changes shape (avoiding XLA
+            # recompiles), zeroing out the pull while a metric has never varied across designs.
+            active = np.ptp(gp.y_warp) > 0.0
+            pull = (_CONSTRAINT_STRENGTH * inv_sqrt_k * violated[k]) if active else np.zeros(self.B, dtype=np.float64)
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B) % 2 == 0, 2.0, 1.0)
             w = jnp.asarray(pull * loss_scale / gp.scale, jnp.float32)
@@ -1361,7 +1366,7 @@ class _Runner:
     def _generate_candidates(self, surr: _StepSurrogate) -> tuple[np.ndarray, np.ndarray]:
         """Every Potts-Gibbs chain from every basin, then the scouts: ``(sequences, basin of each or -1)``."""
         B, basins = self.B, self.portfolio.basins
-        reach = np.array([1.0, 0.5, 1.0, 1.4])[np.arange(B) % 4]
+        reach = np.array([1.0, *np.geomspace(0.5, 1.4, B - 1)]) if B >= 3 else np.array([1.0, 1.4][:B])
         pools, origins = [], []
         for wave in range(_N_WAVES):
             of_slot = (np.arange(B) + wave) % len(basins)
@@ -1378,7 +1383,7 @@ class _Runner:
                 all_restarts=True,
             )
             pools.append(np.asarray(chains, dtype=np.int32).reshape(-1, self.L_pad))
-            origins.append(np.repeat(of_slot, self.cfg.n_restarts))
+            origins.append(np.repeat(of_slot, self._n_restarts))
         fields = (
             surr.h_ch_mean
             if self.active_mode == "pareto" and surr.h_ch_mean
@@ -1391,7 +1396,7 @@ class _Runner:
             free_mask_L=self.free_mask_L,
             template_seq_pad=self.template_pad,
             rng=self.rng,
-            n_pool=self.cfg.n_scouts,
+            n_pool=self._n_scouts,
         )
         return np.concatenate([*pools, scouts]), np.concatenate([*origins, np.full(len(scouts), -1)])
 
@@ -1412,17 +1417,19 @@ class _Runner:
             ]
         )
 
-    def _incumbents(self, judged: _Judgement, targets: np.ndarray) -> np.ndarray:
-        """History rows of the feasible designs nearest the front, repeated up to a fixed number."""
-        first_row: dict[tuple[int, int], int] = {}
+    def _incumbents(self, judged: _Judgement, targets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Unique feasible designs nearest the front: ``(rep_rows, mean_targets)``."""
+        by_hash: dict[tuple[int, int], list[int]] = {}
         for t in np.flatnonzero(judged.feasible):
-            first_row.setdefault(seq_hash_pair(self.seqs_hist_pad[t], self.L), int(t))
-        rows = np.fromiter(first_row.values(), dtype=np.int64)
+            by_hash.setdefault(seq_hash_pair(self.seqs_hist_pad[t], self.L), []).append(int(t))
+        rows = np.array([idxs[0] for idxs in by_hash.values()], dtype=np.int64)
+        mean_targets = np.array([np.mean(targets[idxs], axis=0) for idxs in by_hash.values()], dtype=np.float64)
         lo, scale, _ = compute_objective_scales(targets)
-        z = (targets[rows] - lo) / np.where(scale > 0.0, scale, np.inf)
+        z = (mean_targets - lo) / np.where(scale > 0.0, scale, np.inf)
         front = z[pareto_front_indices(z)] if z.shape[1] >= 2 else z[[int(np.argmin(z[:, 0]))]]
         behind = np.min(np.max(z[:, None] - front[None], axis=-1), axis=1)
-        return np.resize(rows[np.argsort(behind, kind="stable")][:_N_INCUMBENTS], _N_INCUMBENTS)
+        order = np.argsort(behind, kind="stable")[:_N_INCUMBENTS]
+        return rows[order], mean_targets[order]
 
     def _score_pool(
         self,
@@ -1449,31 +1456,40 @@ class _Runner:
                 constraints = replace(constraints, upper=self._reachable_bounds(judged))
             return select_batch(None, None, constraints, eligible=eligible, n_select=n_select, rng=self.rng)
 
-        rows = self._incumbents(judged, targets)
-        query = self._query(np.concatenate([self.seqs_hist_pad[rows], pool]))
-        draws = np.zeros((self.cfg.n_mc_samples, targets.shape[1], len(query.seqs_pad)))
+        rows, inc_targets = self._incumbents(judged, targets)
+        n_inc = len(rows)
+        # Pad the incumbent block to fixed length _N_INCUMBENTS so JITted query kernels keep a static shape,
+        # then slice back to the unique incumbents before centering or computing hypervolume.
+        pad_rows = np.resize(rows, _N_INCUMBENTS)
+        query = self._query(np.concatenate([self.seqs_hist_pad[pad_rows], pool]))
+        draws = np.zeros((self._n_mc_samples, targets.shape[1], len(query.seqs_pad)))
         for c, draw in surr.parts:
             part = draw(query)
             draws[:, slice(None) if c is None else [c]] += part[:, None]
         if len(active) == 0:
             active = np.arange(1)
+        inc_draws = draws[:, :, :n_inc]
+        pool_draws = draws[:, :, _N_INCUMBENTS:]
         # Parts are centred independently. Only gaps between designs matter, except to the reference point.
-        draws += (targets[rows].mean(axis=0) - draws[:, :, : len(rows)].mean(axis=(0, 2)))[None, :, None]
+        shift = (inc_targets.mean(axis=0) - inc_draws.mean(axis=(0, 2)))[None, :, None]
+        inc_draws = inc_draws + shift
+        pool_draws = pool_draws + shift
         # The box holds every incumbent, dominated ones too: a wide one leaves credit for widening the front. Fitting
         # it to the front alone found worse fronts on synthetic landscapes, even with an outlier among the incumbents.
-        ref = np.maximum(ref, targets[rows].max(axis=0) + 0.1 * scale)
-        normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
-        normalized = np.moveaxis(normalized[:, active], 1, 2)
+        ref = np.maximum(ref, inc_targets.max(axis=0) + 0.1 * scale)
+        denom = np.maximum(ref - lo, 1e-300)[:, None]
+        inc_norm = np.moveaxis(((inc_draws - lo[:, None]) / denom)[:, active], 1, 2)
+        pool_norm = np.moveaxis(((pool_draws - lo[:, None]) / denom)[:, active], 1, 2)
         constraints = self._constraint_posterior(pool)
         max_scouts = max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
         return select_batch(
-            normalized[:, len(rows) :],
-            normalized[:, : len(rows)],
+            pool_norm,
+            inc_norm,
             constraints,
             eligible=eligible,
             n_select=n_select,
             rng=self.rng,
-            n_probes=self.cfg.n_hv_probes,
+            n_probes=self._n_hv_probes,
             capped=scouts,
             max_capped=max_scouts,
         )
@@ -1604,13 +1620,16 @@ class _Runner:
                 raise FloatingPointError(f"nonfinite loss at step {step}")
             constraints = self._constraints_of(batch)
 
-            if step == 0 and self.static_struct is None:
-                self.active_mode, self.n_objs, self.pareto_has_fold = _resolve_step0_mode(self.pareto, batch)
-                if self.active_mode == "pareto" and self.n_objs > self.objs_hist.shape[1]:
-                    self.objs_hist = np.zeros((self.T_max, self.n_objs), dtype=np.float64)
-                    self.y_ch_hist = [np.zeros((self.T_max, L), dtype=np.float64) for _ in range(self.n_objs)]
-                    last_grad_beta_ch, last_grad_r_loo_ch = [None] * self.n_objs, [None] * self.n_objs
-                    self.state.ensure_channels(self.n_objs)
+            if step == 0:
+                self.loss_is_mean = _infer_loss_is_mean(batch, disc_slots, L)
+                self.scale_factor = (1.0 / max(L, 1)) if self.loss_is_mean else 1.0
+                if self.static_struct is None:
+                    self.active_mode, self.n_objs, self.pareto_has_fold = _resolve_step0_mode(self.pareto, batch)
+                    if self.active_mode == "pareto" and self.n_objs > self.objs_hist.shape[1]:
+                        self.objs_hist = np.zeros((self.T_max, self.n_objs), dtype=np.float64)
+                        self.y_ch_hist = [np.zeros((self.T_max, L), dtype=np.float64) for _ in range(self.n_objs)]
+                        last_grad_beta_ch, last_grad_r_loo_ch = [None] * self.n_objs, [None] * self.n_objs
+                        self.state.ensure_channels(self.n_objs)
 
             if self.T + n_rec > self.T_max:
                 self._compact_history(n_rec)
@@ -1623,7 +1642,7 @@ class _Runner:
             if constraints_rec is not None:
                 self.constraint_raw_hist[T : T + n_rec], self.constraint_upper_hist[T : T + n_rec] = constraints_rec
             has_mpnn = (batch.mpnn_target is not None) and (batch.mpnn_weight > 0.0)
-            use_mpnn = has_mpnn and cfg.use_mpnn_field
+            use_mpnn = has_mpnn and self._use_mpnn_field
             y_if_obs, mpnn_t_rec = None, None
             if has_mpnn and batch.mpnn_target is not None:
                 self.mpnn_w_if = float(batch.mpnn_weight)
@@ -1652,7 +1671,7 @@ class _Runner:
                 self.objs_hist[T : T + n_rec, 0] = (
                     batch.fold_total[disc_slots] + (np.mean(y_if_obs, axis=1) if y_if_obs is not None else 0.0)
                     if batch.fold_total is not None
-                    else (np.mean(fpr, axis=1) if cfg.loss_is_mean else np.sum(fpr, axis=1))
+                    else (np.mean(fpr, axis=1) if self.loss_is_mean else np.sum(fpr, axis=1))
                 )
             elif self.pareto_has_fold and batch.fold_total is not None:
                 self.objs_hist[T : T + n_rec, 0] = batch.fold_total[disc_slots] + (
@@ -1677,7 +1696,7 @@ class _Runner:
                     self.objs_hist[T : T + n_rec, fold_off] = batch.interface_total[disc_slots]
                 elif ipr is not None:
                     self.objs_hist[T : T + n_rec, fold_off] = (
-                        np.mean(ipr, axis=1) if cfg.loss_is_mean else np.sum(ipr, axis=1)
+                        np.mean(ipr, axis=1) if self.loss_is_mean else np.sum(ipr, axis=1)
                     )
             if batch.contacts is not None:
                 self.contacts_hist[T : T + n_rec] = batch.contacts[disc_slots]
@@ -1733,7 +1752,7 @@ class _Runner:
                 sigma_obs=last_sigma_obs,
                 iqr_y=max(iqr_y, y_scale_cur),
                 enable_layer2=(not self.in_soft_phase)
-                and cfg.enable_layer2_verify
+                and self._enable_layer2_verify
                 and step >= 2
                 and step < n_steps - 1,
                 constraints=constraints_rec,
@@ -1809,7 +1828,7 @@ class _Runner:
                     self.in_soft_phase, phase2_start, adaptive_next_grad = False, step + 1, True
                     hb = self.soft_cont.build_handoff_batch(self.template_pad, self.tracker.has_seen, self.rng)
                     self.cur_seqs_pad = deduplicate_batch(hb, self.tracker, self.basis, self.free_mask_L, self.rng)
-                    self._next_keys(cfg.crn_pairs)
+                    self._next_keys(True)
                 else:
                     self._next_keys(False)
                 bo_overhead_s += time.perf_counter() - t_bo0
@@ -1933,16 +1952,16 @@ class _Runner:
             )
             d2_global_np = np.asarray(d2_global_j, dtype=np.float32)[:T, :T]
 
-            use_c = cfg.use_3d_contacts and (self.active_mode != "scalar") and (batch.contacts is not None)
+            use_c = (self.active_mode != "scalar") and (batch.contacts is not None)
             c_bar, gamma_c, mm_valid = (
-                _compute_elite_contacts(self.contacts_hist, judged.merit, T, cfg.max_mismatch_mult)
+                _compute_elite_contacts(self.contacts_hist, judged.merit, T, _MAX_MISMATCH_MULT, min_elites=B)
                 if use_c
                 else (None, 0.0, np.ones(T, dtype=np.float32))
             )
             if self.layout is None or (
                 use_c
                 and (
-                    (step - last_graph_step) >= cfg.graph_rebuild_every or merit_min < last_best_y - 0.08 * y_scale_cur
+                    (step - last_graph_step) >= _GRAPH_REBUILD_EVERY or merit_min < last_best_y - 0.08 * y_scale_cur
                 )
             ):
                 self.layout = build_contact_graph_and_layout(
@@ -1950,10 +1969,10 @@ class _Runner:
                     L=L,
                     L_pad=self.L_pad,
                     free_mask=self.free_mask_pad,
-                    d_max=cfg.d_max,
+                    d_max=self._d_max,
                     gamma_c_sq=gamma_c * gamma_c,
-                    D_adj=cfg.D_adj,
-                    C_max=cfg.C_max,
+                    D_adj=self._D_adj,
+                    C_max=self._C_max,
                 )
                 self.layout_j = (
                     jnp.asarray(self.layout.adj_idx, jnp.int32),
@@ -1964,24 +1983,17 @@ class _Runner:
                 last_graph_step, last_best_y = step, merit_min
 
             # 6) Fit gradient GP, Woodbury/scalar surrogate, and DenseMPNN.
-            has_mpnn_ch = (self.mpnn_targets_hist is not None) and cfg.use_mpnn_field and (self.mpnn_w_if > 0.0)
+            has_mpnn_ch = (self.mpnn_targets_hist is not None) and self._use_mpnn_field and (self.mpnn_w_if > 0.0)
             basin_ancs = (
                 [b.anchor for b in self.portfolio.basins]
                 if self.portfolio.basins
                 else [self.seqs_hist_pad[int(np.argmin(judged.merit))]]
             )
-            slot_bmap = (
-                [
-                    0
-                    if s == 0
-                    else (min(1, len(basin_ancs) - 1) if s == 1 else (min(2, len(basin_ancs) - 1) if s == 2 else 0))
-                    for s in range(B)
-                ]
-                if self.active_mode == "pareto"
-                else ([0, 0, 1 if len(basin_ancs) >= 2 else 0] + [0] * max(B - 3, 0))[:B]
-            )
+            slot_bmap = [s % len(basin_ancs) for s in range(B)]
             pareto_raw_w, pareto_norm_w = (
-                sample_pareto_slot_weights(B, self.rng, scales=pareto_scales, step=step)
+                sample_pareto_slot_weights(
+                    B, self.rng, scales=pareto_scales, step=step, has_fold=self.pareto_has_fold
+                )
                 if self.active_mode == "pareto"
                 else (None, None)
             )
@@ -1998,19 +2010,20 @@ class _Runner:
             prior_parts: list[tuple[int | None, FieldPosterior | None]] = []
             grad_idx = np.flatnonzero(self.has_grad_mask[:T])
             seqs_eval_L = self.seqs_hist_pad[:T, :L]
+            n_free = max(len(self.free_idx), 1)
             g_kw = {
                 "basin_anchors": basin_ancs,
                 "slot_to_basin": slot_bmap,
                 "basis": self.basis,
                 "free_mask_L": self.free_mask_L,
                 "L_pad": self.L_pad,
-                "loss_is_mean": cfg.loss_is_mean,
+                "loss_is_mean": self.loss_is_mean,
                 "rng": self.rng,
-                "ell_cal": cfg.grad_ell_cal,
-                "ell_loc": cfg.grad_ell_loc,
-                "beta_prior": cfg.grad_beta_prior,
-                "beta_max": cfg.grad_beta_max,
-                "ts_scale": cfg.grad_ts_scale,
+                "ell_cal": min(0.60, float(np.sqrt(30.0 / n_free))),
+                "ell_loc": min(0.35, float(np.sqrt(12.0 / n_free))),
+                "beta_prior": _GRAD_BETA_PRIOR,
+                "beta_max": _GRAD_BETA_MAX,
+                "ts_scale": _GRAD_TS_SCALE,
                 "eval_seqs": seqs_eval_L,
             }
 
@@ -2133,21 +2146,11 @@ class _Runner:
                 surr.pred_std_raw_tr = np.sqrt(surr.pred_std_raw_tr**2 + grad_prior_var)
 
             if has_mpnn_ch and self.active_mode != "scalar" and self.mpnn_targets_hist is not None:
-                mat_g = float(step / (step + 6.0)) * float(np.clip(0.35 + 0.65 * gamma_c, 0.35, 1.0))
-                if self.active_mode == "pareto" and pareto_norm_w is not None:
-                    if_start = 1 if self.pareto_has_fold else 0
-                    if_scales = pareto_scales[if_start : self.n_objs]
-                    if_scales = np.where(if_scales > 0.0, if_scales, np.inf)
-                    if_c = np.mean(self.objs_hist[:T, if_start : self.n_objs] / if_scales, axis=1)
-                    if_p = float(np.clip((float(np.median(if_c[: min(B, T)])) - float(np.min(if_c))) / 0.5, 0.0, 1.0))
-                    sgains = [
-                        mat_g
-                        * (0.45 + 0.55 * if_p)
-                        * (max(0.35, min(2.0 * float(pareto_norm_w[b, 0]), 1.0)) if self.pareto_has_fold else 1.0)
-                        for b in range(B)
-                    ]
+                gain_base = float(np.clip(0.35 + 0.65 * gamma_c, 0.35, 1.0))
+                if self.active_mode == "pareto" and pareto_norm_w is not None and self.pareto_has_fold:
+                    sgains = [gain_base * max(0.25, min(2.0 * float(pareto_norm_w[b, 0]), 1.0)) for b in range(B)]
                 else:
-                    sgains = ([mat_g, 0.30 * mat_g, 0.85 * mat_g] + [0.50 * mat_g] * max(B - 3, 0))[:B]
+                    sgains = [gain_base] * B
                 # The recovery is part of the first objective, so its field takes that objective's units in the slots.
                 units = float(pareto_raw_w[0, 0]) if pareto_raw_w is not None and self.pareto_has_fold else 1.0
                 h_s = np.asarray(surr.h_all, dtype=np.float64)[0, :L] / (units or 1.0)
@@ -2163,9 +2166,9 @@ class _Runner:
                     free_mask_L=self.free_mask_L,
                     L_pad=self.L_pad,
                     rng=self.rng,
-                    ell_b=cfg.mpnn_ell_b,
-                    beta_min=cfg.mpnn_beta_min,
-                    ts_scale=cfg.mpnn_ts_scale,
+                    ell_b=min(0.60, float(np.sqrt(30.0 / n_free))),
+                    beta_min=_MPNN_BETA_MIN,
+                    ts_scale=_MPNN_TS_SCALE,
                     slot_gains=sgains,
                     struct_h_std=max(float(np.std(h_s[self.free_mask_L])) if np.any(self.free_mask_L) else 0.0, 1e-12),
                 )
@@ -2178,7 +2181,7 @@ class _Runner:
 
             for c, posterior in prior_parts:
                 if posterior is not None:
-                    draw = functools.partial(posterior.draw, n_draws=cfg.n_mc_samples, rng=self.rng)
+                    draw = functools.partial(posterior.draw, n_draws=self._n_mc_samples, rng=self.rng)
                     surr.parts.append((c, lambda q, draw=draw: draw(q.seqs_pad[:, :L])))
             self._fit_constraints(seqs_pad_j, d2_global_j, crn_j, step)
             loss_scale = (
@@ -2209,8 +2212,13 @@ class _Runner:
 
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
-            noise_l3 = (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
-            closing = cfg.enable_layer3_tournament and step >= 3
+            constraint_noisy = any(
+                gp.obs_noise_raw > 0.05 * max(gp.scale, 1e-12) for gp in self.constraint_gps
+            )
+            noise_l3 = (
+                (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
+            ) or constraint_noisy
+            closing = cfg.verify_final and step >= 3
             if closing and self.n_constraints and step == n_steps - 1:
                 # Feasibility is claimed for one design, on fresh draws. The finalists below all share a draw, which can
                 # pass or fail them together, and a design that sat it out would win by default. A quiet loss does not
@@ -2270,7 +2278,7 @@ class _Runner:
                     else (since >= min(12, max(6, n_steps // 4)) and next_s < n_steps - 2)
                 )
 
-            self._next_keys(cfg.crn_pairs)
+            self._next_keys(True)
             last_slot_basins, has_prev_step, self.cur_seqs_pad = slot_basins, True, next_seqs
             bo_overhead_s += time.perf_counter() - t_bo0
 

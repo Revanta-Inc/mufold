@@ -9,12 +9,15 @@ Serves three roles:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import solve_triangular
+from scipy.optimize import minimize
+from scipy.special import ndtri
+from scipy.stats.qmc import Sobol
 
 from .basis import (
     AABasis,
@@ -26,6 +29,7 @@ from .basis import (
 )
 
 __all__ = [
+    "SCALAR_THETA_INIT",
     "GramBlocks",
     "ScalarGPPosterior",
     "draw_scalar_gp",
@@ -35,17 +39,16 @@ __all__ = [
     "unpack_scalar_theta",
 ]
 
+# Log-space LogNormal MAP priors (Hvarfner / BoTorch style): [log_s0, log_s1, log_s3, log_ell, log_sind, log_skey].
+SCALAR_THETA_INIT = jnp.array([-0.3, -0.3, -0.3, 0.0, -3.5, -4.0], dtype=jnp.float32)
+_SCALAR_ALT_INIT = jnp.array([-0.3, -0.3, -0.3, 0.4, -1.5, -1.5], dtype=jnp.float32)
+_SCALAR_PRIOR_SIG = jnp.array([1.2, 1.2, 1.2, 0.70, 1.5, 1.5], dtype=jnp.float32)
+
 
 def unpack_scalar_theta(theta: jax.Array) -> tuple[jax.Array, ...]:
-    """Unpack 6 unconstrained hyperparameters ``(s0, s1, s3, ell, sind, skey)``."""
-    return (
-        jax.nn.softplus(theta[0]) + 1e-4,
-        jax.nn.softplus(theta[1]) + 1e-4,
-        jax.nn.softplus(theta[2]) + 1e-4,
-        jax.nn.softplus(theta[3]) + 0.25,
-        jax.nn.softplus(theta[4]) + 1e-4,
-        jax.nn.softplus(theta[5]) + 1e-5,
-    )
+    """Unpack 6 log-space hyperparameters into positive ``(s0, s1, s3, ell, sind, skey)``."""
+    v = jnp.exp(jnp.clip(theta, -10.0, 4.0))
+    return (v[0], v[1], v[2], v[3], v[4], v[5])
 
 
 def _scalar_gram_and_nll(
@@ -72,11 +75,86 @@ def _scalar_gram_and_nll(
     alpha = jax.scipy.linalg.cho_solve((L_C, True), y_m)
     logdet = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diag(L_C), 1e-12)))
     nll = 0.5 * (jnp.dot(y_m, alpha) + logdet + jnp.sum(valid_mask.astype(dtype)) * jnp.log(2.0 * jnp.pi))
-    prior = 0.04 * jnp.sum(theta[:4] ** 2) + 0.03 * (theta[4] ** 2 + theta[5] ** 2)
+    prior = 0.5 * jnp.sum(((theta - SCALAR_THETA_INIT.astype(dtype)) / _SCALAR_PRIOR_SIG.astype(dtype)) ** 2)
     return nll + prior, K, R
 
 
 @jax.jit
+def _scalar_k1(seqs_pad: jax.Array, phi1: jax.Array, free_mask: jax.Array, valid_mask: jax.Array) -> jax.Array:
+    dtype = phi1.dtype
+    L_free = jnp.maximum(jnp.sum(free_mask.astype(dtype)), 1.0)
+    U = (phi1[seqs_pad] * free_mask.astype(dtype)[None, :, None] * valid_mask.astype(dtype)[:, None, None]).reshape(
+        seqs_pad.shape[0], -1
+    )
+    return (U @ U.T) / L_free
+
+
+@jax.jit
+def _scalar_nll_and_grad(
+    theta: jax.Array,
+    k1: jax.Array,
+    d2_global: jax.Array,
+    crn_mat: jax.Array,
+    y_warp: jax.Array,
+    valid_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return jax.value_and_grad(lambda th: _scalar_gram_and_nll(th, k1, d2_global, crn_mat, y_warp, valid_mask)[0])(theta)
+
+
+@jax.jit
+def _scalar_factorize(
+    theta: jax.Array,
+    k1: jax.Array,
+    d2_global: jax.Array,
+    crn_mat: jax.Array,
+    y_warp: jax.Array,
+    valid_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    _, K_j, R_j = _scalar_gram_and_nll(theta, k1, d2_global, crn_mat, y_warp, valid_mask)
+    pair_valid = valid_mask[:, None] & valid_mask[None, :]
+    eye_M = jnp.eye(k1.shape[0], dtype=K_j.dtype)
+    return jnp.linalg.cholesky(jnp.where(pair_valid, K_j + R_j + 1e-5 * eye_M, eye_M)), K_j, R_j
+
+
+def fit_lml_lbfgs(
+    val_and_grad_fn: Any,
+    theta_init: jax.Array,
+    bounds: list[tuple[float, float]],
+    *,
+    maxiter: int,
+    alt_start: jax.Array | None = None,
+) -> tuple[jax.Array, float]:
+    """Bounded L-BFGS-B optimization of a JIT-compiled GP marginal likelihood."""
+    if maxiter <= 0:
+        v0, _ = val_and_grad_fn(theta_init)
+        return theta_init, float(v0)
+
+    def _obj(x: np.ndarray) -> tuple[float, np.ndarray]:
+        v, g = val_and_grad_fn(jnp.asarray(x, dtype=jnp.float32))
+        vf, gn = float(v), np.asarray(g, dtype=np.float64)
+        if not (np.isfinite(vf) and np.all(np.isfinite(gn))):
+            return 1e12, np.zeros_like(x)
+        return vf, gn
+
+    lo = np.array([b[0] for b in bounds], dtype=np.float64)
+    hi = np.array([b[1] for b in bounds], dtype=np.float64)
+    starts = [np.clip(np.asarray(theta_init, dtype=np.float64), lo, hi)]
+    if alt_start is not None:
+        alt = np.clip(np.asarray(alt_start, dtype=np.float64), lo, hi)
+        if float(np.max(np.abs(alt - starts[0]))) > 0.25:
+            starts.append(alt)
+
+    best_x, best_f = starts[0], float("inf")
+    opts = {"maxiter": int(maxiter), "maxfun": int(maxiter) + 6, "maxls": 6, "ftol": 1e-4, "gtol": 1e-3}
+    for x0 in starts:
+        res = minimize(_obj, x0, jac=True, method="L-BFGS-B", bounds=bounds, options=opts)
+        if np.isfinite(res.fun) and float(res.fun) < best_f:
+            best_x, best_f = np.asarray(res.x, dtype=np.float64), float(res.fun)
+    if not np.isfinite(best_f):
+        return theta_init, float("inf")
+    return jnp.asarray(best_x, dtype=jnp.float32), best_f
+
+
 def fit_scalar_gp(
     theta_init: jax.Array,
     seqs_pad: jax.Array,
@@ -86,44 +164,31 @@ def fit_scalar_gp(
     y_warp: jax.Array,
     free_mask: jax.Array,
     valid_mask: jax.Array,
-    lr: float,
     *,
-    n_steps: int,
+    n_steps: int = 12,
+    multi_start: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Fixed-shape warped scalar GP LML fit returning ``(theta, L_C, K_train, R_train)``."""
-    dtype = phi1.dtype
-    L_free = jnp.maximum(jnp.sum(free_mask.astype(dtype)), 1.0)
-    U = (phi1[seqs_pad] * free_mask.astype(dtype)[None, :, None] * valid_mask.astype(dtype)[:, None, None]).reshape(
-        seqs_pad.shape[0], -1
+    """Fixed-shape warped scalar GP LML fit via L-BFGS-B returning ``(theta, L_C, K_train, R_train)``."""
+    L_free = max(float(jnp.sum(free_mask)), 1.0)
+    ell_min = float(np.clip(np.sqrt(2.0 / L_free), 0.10, 0.50))
+    bounds = [
+        (-6.0, 2.0),
+        (-6.0, 2.0),
+        (-6.0, 2.0),
+        (float(np.log(ell_min)), float(np.log(10.0))),
+        (-6.0, 1.0),
+        (-6.0, 1.0),
+    ]
+    k1 = _scalar_k1(seqs_pad, phi1, free_mask, valid_mask)
+    best_th, _ = fit_lml_lbfgs(
+        lambda th: _scalar_nll_and_grad(th, k1, d2_global, crn_mat, y_warp, valid_mask),
+        theta_init,
+        bounds,
+        maxiter=n_steps,
+        alt_start=_SCALAR_ALT_INIT if multi_start else None,
     )
-    k1 = (U @ U.T) / L_free
-    val_and_grad = jax.value_and_grad(
-        lambda th: _scalar_gram_and_nll(th, k1, d2_global, crn_mat, y_warp, valid_mask)[0]
-    )
-
-    def adam_step(step_i: jax.Array, carry: tuple) -> tuple:
-        th, m, v, best_th, best_val = carry
-        t = (step_i + 1).astype(jnp.float32)
-        val, g = val_and_grad(th)
-        ok = jnp.isfinite(val) & jnp.all(jnp.isfinite(g))
-        g_safe = jnp.where(ok, jnp.clip(g, -15.0, 15.0), 0.0)
-        improved = ok & (val < best_val)
-        best_val, best_th = jnp.where(improved, val, best_val), jnp.where(improved, th, best_th)
-        m, v = 0.9 * m + 0.1 * g_safe, 0.999 * v + 0.001 * (g_safe * g_safe)
-        th_next = jnp.where(
-            ok, jnp.clip(th - lr * (m / (1.0 - 0.9**t)) / (jnp.sqrt(v / (1.0 - 0.999**t)) + 1e-8), -6.0, 6.0), th
-        )
-        return (th_next, m, v, best_th, best_val)
-
-    zeros = jnp.zeros_like(theta_init)
-    _, _, _, best_th, best_val = jax.lax.fori_loop(
-        0, n_steps, adam_step, (theta_init, zeros, zeros, theta_init, jnp.asarray(jnp.inf))
-    )
-    best_th = jnp.where(jnp.isfinite(best_val), best_th, theta_init)
-    _, K_j, R_j = _scalar_gram_and_nll(best_th, k1, d2_global, crn_mat, y_warp, valid_mask)
-    pair_valid = valid_mask[:, None] & valid_mask[None, :]
-    eye_M = jnp.eye(seqs_pad.shape[0], dtype=K_j.dtype)
-    return best_th, jnp.linalg.cholesky(jnp.where(pair_valid, K_j + R_j + 1e-5 * eye_M, eye_M)), K_j, R_j
+    L_C, K_j, R_j = _scalar_factorize(best_th, k1, d2_global, crn_mat, y_warp, valid_mask)
+    return best_th, L_C, K_j, R_j
 
 
 class ScalarGPPosterior(NamedTuple):
@@ -161,8 +226,8 @@ def fit_and_sample_scalar_gp(
     n_rff: int,
     rng: np.random.Generator,
     asinh_kappa: float = 1.5,
-    lml_steps: int = 8,
-    lml_lr: float = 0.08,
+    lml_steps: int = 12,
+    multi_start: bool = False,
 ) -> ScalarGPPosterior:
     """Fit warped scalar GP and emit posterior mean (slot 0) + ``B - 1`` Matheron draws."""
     T_max = seqs_pad.shape[0]
@@ -174,12 +239,21 @@ def fit_and_sample_scalar_gp(
     y_warp_j = jnp.asarray(y_warp_full)
 
     best_th, L_C, K_j, R_j = fit_scalar_gp(
-        theta_init, seqs_pad, phi1_j, d2_global, crn_mat, y_warp_j, free_mask, valid_mask, lml_lr, n_steps=lml_steps
+        theta_init,
+        seqs_pad,
+        phi1_j,
+        d2_global,
+        crn_mat,
+        y_warp_j,
+        free_mask,
+        valid_mask,
+        n_steps=lml_steps,
+        multi_start=multi_start,
     )
-    s0, s1, s3, ell, sind, skey = (float(v) for v in unpack_scalar_theta(best_th))
     fm_np = np.asarray(free_mask, dtype=bool)
     free_idx = np.flatnonzero(fm_np)
     L_free = max(float(len(free_idx)), 1.0)
+    s0, s1, s3, ell, sind, skey = (float(v) for v in unpack_scalar_theta(best_th))
 
     alpha_mean = jax.scipy.linalg.cho_solve((L_C, True), jnp.where(valid_mask, y_warp_j, 0.0))
     mu_train_w = np.asarray(K_j @ alpha_mean, dtype=np.float64)[:T]
@@ -294,17 +368,36 @@ def scalar_gp_joint(gp: ScalarGPPosterior, gram: GramBlocks, crn_mat: np.ndarray
     return mean, kernel(gram.k1_qq, gram.d2_qq) - V.T @ V
 
 
+def _qmc_antithetic_normals(n_draws: int, dim: int, rng: np.random.Generator, *, max_qmc_dim: int = 32) -> np.ndarray:
+    """Sobol QMC normals on leading variance modes + antithetic normals on tail modes."""
+    if dim == 0 or n_draws == 0:
+        return np.zeros((n_draws, dim), dtype=np.float64)
+    q_dim = min(dim, max_qmc_dim)
+    m = int(np.ceil(np.log2(max(n_draws, 1))))
+    u = Sobol(q_dim, scramble=True, seed=rng).random_base2(m)[:n_draws]
+    z_qmc = ndtri(np.clip(u, 1e-6, 1.0 - 1e-6))
+    if q_dim == dim:
+        return z_qmc
+    rem = dim - q_dim
+    half = n_draws // 2
+    z_half = rng.standard_normal((half, rem))
+    parts = [z_half, -z_half]
+    if n_draws % 2:
+        parts.append(rng.standard_normal((1, rem)))
+    return np.concatenate([z_qmc, np.concatenate(parts, axis=0)], axis=1)
+
+
 def draw_scalar_gp(
     gp: ScalarGPPosterior, gram: GramBlocks, crn_mat: np.ndarray, n_draws: int, rng: np.random.Generator
 ) -> np.ndarray:
     """``[S, N]`` joint posterior draws at the query sequences, in the units of the observations."""
     mean, cov = scalar_gp_joint(gp, gram, crn_mat)
-    top = max(float(np.max(np.diag(cov))), 1e-12)
-    for jitter in (1e-6, 1e-4, 1e-2):  # copies of a sequence leave the covariance singular
-        try:
-            L = np.linalg.cholesky(cov + jitter * top * np.eye(len(mean)))
-            break
-        except np.linalg.LinAlgError:
-            if jitter == 1e-2:
-                raise
-    return invert_asinh_warp(mean + rng.standard_normal((n_draws, len(mean))) @ L.T, gp.q50, gp.scale, gp.kappa)
+    vals, vecs = np.linalg.eigh(0.5 * (cov + cov.T))
+    top = max(float(vals[-1]) if len(vals) else 0.0, 1e-12)
+    keep = np.flatnonzero(vals > 1e-10 * top)[::-1]
+    if len(keep) == 0:
+        samples = np.broadcast_to(mean[None], (n_draws, len(mean))).copy()
+    else:
+        z = _qmc_antithetic_normals(n_draws, len(keep), rng)
+        samples = mean + (z * np.sqrt(vals[keep])) @ vecs[:, keep].T
+    return invert_asinh_warp(samples, gp.q50, gp.scale, gp.kappa)

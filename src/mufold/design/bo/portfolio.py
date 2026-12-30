@@ -166,7 +166,7 @@ def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
 
 
 def sample_pareto_slot_weights(
-    B: int, rng: np.random.Generator, *, scales: np.ndarray, step: int = 0
+    B: int, rng: np.random.Generator, *, scales: np.ndarray, step: int = 0, has_fold: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(raw_ch_weights[B, M], norm_weights[B, M])`` for scale-invariant M-objective Pareto.
 
@@ -191,18 +191,19 @@ def sample_pareto_slot_weights(
 
     norm_act = np.zeros((B, M_act), dtype=np.float64)
     w_min = 0.05 / max(M_act - 1, 1)
+    fold_present = has_fold and int(act_idx[0]) == 0
+    # Order extremes so slot 1 prioritizes interface when fold is present, and slots 1..M_act cover every extreme once.
+    extreme_order = list(range(1, M_act)) + [0] if fold_present else list(range(M_act))
     for b in range(B):
         if b == 0:
             norm_act[b] = np.full(M_act, 1.0 / M_act)
-        elif b == 1:
-            if M_act == 2:
-                norm_act[b] = (0.08, 0.92)
-            else:
-                norm_act[b] = np.full(M_act, 0.15 / (M_act - 1))
-                norm_act[b, 1 + (step % (M_act - 1))] = 0.85
+        elif b <= M_act:
+            focus = extreme_order[(b - 1 + (step if M_act > 2 else 0)) % M_act]
+            hi = 0.92 if (b == 1 and fold_present and M_act == 2) else 0.85
+            norm_act[b] = np.full(M_act, (1.0 - hi) / (M_act - 1))
+            norm_act[b, focus] = hi
         else:
-            alpha = np.ones(M_act) if b == 2 else np.concatenate([[0.7], np.full(M_act - 1, 1.3)])
-            w = np.clip(rng.dirichlet(alpha), w_min, 0.95)
+            w = np.clip(rng.dirichlet(np.ones(M_act)), w_min, 0.95)
             norm_act[b] = w / w.sum()
 
     s_act = s_raw[act_idx]
@@ -246,16 +247,25 @@ class Portfolio:
         return max(float(np.sum(self.free_mask)), 1.0)
 
     @property
+    def _mean_dist(self) -> float:
+        nz = self.dist_aa[self.dist_aa > 1e-6]
+        return float(np.mean(nz)) if len(nz) else 1.4
+
+    @property
     def _chem_diam(self) -> float:
-        return 1.4 * self.n_free
+        return self._mean_dist * self.n_free
+
+    @property
+    def sep_dist(self) -> float:
+        return min(self.delta_sep, 10.0 / self.n_free)
 
     @property
     def rho_min(self) -> float:
-        return min(max(2.0, 0.03 * self.n_free), max(0.15 * self._chem_diam, 0.5))
+        return min(max(1.5 * self._mean_dist, 0.03 * self._chem_diam / 1.4), max(0.15 * self._chem_diam, 0.5))
 
     @property
     def rho_init(self) -> float:
-        return min(max(4.5, 0.23 * self.n_free), max(0.35 * self._chem_diam, 1.5))
+        return min(max(4.5, 1.15 * np.sqrt(self.n_free) * self._mean_dist), max(0.35 * self._chem_diam, 1.5))
 
     @property
     def rho_max(self) -> float:
@@ -267,7 +277,7 @@ class Portfolio:
         for idx in order:
             seq = seqs_pad[idx].copy()
             if all(
-                norm_chem_dist(seq, b.anchor, self.dist_aa, self.free_mask) >= self.delta_sep * 0.6 for b in self.basins
+                norm_chem_dist(seq, b.anchor, self.dist_aa, self.free_mask) >= self.sep_dist * 0.6 for b in self.basins
             ):
                 self.basins.append(Basin(anchor=seq, rho=self.rho_init, best_y=float(ys[idx])))
             if len(self.basins) >= self.K_max:
@@ -286,12 +296,12 @@ class Portfolio:
             self.basins[0].anchor = best_anchor.copy()
             if best_y < self.basins[0].best_y:
                 self.basins[0].best_y, self.basins[0].n_fail, self.basins[0].last_improve_step = best_y, 0, step
-            if d_move >= self.delta_sep:
+            if d_move >= self.sep_dist:
                 self.basins[0].rho = max(self.basins[0].rho, self.rho_init)
                 self.basins[0].n_fail = self.basins[0].n_succ = 0
 
     def try_admit_basin(self, seq_pad: np.ndarray, y: float, step: int) -> bool:
-        if any(norm_chem_dist(seq_pad, b.anchor, self.dist_aa, self.free_mask) < self.delta_sep for b in self.basins):
+        if any(norm_chem_dist(seq_pad, b.anchor, self.dist_aa, self.free_mask) < self.sep_dist for b in self.basins):
             return False
         if len(self.basins) < self.K_max:
             self.basins.append(Basin(anchor=seq_pad.copy(), rho=self.rho_init, best_y=y, last_improve_step=step))
@@ -416,7 +426,7 @@ class Portfolio:
                 self.basins[k].best_y = float(np.mean(cand_obj[if_start:])) if role == "interface" else float(np.sum(cand_obj))
                 if better:
                     self.basins[k].n_fail, self.basins[k].last_improve_step = 0, step
-                if d_move >= self.delta_sep:
+                if d_move >= self.sep_dist:
                     self.basins[k].rho = max(self.basins[k].rho, self.rho_init)
                     self.basins[k].n_succ = 0
             else:
@@ -518,7 +528,7 @@ class Portfolio:
                     b.rho = self.rho_init
                     if objs_obs is not None:
                         b.n_fail = 0
-            elif b.n_fail in (3, 6):
+            elif b.n_fail > 0 and b.n_fail % 3 == 0:
                 b.rho = float(max(self.rho_min, 0.65 * b.rho))
 
         tunnel_fail = 7 if objs_obs is not None else 8
@@ -538,7 +548,7 @@ class Portfolio:
             for idx in np.argsort(scout_lcb):
                 cand = scout_pool[idx]
                 if all(
-                    norm_chem_dist(cand, o.anchor, self.dist_aa, self.free_mask) >= self.delta_sep
+                    norm_chem_dist(cand, o.anchor, self.dist_aa, self.free_mask) >= self.sep_dist
                     for j, o in enumerate(self.basins)
                     if j != k
                 ):
@@ -784,20 +794,22 @@ def build_scout_pool(
     guided, background, middle, far = np.array_split(np.arange(n_pool), 4)
     boltzmann(guided, np.mean(h_norms[1:], axis=0) if len(h_norms) >= 2 else h_norms[0], 0.75)
     pool[background[:, None], free_idx] = rng.choice(allowed_idx, size=(len(background), len(free_idx)), p=pi_a)
+    max_mut = max(2, int(min(0.50 * len(free_idx), 3.0 * np.sqrt(len(free_idx)))))
+    min_mut = max(2, int(min(0.20 * len(free_idx), 1.5 * np.sqrt(len(free_idx)))))
     if len(h_norms) >= 2:
         boltzmann(middle, np.mean(h_norms, axis=0), 0.85)
     else:
         for c in middle.tolist():
-            mutate(c, anchors[c % len(anchors)], max(2, int(rng.uniform(0.20, 0.50) * len(free_idx))))
+            mutate(c, anchors[c % len(anchors)], int(rng.integers(min_mut, max(min_mut + 1, max_mut + 1))))
     for c in far.tolist():
         if len(h_norms) == 1 and len(anchors) >= 2:
             start, end = np.sort(rng.integers(0, L, size=2))
             segment = free_mask_L & (np.arange(L) >= start) & (np.arange(L) <= end)
             child = anchors[c % len(anchors)].copy()
             child[:L] = np.where(segment, anchors[(c + 1) % len(anchors)][:L], child[:L])
-            mutate(c, child, int(rng.integers(2, max(4, len(free_idx) // 10))))
+            mutate(c, child, int(rng.integers(2, max(4, min(len(free_idx) // 10, 12)))))
         else:
-            mutate(c, anchors[c % len(anchors)], max(2, int(rng.uniform(0.20, 0.55) * len(free_idx))))
+            mutate(c, anchors[c % len(anchors)], int(rng.integers(min_mut, max(min_mut + 1, max_mut + 1))))
     return pool
 
 

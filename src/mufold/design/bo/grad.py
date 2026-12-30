@@ -282,7 +282,10 @@ def propose_grad_step0(
     allowed_idx = np.flatnonzero(basis.allowed_mask)
     order = valid_srcs[np.argsort(ys_step0[valid_srcs])]
     best_b = int(order[0])
-    fracs = [0.06, 0.12, 0.18, 0.24]
+    n_free = len(free_idx)
+    lo_f = min(max(1.0 / n_free, 0.05), 0.24)
+    hi_f = max(lo_f, min(0.24, 15.0 / n_free))
+    fracs = np.geomspace(lo_f, hi_f, B) if B >= 2 else np.array([min(0.12, hi_f)])
     next_seqs = np.zeros((B, L_pad), dtype=np.int32)
 
     for slot in range(B):
@@ -290,7 +293,7 @@ def propose_grad_step0(
             src = int(slot_srcs[slot])
             g_src = grads_step0[src]
         else:
-            src = int(order[1]) if (slot == 2 and len(order) >= 2 and B >= 3) else best_b
+            src = int(order[slot % min(len(order), max(B // 2, 1))]) if slot >= 2 else best_b
             g_src = grads_step0[src]
         anc = seqs_step0[src].copy()
         g = g_src.astype(np.float64)
@@ -301,10 +304,10 @@ def propose_grad_step0(
         dists = basis.dist_aa[anc[free_idx]][:, allowed_idx].astype(np.float64)
         scores = np.where(dists > 1e-6, gains / np.maximum(dists, 0.5), -1e9)
         best_pos = np.argmax(scores, axis=1)
-        best_score = scores[np.arange(len(free_idx)), best_pos]
+        best_score = scores[np.arange(n_free), best_pos]
         best_a = allowed_idx[best_pos]
 
-        n_mut = max(2, round((fracs[slot] if slot < len(fracs) else 0.24) * len(free_idx)))
+        n_mut = max(1 if n_free < 12 else 2, round(float(fracs[slot]) * n_free))
         pos_order = np.argsort(-best_score)
         chosen = [idx for idx in pos_order[:n_mut] if best_score[idx] > 0.0] or list(
             pos_order[: min(2, len(pos_order))]

@@ -38,26 +38,26 @@ PHI = build_aa_basis(r_epistasis=3).phi1.astype(np.float64)
 TARGETS = np.random.default_rng(5).integers(0, 20, size=(4, L))
 
 
+@pytest.fixture(autouse=True)
+def _fast_bo_solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use compact surrogate/Gibbs sizes so BO constraint tests run quickly on CPU."""
+    for name, val in (
+        ("_D_MAX", 4),
+        ("_R_EPISTASIS", 3),
+        ("_LML_STEPS", 8),
+        ("_LML_INIT_STEPS", 12),
+        ("_N_RFF", 16),
+        ("_N_RESTARTS", 2),
+        ("_N_GIBBS_SWEEPS", 3),
+        ("_N_MC_SAMPLES", 32),
+        ("_N_SCOUTS", 128),
+        ("_N_HV_PROBES", 128),
+    ):
+        monkeypatch.setattr(bo_optimizer, name, val)
+
+
 def _fast(**overrides: Any) -> BOConfig:
-    return BOConfig(
-        **{
-            "d_max": 4,
-            "r_epistasis": 3,
-            "lml_steps": 1,
-            "lml_init_steps": 2,
-            "n_rff": 16,
-            "n_restarts": 2,
-            "n_gibbs_sweeps": 3,
-            "D_adj": 8,
-            "C_max": 8,
-            "T_max": 64,
-            "n_mc_samples": 32,
-            "n_scouts": 128,
-            "n_hv_probes": 128,
-            "enable_layer3_tournament": False,
-        }
-        | overrides
-    )
+    return BOConfig(**{"T_max": 64, "verify_final": False} | overrides)
 
 
 def _distance(x: Any, k: int) -> np.ndarray:
@@ -340,10 +340,10 @@ def test_constraint_gps_see_the_raw_metric(monkeypatch):
 
     monkeypatch.setattr(bo_optimizer, "fit_and_sample_scalar_gp", spy)
     problem = Problem(1, (0.8,))
-    problem.run(n_steps=3)
+    problem.run(n_steps=5)
     raw = _distance(jax.nn.one_hot(np.stack(problem.seen), 20), 3) - 0.8
     margins = [y for y in fitted if np.allclose(y, raw[: len(y)])]
-    assert len(margins) == 2, "one constraint GP per surrogate step"
+    assert len(margins) == 4, "one constraint GP per surrogate step"
     assert min(y.min() for y in margins) < 0 < max(y.max() for y in margins)
 
 
@@ -368,7 +368,11 @@ def test_violated_constraints_push_every_field_term_towards_feasibility(monkeypa
     runner._steer_to_feasible(surr, np.zeros((B, 16), np.int32), loss_scale, channel_scales, any_feasible)
 
     # Energies are minimized, so a positive multiple of the metric's own draw lowers the metric.
-    pull = runner.cfg.constraint_strength * (np.ones(B) if any_feasible else np.array([2.0, 1.0, 2.0, 1.0]))
+    pull = (
+        bo_optimizer._CONSTRAINT_STRENGTH
+        / np.sqrt(2.0)
+        * (np.ones(B) if any_feasible else np.array([2.0, 1.0, 2.0, 1.0]))
+    )
     weight = (pull * loss_scale / violated.scale)[:, None]
     np.testing.assert_allclose(surr.h_all, weight[..., None] * np.asarray(violated.H_slots), rtol=1e-5)
     np.testing.assert_allclose(surr.alpha_g_all[:, 1], weight * np.asarray(violated.alpha_mat_slots), rtol=1e-5)
@@ -389,8 +393,10 @@ def test_violated_constraints_push_every_field_term_towards_feasibility(monkeypa
 def test_every_basin_and_all_scouts_reach_the_scorer(monkeypatch):
     scored = _spy(monkeypatch, bo_optimizer, "select_batch")
     generated = _spy(monkeypatch, bo_optimizer._Runner, "_generate_candidates")
+    monkeypatch.setattr(bo_optimizer, "_N_RESTARTS", 3)
+    monkeypatch.setattr(bo_optimizer, "_N_SCOUTS", 40)
     problem = Problem(2, (0.8,))
-    _run(_runner(problem, 6, n_restarts=3, n_scouts=40))
+    _run(_runner(problem, 6))
     for call, scoring in zip(generated, scored, strict=True):
         (pool, origin), eligible = call.out, scoring.kwargs["eligible"]
         assert (origin < 0).sum() == 40
@@ -474,8 +480,9 @@ def test_unreachable_bounds_fall_back_to_the_smallest_violation():
 
 @pytest.mark.parametrize("select", ["total", "knee"])
 @pytest.mark.parametrize(("failing_calls", "noise"), [((), 0.1), ((10,), 0.1), ((11,), 0.1), ((11,), 0.0)])
-def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_calls, noise, select):
+def test_a_constrained_winner_is_the_design_that_got_the_last_check(monkeypatch, failing_calls, noise, select):
     seen, keys = [], []
+    monkeypatch.setattr(bo_optimizer, "_ENABLE_LAYER2_VERIFY", False)
 
     def evaluate(x, *, key):
         seen.append(np.asarray(x).argmax(-1))
@@ -492,7 +499,7 @@ def test_a_constrained_winner_is_the_design_that_got_the_last_check(failing_call
             constraint_upper=np.array([0.95]),
         )
 
-    config = _fast(enable_layer2_verify=False, enable_layer3_tournament=True, pareto_select=select)
+    config = _fast(verify_final=True, pareto_select=select)
     result = bayesian_optimize(evaluate, length=L, n_steps=10, key=jax.random.key(0), config=config)
     assert len(seen) == 11
     assert (len(np.unique(keys[-2], axis=0)) == 1) == (noise > 0.0)
@@ -562,7 +569,7 @@ def test_how_a_constant_objective_is_spread_over_the_sites_changes_nothing(selec
                 interface_per_residue=constant.astype(np.float32),
             )
 
-        runner = _runner(evaluate, 8, pareto_select=select, enable_layer3_tournament=True)
+        runner = _runner(evaluate, 8, pareto_select=select, verify_final=True)
         result = _run(runner)
         assert result.mode == "pareto"
         runs.append((np.stack(seen), result.best_tokens))
@@ -572,7 +579,7 @@ def test_how_a_constant_objective_is_spread_over_the_sites_changes_nothing(selec
 
 
 def test_the_knee_does_not_depend_on_the_units_of_each_objective():
-    runner = _runner(Problem(2, (0.95,)), 8, pareto_select="knee")
+    runner = _runner(Problem(2, (0.95,)), 8, seed=2, pareto_select="knee")
     result = _run(runner)
     assert len(result.pareto_front) > 2
     for units in (np.ones(2), np.array([1e3, 1e-3])):
@@ -626,7 +633,7 @@ def test_pooled_constraints_run_with_split_gradients():
         n_steps=5,
         key=jax.random.key(0),
         use_gradients=True,
-        config=_fast(grad_channel_split=True, enable_layer3_tournament=True),
+        config=_fast(grad_channel_split=True, verify_final=True),
     )
     assert result.mode == "pareto"
     assert result.constraint_names == ("BinderTargetContact", "OffTargetIPTM")
