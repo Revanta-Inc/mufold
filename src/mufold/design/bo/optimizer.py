@@ -259,7 +259,7 @@ class BOResult:
     ``best_loss`` then covers the objectives alone, and ``history_best`` is infinite until a design is feasible.
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
     A constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That design is the result,
-    and ``feasible`` says whether it met every bound every time. ``pareto_front`` points, and the result of a run that
+    and ``feasible`` says whether its mean evaluation met every bound. ``pareto_front`` points, and the result of a run that
     stops early or has ``enable_layer3_tournament`` off, may rest on a single evaluation.
     """
 
@@ -703,6 +703,38 @@ class _Runner:
         merits = self._merit_objs(judged)
         bounds = self._objective_bounds() if self.n_constraints else None
         front, _, _ = self.portfolio.sync_pareto_from_history(self.seqs_hist_pad[: self.T], merits, step, bounds=bounds)
+        if self.n_constraints and np.any(judged.feasible) and np.any(~judged.feasible) and self.portfolio.K_max >= 3:
+            lo, ref = bounds if bounds is not None else self._objective_bounds()
+            norm = normalize_objectives(self.objs_hist[: self.T, : self.n_objs], lo, ref)
+            scores = np.max(norm, axis=1) + 0.05 * np.sum(norm, axis=1)
+            best_f = float(np.min(scores[judged.feasible]))
+            inf_rows = np.flatnonzero(~judged.feasible)
+            better_inf = inf_rows[scores[inf_rows] < best_f - 0.05]
+            if len(better_inf):
+                bridge_idx = int(better_inf[int(np.argmin(scores[better_inf]))])
+                bridge_seq = self.seqs_hist_pad[bridge_idx]
+                bridge_obj = merits[bridge_idx]
+                if len(self.portfolio.basins) < 3:
+                    from .portfolio import Basin
+
+                    self.portfolio.basins.append(
+                        Basin(
+                            anchor=bridge_seq.copy(),
+                            rho=self.portfolio.rho_init,
+                            best_y=float(np.sum(bridge_obj)),
+                            last_improve_step=step,
+                        )
+                    )
+                    self.portfolio.roles.append("bridge")
+                    self.portfolio.basin_objs.append(bridge_obj.copy())
+                else:
+                    self.portfolio.roles[2] = "bridge"
+                    if norm_chem_dist(bridge_seq, self.portfolio.basins[2].anchor, self.basis.dist_aa, self.free_mask_L) > 1e-6:
+                        self.portfolio.basins[2].anchor = bridge_seq.copy()
+                        self.portfolio.basins[2].rho = max(self.portfolio.basins[2].rho, self.portfolio.rho_init)
+                        self.portfolio.basins[2].n_fail = self.portfolio.basins[2].n_succ = 0
+                    self.portfolio.basin_objs[2] = bridge_obj.copy()
+                    self.portfolio.basins[2].best_y = float(np.sum(bridge_obj))
         return front, merits[front].copy()
 
     def _front_rows(self, judged: _Judgement) -> np.ndarray:
@@ -1387,7 +1419,13 @@ class _Runner:
         return np.resize(rows[np.argsort(behind, kind="stable")][:_N_INCUMBENTS], _N_INCUMBENTS)
 
     def _score_pool(
-        self, surr: _StepSurrogate, pool: np.ndarray, eligible: np.ndarray, judged: _Judgement, n_select: int
+        self,
+        surr: _StepSurrogate,
+        pool: np.ndarray,
+        eligible: np.ndarray,
+        judged: _Judgement,
+        n_select: int,
+        scouts: np.ndarray | None = None,
     ) -> tuple[list[int], np.ndarray]:
         """Pick ``n_select`` of ``pool`` by feasibility-weighted improvement, with every candidate's score."""
         pareto = self.active_mode == "pareto"
@@ -1421,6 +1459,7 @@ class _Runner:
         normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
         normalized = np.moveaxis(normalized[:, active], 1, 2)
         constraints = self._constraint_posterior(pool)
+        max_scouts = max(1, n_select // 3) if (scouts is not None and n_select >= 2) else None
         return select_batch(
             normalized[:, len(rows) :],
             normalized[:, : len(rows)],
@@ -1429,6 +1468,8 @@ class _Runner:
             n_select=n_select,
             rng=self.rng,
             n_probes=self.cfg.n_hv_probes,
+            capped=scouts,
+            max_capped=max_scouts,
         )
 
     def _propose_batch(self, surr: _StepSurrogate, judged: _Judgement, step: int) -> tuple[np.ndarray, list[int]]:
@@ -1450,11 +1491,11 @@ class _Runner:
         open_slots = [s for s in range(B) if s != verify_slot]
 
         if np.any(eligible):
-            picks, scores = self._score_pool(surr, pool, eligible, judged, len(open_slots))
+            scouts = origin < 0
+            picks, scores = self._score_pool(surr, pool, eligible, judged, len(open_slots), scouts=scouts)
             for s, j in zip(open_slots, picks, strict=False):
                 next_seqs[s], slot_basins[s] = pool[j], int(origin[j])
             if self.active_mode != "pareto":
-                scouts = origin < 0
                 self.portfolio.maybe_restart_secondary(pool[scouts], -scores[scouts], step)
         # Slots the pool could not fill keep an anchor, which deduplication mutates.
         batch = deduplicate_batch(

@@ -71,7 +71,7 @@ class ParetoPoint:
     total: float
     eval_idx: int
     feasible: bool = True
-    constraint_values: tuple[float, ...] = ()  # worst raw value of each constraint over the design's evaluations
+    constraint_values: tuple[float, ...] = ()  # mean raw value of each constraint over the design's evaluations
 
 
 def constraint_scales(margins: np.ndarray) -> np.ndarray:
@@ -528,8 +528,8 @@ class Portfolio:
 class IncumbentTracker:
     """Three-layer noise-robust incumbent tracker (``UCB_inc`` + CRN replication + final tournament).
 
-    A design is feasible while every evaluation of it has been. Rankings put feasible designs first, then the rest by
-    violation in units of ``constraint_scale``, and go by loss within each group.
+    A design is feasible while its mean evaluation meets every bound. Rankings put feasible designs first, then the rest
+    by violation in units of ``constraint_scale``, and go by loss within each group.
     """
 
     def __init__(self, L: int, L_pad: int) -> None:
@@ -559,15 +559,19 @@ class IncumbentTracker:
             raw, upper = (np.zeros(0), np.zeros(0)) if constraints is None else (v[b] for v in constraints)
             margin = raw - upper
             if h not in self.by_hash:
-                self.by_hash[h] = {"seq": seq, "ys": [y], "indices": [start_idx + b]}
-                self.by_hash[h] |= {"margin": margin, "raw": np.array(raw), "upper": np.array(upper)}
+                self.by_hash[h] = {
+                    "seq": seq,
+                    "ys": [y],
+                    "indices": [start_idx + b],
+                    "raws": [np.array(raw, dtype=np.float64)],
+                    "uppers": [np.array(upper, dtype=np.float64)],
+                }
                 score = self._score(self.by_hash[h])
                 if score < best_new_y - 0.25 * max(sigma_obs, 0.02 * y_ref) and np.all(margin <= 0.0):
                     best_new_y, best_new_seq, best_new_hash = score, seq, h
             else:
-                worse = margin > self.by_hash[h]["margin"]
-                for name, value in (("raw", raw), ("upper", upper), ("margin", margin)):
-                    self.by_hash[h][name] = np.where(worse, value, self.by_hash[h][name])
+                self.by_hash[h]["raws"].append(np.array(raw, dtype=np.float64))
+                self.by_hash[h]["uppers"].append(np.array(upper, dtype=np.float64))
                 self.by_hash[h]["ys"].append(y)
                 self.by_hash[h]["indices"].append(start_idx + b)
                 if self.pending_verify_hash == h:
@@ -584,15 +588,16 @@ class IncumbentTracker:
                 self.pending_verify_seq, self.pending_verify_hash = best_new_seq, best_new_hash
 
     def constraint_values(self, seq_pad: np.ndarray) -> tuple[float, ...]:
-        """Each constraint's raw metric in the design's worst evaluation of it."""
-        return tuple(float(v) for v in self.by_hash[seq_hash_pair(seq_pad, self.L)]["raw"])
+        """Each constraint's mean raw metric across the design's evaluations."""
+        return tuple(float(v) for v in np.mean(self.by_hash[seq_hash_pair(seq_pad, self.L)]["raws"], axis=0))
 
     def constraint_upper(self, seq_pad: np.ndarray) -> tuple[float, ...]:
-        """The bounds those worst values are held to."""
-        return tuple(float(v) for v in self.by_hash[seq_hash_pair(seq_pad, self.L)]["upper"])
+        """The mean bounds those constraint values are held to."""
+        return tuple(float(v) for v in np.mean(self.by_hash[seq_hash_pair(seq_pad, self.L)]["uppers"], axis=0))
 
     def _violation(self, info: dict[str, Any]) -> float:
-        over = np.maximum(info["margin"], 0.0)
+        margin = np.mean(info["raws"], axis=0) - np.mean(info["uppers"], axis=0)
+        over = np.maximum(margin, 0.0)
         # A unit scale stands in until enough of the history is known to measure one.
         scale = self.constraint_scale if len(self.constraint_scale) == len(over) else np.ones(len(over))
         return float(np.sum(over / scale))

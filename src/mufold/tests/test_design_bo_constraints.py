@@ -237,6 +237,40 @@ def test_only_eligible_candidates_are_picked_even_when_every_score_is_zero():
         assert sorted(picks) == [2, 4]
 
 
+def test_select_batch_caps_group_picks_and_falls_back_when_uncapped_exhausted():
+    # Three scouts (0, 1, 2) look best; two local candidates (3, 4) are slightly behind.
+    mean = np.array([[0.1, 0.1], [0.12, 0.12], [0.14, 0.14], [0.3, 0.3], [0.35, 0.35]])
+    candidates = np.repeat(mean[None], 16, axis=0)
+    front = np.full((16, 1, 2), 0.9)
+    capped = np.array([True, True, True, False, False])
+    picks, _ = select_batch(
+        candidates,
+        front,
+        None,
+        eligible=np.ones(5, bool),
+        n_select=3,
+        rng=np.random.default_rng(0),
+        capped=capped,
+        max_capped=1,
+    )
+    assert sum(bool(capped[j]) for j in picks) == 1
+    assert set(picks) == {0, 3, 4}
+
+    # Asking for 4 picks falls back to the capped group once uncapped candidates are exhausted.
+    picks4, _ = select_batch(
+        candidates,
+        front,
+        None,
+        eligible=np.ones(5, bool),
+        n_select=4,
+        rng=np.random.default_rng(0),
+        capped=capped,
+        max_capped=1,
+    )
+    assert len(picks4) == 4
+    assert {3, 4}.issubset(picks4)
+
+
 # --- feasibility bookkeeping ---
 
 
@@ -258,7 +292,7 @@ def test_merit_puts_feasible_designs_first_and_keeps_constant_objectives_out():
     np.testing.assert_allclose(constraint_scales(np.full((4, 1), 0.3)), 0.3)
 
 
-def test_tracker_holds_a_design_to_its_worst_evaluation():
+def test_tracker_averages_constraint_evaluations():
     tracker = IncumbentTracker(L=3, L_pad=3)
     tracker.constraint_scale = np.array([0.1, 10.0])
     upper = np.array([[0.5, 20.0]] * 3)
@@ -271,16 +305,24 @@ def test_tracker_holds_a_design_to_its_worst_evaluation():
     assert tracker.violation(seqs[1]) == pytest.approx(0.1)  # 1 over, in units of 10
     assert tracker.violation(seqs[2]) == pytest.approx(1.0)  # 0.1 over, in units of 0.1
 
-    # A second evaluation breaks the bound: nothing is feasible, and the smallest violation leads.
+    # A second evaluation pulls the mean over the bound: nothing is feasible, and the smallest violation leads.
     tracker.record(seqs[:1], np.array([1.0]), start_idx=3, constraints=(np.array([[0.7, 4.0]]), upper[:1]), **kwargs)
-    assert tracker.constraint_values(seqs[0]) == (0.7, 5.0)
+    assert tracker.constraint_values(seqs[0]) == pytest.approx((0.575, 4.5))
     np.testing.assert_array_equal(tracker.best_raw()[2], seqs[1])
+
+    # A noisy spike on one draw does not disqualify a design whose mean stays within bounds.
+    noisy = np.full((2, 3), 5, dtype=np.int32)
+    tracker.record(
+        noisy, np.array([0.5, 0.5]), start_idx=4, constraints=(np.array([[0.15, 5.0], [0.55, 5.0]]), upper[:2]), **kwargs
+    )
+    assert tracker.violation(noisy[0]) == 0.0
+    assert tracker.constraint_values(noisy[0]) == pytest.approx((0.35, 5.0))
 
     # Among designs within bounds, one that held up twice leads one that scored better once.
     twice, once = np.full((2, 3), 3, dtype=np.int32), np.full((1, 3), 4, dtype=np.int32)
     held = np.array([[0.4, 5.0]] * 2)
-    tracker.record(twice, np.array([2.0, 2.0]), start_idx=4, constraints=(held, upper[:2]), **kwargs)
-    tracker.record(once, np.array([1.0]), start_idx=6, constraints=(held[:1], upper[:1]), **kwargs)
+    tracker.record(twice, np.array([0.2, 0.2]), start_idx=6, constraints=(held, upper[:2]), **kwargs)
+    tracker.record(once, np.array([0.1]), start_idx=8, constraints=(held[:1], upper[:1]), **kwargs)
     np.testing.assert_array_equal(tracker.best_raw()[2], once[0])
     np.testing.assert_array_equal(tracker.leader(), twice[0])
 
@@ -358,6 +400,34 @@ def test_every_basin_and_all_scouts_reach_the_scorer(monkeypatch):
         assert len(allowed) == len(set(tokens) - seen), "each new sequence once"
         assert set(allowed) == set(tokens) - seen
     assert set(generated[-1].out[1]) == {-1, 0, 1, 2}
+
+
+def test_bridge_basin_anchors_strong_infeasible_design():
+    runner = _runner(Problem(2, (0.5,)), n_steps=4)
+    runner.active_mode, runner.n_objs = "pareto", 2
+    # Seed history directly: two feasible mediocre designs and one much stronger infeasible design.
+    seqs = np.zeros((3, runner.L_pad), dtype=np.int32)
+    seqs[0, :L], seqs[1, :L], seqs[2, :L] = 0, 1, 2
+    runner.seqs_hist_pad[:3] = seqs
+    runner.objs_hist[:3, :2] = np.array([[0.8, 0.9], [0.9, 0.8], [0.1, 0.1]])
+    runner.y_tot_hist[:3] = runner.objs_hist[:3, :2].sum(axis=1)
+    runner.constraint_raw_hist = np.array([[0.3], [0.3], [0.8]])
+    runner.constraint_upper_hist = np.array([[0.5], [0.5], [0.5]])
+    runner.T = 3
+    runner.tracker.record(
+        seqs,
+        runner.y_tot_hist[:3],
+        start_idx=0,
+        sigma_obs=0.0,
+        iqr_y=1.0,
+        enable_layer2=False,
+        constraints=(runner.constraint_raw_hist, runner.constraint_upper_hist),
+    )
+    judged = runner._judge()
+    runner._sync_pareto(judged, step=1)
+    assert runner.portfolio.roles[2] == "bridge"
+    np.testing.assert_array_equal(runner.portfolio.basins[2].anchor[:L], seqs[2, :L])
+    assert runner.tracker.violation(runner.portfolio.basins[0].anchor) == 0.0
 
 
 # --- whole runs ---

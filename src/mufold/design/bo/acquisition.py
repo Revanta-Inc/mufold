@@ -134,6 +134,8 @@ def select_batch(
     n_select: int,
     rng: np.random.Generator,
     n_probes: int = 512,
+    capped: np.ndarray | None = None,  # bool[P] optional group limited to at most max_capped picks
+    max_capped: int | None = None,
 ) -> tuple[list[int], np.ndarray]:
     """Greedily pick ``n_select`` candidates; also returns every candidate's log score ``[P]`` for the first pick.
 
@@ -152,7 +154,7 @@ def select_batch(
     covered = None if probes is None else _dominated(candidates, probes)
     open_probes = None if probes is None else ~_dominated(front, probes).any(axis=1)
 
-    open_, picks, first = eligible.copy(), [], np.zeros(P)
+    open_, picks, first, n_capped = eligible.copy(), [], np.zeros(P), 0
     for _ in range(min(n_select, int(eligible.sum()))):
         if covered is None:
             improvement = hypervolume_improvement(candidates, front).mean(axis=0)
@@ -162,9 +164,17 @@ def select_batch(
         tie = _TIE_BREAK * np.exp(np.clip(_front_margin(mean, front_mean) / 0.2, -300.0, 0.0))
         score = np.log(improvement + tie) + log_feasible
         first = score if not picks else first
-        j = _best(score, open_)
+        if capped is not None and max_capped is not None and n_capped >= max_capped:
+            pool_open = open_ & ~capped
+            if not np.any(pool_open):
+                pool_open = open_
+        else:
+            pool_open = open_
+        j = _best(score, pool_open)
         picks.append(j)
         open_[j] = False
+        if capped is not None and bool(capped[j]):
+            n_capped += 1
         # The pick joins the front only in the draws where it turns out feasible.
         lands = np.log(rng.random(S)) < log_feasible[j]
         point = np.where(lands[:, None], candidates[:, j], np.inf)
