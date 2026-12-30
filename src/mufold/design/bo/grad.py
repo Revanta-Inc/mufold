@@ -354,7 +354,8 @@ class SoftSimplexContinuation:
         self.B, self.L = B, L
         self.K = max(1, min(n_soft_slots, B - 1))
         self.n_soft_steps = max(1, int(n_soft_steps))
-        self.soft_explore_steps = max(1, round((1.0 - sharpen_frac) * self.n_soft_steps))
+        self.sharpen_frac = float(sharpen_frac)
+        self.soft_explore_steps = max(1, round((1.0 - self.sharpen_frac) * self.n_soft_steps))
         self.min_soft_steps = min(max(3, round(0.30 * self.n_soft_steps)), self.n_soft_steps)
         self.soft_stepsize, self.momentum = float(soft_stepsize), float(momentum)
         self.free_mask_L, self.allowed_mask = free_mask_L.copy(), basis.allowed_mask.copy()
@@ -412,6 +413,14 @@ class SoftSimplexContinuation:
             np.max(np.where(self.allowed_mask[None, None, :], self.state[:, self.free_mask_L, :], 0.0), axis=-1),
             axis=-1,
         )
+
+    def _norm_conc(self, raw_conc: np.ndarray) -> np.ndarray:
+        """Map raw concentration ``[1/A, 1]`` to alphabet-invariant ``[0, 1]``."""
+        n_allow = int(np.sum(self.allowed_mask))
+        if n_allow <= 1:
+            return np.ones_like(raw_conc)
+        floor = 1.0 / n_allow
+        return np.clip((raw_conc - floor) / (1.0 - floor), 0.0, 1.0)
 
     def _discretize_unique(
         self, p_L20: np.ndarray, template_pad: np.ndarray, has_seen_fn: Any, rng: np.random.Generator
@@ -528,14 +537,14 @@ class SoftSimplexContinuation:
             w_sy, w_ss, w_yy = (sum(x[i] for x in self._hermite_win) for i in range(3))
             w_den = float(np.sqrt(max(w_ss, 0.0)) * np.sqrt(max(w_yy, 0.0)))
             self.r_soft = float(np.clip(w_sy / w_den, -1.0, 1.0)) if w_den > 1e-30 else 0.0
-            self.uphill_streak = (self.uphill_streak + 1) if float(np.min(real_dy)) > 1e-4 * ys_sc else 0
+            self.uphill_streak = (self.uphill_streak + 1) if float(np.median(real_dy)) > 1e-4 * ys_sc else 0
+            med_stall = float(np.median(self.soft_stall))
             if len(self._hermite_win) >= 3 and (
-                (self.r_soft < -0.25 and bool(np.all(self.soft_stall >= 2)))
-                or (self.uphill_streak >= 3 and self.r_soft < 0.0)
+                (self.r_soft < -0.25 and med_stall >= 2.0) or (self.uphill_streak >= 3 and self.r_soft < 0.0)
             ):
                 return False
 
-        if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and bool(np.all(self.soft_stall >= 3)):
+        if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and float(np.median(self.soft_stall)) >= 3.0:
             return False
 
         min_soft = float(np.min(self.best_soft_y))
@@ -551,42 +560,30 @@ class SoftSimplexContinuation:
         norms = np.sqrt(np.sum(eff_g * eff_g, axis=(1, 2)))
         bounded_g = eff_g * np.where(norms > 1e-15, self.max_grad_norm / np.maximum(norms, 1e-15), 0.0)[:, None, None]
 
-        concs = self.track_concentrations()
+        n_concs = self._norm_conc(self.track_concentrations())
         gap_boost = (
             float(np.clip(self.rounding_gap / (1.5 * ys_sc), 0.0, 1.0)) if np.isfinite(self.rounding_gap) else 0.3
         )
-        t0, t1, t2 = (
-            max(2, round(0.50 * self.n_soft_steps)),
-            max(2, round(0.38 * self.n_soft_steps)),
-            max(1, round(0.22 * self.n_soft_steps)),
-        )
 
+        # Continuous quantile schedule across tracks q in [0, 1] with step-budget-derived sharpening rate.
         next_state = np.zeros_like(self.state)
         for k in range(self.K):
+            q = 0.5 if self.K == 1 else k / (self.K - 1)
             was_sharp = bool(self.sharpen_active[k])
             drop_k = self.init_soft_y[k] - self.best_soft_y[k]
-            if self.K == 1:
-                self.sharpen_active[0] |= step_idx >= t1 and (
-                    self.soft_stall[0] >= 2 or step_idx >= self.soft_explore_steps
-                )
-            elif k == 0:
-                self.sharpen_active[0] |= (step_idx >= t0 and self.soft_stall[0] >= 3) or (
-                    step_idx >= self.soft_explore_steps
-                )
-            elif k == 1:
-                self.sharpen_active[1] |= (
-                    step_idx >= t1 and (drop_k >= 0.45 * ys_sc or self.soft_stall[1] >= 2)
-                ) or step_idx >= max(t1 + 2, round(0.45 * self.n_soft_steps))
-            else:
-                self.sharpen_active[k] |= (step_idx >= t2 and drop_k >= 0.25 * ys_sc) or step_idx >= (t2 + 1)
+            t_start = max(1, round((0.50 - 0.28 * q) * self.n_soft_steps))
+            t_force = max(t_start + 1, round((1.0 - self.sharpen_frac) * (1.0 - 0.55 * q) * self.n_soft_steps))
+            drop_trig = (0.60 - 0.35 * q) * ys_sc
+            stall_trig = 3 if q < 0.35 else 2
+            self.sharpen_active[k] |= (
+                step_idx >= t_start and (drop_k >= drop_trig or self.soft_stall[k] >= stall_trig)
+            ) or step_idx >= t_force
 
-            base_sc = 1.09 if k == 0 else (1.11 if k == 1 else 1.13)
             if self.sharpen_active[k]:
-                # Keep sharpening step size proportional to soft_stepsize under sqrt(L) gradient normalization
-                # and taper gently as concentration grows so tracks settle smoothly instead of jumping basins.
-                lr = self.soft_stepsize * (1.15 - 0.35 * concs[k])
-                sc = base_sc + (0.03 * gap_boost if concs[k] < 0.85 else 0.0)
-                if concs[k] >= 0.92:
+                base_sc = float(np.clip(np.exp(1.4 / max(self.n_soft_steps - t_start, 3)), 1.04, 1.35))
+                lr = self.soft_stepsize * (1.15 - 0.35 * n_concs[k])
+                sc = base_sc + (0.03 * gap_boost if n_concs[k] < 0.85 else 0.0)
+                if n_concs[k] >= 0.92:
                     sc = min(sc, 1.06)
             else:
                 lr, sc = self.soft_stepsize, 1.0
@@ -604,35 +601,36 @@ class SoftSimplexContinuation:
             True,
         )
 
-        post_concs = self.track_concentrations()
+        post_nconcs = self._norm_conc(self.track_concentrations())
         for k in range(self.K):
             if self.sharpen_active[k]:
-                self.sharpen_conc_hist[k].append(float(post_concs[k]))
-        # A genuine soft-interior decoy actively resists sharpening: concentration fails to grow even under sc > 1.
+                self.sharpen_conc_hist[k].append(float(post_nconcs[k]))
+        # A genuine soft-interior decoy resists sharpening: median concentration fails to grow under sc > 1.
         tried = [k for k in range(self.K) if len(self.sharpen_conc_hist[k]) >= 3]
-        stuck_interior = bool(tried) and all(
-            (self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-3]) < 0.05 and post_concs[k] < 0.65
-            for k in tried
+        stuck_interior = (
+            len(tried) >= max(1, (self.K + 1) // 2)
+            and float(np.median([self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-3] for k in tried])) < 0.05
+            and float(np.median(post_nconcs[tried])) < 0.65
         )
         if (
             (step_idx + 1) >= self.min_soft_steps
             and stuck_interior
-            and bool(np.all(self.soft_stall >= 2))
+            and float(np.median(self.soft_stall)) >= 2.0
             and np.isfinite(self.rounding_gap)
             and self.rounding_gap > 1.2 * ys_sc
             and self.disc_stall >= 4
-            and float(np.max(post_concs)) < 0.75
+            and float(np.max(post_nconcs)) < 0.75
         ):
             return False
         if (step_idx + 1) >= self.min_soft_steps:
             near = self.best_soft_y <= min_soft + 0.25 * ys_sc
             near_idx = np.flatnonzero(near) if np.any(near) else np.arange(self.K)
-            best_conc = float(np.max(post_concs[near_idx]))
-            settled = bool(np.all(self.soft_stall[near_idx] >= 2)) or (step_idx + 1) >= self.soft_explore_steps
+            best_conc = float(np.max(post_nconcs[near_idx]))
+            settled = float(np.median(self.soft_stall[near_idx])) >= 2.0 or (step_idx + 1) >= self.soft_explore_steps
             if (best_conc >= 0.92 and settled) or (
                 np.isfinite(self.rounding_gap)
                 and self.rounding_gap <= 0.10 * ys_sc
-                and (best_conc >= 0.75 or bool(np.all(self.soft_stall >= 2)))
+                and (best_conc >= 0.75 or float(np.median(self.soft_stall)) >= 2.0)
             ):
                 return False
         return True
