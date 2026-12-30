@@ -115,7 +115,7 @@ def _dominated(points: np.ndarray, probes: np.ndarray) -> np.ndarray:
 
 
 def _probes(candidates: np.ndarray, front: np.ndarray, n_probes: int, rng: np.random.Generator) -> np.ndarray:
-    """Sobol QMC points spread evenly over what the candidates could add: the box they reach, less what every front covers."""
+    """Sobol QMC points over what candidates can add: the box they reach, less what every front covers."""
     # Observed designs lie between 0 and 1, so -1 leaves room without one wild posterior taking every probe.
     corner = np.clip(np.quantile(candidates, 0.05, axis=0).min(axis=0), -1.0, 1.0)
     m = int(np.ceil(np.log2(max(8 * n_probes, 1))))
@@ -171,7 +171,7 @@ def _log_hvi_nd(
     tau: float = _TAU_HVI,
 ) -> np.ndarray:
     """Smooth log-space ``[S, P]`` hypervolume improvement for ``M >= 3`` via Sobol probes + per-draw fallback."""
-    S, P, _ = candidates.shape
+    S, _P, _ = candidates.shape
     n_probes = max(open_probes.shape[1], 1)
     hvi = np.mean(covered & open_probes[:, None], axis=-1)  # [S, P]
     need = hvi <= 0.0
@@ -341,7 +341,8 @@ def select_batch(
         elif M == 2:
             log_hvi = _log_hvi_2d(candidates, front, _TAU_HVI)
         else:
-            assert covered is not None and open_probes is not None
+            assert covered is not None
+            assert open_probes is not None
             log_hvi = _log_hvi_nd(candidates, front, covered, open_probes, _TAU_HVI)
 
         score = logsumexp(log_hvi + log_feas_s, axis=0) - log_s

@@ -17,7 +17,6 @@ improvement under joint posterior draws. Constraints get a GP each, on their raw
 from __future__ import annotations
 
 import functools
-import inspect
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -79,10 +78,7 @@ from .scalar_gp import (
 from .telemetry import (
     _STRUCT_ADAPTERS,
     ObjectiveStructure,
-    PooledTelemetryAdapter,
-    StructureTelemetryAdapter,
     TelemetryBatch,
-    _CombinedTelemetryAdapter,
     adapt_objective,
     constraint_labels,
     infer_design_length,
@@ -209,8 +205,8 @@ class BOResult:
     ``best_loss`` then covers the objectives alone, and ``history_best`` is infinite until a design is feasible.
     ``constraint_values`` are raw metrics to compare with ``constraint_upper``, in the order of ``constraint_names``.
     A constrained run spends its last step on ``batch_size`` fresh evaluations of one design. That design is the result,
-    and ``feasible`` says whether its mean evaluation met every bound. ``pareto_front`` points, and the result of a run that
-    stops early or has ``verify_final`` off, may rest on a single evaluation.
+    and ``feasible`` says whether its mean evaluation met every bound. ``pareto_front`` points, and the result of a run
+    that stops early or has ``verify_final`` off, may rest on a single evaluation.
     """
 
     best_one_hot: jax.Array
@@ -697,11 +693,86 @@ class _Runner:
         )
         return obj_noisy, con_noisy
 
+    def _posterior_feasibility(self, seqs_pad: np.ndarray) -> np.ndarray:
+        """Posterior probability ``P(all latent constraints <= upper | D)`` for each row of ``seqs_pad``."""
+        cp = self._constraint_posterior(seqs_pad)
+        if cp is None:
+            return np.ones(len(seqs_pad), dtype=np.float64)
+        return np.exp(cp.log_met(include_noise=False).sum(axis=0))
+
     def _pick_leader(self, judged: _Judgement, *, prefer_repeated: bool = True) -> np.ndarray:
         if self.cfg.pareto_select == "knee" and self.active_mode == "pareto" and np.any(judged.feasible):
             rows, objs, _, _ = self._front_aggregated(judged)
+            if self.constraint_gps and len(rows) > 1:
+                p_feas = self._posterior_feasibility(self.seqs_hist_pad[rows])
+                for thresh in (0.70, 0.50):
+                    ok = np.flatnonzero(p_feas >= thresh)
+                    if len(ok):
+                        return self.seqs_hist_pad[int(rows[ok[self._knee_pos(objs[ok])]])].copy()
+                return self.seqs_hist_pad[int(rows[int(np.argmax(p_feas))])].copy()
             return self.seqs_hist_pad[int(rows[self._knee_pos(objs)])].copy()
+        if self.constraint_gps and self.tracker.by_hash:
+            # Chance-constrained leader selection: use the calibrated GP posterior P(latent constraints <= upper | D)
+            # to avoid the winner's curse of picking lucky 1-draw boundary flukes, while reducing to exact raw
+            # feasibility when observation noise is zero.
+            feas_infos = sorted(
+                (v for v in self.tracker.by_hash.values() if self.tracker._violation(v) == 0.0),
+                key=self.tracker._score,
+            )[:32]
+            if feas_infos:
+                seqs = np.stack([v["seq"] for v in feas_infos], axis=0)
+                p_feas = self._posterior_feasibility(seqs)
+                for thresh in (0.70, 0.50):
+                    ok = np.flatnonzero(p_feas >= thresh)
+                    if len(ok):
+                        return feas_infos[int(ok[0])]["seq"].copy()
+                return feas_infos[int(np.argmax(p_feas))]["seq"].copy()
+            infeas_infos = sorted(self.tracker.by_hash.values(), key=self.tracker._raw_rank)[:32]
+            seqs = np.stack([v["seq"] for v in infeas_infos], axis=0)
+            p_feas = self._posterior_feasibility(seqs)
+            if float(np.max(p_feas)) > 1e-6:
+                return infeas_infos[int(np.argmax(p_feas))]["seq"].copy()
+            return infeas_infos[0]["seq"].copy()
         return self.tracker.leader(prefer_repeated=prefer_repeated)
+
+    def _schedule_voi_verify(
+        self, surr: _StepSurrogate, y_scale: float, step: int, *, obj_noisy: bool
+    ) -> None:
+        """Schedule a single repeat only when GP posterior uncertainty leaves the leader decision genuinely in doubt."""
+        self.tracker.pending_verify_seq = self.tracker.pending_verify_hash = None
+        if (
+            self.in_soft_phase
+            or not self._enable_layer2_verify
+            or step < 2
+            or step >= self.n_steps - 1
+            or self.B < 2
+            or len(self.tracker.by_hash) < 8
+        ):
+            return
+        feas = sorted(
+            ((h, v) for h, v in self.tracker.by_hash.items() if self.tracker._violation(v) == 0.0),
+            key=lambda kv: self.tracker._score(kv[1]),
+        )
+        if not feas:
+            return
+        top_h, top_info = feas[0]
+        n_top = len(top_info["ys"])
+        # 1) Constraint decision uncertainty: verify a single-draw feasible leader not yet confirmed safe by the GP
+        #    (p_feas < 0.85), or a 2-draw leader still sitting in the uncertain band (0.15, 0.85).
+        if self.constraint_gps and n_top < 3:
+            p_top = float(self._posterior_feasibility(top_info["seq"][None])[0])
+            if (n_top == 1 and p_top < 0.85) or (n_top == 2 and 0.15 < p_top < 0.85):
+                self.tracker.pending_verify_seq = top_info["seq"].copy()
+                self.tracker.pending_verify_hash = top_h
+                return
+        # 2) Objective decision uncertainty: verify a single-draw leader when a runner-up sits within 1.5 sigma.
+        if obj_noisy and n_top == 1 and len(feas) >= 2:
+            y_gap = self.tracker._score(feas[1][1]) - self.tracker._score(top_info)
+            idxs = [idx for idx in top_info["indices"] if idx < len(surr.pred_std_raw_tr)]
+            sig_top = float(np.mean(surr.pred_std_raw_tr[idxs])) if idxs else 0.0
+            if y_gap < 1.5 * max(sig_top, surr.sigma_obs_tot, 0.02 * y_scale):
+                self.tracker.pending_verify_seq = top_info["seq"].copy()
+                self.tracker.pending_verify_hash = top_h
 
     def _compact_history(self, n_rec: int) -> None:
         """Keep top elites (plus Pareto frontier) and most recent rows within the ``T_max`` cap."""
@@ -1377,9 +1448,13 @@ class _Runner:
             # recompiles), zeroing out the pull while a metric has never varied across designs.
             active = np.ptp(gp.y_warp) > 0.0
             v_k = violated[k]
-            if active and self.T > 0 and k < self.n_constraints:
-                if bool(np.any(self.constraint_raw_hist[: self.T, k] > self.constraint_upper_hist[: self.T, k])):
-                    v_k = np.maximum(v_k, 0.05)
+            if (
+                active
+                and self.T > 0
+                and k < self.n_constraints
+                and bool(np.any(self.constraint_raw_hist[: self.T, k] > self.constraint_upper_hist[: self.T, k]))
+            ):
+                v_k = np.maximum(v_k, 0.05)
             pull = (_CONSTRAINT_STRENGTH * inv_sqrt_k * v_k) if active else np.zeros(self.B_gen, dtype=np.float64)
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B_gen) % 2 == 0, 2.0, 1.0)
@@ -1546,7 +1621,9 @@ class _Runner:
             if self.constraint_gps
             else None
         )
-        max_scouts = max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
+        max_scouts = (
+            max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
+        )
         return select_batch(
             pool_norm,
             inc_norm,
@@ -1795,19 +1872,14 @@ class _Runner:
                 0.25 * (float(np.ptp(self.y_tot_hist[:T_next])) if T_next >= 2 else 0.0),
                 1e-12,
             )
-            _, noisy_con = self._is_noisy(last_sigma_obs, y_scale_cur, thresh=0.12)
             self.tracker.record(
                 rec_seqs_pad,
                 tot_y_rec,
                 start_idx=T,
                 sigma_obs=last_sigma_obs,
                 iqr_y=max(iqr_y, y_scale_cur),
-                enable_layer2=(not self.in_soft_phase)
-                and self._enable_layer2_verify
-                and step >= 2
-                and step < n_steps - 1,
+                enable_layer2=False,
                 constraints=constraints_rec,
-                noisy_constraint=noisy_con,
             )
             T = T_next
             judged = self._judge()
@@ -1971,9 +2043,18 @@ class _Runner:
                         merit = float(judged.merit[T - B + s_idx])
                         self.portfolio.try_admit_basin(self.cur_seqs_pad[s_idx], merit, step)
 
-            # Final constrained verification step needs only the leader — skip the throwaway surrogate fit.
+            # Final constrained verification needs only fresh constraint GPs + leader — skip Woodbury/contacts/grad.
             closing = cfg.verify_final and step >= 3
             if closing and self.n_constraints and step == n_steps - 1:
+                valid_np = np.zeros(self.T_max, dtype=bool)
+                valid_np[:T] = True
+                self.valid_mask_j = jnp.asarray(valid_np, jnp.bool_)
+                seqs_pad_j = jnp.asarray(self.seqs_hist_pad, jnp.int32)
+                crn_j = jnp.asarray(self.crn_mat_np, jnp.float32)
+                d2_global_j, self.d2_table_j = compute_d2_tables(
+                    seqs_pad_j, self.phi1_j, self.dist_aa_j, self.free_mask_j, self.valid_mask_j
+                )
+                self._fit_constraints(seqs_pad_j, d2_global_j, crn_j, max(step - phase2_start, 0))
                 obj_n_end, con_n_end = self._is_noisy(last_sigma_obs, y_scale_cur, thresh=0.05)
                 self.checked = self._pick_leader(judged, prefer_repeated=(obj_n_end or con_n_end))
                 self.cur_seqs_pad, has_prev_step = np.repeat(self.checked[None], B, axis=0), False
@@ -2186,7 +2267,7 @@ class _Runner:
                         top_y = float(np.mean(judged.merit[matches]))
                 self.portfolio.sync_primary_anchor(top_seq, top_y, step)
 
-            # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
+            # 7) Layer-3 CRN tournament OR VoI verification + global scout + Potts-Gibbs proposal.
             obj_n_l3, con_n_l3 = self._is_noisy(last_sigma_obs, y_scale_cur, thresh=0.05)
             noise_l3 = obj_n_l3 or con_n_l3
             if closing and noise_l3 and step == n_steps - (2 if self.n_constraints else 1):
@@ -2223,6 +2304,7 @@ class _Runner:
                 bo_overhead_s += time.perf_counter() - t_bo0
                 continue
 
+            self._schedule_voi_verify(surr, y_scale_cur, step, obj_noisy=obj_n_l3)
             next_seqs, slot_basins = self._propose_batch(surr, judged, step)
             next_s = step + 1
             if not cfg.use_gradients or next_s >= n_steps or cfg.grad_every is not None:

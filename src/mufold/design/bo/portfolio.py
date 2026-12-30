@@ -210,12 +210,12 @@ def sample_pareto_slot_weights(
     w_min = 0.05 / max(M_act - 1, 1)
     fold_present = has_fold and int(act_idx[0]) == 0
     # Order extremes so slot 1 prioritizes interface when fold is present, and slots 1..M_act cover every extreme once.
-    extreme_order = list(range(1, M_act)) + [0] if fold_present else list(range(M_act))
+    extreme_order = [*range(1, M_act), 0] if fold_present else list(range(M_act))
     for b in range(B):
         if b == 0:
             norm_act[b] = np.full(M_act, 1.0 / M_act)
         elif b <= M_act:
-            focus = extreme_order[(b - 1 + (step if (B - 1) < M_act else 0)) % M_act]
+            focus = extreme_order[(b - 1 + (step if M_act > B - 1 else 0)) % M_act]
             hi = 0.92 if (b == 1 and fold_present and M_act == 2) else 0.85
             norm_act[b] = np.full(M_act, (1.0 - hi) / (M_act - 1))
             norm_act[b, focus] = hi
@@ -673,7 +673,9 @@ class IncumbentTracker:
         return float(np.sqrt(sum(sq_errs) / max(len(sq_errs) - n_rep, 1)))
 
     def empirical_constraint_noise(self) -> np.ndarray | None:
-        repeats = [info["raws"] for info in self.by_hash.values() if len(info["raws"]) >= 2 and len(info["raws"][0]) > 0]
+        repeats = [
+            info["raws"] for info in self.by_hash.values() if len(info["raws"]) >= 2 and len(info["raws"][0]) > 0
+        ]
         if not repeats:
             return None
         sq_sum = np.zeros_like(repeats[0][0], dtype=np.float64)

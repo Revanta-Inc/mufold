@@ -293,7 +293,8 @@ def test_qlognehvi_preserves_variance_when_dominated_and_diversifies_correlated_
     cov_c = np.array([[[1.0, 0.99, 0.0], [0.99, 1.0, 0.0], [0.0, 0.0, 1.0]]])
     post_c = ConstraintPosterior(np.array([[0.0, 0.0, 0.0]]), cov_c, np.array([1e-4]), np.zeros(1))
     picks_c, _ = select_batch(cands_c, front_c, post_c, eligible=np.ones(3, bool), n_select=2, rng=rng)
-    assert picks_c[0] in (0, 1) and picks_c[1] == 2
+    assert picks_c[0] in (0, 1)
+    assert picks_c[1] == 2
 
     # 3) SCBO violation qLogNEI ranks smaller violation first even far above an unreachable bound.
     mean_v = np.array([[5.0, 3.0, 4.0, 6.0]])  # incumbent 0 has violation 5; pool [1,2,3] have violations 3,4,6
@@ -317,7 +318,9 @@ def test_qlognehvi_preserves_variance_when_dominated_and_diversifies_correlated_
         runner.free_mask_j,
         runner.valid_mask_j,
     )
-    runner._fit_constraints(jnp.asarray(runner.seqs_hist_pad, jnp.int32), d2_g, jnp.eye(runner.T_max, dtype=jnp.float32), 0)
+    runner._fit_constraints(
+        jnp.asarray(runner.seqs_hist_pad, jnp.int32), d2_g, jnp.eye(runner.T_max, dtype=jnp.float32), 0
+    )
     post_const = runner._constraint_posterior(runner.seqs_hist_pad[:4])
     assert post_const is not None
     np.testing.assert_array_equal(post_const.upper, [-1.0])
@@ -367,7 +370,11 @@ def test_tracker_averages_constraint_evaluations():
     # A noisy spike on one draw does not disqualify a design whose mean stays within bounds.
     noisy = np.full((2, 3), 5, dtype=np.int32)
     tracker.record(
-        noisy, np.array([0.5, 0.5]), start_idx=4, constraints=(np.array([[0.15, 5.0], [0.55, 5.0]]), upper[:2]), **kwargs
+        noisy,
+        np.array([0.5, 0.5]),
+        start_idx=4,
+        constraints=(np.array([[0.15, 5.0], [0.55, 5.0]]), upper[:2]),
+        **kwargs,
     )
     assert tracker.violation(noisy[0]) == 0.0
     assert tracker.constraint_values(noisy[0]) == pytest.approx((0.35, 5.0))
@@ -750,3 +757,55 @@ def test_evaluators_must_report_constraints_consistently():
 
     with pytest.raises(FloatingPointError, match="constraint"):
         bayesian_optimize(nonfinite, length=L, n_steps=1, key=jax.random.key(0), config=_fast())
+
+
+def test_posterior_confidence_leader_and_voi_verification(monkeypatch):
+    """_pick_leader rejects a low-confidence boundary fluke, and VoI only repeats uncertain leaders."""
+    runner = _runner(Problem(1, (0.4,)), n_steps=10, verify_final=True)
+    seqs = np.array([[a] * L for a in range(10)], dtype=np.int32)
+    # Pad to runner.L_pad
+    seqs_pad = np.zeros((10, runner.L_pad), dtype=np.int32)
+    seqs_pad[:, :L] = seqs
+    # seq 0 has best loss (0.1) & raw feasible (0.38 <= 0.4), seq 1 has slightly worse loss (0.2) & safe (0.20 <= 0.4).
+    ys = np.array([0.1, 0.2, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2], dtype=np.float64)
+    raw = np.array([[0.38], [0.20], *([[0.50]] * 8)], dtype=np.float64)
+    upper = np.full((10, 1), 0.40, dtype=np.float64)
+    runner.tracker.record(
+        seqs_pad, ys, start_idx=0, sigma_obs=0.0, iqr_y=1.0, enable_layer2=False, constraints=(raw, upper)
+    )
+    runner.constraint_gps = [object()]  # type: ignore[list-item]
+
+    # Case 1: GP says seq 0 is a lucky fluke (p_feas = 0.25) while seq 1 is confident safe (p_feas = 0.95).
+    def fake_p_feas(s_pad: np.ndarray) -> np.ndarray:
+        return np.array([0.25 if int(row[0]) == 0 else (0.95 if int(row[0]) == 1 else 0.05) for row in s_pad])
+
+    monkeypatch.setattr(runner, "_posterior_feasibility", fake_p_feas)
+    judged = bo_optimizer._Judgement(
+        feasible=np.array([True, True, *([False] * 8)]),
+        violation=np.array([0.0, 0.0, *([0.1] * 8)]),
+        merit=ys,
+    )
+    leader = runner._pick_leader(judged)
+    assert int(leader[0]) == 1
+
+    # VoI schedules seq 0 (the uncertain empirical best feasible design with p_feas=0.25 < 0.85) for verification.
+    dummy_surr = bo_optimizer._StepSurrogate(
+        h_all=jnp.zeros((1, 1, 20)),
+        j_adj_all=jnp.zeros((1, 1, 1, 20, 20)),
+        alpha_g_all=jnp.zeros((1, 1, 1)),
+        inv_ell2_all=jnp.ones((1,)),
+        rff_w_all=jnp.zeros((1, 1, 1, 20, 1)),
+        rff_b_all=jnp.zeros((1, 1, 1)),
+        rff_c_all=jnp.zeros((1, 1, 1)),
+        pred_tot_raw_tr=ys,
+        pred_std_raw_tr=np.zeros_like(ys),
+        sigma_obs_tot=0.0,
+    )
+    runner._schedule_voi_verify(dummy_surr, 1.0, step=4, obj_noisy=False)
+    assert runner.tracker.pending_verify_seq is not None
+    assert int(runner.tracker.pending_verify_seq[0]) == 0
+
+    # Case 2: If seq 0 is already posterior-confident safe (p_feas = 0.96), VoI spends zero repeats.
+    monkeypatch.setattr(runner, "_posterior_feasibility", lambda s_pad: np.full(len(s_pad), 0.96))
+    runner._schedule_voi_verify(dummy_surr, 1.0, step=4, obj_noisy=False)
+    assert runner.tracker.pending_verify_seq is None
