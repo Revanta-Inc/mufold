@@ -324,6 +324,7 @@ _TOKEN_KEYS = frozenset(
         "profile",
         "deletion_mean",
         "is_epitope",
+        "is_anti_epitope",
         "is_std",
         "asym_id",
         "entity_id",
@@ -412,6 +413,29 @@ class JobFeatures(PreparedJob):
     host: dict[str, Any]  # unpadded, full precision, with names and ids
 
 
+def residue_mask(
+    structure: Structure, host: Mapping[str, Any], residues: Mapping[str, Sequence[int]] | None, label: str
+) -> np.ndarray:
+    """1 on the tokens of the given residues, which are 1-based positions keyed by protein chain."""
+    mask = np.zeros_like(host["restype"])
+    chains = {chain.asym_id: chain for chain in structure.chains}
+    for chain_id, positions in (residues or {}).items():
+        chain = chains.get(chain_id)
+        if chain is None:
+            raise ValueError(f"{label} specifies unknown chain {chain_id!r}")
+        if chain.type != PROTEIN:
+            raise ValueError(f"{label} chain {chain_id!r} is not a protein")
+        for position in positions:
+            if (
+                isinstance(position, bool)
+                or not isinstance(position, (int, np.integer))
+                or not 1 <= position <= len(chain.residues)
+            ):
+                raise ValueError(f"chain {chain_id!r}: {label} position {position!r} is outside the sequence")
+        mask[(host["asym_id_"] == chain_id) & np.isin(host["residue_index"], list(positions))] = 1
+    return mask
+
+
 def features_for_job(
     job: Assembly,
     *,
@@ -422,33 +446,10 @@ def features_for_job(
     conditioning: DistanceConditioning | None = None,
 ) -> JobFeatures:
     structure = build_structure(job)
-    by_id = {chain.asym_id: chain for chain in structure.chains}
-    validated_epitopes: dict[str, tuple[int, ...]] = {}
-    if epitopes:
-        for chain_id, positions in epitopes.items():
-            chain = by_id.get(chain_id)
-            if chain is None:
-                raise ValueError(f"epitope specifies unknown chain {chain_id!r}")
-            if chain.type != PROTEIN:
-                raise ValueError(f"epitope chain {chain_id!r} is not a protein")
-            pos_list: list[int] = []
-            for position in positions:
-                if (
-                    isinstance(position, bool)
-                    or not isinstance(position, (int, np.integer))
-                    or not 1 <= int(position) <= len(chain.residues)
-                ):
-                    raise ValueError(f"chain {chain_id!r}: epitope position {position!r} is outside the sequence")
-                pos_list.append(int(position))
-            if pos_list:
-                validated_epitopes[chain_id] = tuple(pos_list)
-
     msas = load_msas(job, structure, taxonomy, use_rna_msa=use_rna_msa)
     host = featurize(structure, msas, rng=rng or np.random.RandomState())
     host = finalize_feats(host)
-    for chain_id, pos_tuple in validated_epitopes.items():
-        selected = np.asarray(pos_tuple)
-        host["is_epitope"][(host["asym_id_"] == chain_id) & np.isin(host["residue_index"], selected)] = 1
+    host["is_epitope"] = residue_mask(structure, host, epitopes, "epitope")
     host["msa_depth"] = {cid: len(msa.letters) for cid, msa in msas.items()}
     features = to_model_dtypes(pad_atoms(host))
     if conditioning is not None:

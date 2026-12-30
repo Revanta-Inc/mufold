@@ -533,7 +533,8 @@ def test_predict_command_abort_cancels_pending_and_writes_canceled_result(
     assert result_doc.status == "canceled"
 
 
-def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
+@pytest.mark.parametrize("model_spec", ["esmfold2", "promera2"])
+def test_run_predict_embeds_soft_inputs_for_plm_models(monkeypatch, model_spec: str):
     from types import SimpleNamespace
 
     import mufold.registry as registry
@@ -541,7 +542,7 @@ def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
     calls: dict[str, Any] = {}
     prepared = prepare_prediction(
         {
-            "model": "esmfold2",
+            "model": model_spec,
             "assembly": {
                 "components": [{"kind": "protein", "sequence": "A", "soft_sequence": {"probabilities": [{"A": 1.0}]}}]
             },
@@ -558,7 +559,7 @@ def test_run_predict_embeds_soft_inputs_for_esmfold2(monkeypatch):
         return "prediction"
 
     monkeypatch.setattr(registry, "import_module", lambda name: SimpleNamespace(embed=embed, predict=predict))
-    loaded = SimpleNamespace(spec=resolve_model("esmfold2"), aux_pendings=[object()], pending=object())
+    loaded = SimpleNamespace(spec=resolve_model(model_spec), aux_pendings=[object()], pending=object())
     assert run_predict(loaded, prepared) == "prediction"
     assert calls["embed"] is prepared.soft_inputs
     assert calls["predict"]["soft_inputs"] is prepared.soft_inputs

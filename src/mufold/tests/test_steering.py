@@ -661,6 +661,7 @@ def test_steering_adapters_forward_precomputed_embeddings():
     from mufold.models.promera.model import TrunkOutputs as PromeraTrunkOutputs
     from mufold.models.promera.steering import SteeringAdapter as PromeraAdapter
     from mufold.models.promera.steering import embed_from_trunk
+    from mufold.models.promera2.model import TrunkOutputs as Promera2TrunkOutputs
     from mufold.models.protenix2.steering import SteeringAdapter as Protenix2Adapter
     from mufold.models.protenix2.steering import embed_inputs as protenix2_embed_inputs
     from mufold.nn.recycling import EmbeddedInputs
@@ -784,6 +785,14 @@ def test_steering_adapters_forward_precomputed_embeddings():
     ).advance(carry, key=key)
     assert seen["promera"]["embedded"] is emb_pr_bf16
     assert seen["promera"]["compute_distogram"] is False
+
+    # Promera-2 shares the adapter; its pair-only trunk has no single embedding.
+    pair_only = Promera2TrunkOutputs(s_inputs=ones_s, z_init=ones_z, relpos=ones_z, z=carry.z)
+    emb_p2_bf16 = embed_from_trunk(pair_only, "bf16")
+    assert emb_p2_bf16.s_init is None
+    assert emb_p2_bf16.z_init is not None
+    assert emb_p2_bf16.z_init.dtype == jnp.bfloat16
+    assert pair_only.recycling_state.s is None
 
 
 def test_global_rms_preserves_sparse_pair_step_hierarchy():

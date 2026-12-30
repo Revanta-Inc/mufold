@@ -176,5 +176,37 @@ def test_promera_rfd4_bioemu2_nesso1_prepare_bf16(on_cpu) -> None:
     assert ns.affinity_module.pairformer_stack.layers.params.tri_mul_out.p_in.weight.dtype == jnp.float32
     assert ns.affinity_module2.pairformer_stack.layers.params.tri_mul_out.p_in.weight.dtype == jnp.float32
 
+    # Promera-2 (pair-only trunk with packed fc12; fp32 distogram, PAE heads, embedders, optional fp32 sampler)
+    from mufold.models.promera2.config import promera2_config
+    from mufold.models.promera2.inference import prepare as prepare_promera2
+    from mufold.models.promera2.model import Promera2Model
+
+    p2m_shape = eqx.filter_eval_shape(Promera2Model, promera2_config(), key=jax.random.key(0))
+    p2m = eqx.filter_eval_shape(prepare_promera2, p2m_shape, dtype=jnp.bfloat16)
+    assert isinstance(p2m.pairformer_module.layers, Stacked)
+    assert p2m.pairformer_module.layers.params.tri_mul_out.p_in.weight.dtype == jnp.bfloat16
+    assert p2m.pairformer_module.layers.params.transition_z.fc12.weight.dtype == jnp.bfloat16
+    assert p2m.distogram_module.distogram.weight.dtype == jnp.float32
+    assert p2m.trunk_confidence_module.to_pae_logits.weight.dtype == jnp.float32
+    assert p2m.sm_confidence_module.to_pae_logits.weight.dtype == jnp.float32
+    assert p2m.sm_confidence_module.pairformer_stack.layers.params.transition_z.fc12.weight.dtype == jnp.bfloat16
+    p2m_score = p2m.structure_module.score_model
+    assert p2m_score.single_conditioner.single_embed.weight.dtype == jnp.float32
+    assert p2m_score.atom_attention_encoder.embed_atom_features.weight.dtype == jnp.float32
+    assert p2m_score.atom_attention_encoder.r_to_q_trans.weight.dtype == jnp.float32
+    assert p2m_score.atom_attention_decoder.a_to_q_trans.weight.dtype == jnp.float32
+    assert p2m_score.atom_attention_decoder.atom_feat_to_atom_pos_update[1].weight.dtype == jnp.float32
+    assert p2m_score.token_transformer.layers.params.pair_bias_attn.proj_qkvg.weight.dtype == jnp.bfloat16
+    p2m_fp32_sampler = eqx.filter_eval_shape(
+        prepare_promera2,
+        p2m_shape,
+        dtype=jnp.bfloat16,
+        skip=lambda n: isinstance(n, type(p2m_shape.structure_module)),
+    )
+    assert (
+        p2m_fp32_sampler.structure_module.score_model.token_transformer.layers.params.pair_bias_attn.proj_qkvg.weight.dtype
+        == jnp.float32
+    )
+
     # load_prepare helper respects stacked=False + precision="fp32" -> None
     assert load_prepare(prepare_rfd4, stacked=False, precision="fp32") is None

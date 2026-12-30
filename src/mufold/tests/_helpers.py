@@ -15,6 +15,7 @@ from mufold.models.esmfold2.data import features_for_job as esmfold2_features
 from mufold.models.mol1.data import features_for_job as mol1_features
 from mufold.models.opendde.data import features_for_job as opendde_features
 from mufold.models.promera.data import features_for_job as promera_features
+from mufold.models.promera2.data import features_for_job as promera2_features
 from mufold.models.protenix2.data import features_for_job as protenix_features
 from mufold.prepared import PreparedJob
 from mufold.sampling import SamplerDraws
@@ -77,6 +78,7 @@ ALL_ATOM_FEATURIZERS: dict[str, Callable[[Assembly], PreparedJob]] = {
     "mol1": lambda job: mol1_features(job, ref_pos_augment=False),
     "opendde": lambda job: opendde_features(job, rng=np.random.default_rng(0)),
     "promera": lambda job: promera_features(job, rng=np.random.RandomState(0)),
+    "promera2": lambda job: promera2_features(job, rng=np.random.RandomState(0)),
     "esmfold2": lambda job: esmfold2_features(job),
 }
 

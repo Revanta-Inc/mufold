@@ -262,6 +262,7 @@ def compile_stages(
     args: Sequence[StageArgs],
     *,
     timings: list[float | None] | None = None,
+    materialize_jax: bool = True,
 ) -> tuple[Any, ...]:
     """Lower the stages in order, compiling each as soon as it is lowered, on threads."""
     obs = progress_observer()
@@ -280,7 +281,7 @@ def compile_stages(
                 continue
             obs.on_compile_stage_start(index, stage_names[index])
             started = perf_counter()
-            executable = hpf_jax.jit(stage)
+            executable = hpf_jax.jit(stage, materialize_jax=materialize_jax)
             outs_staged.append(jax.eval_shape(stage, *hpf_jax.to_abstract(stage_args)))
             elapsed = perf_counter() - started
             results.append((executable, elapsed))
@@ -337,6 +338,7 @@ def staged_executables(
     options: Sequence[Options],
     plan: Callable[[Any, tuple[Any, ...]], Sequence[StageArgs]],
     token_count: int | None = None,
+    materialize_jax: bool = True,
 ) -> tuple[Any, ...]:
     """The stages for these inputs, compiled once per signature into `cache` (or the bound bodies under a trace)."""
     check_aborted()
@@ -369,11 +371,14 @@ def staged_executables(
         None if active_dtype is None else str(jnp.dtype(active_dtype)),
         step_callbacks_enabled(),
         threshold_cache_key(),
+        materialize_jax,
     )
     if signature not in cache._executables:
         started = perf_counter()
         timings: list[float | None] = []
-        executables = compile_stages(bind(static, statics), options, plan(params, arrays), timings=timings)
+        executables = compile_stages(
+            bind(static, statics), options, plan(params, arrays), timings=timings, materialize_jax=materialize_jax
+        )
         cache._executables[signature] = executables
         cache._records[executables] = CompilationRecord(tuple(timings), perf_counter() - started, token_count)
     else:

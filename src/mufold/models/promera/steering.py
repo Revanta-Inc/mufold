@@ -1,27 +1,30 @@
+from typing import Any
+
 import equinox as eqx
 import jax
 
 from mufold.distributions import DistanceDistribution
-from mufold.models.promera.model import PromeraModel, TrunkOutputs
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.precision import Precision, autocast, precision_dtype
 from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 from mufold.steering import TrunkState
 
 
-def embed_from_trunk(trunk: TrunkOutputs, precision: Precision, *, has_distogram_emb: bool = False) -> EmbeddedInputs:
+def embed_from_trunk(trunk: Any, precision: Precision, *, has_distogram_emb: bool = False) -> EmbeddedInputs:
     """Extract constant trunk embeddings from the widened anchor pass, restoring their autocast dtypes."""
     comp = precision_dtype(precision)
     return EmbeddedInputs(
         s_inputs=trunk.s_inputs,
-        s_init=trunk.s_init if comp is None else trunk.s_init.astype(comp),
+        s_init=trunk.s_init if comp is None or trunk.s_init is None else trunk.s_init.astype(comp),
         z_init=trunk.z_init if comp is None or has_distogram_emb else trunk.z_init.astype(comp),
         relpos=trunk.relpos if comp is None else trunk.relpos.astype(comp),
     )
 
 
 class SteeringAdapter(eqx.Module):
-    model: PromeraModel
+    """Adapts a Promera or Promera-2 trunk."""
+
+    model: Any
     features: dict
     distribution: DistanceDistribution
     kernel: TriangleKernelSpec = eqx.field(static=True)
@@ -33,7 +36,7 @@ class SteeringAdapter(eqx.Module):
     def deterministic(self) -> bool:
         return self.features["msa"].shape[0] <= self.model.msas_per_trunk_iter
 
-    def state(self, output: TrunkOutputs) -> TrunkState:
+    def state(self, output: Any) -> TrunkState:
         assert output.distogram_logits is not None
         return TrunkState(
             output,
