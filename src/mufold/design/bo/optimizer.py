@@ -29,7 +29,7 @@ import numpy as np
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design.optimizers import validate_sequence_inputs
 
-from .acquisition import _TAU_CON, ConstraintPosterior, select_batch
+from .acquisition import _TAU_CON, ConstraintPosterior, leader_evsi, select_batch
 from .basis import (
     AABasis,
     apply_asinh_warp,
@@ -735,44 +735,72 @@ class _Runner:
             return infeas_infos[0]["seq"].copy()
         return self.tracker.leader(prefer_repeated=prefer_repeated)
 
-    def _schedule_voi_verify(
-        self, surr: _StepSurrogate, y_scale: float, step: int, *, obj_noisy: bool
-    ) -> None:
-        """Schedule a single repeat only when GP posterior uncertainty leaves the leader decision genuinely in doubt."""
-        self.tracker.pending_verify_seq = self.tracker.pending_verify_hash = None
-        if (
-            self.in_soft_phase
-            or not self._enable_layer2_verify
-            or step < 2
-            or step >= self.n_steps - 1
-            or self.B < 2
-            or len(self.tracker.by_hash) < 8
-        ):
-            return
+    def _leader_voi(
+        self,
+        surr: _StepSurrogate,
+        targets: np.ndarray,
+        lo: np.ndarray,
+        ref: np.ndarray,
+        active: np.ndarray,
+    ) -> tuple[float, np.ndarray | None]:
+        """Compute 1-step EVSI of re-evaluating the current leader ``x*`` in the same ``[0, 1]^M`` units as qLogNEI."""
         feas = sorted(
             ((h, v) for h, v in self.tracker.by_hash.items() if self.tracker._violation(v) == 0.0),
             key=lambda kv: self.tracker._score(kv[1]),
+        )[:16]
+        if len(feas) < 2:
+            return 0.0, None
+        m_act = max(len(active), 1)
+        denom = np.maximum(ref - lo, 1e-300)
+        tot_lo, _, tot_ref = compute_objective_scales(self.y_tot_hist[: self.T, None])
+        tot_denom = max(float(tot_ref[0] - tot_lo[0]), 1e-12)
+
+        def _utility(info: dict[str, Any]) -> float:
+            if self.active_mode == "pareto" and self.cfg.pareto_select == "knee":
+                idxs = [i for i in info["indices"] if i < len(targets)]
+                if idxs:
+                    z = (np.mean(targets[idxs], axis=0) - lo) / denom
+                    return float(np.prod(np.maximum(1.0 - z[active], 0.0)))
+            z_tot = (self.tracker._score(info) - float(tot_lo[0])) / tot_denom
+            return float(max(1.0 - z_tot, 0.0) ** m_act)
+
+        seqs = np.stack([v["seq"] for _, v in feas], axis=0)
+        utils = np.array([_utility(v) for _, v in feas], dtype=np.float64)
+        cp = self._constraint_posterior(seqs) if self.constraint_gps else None
+        p_feas = np.exp(cp.log_met(include_noise=False).sum(axis=0)) if cp is not None else np.ones(len(feas))
+
+        # Compare the utility leader against the highest expected-feasible-utility alternative.
+        top_i = int(np.argmax(utils))
+        top_info = feas[top_i][1]
+        u_star = float(utils[top_i])
+        alt_mask = np.arange(len(feas)) != top_i
+        u_alt = float(np.max(p_feas[alt_mask] * utils[alt_mask]))
+        alt_scores = [self.tracker._score(feas[i][1]) for i in range(len(feas)) if i != top_i]
+
+        con_kw: dict[str, Any] = {}
+        if cp is not None:
+            con_kw = {
+                "con_mean": cp.mean[:, top_i],
+                "con_var": np.diagonal(cp.cov, axis1=1, axis2=2)[:, top_i],
+                "con_noise_var": cp.noise_var,
+                "con_upper": cp.upper,
+            }
+
+        idxs = [i for i in top_info["indices"] if i < len(surr.pred_std_raw_tr)]
+        sig_top = float(np.mean(surr.pred_std_raw_tr[idxs])) if idxs else 0.0
+        obj_gap = (min(alt_scores) - self.tracker._score(top_info)) / tot_denom
+        z_star = (self.tracker._score(top_info) - float(tot_lo[0])) / tot_denom
+        jac = float(m_act * (max(1.0 - z_star, 0.1) ** (m_act - 1)))
+        evsi = leader_evsi(
+            u_star,
+            u_alt,
+            **con_kw,
+            obj_gap=obj_gap,
+            obj_post_var=(sig_top / tot_denom) ** 2,
+            obj_noise_var=(surr.sigma_obs_tot / tot_denom) ** 2,
+            obj_scale_jac=jac,
         )
-        if not feas:
-            return
-        top_h, top_info = feas[0]
-        n_top = len(top_info["ys"])
-        # 1) Constraint decision uncertainty: verify a single-draw feasible leader not yet confirmed safe by the GP
-        #    (p_feas < 0.85), or a 2-draw leader still sitting in the uncertain band (0.15, 0.85).
-        if self.constraint_gps and n_top < 3:
-            p_top = float(self._posterior_feasibility(top_info["seq"][None])[0])
-            if (n_top == 1 and p_top < 0.85) or (n_top == 2 and 0.15 < p_top < 0.85):
-                self.tracker.pending_verify_seq = top_info["seq"].copy()
-                self.tracker.pending_verify_hash = top_h
-                return
-        # 2) Objective decision uncertainty: verify a single-draw leader when a runner-up sits within 1.5 sigma.
-        if obj_noisy and n_top == 1 and len(feas) >= 2:
-            y_gap = self.tracker._score(feas[1][1]) - self.tracker._score(top_info)
-            idxs = [idx for idx in top_info["indices"] if idx < len(surr.pred_std_raw_tr)]
-            sig_top = float(np.mean(surr.pred_std_raw_tr[idxs])) if idxs else 0.0
-            if y_gap < 1.5 * max(sig_top, surr.sigma_obs_tot, 0.02 * y_scale):
-                self.tracker.pending_verify_seq = top_info["seq"].copy()
-                self.tracker.pending_verify_hash = top_h
+        return evsi, top_info["seq"].copy()
 
     def _compact_history(self, n_rec: int) -> None:
         """Keep top elites (plus Pareto frontier) and most recent rows within the ``T_max`` cap."""
@@ -1545,6 +1573,8 @@ class _Runner:
         judged: _Judgement,
         n_select: int,
         scouts: np.ndarray | None = None,
+        *,
+        pick_scores_out: list[float] | None = None,
     ) -> tuple[list[int], np.ndarray]:
         """Pick ``n_select`` of ``pool`` by qLogNEI / qLogNEHVI with joint correlated constraints."""
         pareto = self.active_mode == "pareto"
@@ -1624,7 +1654,7 @@ class _Runner:
         max_scouts = (
             max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
         )
-        return select_batch(
+        picks, scores = select_batch(
             pool_norm,
             inc_norm,
             constraints,
@@ -1634,10 +1664,13 @@ class _Runner:
             n_probes=self._n_hv_probes,
             capped=scouts,
             max_capped=max_scouts,
+            pick_scores_out=pick_scores_out,
         )
+        self._last_voi_ctx = (targets, lo, ref, active)
+        return picks, scores
 
     def _propose_batch(self, surr: _StepSurrogate, judged: _Judgement, step: int) -> tuple[np.ndarray, list[int]]:
-        """The next batch ``(sequences, basin of each or -1)``: a pending re-verification, then the best of the pool."""
+        """The next batch ``(sequences, basin of each or -1)``: unseen qLogNEI/HVI picks, swapping slot B-1 for VoI."""
         B = self.B
         pool, origin = self._generate_candidates(surr)
         hashes = [seq_hash_pair(seq, self.L) for seq in pool]
@@ -1654,13 +1687,36 @@ class _Runner:
             next_seqs[verify_slot], slot_basins[verify_slot] = self.tracker.pending_verify_seq, 0
         open_slots = [s for s in range(B) if s != verify_slot]
 
+        self._last_voi_ctx: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        pick_scores: list[float] = []
         if np.any(eligible):
             scouts = origin < 0
-            picks, scores = self._score_pool(surr, pool, eligible, judged, len(open_slots), scouts=scouts)
+            picks, scores = self._score_pool(
+                surr, pool, eligible, judged, len(open_slots), scouts=scouts, pick_scores_out=pick_scores
+            )
             for s, j in zip(open_slots, picks, strict=False):
                 next_seqs[s], slot_basins[s] = pool[j], int(origin[j])
             if self.active_mode != "pareto":
                 self.portfolio.maybe_restart_secondary(pool[scouts], -scores[scouts], step)
+
+        # First-principles VoI: replace the weakest marginal unseen slot with a leader re-evaluation iff the 1-step
+        # Expected Value of Sample Information strictly exceeds that slot's marginal expected improvement.
+        if (
+            verify_slot < 0
+            and not self.in_soft_phase
+            and self._enable_layer2_verify
+            and step >= 2
+            and step < self.n_steps - 1
+            and B >= 2
+            and len(pick_scores) == len(open_slots)
+            and self._last_voi_ctx is not None
+        ):
+            evsi, cand_seq = self._leader_voi(surr, *self._last_voi_ctx)
+            ei_last = float(np.exp(pick_scores[-1]))
+            if cand_seq is not None and evsi > ei_last:
+                verify_slot = open_slots[-1]
+                next_seqs[verify_slot], slot_basins[verify_slot] = cand_seq, 0
+
         # Slots the pool could not fill keep an anchor, which deduplication mutates.
         batch = deduplicate_batch(
             next_seqs,
@@ -2304,7 +2360,6 @@ class _Runner:
                 bo_overhead_s += time.perf_counter() - t_bo0
                 continue
 
-            self._schedule_voi_verify(surr, y_scale_cur, step, obj_noisy=obj_n_l3)
             next_seqs, slot_basins = self._propose_batch(surr, judged, step)
             next_s = step + 1
             if not cfg.use_gradients or next_s >= n_steps or cfg.grad_every is not None:

@@ -15,7 +15,7 @@ import numpy as np
 from scipy.special import log_ndtr, logsumexp, ndtri
 from scipy.stats.qmc import Sobol
 
-__all__ = ["ConstraintPosterior", "hypervolume_improvement", "select_batch"]
+__all__ = ["ConstraintPosterior", "hypervolume_improvement", "leader_evsi", "select_batch"]
 
 _TAU_HVI = 1e-2  # smooth log-softplus temperature for qLogNEI / qLogNEHVI (in normalized objective units)
 _TAU_CON = 5e-2  # smooth log-sigmoid temperature for constraint feasibility (in warped GP units)
@@ -271,6 +271,63 @@ def _select_min_violation(
     return picks, first
 
 
+def leader_evsi(
+    u_star: float,
+    u_alt: float,
+    *,
+    con_mean: np.ndarray | None = None,
+    con_var: np.ndarray | None = None,
+    con_noise_var: np.ndarray | None = None,
+    con_upper: np.ndarray | None = None,
+    obj_gap: float = 0.0,
+    obj_post_var: float = 0.0,
+    obj_noise_var: float = 0.0,
+    obj_scale_jac: float = 1.0,
+) -> float:
+    """1-step Expected Value of Sample Information (Knowledge Gradient) of re-evaluating the current leader ``x*``.
+
+    Returns the expected gain in utility (in normalized ``[0, 1]^M`` units matching ``exp(qLogNEI / qLogNEHVI)``) from
+    observing one additional noisy evaluation at ``x*`` before committing between ``x*`` (utility ``u_star`` if
+    feasible) and the best alternative ``x_alt`` (expected feasible utility ``u_alt``). Reduces to ``0.0`` when
+    observation noise is zero or when the decision is already confident.
+    """
+    evsi_con, p_now = 0.0, 1.0
+    if con_mean is not None and con_var is not None and con_noise_var is not None and con_upper is not None:
+        K = len(con_mean)
+        if K > 0:
+            v_post = np.maximum(np.asarray(con_var, dtype=np.float64), 0.0)
+            v_noise = np.maximum(np.asarray(con_noise_var, dtype=np.float64), 0.0)
+            denom = v_post + v_noise
+            v_after = np.where(
+                (v_noise > 1e-18) & (denom > 1e-18), (v_post * v_noise) / np.maximum(denom, 1e-18), v_post
+            )
+            sig_upd = np.sqrt(np.maximum(v_post - v_after, 0.0))
+            sig_now = np.sqrt(np.maximum(v_post, 1e-18))
+            sig_after = np.sqrt(np.maximum(v_after, 1e-18))
+            p_now = float(np.exp(np.sum(log_ndtr((con_upper - con_mean) / sig_now))))
+            if float(np.max(sig_upd)) > 1e-12 and u_star > 0.0 and u_alt > 0.0:
+                if K == 1:
+                    z = ndtri((np.arange(32, dtype=np.float64) + 0.5) / 32.0)[None, :]
+                else:
+                    u_qmc = Sobol(K, scramble=False).random_base2(6).T  # [K, 64]
+                    z = ndtri(np.clip(u_qmc, 1e-6, 1.0 - 1e-6))
+                mu_after = con_mean[:, None] + sig_upd[:, None] * z
+                p_after = np.exp(np.sum(log_ndtr((con_upper[:, None] - mu_after) / sig_after[:, None]), axis=0))
+                evsi_con = max(float(np.mean(np.maximum(p_after * u_star, u_alt))) - max(p_now * u_star, u_alt), 0.0)
+
+    evsi_obj = 0.0
+    if obj_post_var > 1e-18 and obj_noise_var > 1e-18 and obj_scale_jac > 0.0:
+        v_obj_after = (obj_post_var * obj_noise_var) / (obj_post_var + obj_noise_var)
+        sig_obj_upd = float(np.sqrt(max(obj_post_var - v_obj_after, 0.0)))
+        if sig_obj_upd > 1e-12:
+            u = abs(float(obj_gap)) / sig_obj_upd
+            # Exact Gaussian linear-loss integral E[max(Delta - sig*Z, 0)] - max(Delta, 0) = sig*(phi(u) - u*Phi(-u)).
+            phi = float(np.exp(-0.5 * u * u) / np.sqrt(2.0 * np.pi))
+            tail = float(np.exp(log_ndtr(-u)))
+            evsi_obj = obj_scale_jac * sig_obj_upd * max(phi - u * tail, 0.0)
+    return evsi_con + p_now * evsi_obj
+
+
 def select_batch(
     candidates: np.ndarray | None,  # [S, P, M] normalized draws
     front: np.ndarray | None,  # [S, N, M] draws at the feasible incumbents, on the same axes
@@ -284,6 +341,7 @@ def select_batch(
     max_capped: int | None = None,
     n_inc: int = 0,  # leading incumbent rows in constraints when candidates is None (SCBO violation qLogNEI)
     n_draws: int = 64,
+    pick_scores_out: list[float] | None = None,
 ) -> tuple[list[int], np.ndarray]:
     """Greedily pick ``n_select`` candidates by qLogNEI / qLogNEHVI with joint correlated constraints.
 
@@ -349,6 +407,8 @@ def select_batch(
         first = score if not picks else first
         j = _best(score, _open_with_cap(open_, capped, max_capped, n_capped))
         picks.append(j)
+        if pick_scores_out is not None:
+            pick_scores_out.append(float(score[j]))
         open_[j] = False
         if capped is not None and bool(capped[j]):
             n_capped += 1

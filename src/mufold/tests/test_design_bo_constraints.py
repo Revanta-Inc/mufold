@@ -760,10 +760,11 @@ def test_evaluators_must_report_constraints_consistently():
 
 
 def test_posterior_confidence_leader_and_voi_verification(monkeypatch):
-    """_pick_leader rejects a low-confidence boundary fluke, and VoI only repeats uncertain leaders."""
+    """_pick_leader rejects a low-confidence boundary fluke, and leader_evsi obeys Bayesian decision theory."""
+    from mufold.design.bo.acquisition import leader_evsi
+
     runner = _runner(Problem(1, (0.4,)), n_steps=10, verify_final=True)
     seqs = np.array([[a] * L for a in range(10)], dtype=np.int32)
-    # Pad to runner.L_pad
     seqs_pad = np.zeros((10, runner.L_pad), dtype=np.int32)
     seqs_pad[:, :L] = seqs
     # seq 0 has best loss (0.1) & raw feasible (0.38 <= 0.4), seq 1 has slightly worse loss (0.2) & safe (0.20 <= 0.4).
@@ -788,24 +789,46 @@ def test_posterior_confidence_leader_and_voi_verification(monkeypatch):
     leader = runner._pick_leader(judged)
     assert int(leader[0]) == 1
 
-    # VoI schedules seq 0 (the uncertain empirical best feasible design with p_feas=0.25 < 0.85) for verification.
-    dummy_surr = bo_optimizer._StepSurrogate(
-        h_all=jnp.zeros((1, 1, 20)),
-        j_adj_all=jnp.zeros((1, 1, 1, 20, 20)),
-        alpha_g_all=jnp.zeros((1, 1, 1)),
-        inv_ell2_all=jnp.ones((1,)),
-        rff_w_all=jnp.zeros((1, 1, 1, 20, 1)),
-        rff_b_all=jnp.zeros((1, 1, 1)),
-        rff_c_all=jnp.zeros((1, 1, 1)),
-        pred_tot_raw_tr=ys,
-        pred_std_raw_tr=np.zeros_like(ys),
-        sigma_obs_tot=0.0,
+    # Case 2: EVSI properties — exact 0 when noiseless, near-0 when already safe, positive near decision boundary,
+    # and strictly shrinking as posterior variance shrinks with repeat evaluations.
+    ev_noiseless = leader_evsi(
+        0.8,
+        0.6,
+        con_mean=np.array([-0.02]),
+        con_var=np.array([0.0]),
+        con_noise_var=np.array([0.0]),
+        con_upper=np.array([0.0]),
     )
-    runner._schedule_voi_verify(dummy_surr, 1.0, step=4, obj_noisy=False)
-    assert runner.tracker.pending_verify_seq is not None
-    assert int(runner.tracker.pending_verify_seq[0]) == 0
+    assert ev_noiseless == 0.0
 
-    # Case 2: If seq 0 is already posterior-confident safe (p_feas = 0.96), VoI spends zero repeats.
-    monkeypatch.setattr(runner, "_posterior_feasibility", lambda s_pad: np.full(len(s_pad), 0.96))
-    runner._schedule_voi_verify(dummy_surr, 1.0, step=4, obj_noisy=False)
-    assert runner.tracker.pending_verify_seq is None
+    ev_safe = leader_evsi(
+        0.8,
+        0.6,
+        con_mean=np.array([-1.5]),
+        con_var=np.array([0.04]),
+        con_noise_var=np.array([0.04]),
+        con_upper=np.array([0.0]),
+    )
+    ev_boundary_n1 = leader_evsi(
+        0.8,
+        0.6,
+        con_mean=np.array([-0.15]),
+        con_var=np.array([0.04]),
+        con_noise_var=np.array([0.04]),
+        con_upper=np.array([0.0]),
+    )
+    ev_boundary_n3 = leader_evsi(
+        0.8,
+        0.6,
+        con_mean=np.array([-0.15]),
+        con_var=np.array([0.01]),
+        con_noise_var=np.array([0.04]),
+        con_upper=np.array([0.0]),
+    )
+    assert ev_safe < 1e-4
+    assert ev_boundary_n1 > 0.01
+    assert ev_boundary_n3 < ev_boundary_n1
+
+    # Objective EVSI is strictly positive when noisy gap is small and vanishes when noise is zero.
+    assert leader_evsi(0.8, 0.7, obj_gap=0.02, obj_post_var=0.01, obj_noise_var=0.01) > 0.01
+    assert leader_evsi(0.8, 0.7, obj_gap=0.02, obj_post_var=0.0, obj_noise_var=0.0) == 0.0
