@@ -7,7 +7,7 @@ from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.geometry import augment_coordinates, random_rotations, weighted_rigid_align
 from mufold.models.promera.config import DiffusionConfig
-from mufold.models.promera.model.diffusion import AtomDiffusion, ScoreContext
+from mufold.models.promera.model.diffusion import AtomDiffusion
 from mufold.sampling import SamplerDraws, StepDraws, StepInfo, edm_schedule, hoisted_draws, integrate
 
 __all__ = [
@@ -30,7 +30,7 @@ def noise_schedule(cfg: DiffusionConfig, num_steps: int) -> np.ndarray:
 def sample_diffusion(
     diffusion: AtomDiffusion,
     feats: dict[str, Array],
-    ctx: ScoreContext,
+    ctx: Any,
     cfg: DiffusionConfig,
     *,
     num_samples: int,

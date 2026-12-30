@@ -9,7 +9,7 @@ from jaxtyping import Array
 
 from mufold.nn.kernels import TriangleKernelSpec, split_triangle_kernels
 from mufold.nn.precision import compute_dtype
-from mufold.nn.transition import PackedTransition, Transition
+from mufold.nn.transition import PackedSwiGLU, Transition
 from mufold.nn.triangle import TriangleMultiplication
 
 __all__ = [
@@ -128,7 +128,7 @@ def swiglu_weights(tr: Any) -> hpf_jax.SwiGluWeights:
         w12 = tr.ffn.w12.weight
         h = w12.shape[-2] // 2
         return hpf_jax.SwiGluWeights(w12[..., :h, :], w12[..., h:, :], tr.ffn.w3.weight, tr.norm.weight, tr.norm.bias)
-    if isinstance(tr, PackedTransition):
+    if isinstance(tr, PackedSwiGLU):
         assert tr.norm is not None
         h = int(tr.fc3.weight.shape[-1])
         return hpf_jax.SwiGluWeights(
@@ -214,7 +214,7 @@ def _swiglu_ok(tr: Any) -> tuple[bool, int | None, float]:
         if tr.norm.weight is None or tr.norm.bias is None:
             return False, None, 1e-5
         return True, int(tr.ffn.w3.in_features), tr.norm.eps
-    if isinstance(tr, (Transition, PackedTransition)):
+    if isinstance(tr, (Transition, PackedSwiGLU)):
         if tr.norm is None or tr.norm.weight is None or tr.norm.bias is None:
             return False, None, 1e-5
         return True, int(tr.fc3.in_features), tr.norm.eps

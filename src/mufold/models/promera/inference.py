@@ -8,6 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from highpairformer import jax as hpf_jax
+from jax.typing import DTypeLike
 from tensorferry import Pending
 from tensorferry.cache import CacheLike
 
@@ -48,7 +49,7 @@ from mufold.options import (
 )
 from mufold.padding import PadTo
 from mufold.prediction import ConfidenceOutputs, RankedPrediction, Sample, make_sample
-from mufold.prepared import compact_token_pair, is_prefix_mask
+from mufold.prepared import PreparedJob, is_prefix_mask
 from mufold.progress import run_stage
 from mufold.soft import (
     RoundedResidue,
@@ -338,36 +339,37 @@ def _apply_soft_features(
     return out
 
 
-def _prepare_job(
-    job: Assembly | JobFeatures,
+def _build_job[J: PreparedJob](
+    job: Assembly | J,
+    featurize: Callable[..., J],
     *,
     k_feat: jax.Array,
-    taxonomy: Taxonomy | None,
-    epitopes: Mapping[str, Sequence[int]] | None,
-    conditioning: DistanceConditioning | None,
-    pad_to: PadTo | None,
-    soft_inputs: SoftInputs | None = None,
-) -> tuple[JobFeatures, dict[str, jax.Array], tuple[RoundedResidue, ...]]:
-    if isinstance(job, JobFeatures) and (taxonomy is not None or epitopes is not None or conditioning is not None):
+    soft_inputs: SoftInputs | None,
+    **options: Any,
+) -> tuple[J, tuple[RoundedResidue, ...], dict[tuple[str, int], np.ndarray] | None]:
+    """The featurized job, its rounded residues and its soft rows. `options` are the port's featurization options."""
+    if isinstance(job, PreparedJob) and any(value is not None for value in options.values()):
         raise TypeError(
-            "featurization options (taxonomy, epitopes, conditioning) cannot be passed "
-            "alongside a pre-featurized JobFeatures"
+            f"featurization options ({', '.join(options)}) cannot be passed alongside a pre-featurized JobFeatures"
         )
 
-    def _featurize(j: Assembly) -> JobFeatures:
+    def build(assembly: Assembly) -> J:
         rng = np.random.RandomState(np.asarray(jax.random.key_data(k_feat), np.uint32).ravel())
-        return features_for_job(j, rng=rng, taxonomy=taxonomy, epitopes=epitopes, conditioning=conditioning)
+        return featurize(assembly, rng=rng, **options)
 
-    rounded: tuple[RoundedResidue, ...] = ()
-    probs_by_pos: dict[tuple[str, int], np.ndarray] | None = None
     if soft_inputs is not None:
-        built, rounded, probs_by_pos = prepare_soft_inputs(job, soft_inputs, _featurize)
-    elif isinstance(job, JobFeatures):
-        built = job
-    else:
-        built = _featurize(job)
+        return prepare_soft_inputs(job, soft_inputs, build)
+    return (job if isinstance(job, PreparedJob) else build(job)), (), None
 
-    features: Mapping[str, Any] = built.features
+
+def _model_inputs(
+    built: JobFeatures,
+    features: Mapping[str, Any],
+    pad_to: PadTo | None,
+    soft_inputs: SoftInputs | None,
+    probs_by_pos: Mapping[tuple[str, int], np.ndarray] | None,
+) -> dict[str, jax.Array]:
+    """`features` as the stages read them: padded, with a token-atom table and any soft sequence."""
     if pad_to is not None:
         features = pad_features(features, tokens=pad_to.tokens, atoms=pad_to.atoms, msa_rows=pad_to.msa_rows)
     ta_idx, ta_mask = token_atom_table(
@@ -378,12 +380,34 @@ def _prepare_job(
     )
     features = dict(features) | {"token_atom_index": ta_idx, "token_atom_mask": ta_mask}
     if soft_inputs is not None and probs_by_pos is not None:
-        return built, _apply_soft_features(built, features, soft_inputs, probs_by_pos), rounded
-    return built, {k: jnp.asarray(v) for k, v in features.items()}, rounded
+        return _apply_soft_features(built, features, soft_inputs, probs_by_pos)
+    return {k: jnp.asarray(v) for k, v in features.items()}
 
 
-def _parse_options(options: FoldOptions) -> dict[str, Any]:
-    validate_fold_options(options, FoldOptions)
+def _prepare_job(
+    job: Assembly | JobFeatures,
+    *,
+    k_feat: jax.Array,
+    taxonomy: Taxonomy | None,
+    epitopes: Mapping[str, Sequence[int]] | None,
+    conditioning: DistanceConditioning | None,
+    pad_to: PadTo | None,
+    soft_inputs: SoftInputs | None = None,
+) -> tuple[JobFeatures, dict[str, jax.Array], tuple[RoundedResidue, ...]]:
+    built, rounded, probs_by_pos = _build_job(
+        job,
+        features_for_job,
+        k_feat=k_feat,
+        soft_inputs=soft_inputs,
+        taxonomy=taxonomy,
+        epitopes=epitopes,
+        conditioning=conditioning,
+    )
+    return built, _model_inputs(built, built.features, pad_to, soft_inputs, probs_by_pos), rounded
+
+
+def _parse_options(options: Any, cls: type[Any] = FoldOptions) -> dict[str, Any]:
+    validate_fold_options(options, cls)
     cfg = sampling_config(
         options.get("cfg") or InferenceConfig(),
         sampling_steps=options.get("sampling_steps"),
@@ -478,6 +502,74 @@ def steered_predict(
     return result, sampled_report(result, report)
 
 
+def _steer(
+    network: Any,
+    feats: dict[str, jax.Array],
+    trunk: Any,
+    objective: OutputLoss,
+    config: SteeringConfig,
+    *,
+    key: jax.Array,
+    kernel: TriangleKernelSpec,
+    precision: Precision,
+    padded: bool,
+) -> tuple[Any, SteeringReport]:
+    """The trunk output steered towards `objective`."""
+    from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
+
+    trunk = hpf_jax.to_jax(trunk)
+    distribution = _distogram_distribution(
+        trunk.distogram_logits, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
+    )
+    embedded = embed_from_trunk(trunk, precision, has_distogram_emb="distogram_emb" in feats)
+    adapter = SteeringAdapter(network, feats, distribution, kernel, precision, padded, embedded=embedded)
+    released, report = steer(adapter, adapter.state(trunk), objective, key=key, config=config)
+    return released.sampling_output_like(trunk), report
+
+
+def _fetch(
+    values: Any, mask: np.ndarray, *, axes: int = 1, batched: bool = True, dtype: DTypeLike | None = None
+) -> np.ndarray:
+    """The entries of `values` that `mask` keeps on `axes` consecutive axes, sliced before the copy to the host."""
+    prefix = is_prefix_mask(mask)
+    lead = (slice(None),) if batched else ()
+    stop = int(mask.sum()) if prefix else len(mask)
+    out = np.asarray(hpf_jax.to_numpy(values[(*lead, *(slice(0, stop),) * axes)]), dtype=dtype)
+    return out if prefix else out[(*lead, *np.ix_(*(np.flatnonzero(mask),) * axes))]
+
+
+def _frame_mask(built: JobFeatures) -> np.ndarray:
+    frames = np.asarray(built.features.get("frames_mask", built.host["frames_mask"]), dtype=bool)
+    return frames[built.token_mask] if len(frames) == len(built.token_mask) else frames[: built.n_token]
+
+
+def _summary_scores(summaries: Sequence[Any], asym_id: np.ndarray) -> dict[str, Any]:
+    """The `ConfidenceOutputs` arrays that hold every sample's summary scores."""
+    chains = tuple(dict.fromkeys(str(c) for c in asym_id))
+    chain_ptm = np.asarray([[s.chain_ptm.get(c, 0.0) for c in chains] for s in summaries], dtype=np.float32)
+    pair_iptm = np.asarray(
+        [
+            [
+                [
+                    s.chain_ptm.get(a, 0.0) if a == b else s.chain_pair_iptm.get((min(a, b), max(a, b)), 0.0)
+                    for b in chains
+                ]
+                for a in chains
+            ]
+            for s in summaries
+        ],
+        dtype=np.float32,
+    )
+    iptm = [s.iptm for s in summaries]
+    return {
+        "ptm": np.asarray([s.ptm for s in summaries], dtype=np.float32),
+        "iptm": None if iptm[0] is None else np.asarray(iptm, dtype=np.float32),
+        "ranking_score": np.asarray([s.ranking_score for s in summaries], dtype=np.float32),
+        "chain_ptm": chain_ptm,
+        "chain_pair_iptm": pair_iptm,
+    }
+
+
 def _predict(
     model: PromeraModel | Pending[PromeraModel],
     job: Assembly | JobFeatures,
@@ -506,7 +598,6 @@ def _predict(
         pad_to=pad_to,
         soft_inputs=opts["soft_inputs"],
     )
-    host = built.host
     loading = isinstance(model, Pending)
     _, (trunk_fn, sample_fn, score_fn) = _compiled(
         model.shape if loading else model,
@@ -527,28 +618,19 @@ def _predict(
     conf_trunk = trunk
     report = None
     if objective is not None:
-        from mufold.models.promera.steering import SteeringAdapter, embed_from_trunk
-
-        trunk = hpf_jax.to_jax(trunk)
-        assert trunk.distogram_logits is not None
-        distribution = _distogram_distribution(
-            trunk.distogram_logits, token_mask=feats["token_pad_mask"], asym_id=feats["asym_id"]
-        )
-        embedded = embed_from_trunk(trunk, precision, has_distogram_emb="distogram_emb" in feats)
-        adapter = SteeringAdapter(
+        trunk, report = _steer(
             network,
             feats,
-            distribution,
-            kernel,
-            precision,
-            pad_to is not None or not bool(built.token_mask.all()),
-            embedded=embedded,
+            trunk,
+            objective,
+            config,
+            key=k_trunk,
+            kernel=kernel,
+            precision=precision,
+            padded=pad_to is not None or not bool(built.token_mask.all()),
         )
-        released, report = steer(adapter, adapter.state(trunk), objective, key=k_trunk, config=config)
-        trunk = released.sampling_output_like(trunk)
         if config.confidence_trunk == "steered":
             conf_trunk = trunk
-        del adapter, embedded, released, distribution
     coords = run_stage(
         "diffusion", lambda: sample_fn(params, feats, trunk, k_sample), total=cfg.diffusion_steps, unit="steps"
     )
@@ -556,43 +638,14 @@ def _predict(
         "confidence", lambda: score_fn(params, feats, conf_trunk, coords), total=cfg.diffusion_samples, unit="samples"
     )
 
-    token_mask, atom_mask = built.token_mask, built.atom_mask
-    t_idx = None if is_prefix_mask(token_mask) else np.flatnonzero(token_mask)
-    a_idx = None if is_prefix_mask(atom_mask) else np.flatnonzero(atom_mask)
-    n_tok = built.n_token
-    asym_id = built.token_chain_id
-    assert trunk.distogram_logits is not None
-    tok_s = slice(0, n_tok if t_idx is None else built.n_allocated_token)
-    atom_s = slice(0, built.n_atom if a_idx is None else built.n_allocated_atom)
-
-    def fetch_tok(arr: Any, dtype: Any = None) -> np.ndarray:
-        out = np.asarray(hpf_jax.to_numpy(arr[:, tok_s]), dtype=dtype)
-        return out if t_idx is None else out[:, t_idx]
-
-    def fetch_pair(arr: Any, dtype: Any = None) -> np.ndarray:
-        out = np.asarray(hpf_jax.to_numpy(arr[:, tok_s, tok_s]), dtype=dtype)
-        return out if t_idx is None else out[:, t_idx[:, None], t_idx[None, :]]
-
-    coords_np = np.asarray(hpf_jax.to_numpy(coords[:, atom_s]))
-    if a_idx is not None:
-        coords_np = coords_np[:, a_idx]
-    pae = fetch_pair(conf_dev["pae"], np.float32)
-    pde = fetch_pair(conf_dev["pde"], np.float32)
-    plddt = fetch_tok(conf_dev["plddt"], np.float32)
-    ptm_arr = fetch_pair(conf_dev["ptm_arr"], np.float32)
-    pair_ptm_arr = fetch_pair(conf_dev["pair_ptm_arr"], np.float32)
-    contact_logits = fetch_pair(contact_dev["contact_logits"])
-    pred_dist = fetch_pair(contact_dev["pred_dist"])
-    distogram_logits = compact_token_pair(
-        np.asarray(hpf_jax.to_numpy(trunk.distogram_logits[tok_s, tok_s]), dtype=np.float32),
-        token_mask,
-    )
-    plddt_logits = fetch_tok(conf_dev["plddt_logits"]) if keep_logits else None
-    pae_logits = fetch_pair(conf_dev["pae_logits"]) if keep_logits else None
-    pde_logits = fetch_pair(conf_dev["pde_logits"]) if keep_logits else None
-
-    raw_frames = np.asarray(built.features.get("frames_mask", host["frames_mask"]), dtype=bool)
-    frame_mask = raw_frames[token_mask] if len(raw_frames) == len(token_mask) else raw_frames[:n_tok]
+    token_mask, asym_id, frame_mask = built.token_mask, built.token_chain_id, _frame_mask(built)
+    pae = _fetch(conf_dev["pae"], token_mask, axes=2, dtype=np.float32)
+    pde = _fetch(conf_dev["pde"], token_mask, axes=2, dtype=np.float32)
+    plddt = _fetch(conf_dev["plddt"], token_mask, dtype=np.float32)
+    ptm_arr = _fetch(conf_dev["ptm_arr"], token_mask, axes=2, dtype=np.float32)
+    pair_ptm_arr = _fetch(conf_dev["pair_ptm_arr"], token_mask, axes=2, dtype=np.float32)
+    contact_logits = _fetch(contact_dev["contact_logits"], token_mask, axes=2)
+    pred_dist = _fetch(contact_dev["pred_dist"], token_mask, axes=2)
     summaries = tuple(
         summarize_sample(
             pae=pae[i],
@@ -601,45 +654,26 @@ def _predict(
             pred_dist=pred_dist[i],
             asym_id=asym_id,
             frame_mask=frame_mask,
-            msa_depth=host["msa_depth"],
+            msa_depth=built.host["msa_depth"],
             ptm_arr=ptm_arr[i],
             pair_ptm_arr=pair_ptm_arr[i],
         )
         for i in range(cfg.diffusion_samples)
     )
-    chain_ids = tuple(dict.fromkeys(str(c) for c in asym_id))
-    chain_ptm = np.asarray(
-        [[summary.chain_ptm.get(cid, 0.0) for cid in chain_ids] for summary in summaries],
-        dtype=np.float32,
-    )
-    chain_pair_iptm = np.zeros((len(summaries), len(chain_ids), len(chain_ids)), dtype=np.float32)
-    for s_idx, summary in enumerate(summaries):
-        for a, ca in enumerate(chain_ids):
-            chain_pair_iptm[s_idx, a, a] = summary.chain_ptm.get(ca, 0.0)
-            for b in range(a + 1, len(chain_ids)):
-                cb = chain_ids[b]
-                val = summary.chain_pair_iptm.get((min(ca, cb), max(ca, cb)), 0.0)
-                chain_pair_iptm[s_idx, a, b] = chain_pair_iptm[s_idx, b, a] = val
-
     confidence = ConfidenceOutputs(
         plddt_token=plddt,
-        plddt_atom=None,
-        plddt_logits=plddt_logits,
+        plddt_logits=_fetch(conf_dev["plddt_logits"], token_mask) if keep_logits else None,
         pae=pae,
-        pae_logits=pae_logits,
+        pae_logits=_fetch(conf_dev["pae_logits"], token_mask, axes=2) if keep_logits else None,
         pde=pde,
-        pde_logits=pde_logits,
-        ptm=np.asarray([s.ptm for s in summaries], dtype=np.float32),
-        iptm=None if summaries[0].iptm is None else np.asarray([s.iptm for s in summaries], dtype=np.float32),
-        ranking_score=np.asarray([s.ranking_score for s in summaries], dtype=np.float32),
-        chain_ptm=chain_ptm,
-        chain_pair_iptm=chain_pair_iptm,
+        pde_logits=_fetch(conf_dev["pde_logits"], token_mask, axes=2) if keep_logits else None,
+        **_summary_scores(summaries, asym_id),
     )
     return Prediction(
-        coords=coords_np,
+        coords=_fetch(coords, built.atom_mask),
         confidence=confidence,
         summaries=summaries,
         job=built,
-        distogram_logits=distogram_logits,
+        distogram_logits=_fetch(trunk.distogram_logits, token_mask, axes=2, batched=False, dtype=np.float32),
         rounded_residues=rounded,
     ), report

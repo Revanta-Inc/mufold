@@ -14,7 +14,15 @@ from mufold.nn.precision import cast, compute_dtype
 from mufold.nn.scan import Stacked
 from mufold.nn.swiglu import fused_swiglu_supported, swiglu_transition
 
-__all__ = ["INTERMEDIATE_BUDGET", "PackedTransition", "PairTransition", "Transition", "pack_transitions"]
+__all__ = [
+    "INTERMEDIATE_BUDGET",
+    "PackedFc12Transition",
+    "PackedSwiGLU",
+    "PackedTransition",
+    "PairTransition",
+    "Transition",
+    "pack_transitions",
+]
 
 # Target size of the two expanded SwiGLU projections per row chunk.
 INTERMEDIATE_BUDGET: int = 64 << 20
@@ -135,17 +143,12 @@ class Transition(eqx.Module):
         return _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size, residual=residual)
 
 
-class PackedTransition(eqx.Module):
-    """Runtime SwiGLU view with the two input projections concatenated once."""
+class PackedSwiGLU(eqx.Module):
+    """`Transition` with its two input projections stacked in `fc12_weight`."""
 
-    norm: LayerNorm | None
-    fc12_weight: Array | np.ndarray
-    fc3: Linear
-
-    def __init__(self, source: Transition) -> None:
-        self.norm, self.fc3 = source.norm, source.fc3
-        xp = np if isinstance(source.fc1.weight, np.ndarray) else jnp
-        self.fc12_weight = xp.concatenate([source.fc1.weight, source.fc2.weight], axis=-2)
+    norm: eqx.AbstractVar[LayerNorm | None]
+    fc12_weight: eqx.AbstractVar[Array | np.ndarray]
+    fc3: eqx.AbstractVar[Linear]
 
     def __call__(
         self,
@@ -164,6 +167,37 @@ class PackedTransition(eqx.Module):
         if update is not None:
             x = x + update
         return _swiglu_chunked(x, self.norm, w12, self.fc3, chunk_size, residual=residual)
+
+
+class PackedTransition(PackedSwiGLU):
+    """Runtime view of a `Transition`, concatenated once."""
+
+    norm: LayerNorm | None
+    fc12_weight: Array | np.ndarray
+    fc3: Linear
+
+    def __init__(self, source: Transition) -> None:
+        self.norm, self.fc3 = source.norm, source.fc3
+        xp = np if isinstance(source.fc1.weight, np.ndarray) else jnp
+        self.fc12_weight = xp.concatenate([source.fc1.weight, source.fc2.weight], axis=-2)
+
+
+class PackedFc12Transition(PackedSwiGLU):
+    """Transition whose checkpoint already stores the two projections as one `fc12`."""
+
+    norm: LayerNorm | None
+    fc12: Linear
+    fc3: Linear
+
+    def __init__(self, dim: int, hidden: int, *, key: PRNGKeyArray) -> None:
+        k12, k3 = jax.random.split(key)
+        self.norm = LayerNorm(dim)
+        self.fc12 = linear(dim, 2 * hidden, k12)
+        self.fc3 = linear(hidden, dim, k3, init="final")
+
+    @property
+    def fc12_weight(self) -> Array:  # ty: ignore[incompatible-property-override]
+        return self.fc12.weight
 
 
 def pack_transitions(tree: Any) -> Any:

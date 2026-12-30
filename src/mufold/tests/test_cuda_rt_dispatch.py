@@ -16,12 +16,19 @@ def test_cuda_rt_dispatch_and_partition_cache_gc(monkeypatch):
     assert precision.default_precision() == "bf16"
     precision.check_precision("bf16")
 
-    # compile_stages uses lazy hpf_jax.jit on stage runtimes.
-    jitted: list[str] = []
-    monkeypatch.setattr(hpf_jax, "jit", lambda fn: (jitted.append(fn.__name__), fn)[1])
+    # compile_stages uses lazy hpf_jax.jit on stage runtimes (default materialize_jax=True, opt-in False).
+    jitted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hpf_jax, "jit", lambda fn, **kw: (jitted.append((fn.__name__, kw)), fn)[1])
     (exe,) = stages.compile_stages((lambda x: x + 1.0,), (None,), (lambda _o: (jnp.ones((2,), jnp.float32),),))
     assert len(jitted) == 1
+    assert jitted[0][1] == {"materialize_jax": True}
     np.testing.assert_allclose(np.asarray(exe(jnp.ones((2,), jnp.float32))), [2.0, 2.0])
+    (exe_dev,) = stages.compile_stages(
+        (lambda x: x + 1.0,), (None,), (lambda _o: (jnp.ones((2,), jnp.float32),),), materialize_jax=False
+    )
+    assert len(jitted) == 2
+    assert jitted[1][1] == {"materialize_jax": False}
+    np.testing.assert_allclose(np.asarray(exe_dev(jnp.ones((2,), jnp.float32))), [2.0, 2.0])
 
     # dot_product_attention delegates directly to hpf_jax.biased_attention.
     called: list[int] = []

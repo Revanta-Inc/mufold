@@ -14,7 +14,7 @@ from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_updat
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype, dropout_residual
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
-from mufold.nn.transition import Transition
+from mufold.nn.transition import PackedFc12Transition, Transition
 from mufold.nn.triangle import TriangleAttention, TriangleMultiplication
 from mufold.progress import active_recycle, emit_trunk_block
 
@@ -32,7 +32,7 @@ type Feats = dict[str, Array]
 
 def _plan_pair_layer(
     sample: "MSALayer | PairformerLayer",
-    transition: Transition,
+    transition: Transition | PackedFc12Transition,
     z: Any,
     kernel: TriangleKernelSpec,
 ) -> Any:
@@ -51,7 +51,7 @@ def _plan_pair_layer(
 
 def _prepare_pair_layer(
     layer: "MSALayer | PairformerLayer",
-    transition: Transition,
+    transition: Transition | PackedFc12Transition,
     plan: Any,
 ) -> Any:
     return prepare_pair_block(
@@ -106,7 +106,7 @@ class InputEmbedder(eqx.Module):
 
 def _pair_stack(
     layer: "MSALayer | PairformerLayer",
-    transition: Transition,
+    transition: Transition | PackedFc12Transition,
     z: Array,
     pair_mask: Array | None,
     kernel: TriangleKernelSpec,
@@ -124,19 +124,30 @@ def _pair_stack(
         return u.astype(z_dt) if z_dt == jnp.bfloat16 else dropout_residual(u)
 
     z = z + _res(layer.tri_mul_out(z, pair_mask, kernel=tm_k))
-    z = z + _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
-    z = z + _res(layer.tri_att_start(z, pair_mask, kernel=ta_k))
-    out = transition(z, kernel=tm_k, residual=True, update=_res(layer.tri_att_end(z, pair_mask, kernel=ta_k)))
+    update = _res(layer.tri_mul_in(z, pair_mask, kernel=tm_k))
+    if layer.tri_att_start is not None and layer.tri_att_end is not None:
+        z = z + update
+        z = z + _res(layer.tri_att_start(z, pair_mask, kernel=ta_k))
+        update = _res(layer.tri_att_end(z, pair_mask, kernel=ta_k))
+    out = transition(z, kernel=tm_k, residual=True, update=update)
     return out.astype(z_dt) if out.dtype != z_dt else out
 
 
-def _triangles(token_z: int, head_width: int, num_heads: int, key: PRNGKeyArray) -> tuple:
+def _triangles(token_z: int, cfg: MSAConfig | PairformerConfig, key: PRNGKeyArray) -> tuple:
     k = jax.random.split(key, 4)
+
+    def attention(starting: bool, key: PRNGKeyArray) -> TriangleAttention | None:
+        if not cfg.triangle_attention:
+            return None
+        return TriangleAttention(
+            token_z, cfg.pairwise_head_width, cfg.pairwise_num_heads, starting=starting, inf=1e9, key=key
+        )
+
     return (
         TriangleMultiplication(token_z, outgoing=True, key=k[0]),
         TriangleMultiplication(token_z, outgoing=False, key=k[1]),
-        TriangleAttention(token_z, head_width, num_heads, starting=True, inf=1e9, key=k[2]),
-        TriangleAttention(token_z, head_width, num_heads, starting=False, inf=1e9, key=k[3]),
+        attention(True, k[2]),
+        attention(False, k[3]),
     )
 
 
@@ -145,8 +156,8 @@ class MSALayer(eqx.Module):
     pair_weighted_averaging: PairWeightedAveraging
     tri_mul_out: TriangleMultiplication
     tri_mul_in: TriangleMultiplication
-    tri_att_start: TriangleAttention
-    tri_att_end: TriangleAttention
+    tri_att_start: TriangleAttention | None
+    tri_att_end: TriangleAttention | None
     z_transition: Transition
     outer_product_mean: OuterProductMean
 
@@ -154,9 +165,7 @@ class MSALayer(eqx.Module):
         keys = jax.random.split(key, 5)
         self.msa_transition = Transition(msa_s, msa_s * 4, key=keys[0])
         self.pair_weighted_averaging = PairWeightedAveraging(msa_s, token_z, 32, 8, key=keys[1])
-        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(
-            token_z, cfg.pairwise_head_width, cfg.pairwise_num_heads, keys[2]
-        )
+        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(token_z, cfg, keys[2])
         self.z_transition = Transition(token_z, token_z * 4, key=keys[3])
         self.outer_product_mean = OuterProductMean(msa_s, 32, token_z, key=keys[4])
 
@@ -200,9 +209,8 @@ def _prepare_pair_stack(
     if plan is not None:
         prepared = _prepare_pair_layer(stacked, getattr(stacked, transition_attr), plan)
     else:
-        stacked = cast_stacked_bf16(
-            stacked, "tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", transition_attr
-        )
+        names = ("tri_mul_out", "tri_mul_in", "tri_att_start", "tri_att_end", transition_attr)
+        stacked = cast_stacked_bf16(stacked, *(name for name in names if getattr(stacked, name) is not None))
     return stacked, static, plan, prepared
 
 
@@ -278,10 +286,10 @@ class PairformerLayer(eqx.Module):
     attention: AttentionPairBias | None
     tri_mul_out: TriangleMultiplication
     tri_mul_in: TriangleMultiplication
-    tri_att_start: TriangleAttention
-    tri_att_end: TriangleAttention
+    tri_att_start: TriangleAttention | None
+    tri_att_end: TriangleAttention | None
     transition_s: Transition | None
-    transition_z: Transition
+    transition_z: Transition | PackedFc12Transition
 
     def __init__(self, token_s: int, token_z: int, cfg: PairformerConfig, *, key: PRNGKeyArray) -> None:
         keys = jax.random.split(key, 4)
@@ -289,15 +297,14 @@ class PairformerLayer(eqx.Module):
         self.attention = (
             AttentionPairBias(token_s, token_z, cfg.num_heads, fp32_core=True, key=keys[0]) if update_s else None
         )
-        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(
-            token_z, cfg.pairwise_head_width, cfg.pairwise_num_heads, keys[1]
-        )
+        (self.tri_mul_out, self.tri_mul_in, self.tri_att_start, self.tri_att_end) = _triangles(token_z, cfg, keys[1])
         self.transition_s = Transition(token_s, token_s * 4, key=keys[2]) if update_s else None
-        self.transition_z = Transition(token_z, token_z * 4, key=keys[3])
+        transition = PackedFc12Transition if cfg.packed_transition else Transition
+        self.transition_z = transition(token_z, token_z * 4, key=keys[3])
 
     def __call__(
         self,
-        s: Array,
+        s: Any,
         z: Array,
         mask: Array,
         pair_mask: Array | None,
@@ -305,7 +312,7 @@ class PairformerLayer(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         pair_plan: Any = None,
         prepared_pair: Any = None,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[Any, Array]:
         z = _pair_stack(self, self.transition_z, z, pair_mask, kernel, pair_plan=pair_plan, prepared_pair=prepared_pair)
         if self.attention is not None and self.transition_s is not None:
             with autocast(None):
@@ -320,6 +327,8 @@ class PairformerLayer(eqx.Module):
 
 
 class PairformerModule(eqx.Module):
+    """With `no_update_s`, `s` passes through unchanged; a pair-only trunk passes None."""
+
     layers: list[PairformerLayer] | Stacked
 
     def __init__(self, dims: Dims, cfg: PairformerConfig, *, key: PRNGKeyArray) -> None:
@@ -334,7 +343,7 @@ class PairformerModule(eqx.Module):
 
     def __call__(
         self,
-        s: Array,
+        s: Any,
         z: Array,
         mask: Array,
         pair_mask: Array | None,
@@ -342,7 +351,7 @@ class PairformerModule(eqx.Module):
         kernel: TriangleKernelSpec = "auto",
         remat: bool = False,
         prepared_stack: tuple[Any, Any, Any, Any] | None = None,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[Any, Array]:
         if not self.layers:
             return s, z
         z_dtype = jnp.bfloat16 if bf16_pair_carry(z.shape[0], remat=remat) else jnp.float32

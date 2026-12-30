@@ -14,12 +14,15 @@ from safetensors.numpy import save_file
 from tensorferry import Pending
 
 import mufold.models.esmfold2.inference as esmfold2_inference
+import mufold.models.promera2.inference as promera2_inference
 import mufold.models.simplefold2.inference as simplefold2_inference
 from mufold import Assembly, Protein
 from mufold.convert.load import tree_keys
 from mufold.models.esmc.config import EsmcConfig
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2.tests._fixtures import tiny_model as tiny_esmfold2
+from mufold.models.promera2.tests._tiny import tiny_esmc as tiny_promera2_esmc
+from mufold.models.promera2.tests._tiny import tiny_model as tiny_promera2
 from mufold.models.simplefold2.tests._tiny import spread_tree, tiny_e1_model
 from mufold.models.simplefold2.tests._tiny import tiny_model as tiny_simplefold2
 
@@ -66,6 +69,38 @@ def _esmfold2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) -> No
     np.testing.assert_allclose(np.asarray(pred_split.coords), np.asarray(pred_full.coords), atol=1e-2, rtol=1e-2)
 
 
+def _promera2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) -> None:
+    from mufold.models.promera2.tests._tiny import store_available
+
+    if not store_available():
+        pytest.skip("no promera conformer store")
+
+    encoder = plms["esmc"]
+    job = promera2_inference.features_for_job(Assembly([Protein("ACDEFG", ids="A")]), rng=np.random.RandomState(0))
+    cfg = promera2_inference.InferenceConfig(recycling_steps=1, diffusion_steps=2, diffusion_samples=1)
+
+    with Pending(lambda _: encoder, shape=eqx.filter_eval_shape(lambda: encoder)) as lm:
+        states = promera2_inference.embed(lm, job, precision="fp32")
+    with pytest.raises(RuntimeError, match="closed"):
+        lm.result()
+
+    with promera2_inference.load_model(path, config=config, esmc=None, precision="fp32", cache=False) as fold_only:
+        assert fold_only.shape.esmc is None
+        pred_split = promera2_inference.predict(
+            fold_only, job, key=0, cfg=cfg, lm_hidden_states=states, kernel="xla", precision="fp32"
+        )
+
+    full = promera2_inference.load_model(path, config=config, esmc=encoder, precision="fp32", cache=False).result()
+    pred_full = promera2_inference.predict(full, job, key=0, cfg=cfg, kernel="xla", precision="fp32")
+    np.testing.assert_allclose(
+        np.asarray(pred_split.distogram_logits), np.asarray(pred_full.distogram_logits), atol=1e-5, rtol=1e-5
+    )
+    np.testing.assert_allclose(np.asarray(pred_split.coords), np.asarray(pred_full.coords), atol=1e-2, rtol=1e-2)
+    np.testing.assert_allclose(
+        np.asarray(pred_split.confidence.pae), np.asarray(pred_full.confidence.pae), atol=1e-4, rtol=1e-4
+    )
+
+
 def _simplefold2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) -> None:
     esmc, e1 = plms["esmc"], plms["e1"]
     job = Assembly([Protein("ACDEFG", ids="A")])
@@ -98,7 +133,7 @@ def _simplefold2_split_vs_full(path: Path, config: Any, plms: dict[str, Any]) ->
     np.testing.assert_allclose(np.asarray(pred_split.coords), np.asarray(pred_full.coords), atol=1e-5, rtol=1e-5)
 
 
-@pytest.fixture(scope="module", params=["esmfold2", "simplefold2"])
+@pytest.fixture(scope="module", params=["esmfold2", "promera2", "simplefold2"])
 def spec(request, tmp_path_factory) -> _ModelSpec:
     kind = request.param
     root = tmp_path_factory.mktemp(f"{kind}-loading")
@@ -132,6 +167,46 @@ def spec(request, tmp_path_factory) -> _ModelSpec:
                 ("lm_num_layers", lambda c: c.evolve(lm_num_layers=c.lm_num_layers + 1), "lm_num_layers"),
             ),
             run_split_vs_full=_esmfold2_split_vs_full,
+        )
+
+    if kind == "promera2":
+        folds = {}
+        for name, seed in (("first", 0), ("second", 1)):
+            model = tiny_promera2(seed=seed)
+            path = root / f"{name}.safetensors"
+            save_file({k: np.asarray(v) for k, v in tree_keys(model)}, str(path))
+            folds[name] = (path, model.config)
+        esmc = tiny_promera2_esmc(seed=5)
+
+        def check_distinct_p2(first, second):
+            assert first.distogram_module.distogram.weight is not second.distogram_module.distogram.weight
+
+        def check_dtypes_p2(model):
+            assert model.esmc is not None
+            assert model.esmc.embed.weight.dtype == jnp.float32
+
+        return _ModelSpec(
+            name="promera2",
+            module=promera2_inference,
+            folds=folds,
+            plms={"esmc": esmc},
+            check_distinct_folds=check_distinct_p2,
+            check_plm_dtypes=check_dtypes_p2,
+            bad_configs=(
+                (
+                    "lm_dim",
+                    lambda c: dataclasses.replace(c, esmc=dataclasses.replace(c.esmc, lm_dim=c.esmc.lm_dim + 1)),
+                    "lm_dim",
+                ),
+                (
+                    "num_layers",
+                    lambda c: dataclasses.replace(
+                        c, esmc=dataclasses.replace(c.esmc, num_layers=c.esmc.num_layers + 1)
+                    ),
+                    "num_layers",
+                ),
+            ),
+            run_split_vs_full=_promera2_split_vs_full,
         )
 
     folds = {}
@@ -258,6 +333,7 @@ def test_loaded_plms_keep_explicit_device_placement_in_compile_view(spec: _Model
     ("load_fn", "kwarg"),
     [
         (esmfold2_inference.load_model, "esmc"),
+        (promera2_inference.load_model, "esmc"),
         (simplefold2_inference.load_model, "esmc"),
         (simplefold2_inference.load_model, "e1"),
     ],
