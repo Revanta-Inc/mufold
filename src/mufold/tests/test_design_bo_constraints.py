@@ -581,7 +581,9 @@ def test_constraint_only_loss_searches_for_feasibility():
 
 def test_soft_slots_descend_the_penalty_and_the_discrete_one_does_not(monkeypatch):
     terms = PLDDTLoss() + 2.0 * Constraint(BinderTargetIPTM(), upper=-0.99)
-    runner = _runner(ConfidentAdapter(terms, evaluation=ONE_SAMPLE), 8, length=None, soft_frac=0.4, use_gradients=True)
+    runner = _runner(
+        ConfidentAdapter(terms, evaluation=ONE_SAMPLE), 8, length=None, soft_max_frac=0.4, use_gradients=True
+    )
     batches = _spy(monkeypatch, runner, "evaluator")
     updates = _spy(monkeypatch, runner.soft_cont, "update")
     _run(runner)

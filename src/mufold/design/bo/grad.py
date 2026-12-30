@@ -352,10 +352,7 @@ class SoftSimplexContinuation:
         *,
         n_soft_slots: int,
         n_soft_steps: int,
-        adaptive: bool = True,
         soft_stepsize: float = 0.12,
-        sharpen_stepsize: float = 0.40,
-        sharpen_scale: float = 1.12,
         sharpen_frac: float = 0.38,
         momentum: float = 0.35,
         rng: np.random.Generator,
@@ -364,11 +361,9 @@ class SoftSimplexContinuation:
         self.B, self.L = B, L
         self.K = max(1, min(n_soft_slots, B - 1))
         self.n_soft_steps = max(1, int(n_soft_steps))
-        self.adaptive = bool(adaptive)
         self.soft_explore_steps = max(1, round((1.0 - sharpen_frac) * self.n_soft_steps))
         self.min_soft_steps = min(max(3, round(0.30 * self.n_soft_steps)), self.n_soft_steps)
-        self.soft_stepsize, self.sharpen_stepsize = float(soft_stepsize), float(sharpen_stepsize)
-        self.sharpen_scale, self.momentum = float(sharpen_scale), float(momentum)
+        self.soft_stepsize, self.momentum = float(soft_stepsize), float(momentum)
         self.free_mask_L, self.allowed_mask = free_mask_L.copy(), basis.allowed_mask.copy()
         self.max_grad_norm = float(np.sqrt(max(int(np.sum(free_mask_L)), 1)))
 
@@ -464,11 +459,11 @@ class SoftSimplexContinuation:
         probe = self.state.copy()
         if step_idx > 0 and self.momentum > 0.0:
             for k in range(self.K):
-                if (not self.sharpen_active[k]) if self.adaptive else (step_idx < self.soft_explore_steps):
+                if not self.sharpen_active[k]:
                     probe[k] = self._project_free(self.state[k] + self.momentum * (self.state[k] - self.prev_state[k]))
         self.last_eval_P = probe.copy()
 
-        if self.adaptive and np.any(np.isfinite(self.best_soft_y)):
+        if np.any(np.isfinite(self.best_soft_y)):
             concs, ys_sc = self.track_concentrations(), self._loss_scale()
             scores = np.array(
                 [
@@ -482,7 +477,7 @@ class SoftSimplexContinuation:
             )
             k_best = int(np.argmin(scores))
         else:
-            k_best = int(np.argmin(self.best_soft_y)) if np.any(np.isfinite(self.best_soft_y)) else 0
+            k_best = 0
         self.last_disc_track = k_best
         disc_pad = self._discretize_unique(probe[k_best], template_pad, has_seen_fn, rng)
 
@@ -570,36 +565,31 @@ class SoftSimplexContinuation:
 
         next_state = np.zeros_like(self.state)
         for k in range(self.K):
-            if not self.adaptive:
-                self.sharpen_active[k] = step_idx >= self.soft_explore_steps or decoy
-                lr = self.sharpen_stepsize if self.sharpen_active[k] else self.soft_stepsize
-                sc = self.sharpen_scale if self.sharpen_active[k] else 1.0
+            drop_k = self.init_soft_y[k] - self.best_soft_y[k]
+            if decoy and step_idx >= t2:
+                self.sharpen_active[k] = True
+            elif self.K == 1:
+                self.sharpen_active[0] |= step_idx >= t1 and (
+                    self.soft_stall[0] >= 2 or step_idx >= self.soft_explore_steps
+                )
+            elif k == 0:
+                self.sharpen_active[0] |= step_idx >= t0 and (
+                    self.soft_stall[0] >= 3 or step_idx >= self.soft_explore_steps
+                )
+            elif k == 1:
+                self.sharpen_active[1] |= (step_idx >= t1 and drop_k >= 0.45 * ys_sc) or step_idx >= max(
+                    t1 + 1, self.min_soft_steps
+                )
             else:
-                drop_k = self.init_soft_y[k] - self.best_soft_y[k]
-                if decoy and step_idx >= t2:
-                    self.sharpen_active[k] = True
-                elif self.K == 1:
-                    self.sharpen_active[0] |= step_idx >= t1 and (
-                        self.soft_stall[0] >= 2 or step_idx >= self.soft_explore_steps
-                    )
-                elif k == 0:
-                    self.sharpen_active[0] |= step_idx >= t0 and (
-                        self.soft_stall[0] >= 3 or step_idx >= self.soft_explore_steps
-                    )
-                elif k == 1:
-                    self.sharpen_active[1] |= (step_idx >= t1 and drop_k >= 0.45 * ys_sc) or step_idx >= max(
-                        t1 + 1, self.min_soft_steps
-                    )
-                else:
-                    self.sharpen_active[k] |= (step_idx >= t2 and drop_k >= 0.30 * ys_sc) or step_idx >= max(
-                        t2 + 1, round(0.30 * self.n_soft_steps)
-                    )
+                self.sharpen_active[k] |= (step_idx >= t2 and drop_k >= 0.30 * ys_sc) or step_idx >= max(
+                    t2 + 1, round(0.30 * self.n_soft_steps)
+                )
 
-                base_lr, base_sc = (0.30, 1.08) if k == 0 else ((0.34, 1.10) if k == 1 else (0.38, 1.13))
-                lr = (base_lr + 0.13 * gap_boost) if self.sharpen_active[k] else self.soft_stepsize
-                sc = (base_sc + 0.08 * gap_boost) if self.sharpen_active[k] else 1.0
-                if self.sharpen_active[k] and concs[k] >= 0.92:
-                    sc = min(sc, 1.06)
+            base_lr, base_sc = (0.30, 1.08) if k == 0 else ((0.34, 1.10) if k == 1 else (0.38, 1.13))
+            lr = (base_lr + 0.13 * gap_boost) if self.sharpen_active[k] else self.soft_stepsize
+            sc = (base_sc + 0.08 * gap_boost) if self.sharpen_active[k] else 1.0
+            if self.sharpen_active[k] and concs[k] >= 0.92:
+                sc = min(sc, 1.06)
             next_state[k] = self._project_free(sc * (self.last_eval_P[k] - lr * bounded_g[k]))
 
         self.prev_state, self.state = self.state.copy(), next_state
@@ -620,7 +610,7 @@ class SoftSimplexContinuation:
         ):
             self.handoff_ready = True
             return False
-        if self.adaptive and (step_idx + 1) >= self.min_soft_steps:
+        if (step_idx + 1) >= self.min_soft_steps:
             near = self.best_soft_y <= min_soft + 0.25 * ys_sc
             best_conc = float(np.max(post_concs[near])) if np.any(near) else float(np.max(post_concs))
             if best_conc >= 0.88 or (np.isfinite(self.rounding_gap) and self.rounding_gap <= 0.10 * ys_sc):

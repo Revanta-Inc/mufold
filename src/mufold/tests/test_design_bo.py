@@ -1043,7 +1043,7 @@ def test_sparse_grad_every_skips_backward_and_fixed_mc_prevents_shape_drift():
         n_steps=8,
         key=jax.random.key(9),
         use_gradients=True,
-        config=_fast_config(grad_every=3, soft_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_every=3, soft_max_frac=0.0, enable_layer3_tournament=False),
     )
     assert np.isfinite(res.best_loss)
     # Steps 0..8 -> grad on {0, 1, 3, 6}, forward-only on {2, 4, 5, 7, 8}
@@ -1138,7 +1138,7 @@ def test_soft_to_hard_bo_improves_respects_masks_and_aborts_on_flipped_grad():
 
     evals_pos: list[np.ndarray] = []
     traj_pos: list[dict[str, Any]] = []
-    cfg_s2h = _fast_config(soft_frac=0.40, grad_every=3, enable_layer3_tournament=False)
+    cfg_s2h = _fast_config(soft_max_frac=0.40, grad_every=3, enable_layer3_tournament=False)
     res_s2h = bayesian_optimize(
         make_adapter(1.0, evals_pos),
         x=x0,
@@ -1193,8 +1193,8 @@ def test_soft_to_hard_bo_improves_respects_masks_and_aborts_on_flipped_grad():
 
 
 def test_adaptive_sharpening_and_adaptive_voi_grad_every():
-    # Default BOConfig(use_gradients=True) uses soft_frac=None (adaptive sharpening/handoff)
-    # and grad_every=None (adaptive VoI backward scheduling).
+    # Default BOConfig(use_gradients=True) uses adaptive sharpening/handoff and
+    # grad_every=None (adaptive VoI backward scheduling).
     rng = np.random.default_rng(41)
     L, B = 12, 4
     basis = build_aa_basis(r_epistasis=3)
@@ -1220,7 +1220,7 @@ def test_adaptive_sharpening_and_adaptive_voi_grad_every():
                 return TelemetryBatch(total=tot, per_residue=per_res, grad=g)
 
         x0 = jax.nn.one_hot(jnp.asarray(rng.integers(0, 20, size=(B, L)), dtype=jnp.int32), 20, dtype=jnp.float32)
-        cfg = _fast_config(soft_frac=None, grad_every=None, enable_layer3_tournament=False)
+        cfg = _fast_config(grad_every=None, enable_layer3_tournament=False)
         res = bayesian_optimize(
             AdaptObj(),
             x=x0,
@@ -1305,7 +1305,7 @@ def test_scale_invariance_hermite_and_soft_to_hard_bo():
             n_steps=14,
             key=jax.random.key(13),
             use_gradients=True,
-            config=_fast_config(soft_frac=None, grad_every=None, enable_layer3_tournament=False),
+            config=_fast_config(grad_every=None, enable_layer3_tournament=False),
         )
         norm_losses.append(r.best_loss / c)
     assert max(norm_losses) < 0.20
@@ -1344,7 +1344,7 @@ def test_soft_phase_aborts_after_step0_dip_and_exits_soft_interior_decoy():
         n_steps=20,
         key=jax.random.key(9),
         use_gradients=True,
-        config=_fast_config(soft_frac=None, soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        config=_fast_config(soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
         trajectory_fn=lambda m, _: traj_flip.append(m),
     )
     assert sum(1 for m in traj_flip if m.get("phase") == "soft") <= 5
@@ -1374,7 +1374,7 @@ def test_soft_phase_aborts_after_step0_dip_and_exits_soft_interior_decoy():
         n_steps=24,
         key=jax.random.key(11),
         use_gradients=True,
-        config=_fast_config(soft_frac=None, soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
+        config=_fast_config(soft_max_frac=0.60, grad_every=None, enable_layer3_tournament=False),
         trajectory_fn=lambda m, _: traj_decoy.append(m),
     )
     # Must exit soft decoy well before the 0.60 * 24 = 14 soft-step cap.
@@ -1434,7 +1434,7 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
         pareto=True,
         use_gradients=True,
         config=_fast_config(
-            use_mpnn_field=False, grad_channel_split=False, soft_frac=0.0, enable_layer3_tournament=False
+            use_mpnn_field=False, grad_channel_split=False, soft_max_frac=0.0, enable_layer3_tournament=False
         ),
     )
     assert res.mode == "pareto"
@@ -1444,6 +1444,21 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad():
     # 2) Unsplit total gradient (98% Fold) must not prevent Pareto Interface Slot 1 from reducing Interface!
     best_iface = min(pt.objectives[1] for pt in res.pareto_front)
     assert best_iface < 0.08
+    # 3) A custom evaluator shows its channels only at step 0, and keeps the soft phase that it started with.
+    phases: list[str] = []
+    res = bayesian_optimize(
+        ImbalancedParetoAdapter(),
+        length=L,
+        batch_size=B,
+        n_steps=14,
+        key=jax.random.key(17),
+        use_gradients=True,
+        config=_fast_config(enable_layer3_tournament=False),
+        trajectory_fn=lambda m, _: phases.append(m["phase"]),
+    )
+    assert res.mode == "pareto"
+    assert phases[:2] == ["soft", "soft"]
+    assert phases[-1] == "discrete"
 
 
 def test_small_batch_b2_and_small_l_free_trust_radii():
@@ -1490,7 +1505,7 @@ def test_multistate_cross_species_and_off_target_pareto():
         batch_size=4,
         key=jax.random.key(19),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, enable_layer3_tournament=False),
     )
     assert cross_res.mode == "pareto"
     assert len(cross_res.pareto_front) >= 1
@@ -1558,32 +1573,33 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
     assert prop_src[0, 5] == 11
     assert prop_src[0, 2] == 5
 
-    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True starts with a fixed soft phase, and
-    #    soft_frac=0.0 keeps every input strictly one-hot from step 0.
-    binder_loss = TinyAdapter(
-        PLDDTLoss() + BinderTargetContact(),
-        evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+    # 2) StructureDesignLoss binder with default pareto=True, use_gradients=True runs the adaptive soft phase from
+    #    step 0, on three soft designs and one discrete one, and hands over to strictly one-hot designs.
+    traj_b: list[dict[str, Any]] = []
+    seen_b: list[np.ndarray] = []
+    res_b = bayesian_optimize(
+        TinyAdapter(
+            PLDDTLoss() + BinderTargetContact(),
+            evaluation=EvaluationOptions(num_samples=1, batch_size=None),
+        ),
+        n_steps=20,
+        batch_size=4,
+        key=jax.random.key(3),
+        use_gradients=True,
+        config=_fast_config(enable_layer3_tournament=False),
+        trajectory_fn=lambda m, ev: (traj_b.append(m), seen_b.append(np.asarray(ev))),
     )
-    for soft_frac, n_soft in ((None, 2), (0.0, 0)):
-        traj_b: list[dict[str, Any]] = []
-        seen_b: list[np.ndarray] = []
-        res_b = bayesian_optimize(
-            binder_loss,
-            n_steps=10,
-            batch_size=4,
-            key=jax.random.key(3),
-            use_gradients=True,
-            config=_fast_config(soft_frac=soft_frac, enable_layer3_tournament=False),
-            trajectory_fn=lambda m, ev, t=traj_b, s=seen_b: (t.append(m), s.append(np.asarray(ev))),
-        )
-        assert res_b.mode == "pareto"
-        assert [m["phase"] for m in traj_b] == ["soft"] * n_soft + ["discrete"] * (11 - n_soft)
-        peaks = np.stack([ev.max(-1).min(-1) for ev in seen_b])  # [step, slot], one for a one-hot design
-        assert (peaks[:n_soft, :3] < 0.99).all()
-        np.testing.assert_allclose(peaks[:n_soft, 3], 1.0)
-        np.testing.assert_allclose(peaks[n_soft:], 1.0)
+    assert res_b.mode == "pareto"
+    phases = [m["phase"] for m in traj_b]
+    n_soft = phases.count("soft")
+    assert 3 <= n_soft <= 9
+    assert phases == ["soft"] * n_soft + ["discrete"] * (21 - n_soft)
+    peaks = np.stack([ev.max(-1).min(-1) for ev in seen_b])  # [step, slot], one for a one-hot design
+    assert (peaks[0, :3] < 0.99).all()
+    np.testing.assert_allclose(peaks[:n_soft, 3], 1.0)
+    np.testing.assert_allclose(peaks[n_soft:], 1.0)
 
-    # 3) Monomer with grad_channel_split=True, soft_frac=0.0 resolves statically to "structured" before step 0,
+    # 3) Monomer with grad_channel_split=True, soft_max_frac=0.0 resolves statically to "structured" before step 0,
     #    so step 0 never runs channel-split gradients (which would zero half the slots on a monomer).
     mono_loss = TinyAdapter(
         PLDDTLoss() + WithinBinderContact(),
@@ -1595,7 +1611,7 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
         batch_size=4,
         key=jax.random.key(5),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_frac=0.0, enable_layer3_tournament=False),
+        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, enable_layer3_tournament=False),
     )
     assert res_m.mode == "structured"
     assert np.isfinite(res_m.best_loss)

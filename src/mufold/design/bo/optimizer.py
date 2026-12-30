@@ -104,7 +104,6 @@ __all__ = ["BOConfig", "BOResult", "bayesian_optimize"]
 _N_INCUMBENTS = 48  # incumbents nearest the front, which improvement is measured against
 _N_WAVES = 3  # Potts-Gibbs waves per step; each pairs the posterior draws with another basin
 _MC_FEATURES = 256
-_PARETO_SOFT_FRAC = 0.2  # share of the steps that a Pareto run with gradients spends on the soft phase
 _REACH = 1.0  # how far below the best design an unmet bound is aimed at, in spreads of the metric
 
 
@@ -162,11 +161,8 @@ class BOConfig:
     use_gradients: bool = False
     grad_every: int | None = None
     grad_channel_split: bool = False
-    soft_frac: float | None = None  # None: 0.2 in Pareto mode, else adaptive up to soft_max_frac. 0 skips the phase.
-    soft_max_frac: float = 0.45
+    soft_max_frac: float = 0.45  # longest share of the steps that the adaptive soft phase may take
     soft_stepsize: float = 0.12
-    soft_sharpen_stepsize: float = 0.40
-    soft_sharpen_scale: float = 1.12
     soft_sharpen_frac: float = 0.38
     grad_ell_cal: float = 0.60
     grad_ell_loc: float = 0.35
@@ -219,8 +215,6 @@ class BOConfig:
             "mpnn_ts_scale",
             "soft_max_frac",
             "soft_stepsize",
-            "soft_sharpen_stepsize",
-            "soft_sharpen_scale",
             "soft_sharpen_frac",
             "grad_ell_cal",
             "grad_ell_loc",
@@ -232,10 +226,6 @@ class BOConfig:
             v = getattr(self, name)
             if isinstance(v, bool) or not np.isfinite(v):
                 raise ValueError(f"{name} must be finite")
-        if self.soft_frac is not None and (
-            isinstance(self.soft_frac, bool) or not np.isfinite(self.soft_frac) or not 0.0 <= self.soft_frac <= 0.85
-        ):
-            raise ValueError("soft_frac must be in [0.0, 0.85] or None")
         if self.pareto_select not in ("total", "knee"):
             raise ValueError("pareto_select must be 'total' or 'knee'")
         if (
@@ -250,8 +240,6 @@ class BOConfig:
             or self.mpnn_ts_scale < 0.0
             or not 0.0 <= self.soft_max_frac <= 0.85
             or self.soft_stepsize <= 0.0
-            or self.soft_sharpen_stepsize <= 0.0
-            or self.soft_sharpen_scale < 1.0
             or not 0.0 <= self.soft_sharpen_frac <= 1.0
             or self.grad_ell_cal <= 0.0
             or self.grad_ell_loc <= 0.0
@@ -639,15 +627,12 @@ class _Runner:
         self.valid_mask_j = jnp.zeros((self.T_max,), jnp.bool_)
 
         self.ev_supports_penalty = isinstance(self.evaluator, _STRUCT_ADAPTERS)
-        pareto_soft = cfg.soft_frac is None and self.active_mode == "pareto"
-        self.adaptive_soft = cfg.soft_frac is None and not pareto_soft
         self.can_split_grad = cfg.grad_channel_split and isinstance(
             self.evaluator, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)
         )
-        eff_cap = _PARETO_SOFT_FRAC if pareto_soft else cfg.soft_max_frac if cfg.soft_frac is None else cfg.soft_frac
         self.soft_steps = (
-            min(max(round(eff_cap * n_steps), 0), max(n_steps - 3, 0))
-            if (cfg.use_gradients and eff_cap > 0.0 and self.B >= 2 and n_steps >= 6 and np.any(self.free_mask_L))
+            min(max(round(cfg.soft_max_frac * n_steps), 0), max(n_steps - 3, 0))
+            if (cfg.use_gradients and self.B >= 2 and n_steps >= 6 and np.any(self.free_mask_L))
             else 0
         )
         self.soft_cont: SoftSimplexContinuation | None = (
@@ -658,10 +643,7 @@ class _Runner:
                 self.basis,
                 n_soft_slots=self.B - 1,
                 n_soft_steps=self.soft_steps,
-                adaptive=self.adaptive_soft,
                 soft_stepsize=cfg.soft_stepsize,
-                sharpen_stepsize=cfg.soft_sharpen_stepsize,
-                sharpen_scale=cfg.soft_sharpen_scale,
                 sharpen_frac=cfg.soft_sharpen_frac,
                 rng=self.rng,
             )
@@ -1582,9 +1564,6 @@ class _Runner:
                     self.y_ch_hist = [np.zeros((self.T_max, L), dtype=np.float64) for _ in range(self.n_objs)]
                     last_grad_beta_ch, last_grad_r_loo_ch = [None] * self.n_objs, [None] * self.n_objs
                     self.state.ensure_channels(self.n_objs)
-                if self.active_mode == "pareto" and self.in_soft_phase and self.adaptive_soft:
-                    # Only a custom evaluator gets here: its channels show up too late to plan a soft phase around them.
-                    self.in_soft_phase, self.soft_cont = False, None
 
             if self.T + n_rec > self.T_max:
                 self._compact_history(n_rec)
@@ -2351,8 +2330,7 @@ def bayesian_optimize(
     use_gradients:
         Convenience override for ``config.use_gradients``. ``False`` (default) runs purely
         derivative-free BO; ``True`` enables self-calibrating Hermite gradient conditioning and
-        Soft-to-Hard continuation on differentiable models. The soft phase adapts its length, except in Pareto mode,
-        where it takes the first fifth of the steps. ``BOConfig(soft_frac=...)`` sets it, and zero skips it.
+        adaptive Soft-to-Hard continuation on differentiable models, in every mode.
     trajectory_fn:
         Optional callback ``(metrics_dict, evaluated_x) -> Any`` recorded after each step.
     stop_fn:
