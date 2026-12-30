@@ -178,7 +178,7 @@ def _fit_single_basin_mpnn(
 
     prior_pred = c0 + beta * p_bar_obs + (beta_logp * l_bar_obs if l_bar_obs is not None else 0.0)
     r_tl = -w_if * (p_obs - prior_pred)
-    sigma_res = float(np.sqrt(max(float(np.sum(alpha[:, None] * r_tl * r_tl) / max(L, 1)), 0.04 * w_if * w_if, 1e-18)))
+    sigma_res = float(np.sqrt(max(float(np.sum(alpha[:, None] * r_tl * r_tl) / max(L, 1)), 1e-18)))
     return BasinMPNNFit(
         T_bar=T_bar.astype(np.float32),
         L_tilde_bar=None if L_bar is None else L_bar.astype(np.float32),
@@ -205,11 +205,9 @@ def fit_and_sample_mpnn_field(
     rng: np.random.Generator,
     mpnn_logp_hist: np.ndarray | None = None,
     ell_b: float = 0.60,
-    beta_min: float = 0.20,
+    beta_min: float = 0.0,
     ts_scale: float = 0.75,
     slot_gains: Sequence[float] | None = None,
-    struct_h_std: float | None = None,
-    max_if_to_struct_ratio: float = 1.15,
 ) -> MPNNFieldResult:
     """Fit per-basin MPNN counterfactual fields and emit per-slot 1-body Potts energies."""
     T, L = seqs_hist.shape
@@ -253,7 +251,7 @@ def fit_and_sample_mpnn_field(
             if fit.L_tilde_bar is not None and fit.beta_logp > 0.0:
                 h_site = h_site + (-w_if * fit.beta_logp) * fit.L_tilde_bar.astype(np.float64)
         else:
-            c_w = ts_scale * np.sqrt(fit.alpha) * rng.standard_normal(T)
+            c_w = ts_scale * fit.alpha * rng.standard_normal(T)
             c_sum = float(np.sum(c_w))
             T_samp = np.clip(
                 fit.T_bar.astype(np.float64)
@@ -275,11 +273,6 @@ def fit_and_sample_mpnn_field(
 
         h_site[~free_mask_L, :] = 0.0
         h_scaled = inv_L * h_site
-        if struct_h_std is not None and struct_h_std > 0.0 and np.any(free_mask_L):
-            if_std = float(np.std(h_scaled[free_mask_L]))
-            cap = max_if_to_struct_ratio * struct_h_std
-            if if_std > cap and if_std > 1e-12:
-                h_scaled = h_scaled * (cap / if_std)
         H_if[b, :L, :] = ((1.0 if slot_gains is None else float(slot_gains[b])) * h_scaled).astype(np.float32)
 
     # Calibrated training mean & empirical epistemic std for incumbent UCB ranking.
@@ -296,12 +289,12 @@ def fit_and_sample_mpnn_field(
     if p0.L_tilde_bar is not None and L_hist_np is not None and p0.beta_logp > 0.0:
         eff_act = eff_act + p0.beta_logp * L_hist_np[act]
     eff_sum = np.sum(eff_bar, axis=1)
-    sqrt_a = np.sqrt(p0.alpha[act])
+    a_act = p0.alpha[act]
     ep_var = np.zeros(T, dtype=np.float64)
     for start in range(0, T, 64):
         end = min(start + 64, T)
         diff = np.sum(eff_act[:, i_idx, seqs_hist[start:end]], axis=2).T - eff_sum[start:end, None]
-        z = ((-w_if * inv_L) * diff) * sqrt_a[None, :]
+        z = ((-w_if * inv_L) * diff) * a_act[None, :]
         ep_var[start:end] = np.maximum(np.sum(z * z, axis=1), 1e-18)
 
     return MPNNFieldResult(
@@ -322,5 +315,5 @@ def _mpnn_posterior(
     mean = fit.beta * fit.T_bar.astype(np.float64)
     if fit.L_tilde_bar is not None and fit.beta_logp > 0.0:
         mean = mean + fit.beta_logp * fit.L_tilde_bar.astype(np.float64)
-    spread = np.sqrt(fit.alpha[act])[:, None, None] * (eff_act - mean[None])
+    spread = fit.alpha[act][:, None, None] * (eff_act - mean[None])
     return FieldPosterior(scale * mean, scale * spread, offset)

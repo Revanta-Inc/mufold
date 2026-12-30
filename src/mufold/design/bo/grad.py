@@ -213,7 +213,7 @@ def fit_and_sample_grad_field(
         if b == 0:
             h_site = fit.beta * fit.g_bar_loc.astype(np.float64)
         else:
-            c_w = ts_scale * np.sqrt(fit.alpha_cal) * rng.standard_normal(T)
+            c_w = ts_scale * fit.alpha_cal * rng.standard_normal(T)
             delta_g = np.tensordot(c_w, grads_clean, axes=(0, 0)) - float(np.sum(c_w)) * fit.g_bar_cal.astype(
                 np.float64
             )
@@ -239,15 +239,15 @@ def fit_and_sample_grad_field(
         act = act if len(act) > 0 else np.array([int(np.argmax(p0.alpha_cal))], dtype=np.int32)
         g_act = grads_clean[act]
         g_cal_sum = np.sum(p0.g_bar_cal[i_idx, seqs_eval].astype(np.float64), axis=1)
-        sqrt_a = np.sqrt(p0.alpha_cal[act])
+        a_act = p0.alpha_cal[act]
         posterior = FieldPosterior(
             p0.beta * p0.g_bar_loc.astype(np.float64),
-            p0.beta * sqrt_a[:, None, None] * (g_act - p0.g_bar_cal.astype(np.float64)[None]),
+            p0.beta * a_act[:, None, None] * (g_act - p0.g_bar_cal.astype(np.float64)[None]),
         )
         for start in range(0, N_eval, 64):
             end = min(start + 64, N_eval)
             diff = np.sum(g_act[:, i_idx, seqs_eval[start:end]], axis=2).T - g_cal_sum[start:end, None]
-            z = (p0.beta * diff) * sqrt_a[None, :]
+            z = (p0.beta * diff) * a_act[None, :]
             pred_std[start:end] = np.sqrt(np.maximum(np.sum(z * z, axis=1), 1e-18))
 
     return GradFieldResult(

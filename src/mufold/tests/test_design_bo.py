@@ -2157,3 +2157,94 @@ def test_grad_field_uk_mode_aligns_secondary_basins():
         nb = float(np.linalg.norm(hb))
         assert nb > 0.5 * n0
         np.testing.assert_allclose(hb / nb, h0 / n0, rtol=1e-5, atol=1e-5)
+
+
+def test_portfolio_extreme_geometry_allows_mutations():
+    """Trust-region radii and separation distance stay viable at tiny (n_free, A)."""
+    # Binary alphabet (A=2, n_free=2): dist_aa off-diagonal is 2.0.
+    lm = np.ones(20, dtype=bool)
+    lm[:2] = False
+    basis2 = build_aa_basis(letter_mask=lm, r_epistasis=1)
+    p2 = Portfolio(L=2, L_pad=2, free_mask=np.ones(2, dtype=bool), dist_aa=basis2.dist_aa)
+    nz2 = basis2.dist_aa[basis2.dist_aa > 1e-6]
+    assert p2.rho_min >= 1.05 * float(np.min(nz2))
+    assert p2.rho_max >= p2.rho_init >= p2.rho_min
+
+    # Small sequence (n_free=4, A=20): 1 typical mutation does not exceed sep_dist or rho_min.
+    basis20 = build_aa_basis(r_epistasis=3)
+    p4 = Portfolio(L=4, L_pad=4, free_mask=np.ones(4, dtype=bool), dist_aa=basis20.dist_aa)
+    d_med = float(np.median(basis20.dist_aa[basis20.dist_aa > 1e-6]))
+    assert p4.rho_min >= d_med - 1e-6
+    assert p4.sep_dist > d_med / 4.0
+
+
+def test_gibbs_large_L_coloring_and_mpnn_epistemic_shrinkage():
+    """Chromatic coloring scales to L=256 without bucket starvation, and MPNN epistemic std shrinks with T."""
+    layout = build_contact_graph_and_layout(
+        None, L=256, L_pad=256, free_mask=np.ones(256, dtype=bool), d_max=6, D_adj=12, C_max=16
+    )
+    assert int(np.sum(layout.color_mask)) == 256
+    # Verify no two adjacent sites share a color when C_max > D_adj.
+    site_color: dict[int, int] = {}
+    for c in range(layout.color_sites.shape[0]):
+        for m in range(layout.color_sites.shape[1]):
+            if layout.color_mask[c, m]:
+                site_color[int(layout.color_sites[c, m])] = c
+    for i, ci in site_color.items():
+        for k in range(layout.adj_idx.shape[1]):
+            if layout.adj_mask[i, k]:
+                assert site_color[int(layout.adj_idx[i, k])] != ci
+
+    # Epistemic std of MPNN field shrinks as ~1/sqrt(T) under equal-weight noisy samples.
+    basis = build_aa_basis(r_epistasis=3)
+    L = 8
+    stds = []
+    for T in (6, 48):
+        rng = np.random.default_rng(19)
+        seqs = rng.integers(0, 20, size=(T, L), dtype=np.int32)
+        targets = np.clip(0.5 + 0.15 * rng.standard_normal((T, L, 20)), 0.0, 1.0).astype(np.float32)
+        y_tot = np.zeros(T, dtype=np.float64)
+        res = fit_and_sample_mpnn_field(
+            seqs_hist=seqs,
+            mpnn_targets_hist=targets,
+            y_tot_hist=y_tot,
+            basin_anchors=[seqs[0]],
+            slot_to_basin=[0, 0],
+            w_if=1.0,
+            basis=basis,
+            free_mask_L=np.ones(L, dtype=bool),
+            L_pad=L,
+            rng=rng,
+            ell_b=10.0,
+        )
+        stds.append(float(np.mean(res.pred_std_train)))
+    assert stds[1] < 0.6 * stds[0]
+
+
+def test_b1_sequential_bo_and_log_hvi_nd_bound():
+    """B=1 sequential BO gets Thompson diversity via B_gen, and M>=3 miss fallback stays strictly < log(1/Z)."""
+    from mufold.design.bo.acquisition import _log_hvi_nd
+
+    rng = np.random.default_rng(5)
+    L = 8
+    w = rng.standard_normal((L, 20))
+    res = bayesian_optimize(
+        lambda x, key: (jnp.mean(jnp.sum(x * jnp.asarray(w, jnp.float32)[None], axis=-1), axis=-1), None),
+        length=L,
+        batch_size=1,
+        n_steps=6,
+        key=jax.random.key(9),
+        use_gradients=False,
+        config=_fast_config(verify_final=False),
+    )
+    assert res.n_evals == 7
+    assert res.best_loss <= float(res.history_best[0])
+
+    # M=3 candidate missing every probe (even with large margin > 1) must score strictly below log(1 / n_probes).
+    n_probes = 16
+    cands = np.full((2, 1, 3), -2.0)  # margin = 1 - (-2) = 3.0 > 1
+    front = np.full((2, 1, 3), np.inf)
+    covered = np.zeros((2, 1, n_probes), dtype=bool)
+    open_p = np.ones((2, n_probes), dtype=bool)
+    vals = _log_hvi_nd(cands, front, covered, open_p)
+    assert np.all(vals < -np.log(float(n_probes)))

@@ -55,6 +55,7 @@ class ConstraintPosterior:
     cov: np.ndarray  # [K, P, P]
     noise_var: np.ndarray  # [K]
     upper: np.ndarray  # [K]
+    tau_con: np.ndarray | None = None  # [K] per-constraint smoothing width in warped GP units
 
     def log_met(self, *, include_noise: bool = True) -> np.ndarray:
         """Log probability ``[K, P]`` that an evaluation (or latent value) meets each constraint."""
@@ -90,7 +91,7 @@ class ConstraintPosterior:
         short = self.upper - self.mean[:, j]
         shift = gain * (short if np.all(short > 0.0) else np.zeros_like(short))[:, None]
         cov = self.cov - gain[:, :, None] * column[:, None, :]
-        return ConstraintPosterior(self.mean + shift, cov, self.noise_var, self.upper)
+        return ConstraintPosterior(self.mean + shift, cov, self.noise_var, self.upper, self.tau_con)
 
 
 def _improvement_2d(candidates: np.ndarray, front: np.ndarray) -> np.ndarray:
@@ -191,7 +192,8 @@ def _log_hvi_nd(
                 margin = np.minimum(clears, in_box)
             else:
                 margin = in_box
-            out[s, miss] = _log_softplus(margin, tau) - log_z
+            # Strictly bounded below log(1 / n_probes) = -log_z so probe-missing candidates never outrank hits.
+            out[s, miss] = -np.logaddexp(0.0, -_log_softplus(margin, tau)) - log_z
     return out
 
 
@@ -200,17 +202,34 @@ def _best(score: np.ndarray, open_: np.ndarray) -> int:
     return int(allowed[np.argmax(score[allowed])])
 
 
+def _open_with_cap(
+    open_: np.ndarray, capped: np.ndarray | None, max_capped: int | None, n_capped: int
+) -> np.ndarray:
+    if capped is not None and max_capped is not None and n_capped >= max_capped:
+        pool_open = open_ & ~capped
+        if np.any(pool_open):
+            return pool_open
+    return open_
+
+
 def _select_feasible_first(
-    constraints: ConstraintPosterior, eligible: np.ndarray, n_select: int
+    constraints: ConstraintPosterior,
+    eligible: np.ndarray,
+    n_select: int,
+    *,
+    capped: np.ndarray | None = None,
+    max_capped: int | None = None,
 ) -> tuple[list[int], np.ndarray]:
     P = constraints.mean.shape[1]
-    open_, picks, first = eligible.copy(), [], np.zeros(P)
+    open_, picks, first, n_capped = eligible.copy(), [], np.zeros(P), 0
     for _ in range(min(n_select, int(eligible.sum()))):
         score = constraints.log_feasible()
         first = score if not picks else first
-        j = _best(score, open_)
+        j = _best(score, _open_with_cap(open_, capped, max_capped, n_capped))
         picks.append(j)
         open_[j] = False
+        if capped is not None and bool(capped[j]):
+            n_capped += 1
         constraints = constraints.believe(j)
     return picks, first
 
@@ -223,21 +242,31 @@ def _select_min_violation(
     n_inc: int,
     n_draws: int,
     rng: np.random.Generator,
+    capped: np.ndarray | None = None,
+    max_capped: int | None = None,
 ) -> tuple[list[int], np.ndarray]:
-    """SCBO-style batch qLogNEI minimizing total constraint violation over joint posterior draws."""
+    """SCBO-style batch qLogNEI minimizing mean scale-normalized constraint violation over joint posterior draws."""
     P = constraints.mean.shape[1] - n_inc
     c_draws = constraints.sample_joint(n_draws, rng)  # [S, K, n_inc + P]
-    viol = np.sum(np.maximum(c_draws - constraints.upper[None, :, None], 0.0), axis=1)  # [S, n_inc + P]
+    # Divide each constraint's excess by its local warp slope (tau_con / _TAU_CON) so linear and asinh-compressed
+    # constraints share the same scale-normalized units before averaging across K.
+    excess = np.maximum(c_draws - constraints.upper[None, :, None], 0.0)
+    if constraints.tau_con is not None:
+        slope = np.maximum(constraints.tau_con / _TAU_CON, 1e-6)
+        excess = excess / slope[None, :, None]
+    viol = np.mean(excess, axis=1)  # [S, n_inc + P]
     v_best = np.min(viol[:, :n_inc], axis=1)  # [S]
     v_pool = viol[:, n_inc:]  # [S, P]
     log_s = np.log(float(n_draws))
-    open_, picks, first = eligible.copy(), [], np.zeros(P)
+    open_, picks, first, n_capped = eligible.copy(), [], np.zeros(P), 0
     for _ in range(min(n_select, int(eligible.sum()))):
         score = logsumexp(_log_softplus(v_best[:, None] - v_pool, _TAU_HVI), axis=0) - log_s
         first = score if not picks else first
-        j = _best(score, open_)
+        j = _best(score, _open_with_cap(open_, capped, max_capped, n_capped))
         picks.append(j)
         open_[j] = False
+        if capped is not None and bool(capped[j]):
+            n_capped += 1
         v_best = np.minimum(v_best, v_pool[:, j])
     return picks, first
 
@@ -265,8 +294,17 @@ def select_batch(
         if constraints is None:
             raise ValueError("a pool without objectives needs constraints to rank it")
         if n_inc > 0:
-            return _select_min_violation(constraints, eligible, n_select, n_inc=n_inc, n_draws=n_draws, rng=rng)
-        return _select_feasible_first(constraints, eligible, n_select)
+            return _select_min_violation(
+                constraints,
+                eligible,
+                n_select,
+                n_inc=n_inc,
+                n_draws=n_draws,
+                rng=rng,
+                capped=capped,
+                max_capped=max_capped,
+            )
+        return _select_feasible_first(constraints, eligible, n_select, capped=capped, max_capped=max_capped)
 
     S, P, M = candidates.shape
     N = front.shape[1]
@@ -282,7 +320,12 @@ def select_batch(
             c_pool = c_draws[:, :, N:]
         else:
             c_pool = c_draws
-        z_c = np.clip((c_pool - upper) / _TAU_CON, -1e100, 1e100)
+        tau_c = (
+            _TAU_CON
+            if constraints.tau_con is None
+            else np.maximum(constraints.tau_con, 1e-6)[None, :, None]
+        )
+        z_c = np.clip((c_pool - upper) / tau_c, -1e100, 1e100)
         log_feas_s = -np.sum(np.logaddexp(0.0, z_c), axis=1)  # [S, P]
 
     probes = _probes(candidates[:, eligible], front, n_probes, rng) if M >= 3 and np.any(eligible) else None
@@ -303,13 +346,7 @@ def select_batch(
 
         score = logsumexp(log_hvi + log_feas_s, axis=0) - log_s
         first = score if not picks else first
-        if capped is not None and max_capped is not None and n_capped >= max_capped:
-            pool_open = open_ & ~capped
-            if not np.any(pool_open):
-                pool_open = open_
-        else:
-            pool_open = open_
-        j = _best(score, pool_open)
+        j = _best(score, _open_with_cap(open_, capped, max_capped, n_capped))
         picks.append(j)
         open_[j] = False
         if capped is not None and bool(capped[j]):

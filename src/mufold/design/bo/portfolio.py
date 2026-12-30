@@ -215,7 +215,7 @@ def sample_pareto_slot_weights(
         if b == 0:
             norm_act[b] = np.full(M_act, 1.0 / M_act)
         elif b <= M_act:
-            focus = extreme_order[(b - 1 + (step if M_act > 2 else 0)) % M_act]
+            focus = extreme_order[(b - 1 + (step if (B - 1) < M_act else 0)) % M_act]
             hi = 0.92 if (b == 1 and fold_present and M_act == 2) else 0.85
             norm_act[b] = np.full(M_act, (1.0 - hi) / (M_act - 1))
             norm_act[b, focus] = hi
@@ -264,29 +264,37 @@ class Portfolio:
         return max(float(np.sum(self.free_mask)), 1.0)
 
     @property
-    def _mean_dist(self) -> float:
+    def _d_step(self) -> float:
         nz = self.dist_aa[self.dist_aa > 1e-6]
-        return float(np.mean(nz)) if len(nz) else 1.4
+        return float(np.median(nz)) if len(nz) else 1.4
+
+    @property
+    def _d_min_pos(self) -> float:
+        nz = self.dist_aa[self.dist_aa > 1e-6]
+        return float(np.min(nz)) if len(nz) else 1.4
 
     @property
     def _chem_diam(self) -> float:
-        return self._mean_dist * self.n_free
+        return self._d_step * self.n_free
 
     @property
     def sep_dist(self) -> float:
-        return min(self.delta_sep, 10.0 / self.n_free)
+        return max(min(self.delta_sep, 10.0 / self.n_free), min(1.5 * self._d_step / self.n_free, 0.75))
 
     @property
     def rho_min(self) -> float:
-        return min(max(1.5 * self._mean_dist, 0.03 * self._chem_diam / 1.4), max(0.15 * self._chem_diam, 0.5))
+        return max(1.05 * self._d_min_pos, min(max(1.5 * self._d_step, 0.03 * self._chem_diam), 0.25 * self._chem_diam))
 
     @property
     def rho_init(self) -> float:
-        return min(max(4.5, 0.80 * np.sqrt(self.n_free) * self._mean_dist), max(0.35 * self._chem_diam, 1.5))
+        return max(
+            self.rho_min,
+            min(max(3.2 * self._d_step, 0.80 * np.sqrt(self.n_free) * self._d_step), 0.45 * self._chem_diam),
+        )
 
     @property
     def rho_max(self) -> float:
-        return min(max(12.0, 0.85 * self.n_free), max(0.90 * self._chem_diam, 2.0))
+        return max(self.rho_init, min(max(8.5 * self._d_step, 0.60 * self._chem_diam), 0.90 * self._chem_diam))
 
     def seed_from_initial(self, seqs_pad: np.ndarray, ys: np.ndarray) -> None:
         order = np.argsort(ys)
@@ -664,6 +672,18 @@ class IncumbentTracker:
         n_rep = sum(1 for info in self.by_hash.values() if len(info["ys"]) >= 2)
         return float(np.sqrt(sum(sq_errs) / max(len(sq_errs) - n_rep, 1)))
 
+    def empirical_constraint_noise(self) -> np.ndarray | None:
+        repeats = [info["raws"] for info in self.by_hash.values() if len(info["raws"]) >= 2 and len(info["raws"][0]) > 0]
+        if not repeats:
+            return None
+        sq_sum = np.zeros_like(repeats[0][0], dtype=np.float64)
+        dof = 0
+        for vals in repeats:
+            arr = np.asarray(vals, dtype=np.float64)
+            sq_sum += np.sum((arr - np.mean(arr, axis=0, keepdims=True)) ** 2, axis=0)
+            dof += len(vals) - 1
+        return np.sqrt(sq_sum / max(dof, 1))
+
     def has_seen(self, seq_pad: np.ndarray) -> bool:
         return seq_hash_pair(seq_pad, self.L) in self.by_hash
 
@@ -697,9 +717,12 @@ class IncumbentTracker:
     def _raw_rank(self, info: dict[str, Any]) -> tuple[float, float]:
         return self._violation(info), self._score(info)
 
-    def leader(self) -> np.ndarray:
-        """The best design, preferring repeated ones: a single evaluation can meet a bound by luck."""
-        best = min(self.by_hash.values(), key=lambda v: (self._violation(v), len(v["ys"]) < 2, self._score(v)))
+    def leader(self, *, prefer_repeated: bool = True) -> np.ndarray:
+        """The best design, preferring repeated ones when noisy: a single evaluation can meet a bound by luck."""
+        if prefer_repeated:
+            best = min(self.by_hash.values(), key=lambda v: (self._violation(v), len(v["ys"]) < 2, self._score(v)))
+        else:
+            best = min(self.by_hash.values(), key=self._raw_rank)
         return best["seq"].copy()
 
     def mean_loss(self, seq_pad: np.ndarray) -> float:
@@ -775,6 +798,7 @@ def build_scout_pool(
     template_seq_pad: np.ndarray,
     rng: np.random.Generator,
     n_pool: int = 512,
+    has_fold: bool = True,
 ) -> np.ndarray:
     """Global scout candidates ``[n_pool, L_pad]``: field-guided, background, recombined and heavily mutated draws."""
     L, L_pad = portfolio.L, portfolio.L_pad
@@ -806,7 +830,8 @@ def build_scout_pool(
 
     anchors = [b.anchor for b in portfolio.basins]
     guided, background, middle, far = np.array_split(np.arange(n_pool), 4)
-    boltzmann(guided, np.mean(h_norms[1:], axis=0) if len(h_norms) >= 2 else h_norms[0], 0.75)
+    guided_field = np.mean(h_norms[1:], axis=0) if (has_fold and len(h_norms) >= 2) else np.mean(h_norms, axis=0)
+    boltzmann(guided, guided_field, 0.75)
     pool[background[:, None], free_idx] = rng.choice(allowed_idx, size=(len(background), len(free_idx)), p=pi_a)
     max_mut = max(2, int(min(0.50 * len(free_idx), 3.0 * np.sqrt(len(free_idx)))))
     min_mut = max(2, int(min(0.20 * len(free_idx), 1.5 * np.sqrt(len(free_idx)))))

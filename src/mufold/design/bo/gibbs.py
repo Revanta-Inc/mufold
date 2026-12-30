@@ -127,8 +127,9 @@ def build_contact_graph_and_layout(
                 else:
                     nb_weights[i, k] = 0.0
 
-    # Fixed static M_c bucket covering all L_pad sites regardless of C_max so graph rebuilds never recompile XLA.
-    M_c = max(16, (L_pad + C_max - 1) // max(C_max, 1))
+    # Fixed static M_c bucket with 50% slack over L_pad / C_max so uneven degrees at large L do not force
+    # same-color neighbor conflicts while keeping static shapes across graph rebuilds.
+    M_c = max(16, int(np.ceil(1.5 * L_pad / max(C_max, 1))))
     node_color = np.full(L_pad, -1, dtype=np.int32)
     buckets: list[list[int]] = [[] for _ in range(C_max)]
     for i in sorted(free_idx.tolist(), key=lambda u: len(adj_sets[u]), reverse=True):
@@ -309,15 +310,20 @@ def _solve_single_chain(
     n_allow = jnp.maximum(jnp.sum(allowed_mask.astype(dtype)), 1.0)
     mean_a = jnp.sum(jnp.where(allowed_mask[None, :], h_loc_0, 0.0), axis=-1, keepdims=True) / n_allow
     var_a = jnp.sum(jnp.where(allowed_mask[None, :], (h_loc_0 - mean_a) ** 2, 0.0), axis=-1) / n_allow
-    site_std = jnp.sqrt(jnp.maximum(var_a, 0.0))
-    active_free = free_mask & (site_std > 1e-15)
-    n_active = jnp.sum(active_free.astype(jnp.int32))
-    std_sorted = jnp.sort(jnp.where(active_free, site_std, jnp.inf))
-    raw_de = std_sorted[jnp.maximum(n_active, 1) // 2]
-    Delta_E = jnp.where((n_active > 0) & jnp.isfinite(raw_de), jnp.maximum(raw_de, 1e-12), jnp.asarray(1.0, dtype))
+    n_free_f = jnp.maximum(jnp.sum(free_mask.astype(dtype)), 1.0)
+    rms_de = jnp.sqrt(jnp.maximum(jnp.sum(jnp.where(free_mask, var_a, 0.0)) / n_free_f, 0.0))
+    Delta_E = jnp.where((rms_de > 1e-12) & jnp.isfinite(rms_de), rms_de, jnp.asarray(1.0, dtype))
     gain_tol = 1e-6 * Delta_E
 
-    # 2) Bisection for initial Lagrangian multiplier lam_0.
+    # 2) Bisection for initial Lagrangian multiplier lam_0 with exact data-derived upper bound.
+    h_anc_0 = h_loc_0[idx_L, anchor_seq][:, None]
+    ratios_0 = jnp.where(
+        free_mask[:, None] & allowed_mask[None, :] & (d_anc > 1e-6),
+        jnp.maximum(h_anc_0 - h_loc_0, 0.0) / jnp.maximum(d_anc, 1e-6),
+        0.0,
+    )
+    hi_init = jnp.maximum(1.05 * jnp.max(ratios_0), 12.0 * Delta_E)
+
     def bisect_body(_: jax.Array, carry: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
         lo, hi = carry
         mid = 0.5 * (lo + hi)
@@ -325,7 +331,7 @@ def _solve_single_chain(
         d_star = jnp.sum(jnp.where(free_mask, d_anc[idx_L, a_star], 0.0))
         return jnp.where(d_star > rho, mid, lo), jnp.where(d_star > rho, hi, mid)
 
-    lo0, hi0 = jax.lax.fori_loop(0, 8, bisect_body, (jnp.asarray(0.0, dtype), 12.0 * Delta_E))
+    lo0, hi0 = jax.lax.fori_loop(0, 10, bisect_body, (jnp.asarray(0.0, dtype), hi_init))
     lam_0 = jnp.where(use_ball, 0.5 * (lo0 + hi0), 0.0)
 
     # 3) Chromatic block-parallel primal-dual Gibbs sweeps.
