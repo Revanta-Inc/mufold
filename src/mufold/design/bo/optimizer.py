@@ -1459,7 +1459,7 @@ class _Runner:
         normalized = (draws - lo[:, None]) / np.maximum(ref - lo, 1e-300)[:, None]
         normalized = np.moveaxis(normalized[:, active], 1, 2)
         constraints = self._constraint_posterior(pool)
-        max_scouts = max(1, n_select // 3) if (scouts is not None and n_select >= 2) else None
+        max_scouts = max(1, n_select // 3) if (constraints is not None and scouts is not None and n_select >= 2) else None
         return select_batch(
             normalized[:, len(rows) :],
             normalized[:, : len(rows)],

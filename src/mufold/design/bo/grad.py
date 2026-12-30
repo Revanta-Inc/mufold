@@ -630,6 +630,7 @@ class SoftSimplexContinuation:
         if (
             (step_idx + 1) >= self.min_soft_steps
             and stuck_interior
+            and bool(np.all(self.soft_stall >= 2))
             and np.isfinite(self.rounding_gap)
             and self.rounding_gap > 1.2 * ys_sc
             and self.disc_stall >= 4
