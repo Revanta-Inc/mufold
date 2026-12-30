@@ -35,6 +35,8 @@ __all__ = [
     "woodbury_posterior_and_matheron",
 ]
 
+_PREC = jax.lax.Precision.HIGHEST
+
 # Log-space LogNormal MAP priors: [log_s1, log_s_ctx, log_s2, log_s_g, log_ell_g, log_s_loc, log_s_gind, log_s_gkey].
 SFP_THETA_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.0, -2.5, -3.5, -4.0], dtype=jnp.float32)
 _SFP_ALT_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.4, -1.5, -1.5, -1.5], dtype=jnp.float32)
@@ -104,7 +106,7 @@ def compute_g0_base(
     if site_het_inv is not None:
         site_w = site_het_inv * site_w
     w = inv_m[None, :] * site_w[:, None]
-    return jnp.einsum("ltp,ltq->lpq", Phi_base * w[:, :, None], Phi_base)
+    return jnp.einsum("ltp,ltq->lpq", Phi_base * w[:, :, None], Phi_base, precision=_PREC)
 
 
 def woodbury_factorize(
@@ -122,26 +124,35 @@ def woodbury_factorize(
     eye_p, eye_T = jnp.eye(p, dtype=dtype), jnp.eye(T_max, dtype=dtype)
 
     A_all = eye_p[None, :, :] + (col_scales[None, :, None] * G0_weighted) * col_scales[None, None, :]
-    L_A = jnp.linalg.cholesky(A_all)
+    A_all = 0.5 * (A_all + jnp.swapaxes(A_all, -1, -2))
+    a_jit = jnp.where(site_mask, 1e-5 * jnp.sum(jnp.diagonal(A_all, axis1=-2, axis2=-1), axis=-1), 0.0)
+    L_A = jnp.linalg.cholesky(A_all + a_jit[:, None, None] * eye_p[None, :, :])
 
     Phi_Dinv_T = jnp.swapaxes(Phi_base * (inv_d[:, :, None] * col_scales[None, None, :]), 1, 2)
     V_all = jax.scipy.linalg.solve_triangular(L_A, Phi_Dinv_T, lower=True)
 
     V_flat = V_all.reshape(L_pad * p, T_max)
-    P_sum = jnp.diag(jnp.sum(inv_d, axis=0)) - (V_flat.T @ V_flat)
+    d_sum = jnp.sum(inv_d, axis=0)
+    P_sum = jnp.diag(d_sum * (1.0 + 1e-5)) - jnp.matmul(V_flat.T, V_flat, precision=_PREC)
     P_sum = 0.5 * (P_sum + P_sum.T)
 
     pair_valid = valid_mask[:, None] & valid_mask[None, :]
     K_glob_safe = jnp.where(pair_valid, K_glob_raw + 1e-6 * eye_T, eye_T)
     L_g = jnp.linalg.cholesky(K_glob_safe) * valid_mask.astype(dtype)[:, None]
 
-    M = eye_T + L_g.T @ (P_sum @ L_g)
-    L_M = jnp.linalg.cholesky(0.5 * (M + M.T))
+    M = eye_T + jnp.matmul(L_g.T, jnp.matmul(P_sum, L_g, precision=_PREC), precision=_PREC)
+    M = 0.5 * (M + M.T)
+    n_valid = jnp.maximum(jnp.sum(valid_mask.astype(dtype)), 1.0)
+    m_diag_mean = jnp.sum(jnp.where(valid_mask, jnp.diag(M), 0.0)) / n_valid
+    m_jit = 1e-5 * jnp.maximum(m_diag_mean, 1.0)
+    L_M = jnp.linalg.cholesky(M + jnp.diag(jnp.where(valid_mask, m_jit, 0.0)))
 
     active_it = site_mask[:, None] & valid_mask[None, :]
     logdet_D = -jnp.sum(jnp.where(active_it, jnp.log(jnp.where(active_it, inv_d, 1.0)), 0.0))
-    logdet_A = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diagonal(L_A, axis1=-2, axis2=-1), 1e-30)))
-    logdet_M = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diag(L_M), 1e-30)))
+    logdet_A = 2.0 * jnp.sum(
+        jnp.where(site_mask[:, None], jnp.log(jnp.maximum(jnp.diagonal(L_A, axis1=-2, axis2=-1), 1e-30)), 0.0)
+    )
+    logdet_M = 2.0 * jnp.sum(jnp.where(valid_mask, jnp.log(jnp.maximum(jnp.diag(L_M), 1e-30)), 0.0))
     return V_all, L_g, L_M, logdet_D + logdet_A + logdet_M
 
 
@@ -153,12 +164,12 @@ def woodbury_apply_batch(
     inv_d: jax.Array,  # [L_pad, T_max]
 ) -> jax.Array:
     """Apply exact ``C^{-1}`` to ``K`` right-hand sides ``[K, L_pad, T_max]`` in one batched pass."""
-    VR = jnp.einsum("lpt,klt->klp", V_all, R_batch)
-    Z = inv_d[None, :, :] * R_batch - jnp.einsum("lpt,klp->klt", V_all, VR)
-    tmp = jax.scipy.linalg.cho_solve((L_M, True), L_g.T @ jnp.sum(Z, axis=1).T)
-    u = (L_g @ tmp).T
-    Vu = jnp.einsum("lpt,kt->klp", V_all, u)
-    return Z - (inv_d[None, :, :] * u[:, None, :] - jnp.einsum("lpt,klp->klt", V_all, Vu))
+    VR = jnp.einsum("lpt,klt->klp", V_all, R_batch, precision=_PREC)
+    Z = inv_d[None, :, :] * R_batch - jnp.einsum("lpt,klp->klt", V_all, VR, precision=_PREC)
+    tmp = jax.scipy.linalg.cho_solve((L_M, True), jnp.matmul(L_g.T, jnp.sum(Z, axis=1).T, precision=_PREC))
+    u = jnp.matmul(L_g, tmp, precision=_PREC).T
+    Vu = jnp.einsum("lpt,kt->klp", V_all, u, precision=_PREC)
+    return Z - (inv_d[None, :, :] * u[:, None, :] - jnp.einsum("lpt,klp->klt", V_all, Vu, precision=_PREC))
 
 
 def sylvester_nll(
@@ -233,7 +244,7 @@ def fit_sfp_lml_analytical(
         (-6.0, 2.0),
         (-6.0, 2.0),
         (float(np.log(ell_min)), float(np.log(10.0))),
-        (-4.0, 1.5),
+        (-3.0, 1.5),
         (-6.0, 1.0),
         (-6.0, 1.0),
     ]
@@ -299,8 +310,8 @@ def woodbury_posterior_and_matheron(
     alphas = woodbury_apply_batch(jnp.concatenate([R_res[None, :, :], R_math_rhs], axis=0), V_all, L_g, L_M, inv_d)
     alpha_mean, alpha_samp = alphas[0], alphas[1:]
 
-    w_mean = col_scales[None, :] * jnp.einsum("ltp,lt->lp", Phi_base, alpha_mean)
-    w_samp = w_prior + col_scales[None, None, :] * jnp.einsum("ltp,klt->klp", Phi_base, alpha_samp)
+    w_mean = col_scales[None, :] * jnp.einsum("ltp,lt->lp", Phi_base, alpha_mean, precision=_PREC)
+    w_samp = w_prior + col_scales[None, None, :] * jnp.einsum("ltp,klt->klp", Phi_base, alpha_samp, precision=_PREC)
     sg2 = s_g * s_g
     return w_mean, sg2 * jnp.sum(alpha_mean, axis=0), w_samp, sg2 * jnp.sum(alpha_samp, axis=1)
 
@@ -323,20 +334,21 @@ def compute_d2_tables(
         seqs_pad.shape[0], -1
     )
     n2 = jnp.sum(U * U, axis=1)
-    d2_g = jnp.maximum(n2[:, None] + n2[None, :] - 2.0 * (U @ U.T), 0.0) * inv_Lf
+    d2_g = jnp.maximum(n2[:, None] + n2[None, :] - 2.0 * jnp.matmul(U, U.T, precision=_PREC), 0.0) * inv_Lf
+    d2_g = jnp.where(jnp.eye(seqs_pad.shape[0], dtype=jnp.bool_), 0.0, d2_g)
     return jnp.where(valid_mask[:, None] & valid_mask[None, :], d2_g, 0.0), d2_table
 
 
 @jax.jit
 def local_prior_proj(Phi_base: jax.Array, w_prior: jax.Array, col_scales: jax.Array) -> jax.Array:
     """Compute local Matheron prior projections ``[B_m, L_pad, T_max]`` on device."""
-    return jnp.einsum("ltp,klp->klt", Phi_base, w_prior * col_scales[None, None, :])
+    return jnp.einsum("ltp,klp->klt", Phi_base, w_prior * col_scales[None, None, :], precision=_PREC)
 
 
 @jax.jit
 def local_mean_proj(Phi_base: jax.Array, w_mean: jax.Array, col_scales: jax.Array) -> jax.Array:
     """Compute local posterior mean projections ``[L_pad, T_max]`` on device."""
-    return jnp.einsum("ltp,lp->lt", Phi_base, w_mean * col_scales[None, :])
+    return jnp.einsum("ltp,lp->lt", Phi_base, w_mean * col_scales[None, :], precision=_PREC)
 
 
 @jax.jit
@@ -355,7 +367,7 @@ def channel_totals(
 
     def one_draw(draw: tuple[jax.Array, jax.Array]) -> jax.Array:
         w, g = draw
-        z = site_mean[:, None] + jnp.einsum("lnp,lp->ln", Phi_query, w * col_scales) + g
+        z = site_mean[:, None] + jnp.einsum("lnp,lp->ln", Phi_query, w * col_scales, precision=_PREC) + g
         u = jnp.where(z <= 0.0, z, kappa * jnp.sinh(jnp.clip(z / kappa, -5.5, 5.5)))
         return jnp.sum(jnp.where(site_mask[:, None], q50 + scale * u, 0.0), axis=0)
 

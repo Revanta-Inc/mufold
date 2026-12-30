@@ -38,6 +38,8 @@ __all__ = [
     "unpack_scalar_theta",
 ]
 
+_PREC = jax.lax.Precision.HIGHEST
+
 # Log-space LogNormal MAP priors (Hvarfner / BoTorch style): [log_s0, log_s1, log_s3, log_ell, log_sind, log_skey].
 SCALAR_THETA_INIT = jnp.array([-0.3, -0.3, -0.3, 0.0, -3.5, -4.0], dtype=jnp.float32)
 _SCALAR_ALT_INIT = jnp.array([-0.3, -0.3, -0.3, 0.4, -1.5, -1.5], dtype=jnp.float32)
@@ -50,12 +52,11 @@ def unpack_scalar_theta(theta: jax.Array) -> tuple[jax.Array, ...]:
     return (v[0], v[1], v[2], v[3], v[4], v[5])
 
 
-def _scalar_gram_and_nll(
+def _scalar_gram_blocks(
     theta: jax.Array,
     k1: jax.Array,
     d2_global: jax.Array,
     crn_mat: jax.Array,
-    y: jax.Array,
     valid_mask: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     M, dtype = k1.shape[0], k1.dtype
@@ -68,6 +69,19 @@ def _scalar_gram_and_nll(
     K = jnp.where(pair_valid, K_raw, 0.0)
     R = jnp.where(pair_valid, R_raw, 0.0)
     C = jnp.where(pair_valid, K + R + 1e-5 * eye_M, eye_M)
+    return C, K, R
+
+
+def _scalar_gram_and_nll(
+    theta: jax.Array,
+    k1: jax.Array,
+    d2_global: jax.Array,
+    crn_mat: jax.Array,
+    y: jax.Array,
+    valid_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    dtype = k1.dtype
+    C, K, R = _scalar_gram_blocks(theta, k1, d2_global, crn_mat, valid_mask)
     y_m = jnp.where(valid_mask, y, 0.0)
 
     L_C = jnp.linalg.cholesky(C)
@@ -85,7 +99,7 @@ def _scalar_k1(seqs_pad: jax.Array, phi1: jax.Array, free_mask: jax.Array, valid
     U = (phi1[seqs_pad] * free_mask.astype(dtype)[None, :, None] * valid_mask.astype(dtype)[:, None, None]).reshape(
         seqs_pad.shape[0], -1
     )
-    return (U @ U.T) / L_free
+    return jnp.matmul(U, U.T, precision=_PREC) / L_free
 
 
 @jax.jit
@@ -108,11 +122,11 @@ def _scalar_factorize(
     crn_mat: jax.Array,
     y_warp: jax.Array,
     valid_mask: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    _, K_j, R_j = _scalar_gram_and_nll(theta, k1, d2_global, crn_mat, y_warp, valid_mask)
-    pair_valid = valid_mask[:, None] & valid_mask[None, :]
-    eye_M = jnp.eye(k1.shape[0], dtype=K_j.dtype)
-    return jnp.linalg.cholesky(jnp.where(pair_valid, K_j + R_j + 1e-5 * eye_M, eye_M)), K_j, R_j
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    C, K_j, R_j = _scalar_gram_blocks(theta, k1, d2_global, crn_mat, valid_mask)
+    L_C = jnp.linalg.cholesky(C)
+    alpha_mean = jax.scipy.linalg.cho_solve((L_C, True), jnp.where(valid_mask, y_warp, 0.0))
+    return L_C, K_j, R_j, alpha_mean
 
 
 def fit_lml_lbfgs(
@@ -193,7 +207,7 @@ def fit_scalar_gp(
             maxiter=n_steps,
             alt_start=_SCALAR_ALT_INIT if multi_start else None,
         )
-    L_C, K_j, R_j = _scalar_factorize(best_th, k1, d2_global, crn_mat, y_warp, valid_mask)
+    L_C, K_j, R_j, _ = _scalar_factorize(best_th, k1, d2_global, crn_mat, y_warp, valid_mask)
     return best_th, L_C, K_j, R_j
 
 
@@ -263,10 +277,10 @@ def fit_and_sample_scalar_gp(
     )
     s0, s1, s3, ell, sind, skey = (float(v) for v in unpack_scalar_theta(best_th))
 
-    alpha_mean = jax.scipy.linalg.cho_solve((L_C, True), jnp.where(valid_mask, y_warp_j, 0.0))
-    mu_train_w = np.asarray(K_j @ alpha_mean, dtype=np.float64)[:T]
     K_sub, L_C_sub = np.asarray(K_j, dtype=np.float64)[:T, :T], np.asarray(L_C, dtype=np.float64)[:T, :T]
-    V_tr = np.linalg.solve(L_C_sub, K_sub)
+    alpha_mean_sub = solve_triangular(L_C_sub.T, solve_triangular(L_C_sub, y_w_sub, lower=True), lower=False)
+    mu_train_w = K_sub @ alpha_mean_sub
+    V_tr = solve_triangular(L_C_sub, K_sub, lower=True)
     std_train_w = np.sqrt(np.maximum(np.diag(K_sub) - np.sum(V_tr * V_tr, axis=0), 1e-8))
     pred_mean_train_raw = invert_asinh_warp(mu_train_w, q50, scale, asinh_kappa)
     pred_std_train_raw = inv_asinh_deriv(mu_train_w, scale, asinh_kappa) * std_train_w
@@ -282,7 +296,7 @@ def fit_and_sample_scalar_gp(
 
     L_R_sub = np.linalg.cholesky(np.asarray(R_j, dtype=np.float64)[:T, :T] + 1e-8 * np.eye(T))
     alphas_all = np.zeros((B, T_max), dtype=np.float32)
-    alphas_all[0] = np.asarray(alpha_mean, dtype=np.float32)
+    alphas_all[0, :T] = alpha_mean_sub.astype(np.float32)
     r1, dim_free = basis.r1, len(free_idx) * basis.r1
 
     w1_priors: list[np.ndarray] = []

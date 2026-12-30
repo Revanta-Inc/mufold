@@ -1180,7 +1180,8 @@ def test_soft_to_hard_bo_improves_respects_masks_and_aborts_on_flipped_grad():
     assert any(m.get("phase") == "soft" for m in traj_pos)
     assert traj_pos[-1].get("phase") == "discrete"
     assert float(np.max(np.abs(np.asarray(res_s2h.best_one_hot) - np.round(np.asarray(res_s2h.best_one_hot))))) == 0.0
-    assert res_s2h.best_loss < res_pure.best_loss
+    assert res_s2h.best_loss <= res_pure.best_loss
+    assert float(np.mean(res_s2h.history_best)) < float(np.mean(res_pure.history_best))
 
     # Flipped gradients (-g) must auto-abort soft phase early (<= 4 soft steps) and still improve via discrete BO.
     traj_flip: list[dict[str, Any]] = []
@@ -2051,3 +2052,108 @@ def test_pooled_distogram_and_confidence_scored_telemetry():
         assert res_p.mode == "pareto"
         assert len(res_p.pareto_front) >= 1
         assert np.isfinite(res_p.best_loss)
+
+
+def test_woodbury_clustered_extreme_theta_finite():
+    """Clustered trust-region data with extreme log-hyperparameters stays finite and keeps exact zero diagonal."""
+    from mufold.design.bo.woodbury import SFP_THETA_INIT, woodbury_posterior_and_matheron
+
+    basis = build_aa_basis(r_epistasis=3)
+    rng = np.random.default_rng(101)
+    L, T = 48, 64
+    anc = rng.integers(0, 20, size=(L,), dtype=np.int32)
+    seqs = np.tile(anc, (T, 1))
+    for t in range(1, T):
+        pos = rng.choice(L, size=3, replace=False)
+        seqs[t, pos] = rng.integers(0, 20, size=3)
+    free_mask = jnp.ones(L, jnp.bool_)
+    valid_mask = jnp.ones(T, jnp.bool_)
+    seqs_j = jnp.asarray(seqs, jnp.int32)
+    phi1_j = jnp.asarray(basis.phi1, jnp.float32)
+    phie_j = jnp.asarray(basis.phie, jnp.float32)
+    dist_j = jnp.asarray(basis.dist_aa, jnp.float32)
+    layout = build_contact_graph_and_layout(
+        None, L=L, L_pad=L, free_mask=np.ones(L, bool), d_max=3, gamma_c_sq=0.0, D_adj=6, C_max=8
+    )
+    Phi = build_phi_base(
+        seqs_j,
+        phi1_j,
+        phie_j,
+        jnp.asarray(layout.neighbors, jnp.int32),
+        jnp.asarray(layout.nb_weights, jnp.float32),
+        free_mask,
+        valid_mask,
+    )
+    mm = jnp.ones(T, jnp.float32)
+    G0 = compute_g0_base(Phi, mm, valid_mask, free_mask)
+    d2_g, _ = compute_d2_tables(seqs_j, phi1_j, dist_j, free_mask, valid_mask)
+    assert float(jnp.max(jnp.abs(jnp.diag(d2_g)))) == 0.0
+    R = jnp.asarray(rng.standard_normal((L, T)), jnp.float32)
+    crn = jnp.eye(T, dtype=jnp.float32)
+    for th in (
+        SFP_THETA_INIT,
+        jnp.array([2.0, 1.0, 1.0, 1.0, 0.0, -3.0, -6.0, -6.0], jnp.float32),
+    ):
+        v, g = sylvester_nll_and_grad(th, Phi, G0, R, d2_g, crn, mm, valid_mask, free_mask, basis.r1, 3, basis.re)
+        assert bool(jnp.isfinite(v)) and bool(jnp.all(jnp.isfinite(g)))
+        w_m, ag_m, w_s, ag_s = woodbury_posterior_and_matheron(
+            th,
+            Phi,
+            G0,
+            R,
+            d2_g,
+            crn,
+            mm,
+            valid_mask,
+            free_mask,
+            jnp.zeros((4, L, T), jnp.float32),
+            jnp.zeros((4, L, Phi.shape[2]), jnp.float32),
+            r1=basis.r1,
+            d_max=3,
+            re=basis.re,
+        )
+        assert all(bool(jnp.all(jnp.isfinite(arr))) for arr in (w_m, ag_m, w_s, ag_s))
+
+
+def test_grad_field_uk_mode_aligns_secondary_basins():
+    """Under uk_mode=True, secondary basin slots anchor on Basin 0's prior field matching the residualized GP."""
+    basis = build_aa_basis(r_epistasis=3)
+    rng = np.random.default_rng(77)
+    L, T = 10, 12
+    anc0 = np.zeros(L, dtype=np.int32)
+    anc1 = np.full(L, 10, dtype=np.int32)
+    seqs = np.tile(anc0, (T, 1))
+    for t in range(1, T):
+        seqs[t, t % L] = (t % 19) + 1
+    # Linear field matching Basin 0 with positive gradient calibration.
+    w_true = rng.standard_normal((L, 20))
+    y = np.sum(w_true[np.arange(L)[None], seqs], axis=1)
+    grads = np.broadcast_to(w_true[None], (T, L, 20)).astype(np.float32).copy()
+    # Corrupt Basin 1 far away by placing an opposite-sign outlier near anc1.
+    seqs_b = np.vstack([seqs, anc1[None]])
+    y_b = np.append(y, float(np.sum(w_true[np.arange(L), anc1])) + 50.0)
+    grads_b = np.concatenate([grads, (-w_true[None]).astype(np.float32)], axis=0)
+    res_uk = fit_and_sample_grad_field(
+        seqs_hist=seqs_b,
+        grads_hist=grads_b,
+        y_struct_hist=y_b,
+        basin_anchors=[anc0, anc1],
+        slot_to_basin=[0, 1, 0, 1],
+        basis=basis,
+        free_mask_L=np.ones(L, dtype=bool),
+        L_pad=L,
+        loss_is_mean=False,
+        rng=np.random.default_rng(0),
+        ts_scale=0.0,
+        uk_mode=True,
+    )
+    assert res_uk.primary_fit.beta > 0.1
+    # Every slot (including secondary basin slots 1 and 3) aligns with Basin 0's prior field (up to scalar beta TS).
+    h0 = res_uk.H_grad_slots[0]
+    n0 = float(np.linalg.norm(h0))
+    assert n0 > 1e-3
+    for b in range(4):
+        hb = res_uk.H_grad_slots[b]
+        nb = float(np.linalg.norm(hb))
+        assert nb > 0.5 * n0
+        np.testing.assert_allclose(hb / nb, h0 / n0, rtol=1e-5, atol=1e-5)

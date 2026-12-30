@@ -392,15 +392,16 @@ def _pack_global_terms(
     L_pad: int,
     T_max: int,
     F: int,
+    min_terms: int = 1,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    if not components:
-        return (
-            jnp.zeros((B, 1, T_max), jnp.float32),
-            jnp.ones((1,), jnp.float32),
-            jnp.zeros((B, 1, L_pad, 20, F), jnp.float32),
-            jnp.zeros((B, 1, F), jnp.float32),
-            jnp.zeros((B, 1, F), jnp.float32),
-        )
+    n_pad = max(min_terms, 1) - len(components)
+    if n_pad > 0:
+        z_a = jnp.zeros((B, T_max), jnp.float32)
+        z_e = jnp.ones((), jnp.float32)
+        z_w = jnp.zeros((B, L_pad, 20, F), jnp.float32)
+        z_b = jnp.zeros((B, F), jnp.float32)
+        z_c = jnp.zeros((B, F), jnp.float32)
+        components = [*components, *((z_a, z_e, z_w, z_b, z_c) for _ in range(n_pad))]
     return (
         jnp.stack([c[0] for c in components], axis=1),
         jnp.stack([c[1] for c in components], axis=0),
@@ -601,7 +602,7 @@ class _Runner:
             self.evaluator, (StructureTelemetryAdapter, PooledTelemetryAdapter, _CombinedTelemetryAdapter)
         )
         self.soft_steps = (
-            min(max(round(cfg.soft_max_frac * n_steps), 0), max(n_steps - 3, 0))
+            min(max(round(cfg.soft_max_frac * n_steps), 0), 30, max(n_steps - 3, 0))
             if (cfg.use_gradients and self.B >= 2 and n_steps >= 6 and np.any(self.free_mask_L))
             else 0
         )
@@ -1264,7 +1265,10 @@ class _Runner:
 
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
-        g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, self._n_rff)
+        # Keep the number of global terms static per mode so solve_potts_batch never recompiles when _is_rounding
+        # skips or enables a channel/residual term across steps.
+        g_cap = 2 * n_ch + 1 if self.active_mode == "pareto" else 2
+        g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, self._n_rff, min_terms=g_cap)
         return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, h_ch_mean, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
@@ -1603,7 +1607,12 @@ class _Runner:
             else:
                 evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
                 rec_seqs_pad, disc_slots, n_rec = self.cur_seqs_pad, slice(0, B), B
-                if not cfg.use_gradients or final_tournament_done or step >= n_steps:
+                if (
+                    not cfg.use_gradients
+                    or final_tournament_done
+                    or step >= n_steps
+                    or (cfg.verify_final and self.n_constraints and step >= n_steps - 1 and step >= 3)
+                ):
                     do_grad_step = False
                 elif cfg.grad_every is not None:
                     do_grad_step = (
@@ -1974,6 +1983,15 @@ class _Runner:
                         merit = float(judged.merit[T - B + s_idx])
                         self.portfolio.try_admit_basin(self.cur_seqs_pad[s_idx], merit, step)
 
+            # Final constrained verification step needs only the leader — skip the throwaway surrogate fit.
+            closing = cfg.verify_final and step >= 3
+            if closing and self.n_constraints and step == n_steps - 1:
+                self.checked = self._pick_leader(judged)
+                self.cur_seqs_pad, has_prev_step = np.repeat(self.checked[None], B, axis=0), False
+                self._next_keys(False)
+                bo_overhead_s += time.perf_counter() - t_bo0
+                continue
+
             # 5) Refresh contact graph & distance tables.
             valid_np = np.zeros(self.T_max, dtype=bool)
             valid_np[:T] = True
@@ -2082,6 +2100,7 @@ class _Runner:
                         seqs_hist=self.seqs_hist_pad[ic, :L],
                         grads_hist=self.grads_hist[ic],
                         y_struct_hist=ch_t[c][ic],
+                        uk_mode=True,
                         **g_kw,
                     )
                     br = 1 if (c >= 1 and len(gr_c.betas) >= 2) else 0
@@ -2111,6 +2130,7 @@ class _Runner:
                     seqs_hist=self.seqs_hist_pad[grad_idx, :L],
                     grads_hist=self.grads_hist[grad_idx],
                     y_struct_hist=y_st[grad_idx],
+                    uk_mode=(self.active_mode != "pareto"),
                     **g_kw,
                 )
                 last_grad_beta, last_grad_r_loo = grad_res.betas[0], grad_res.r_loos[0]
@@ -2252,30 +2272,22 @@ class _Runner:
             noise_l3 = (
                 (last_sigma_obs > 0.05 * y_scale_cur) and (emp_n is None or emp_n > 0.02 * y_scale_cur)
             ) or constraint_noisy
-            closing = cfg.verify_final and step >= 3
-            if closing and self.n_constraints and step == n_steps - 1:
-                # Feasibility is claimed for one design, on fresh draws. The finalists below all share a draw, which can
-                # pass or fail them together, and a design that sat it out would win by default. A quiet loss does not
-                # skip this: the constraint can be noisy on its own.
-                self.checked = self._pick_leader(judged)
-                self.cur_seqs_pad, has_prev_step = np.repeat(self.checked[None], B, axis=0), False
-                self._next_keys(False)
-                bo_overhead_s += time.perf_counter() - t_bo0
-                continue
             if closing and noise_l3 and step == n_steps - (2 if self.n_constraints else 1):
                 pol_anc = (
                     self.portfolio.basins[0].anchor
                     if (self.active_mode == "pareto" and self.portfolio.basins)
                     else self.tracker.best_raw()[2]
                 )
-                pol_s, _ = self._run_potts(
+                pol_s, pol_e = self._run_potts(
                     surr,
                     jnp.asarray([0], jnp.int32),
                     jnp.asarray(pol_anc[None], jnp.int32),
                     jnp.asarray([self.portfolio.rho_min], jnp.float32),
+                    all_restarts=True,
                 )
+                pol_best = np.asarray(pol_s[0, int(jnp.argmin(pol_e[0]))], jnp.int32)
                 self.cur_seqs_pad = self.tracker.build_final_tournament(
-                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
+                    B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=pol_best
                 )
                 if self.active_mode == "pareto" and cfg.pareto_select == "knee" and self.portfolio.basins and B >= 2:
                     seen_fin = {tuple(row[:L].tolist()) for row in self.cur_seqs_pad}

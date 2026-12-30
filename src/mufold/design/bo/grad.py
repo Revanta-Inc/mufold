@@ -176,6 +176,7 @@ def fit_and_sample_grad_field(
     beta_max: float = 1.5,
     ts_scale: float = 0.65,
     eval_seqs: np.ndarray | None = None,
+    uk_mode: bool = False,
 ) -> GradFieldResult:
     """Fit per-basin Hermite-calibrated gradient fields and emit Potts 1-body fields + UK prior."""
     T, L = seqs_hist.shape
@@ -202,8 +203,11 @@ def fit_and_sample_grad_field(
     p0 = fits[0]
     H_grad = np.zeros((B, L_pad, 20), dtype=np.float32)
 
+    # Under Universal Kriging the GP is residualized globally against Basin 0's linear field g_0(x),
+    # so every Potts slot must add back p0 (not a secondary basin's g_k) to preserve y(x) = g_0(x) + f_res(x).
+    use_primary = uk_mode and p0.beta > 1e-6
     for b in range(B):
-        fit = fits[min(max(int(slot_to_basin[b]), 0), len(fits) - 1)]
+        fit = p0 if use_primary else fits[min(max(int(slot_to_basin[b]), 0), len(fits) - 1)]
         if fit.beta <= 1e-6:
             continue
         if b == 0:
@@ -358,7 +362,7 @@ class SoftSimplexContinuation:
         self.n_soft_steps = max(1, int(n_soft_steps))
         self.sharpen_frac = float(sharpen_frac)
         self.soft_explore_steps = max(1, round((1.0 - self.sharpen_frac) * self.n_soft_steps))
-        self.min_soft_steps = min(max(3, round(0.30 * self.n_soft_steps)), self.n_soft_steps)
+        self.min_soft_steps = min(max(3, round(0.30 * self.n_soft_steps)), 10, self.n_soft_steps)
         self.soft_stepsize, self.momentum = float(soft_stepsize), float(momentum)
         self.free_mask_L, self.allowed_mask = free_mask_L.copy(), basis.allowed_mask.copy()
         self.max_grad_norm = float(np.sqrt(max(int(np.sum(free_mask_L)), 1)))
@@ -472,7 +476,7 @@ class SoftSimplexContinuation:
             concs = self._norm_conc(self.track_concentrations())
             ys_sc = self._loss_scale()
             age = step_idx - self.last_probe_step
-            starve = min(self.K + 1, 5)
+            starve = max(self.K + 2, 5)
             if step_idx >= starve and int(np.max(age)) >= starve:
                 k_best = int(np.argmax(age))
             else:
@@ -530,6 +534,7 @@ class SoftSimplexContinuation:
                     self.best_soft_y[k], self.best_soft_P[k] = float(y_s[k]), self.last_eval_P[k].copy()
                 self.soft_stall[k] += 1
 
+        all_stall = int(np.min(self.soft_stall))
         if self.has_prev:
             pred_dy = 0.5 * np.sum((self.prev_grad + g_s) * (self.last_eval_P - self.prev_eval_P), axis=(1, 2))
             real_dy = y_s - self.prev_y
@@ -541,25 +546,22 @@ class SoftSimplexContinuation:
             w_sy, w_ss, w_yy = (sum(x[i] for x in self._hermite_win) for i in range(3))
             w_den = float(np.sqrt(max(w_ss, 0.0)) * np.sqrt(max(w_yy, 0.0)))
             self.r_soft = float(np.clip(w_sy / w_den, -1.0, 1.0)) if w_den > 1e-30 else 0.0
-            min_soft_now = float(np.min(self.best_soft_y))
-            lead = np.flatnonzero(self.best_soft_y <= min_soft_now + 0.25 * ys_sc)
-            lead_idx = lead if len(lead) else np.arange(self.K)
-            lead_stall = int(np.min(self.soft_stall[lead_idx]))
-            self.uphill_streak = (self.uphill_streak + 1) if float(np.min(real_dy[lead_idx])) > 1e-4 * ys_sc else 0
-            if len(self._hermite_win) >= 3 and (
-                (self.r_soft < -0.25 and lead_stall >= 2) or (self.uphill_streak >= 3 and self.r_soft < 0.0)
-            ):
+            self.uphill_streak = (self.uphill_streak + 1) if float(np.min(real_dy)) > 1e-4 * ys_sc else 0
+            # Exit 1: gradients are anti-correlated or uninformative and no track is descending.
+            if (
+                len(self._hermite_win) >= 3
+                and ((self.r_soft < -0.25 and all_stall >= 2) or (self.uphill_streak >= 3 and self.r_soft < 0.0))
+            ) or (len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and all_stall >= 3):
                 return False
 
         min_soft = float(np.min(self.best_soft_y))
         lead_all = np.flatnonzero(self.best_soft_y <= min_soft + 0.25 * ys_sc)
         lead_idx = lead_all if len(lead_all) else np.arange(self.K)
-        if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and int(np.min(self.soft_stall[lead_idx])) >= 3:
-            return False
         if np.isfinite(self.best_disc_overall) and np.isfinite(min_soft):
             self.rounding_gap = self.best_disc_overall - min_soft
 
-        # Tangent-center and normalize nonzero gradients to sqrt(L_free).
+        # Tangent-center, normalize nonzero gradients to sqrt(L_free), and cap per-site norms so sparse active
+        # sites on long chains cannot explode by sqrt(L_free / k).
         n_allow = max(int(np.sum(self.allowed_mask)), 1)
         mean_g = np.sum(np.where(self.allowed_mask[None, None, :], g_s, 0.0), axis=-1, keepdims=True) / n_allow
         eff_g = np.where(self.allowed_mask[None, None, :], g_s - mean_g, 0.0)
@@ -567,20 +569,22 @@ class SoftSimplexContinuation:
             eff_g[:, ~self.free_mask_L, :] = 0.0
         norms = np.sqrt(np.sum(eff_g * eff_g, axis=(1, 2)))
         bounded_g = eff_g * np.where(norms > 1e-15, self.max_grad_norm / np.maximum(norms, 1e-15), 0.0)[:, None, None]
+        site_norms = np.sqrt(np.sum(bounded_g * bounded_g, axis=-1, keepdims=True))
+        bounded_g = bounded_g * np.minimum(1.0, 2.5 / np.maximum(site_norms, 1e-15))
 
         n_concs = self._norm_conc(self.track_concentrations())
         gap_boost = (
             float(np.clip(self.rounding_gap / (1.5 * ys_sc), 0.0, 1.0)) if np.isfinite(self.rounding_gap) else 0.3
         )
 
-        # Continuous quantile schedule across tracks q in [0, 1] with step-budget-derived sharpening rate.
+        # Continuous quantile schedule across tracks q in [0, 1] with budget-bounded sharpening horizons.
         next_state = np.zeros_like(self.state)
         for k in range(self.K):
             q = 0.5 if self.K == 1 else k / (self.K - 1)
             was_sharp = bool(self.sharpen_active[k])
             drop_k = self.init_soft_y[k] - self.best_soft_y[k]
-            t_start = max(1, round((0.50 - 0.28 * q) * self.n_soft_steps))
-            t_force = max(t_start + 1, round((1.0 - self.sharpen_frac) * (1.0 - 0.55 * q) * self.n_soft_steps))
+            t_start = min(max(1, round((0.50 - 0.28 * q) * self.n_soft_steps)), 12)
+            t_force = max(t_start + 1, min(round((1.0 - self.sharpen_frac) * (1.0 - 0.55 * q) * self.n_soft_steps), 20))
             drop_trig = (0.60 - 0.35 * q) * ys_sc
             stall_trig = 3 if q < 0.35 else 2
             self.sharpen_active[k] |= (
@@ -589,7 +593,7 @@ class SoftSimplexContinuation:
 
             if self.sharpen_active[k]:
                 # Shorter target sharpening horizon for higher-q tracks so fast tracks sharpen faster than patient ones.
-                target_len = max(round((0.55 - 0.15 * q) * self.n_soft_steps), 3)
+                target_len = min(max(round((0.55 - 0.15 * q) * self.n_soft_steps), 3), 16)
                 base_sc = float(np.clip(np.exp(1.35 / target_len), 1.05, 1.35))
                 lr = self.soft_stepsize * (1.15 - 0.35 * n_concs[k])
                 sc = base_sc + (0.03 * gap_boost if n_concs[k] < 0.85 else 0.0)
@@ -615,34 +619,34 @@ class SoftSimplexContinuation:
         for k in range(self.K):
             if self.sharpen_active[k]:
                 self.sharpen_conc_hist[k].append(float(post_nconcs[k]))
-        # A genuine soft-interior decoy resists sharpening: median concentration fails to grow over a
-        # budget-scaled sharpening window even under sc > 1.
-        lag = max(2, min(5, round(0.15 * self.n_soft_steps)))
-        tried = [k for k in range(self.K) if len(self.sharpen_conc_hist[k]) >= lag + 1]
-        stuck_interior = (
-            len(tried) >= max(1, (self.K + 1) // 2)
-            and float(np.median([self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-1 - lag] for k in tried]))
-            < 0.04
-            and float(np.median(post_nconcs[tried])) < 0.65
-        )
-        if (
-            (step_idx + 1) >= self.min_soft_steps
-            and stuck_interior
-            and int(np.min(self.soft_stall[lead_idx])) >= 2
-            and np.isfinite(self.rounding_gap)
-            and self.rounding_gap > 1.2 * ys_sc
-            and self.disc_stall >= 4
-            and float(np.max(post_nconcs)) < 0.75
-        ):
-            return False
+        # Exit 2: after min_soft_steps, hand off once settled/sharpened or stuck at an interior decoy.
         if (step_idx + 1) >= self.min_soft_steps:
+            lag = max(2, min(5, round(0.15 * self.n_soft_steps)))
+            tried = [k for k in range(self.K) if len(self.sharpen_conc_hist[k]) >= lag + 1]
+            stuck_interior = (
+                len(tried) >= max(1, (self.K + 1) // 2)
+                and float(
+                    np.median([self.sharpen_conc_hist[k][-1] - self.sharpen_conc_hist[k][-1 - lag] for k in tried])
+                )
+                < 0.04
+                and float(np.median(post_nconcs[tried])) < 0.65
+            )
+            decoy_exit = (
+                stuck_interior
+                and all_stall >= 2
+                and np.isfinite(self.rounding_gap)
+                and self.rounding_gap > 1.2 * ys_sc
+                and self.disc_stall >= 4
+                and float(np.max(post_nconcs)) < 0.75
+            )
             best_conc = float(np.max(post_nconcs[lead_idx]))
-            settled = int(np.min(self.soft_stall[lead_idx])) >= 2 or (step_idx + 1) >= self.soft_explore_steps
-            if (best_conc >= 0.92 and settled) or (
+            settled = all_stall >= 2 or (step_idx + 1) >= self.soft_explore_steps
+            converged_exit = (best_conc >= 0.92 and settled) or (
                 np.isfinite(self.rounding_gap)
                 and self.rounding_gap <= 0.10 * ys_sc
-                and (best_conc >= 0.75 or int(np.min(self.soft_stall[lead_idx])) >= 2)
-            ):
+                and (best_conc >= 0.75 or all_stall >= 2)
+            )
+            if decoy_exit or converged_exit:
                 return False
         return True
 
