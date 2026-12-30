@@ -276,6 +276,9 @@ class _StepSurrogate:
     sigma_obs_iface: float | None = None
     # Draws [S, N] of each additive part at a query, with the objective it belongs to (None: shared by all of them).
     parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = field(default_factory=list)
+    # Constraint-only 1-body delta and count of trailing global constraint terms (for SCBO wave bracketing).
+    h_con: jax.Array | None = None
+    n_con_terms: int = 0
 
 
 @dataclass(frozen=True)
@@ -690,7 +693,6 @@ class _Runner:
             step,
             bounds=bounds,
             bridge_idx=bridge_idx,
-            has_fold=self.pareto_has_fold,
         )
         return front, merits[front].copy()
 
@@ -1335,25 +1337,29 @@ class _Runner:
         channel_scales: np.ndarray,  # [M] spread of each objective
         any_feasible: bool,
     ) -> None:
-        """Pull each slot's Potts field down its constraint draws, as hard as its anchor is likely to violate them.
-
-        Later waves start the same field from other basins, whose anchors may violate them less.
-        """
+        """Pull each slot's Potts field down its constraint draws, with a gentle boundary floor on active bounds."""
         if not self.constraint_gps:
             return
         posterior = self._constraint_posterior(slot_anchors)
         assert posterior is not None
         violated = -np.expm1(posterior.log_met(include_noise=False))
         inv_sqrt_k = 1.0 / np.sqrt(len(self.constraint_gps))
+        h_con = jnp.zeros_like(surr.h_all)
         for k, gp in enumerate(self.constraint_gps):
             # Keep every constraint in the static global-terms tensor so G never changes shape (avoiding XLA
             # recompiles), zeroing out the pull while a metric has never varied across designs.
             active = np.ptp(gp.y_warp) > 0.0
-            pull = (_CONSTRAINT_STRENGTH * inv_sqrt_k * violated[k]) if active else np.zeros(self.B, dtype=np.float64)
+            v_k = violated[k]
+            if active and self.T > 0 and k < self.n_constraints:
+                if bool(np.any(self.constraint_raw_hist[: self.T, k] > self.constraint_upper_hist[: self.T, k])):
+                    v_k = np.maximum(v_k, 0.15)
+            pull = (_CONSTRAINT_STRENGTH * inv_sqrt_k * v_k) if active else np.zeros(self.B, dtype=np.float64)
             if not any_feasible:
                 pull = pull * np.where(np.arange(self.B) % 2 == 0, 2.0, 1.0)
             w = jnp.asarray(pull * loss_scale / gp.scale, jnp.float32)
-            surr.h_all = surr.h_all + gp.H_slots * w[:, None, None]
+            dh = gp.H_slots * w[:, None, None]
+            h_con = h_con + dh
+            surr.h_all = surr.h_all + dh
             surr.alpha_g_all = jnp.concatenate([surr.alpha_g_all, (gp.alpha_mat_slots * w[:, None])[:, None]], axis=1)
             surr.inv_ell2_all = jnp.concatenate([surr.inv_ell2_all, gp.inv_ell2[None]])
             surr.rff_w_all = jnp.concatenate([surr.rff_w_all, gp.rff_w_aa_slots[:, None]], axis=1)
@@ -1361,11 +1367,25 @@ class _Runner:
             surr.rff_c_all = jnp.concatenate([surr.rff_c_all, (gp.rff_coef_slots * w[:, None])[:, None]], axis=1)
             mean_pull = np.asarray(gp.H_slots[0], dtype=np.float64) * (pull[0] / gp.scale)
             surr.h_ch_mean = [h + scale * mean_pull for h, scale in zip(surr.h_ch_mean, channel_scales, strict=False)]
+        surr.h_con = h_con
+        surr.n_con_terms = len(self.constraint_gps)
+
+    def _wave_surrogate(self, surr: _StepSurrogate, con_mult: float) -> _StepSurrogate:
+        """Return a view of ``surr`` with constraint Potts terms scaled by ``con_mult`` (same static shapes)."""
+        if con_mult == 1.0 or surr.h_con is None or surr.n_con_terms <= 0:
+            return surr
+        k = surr.n_con_terms
+        s = jnp.asarray(con_mult, jnp.float32)
+        h_scaled = surr.h_all + (s - jnp.asarray(1.0, jnp.float32)) * surr.h_con
+        alpha_scaled = jnp.concatenate([surr.alpha_g_all[:, :-k], surr.alpha_g_all[:, -k:] * s], axis=1)
+        rff_c_scaled = jnp.concatenate([surr.rff_c_all[:, :-k], surr.rff_c_all[:, -k:] * s], axis=1)
+        return replace(surr, h_all=h_scaled, alpha_g_all=alpha_scaled, rff_c_all=rff_c_scaled)
 
     def _generate_candidates(self, surr: _StepSurrogate) -> tuple[np.ndarray, np.ndarray]:
-        """Every Potts-Gibbs chain from every basin, then the scouts: ``(sequences, basin of each or -1)``."""
+        """Every Potts-Gibbs chain from every basin across SCBO constraint-pull waves, then the scouts."""
         B, basins = self.B, self.portfolio.basins
         reach = np.array([1.0, *np.geomspace(0.5, 1.4, B - 1)]) if B >= 3 else np.array([1.0, 1.4][:B])
+        wave_mults = (1.0, 0.35, 2.5)
         pools, origins = [], []
         for wave in range(_N_WAVES):
             of_slot = (np.arange(B) + wave) % len(basins)
@@ -1374,8 +1394,9 @@ class _Runner:
                 self.portfolio.rho_min,
                 self.portfolio.rho_max,
             )
+            wave_surr = self._wave_surrogate(surr, wave_mults[wave % len(wave_mults)])
             chains, _ = self._run_potts(
-                surr,
+                wave_surr,
                 jnp.arange(B, dtype=jnp.int32),
                 jnp.asarray(np.stack([basins[b].anchor for b in of_slot]), jnp.int32),
                 jnp.asarray(rhos, jnp.float32),
@@ -1925,7 +1946,6 @@ class _Runner:
                                 lo=pareto_lo,
                                 ref=pareto_ref,
                                 prev_front_objs=prev_f,
-                                sigma_obs_iface=last_sigma_iface,
                             )
                 _, prev_front_objs = self._sync_pareto(judged, step)
             elif has_prev_step:

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from scipy.stats.qmc import Sobol
 
 from .basis import AABasis
 
@@ -163,6 +164,22 @@ def utopia_distance(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.nda
 
 def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
     return np.max(norm_objs, axis=-1) + 0.05 * np.mean(norm_objs, axis=-1)
+
+
+def _front_hvc(front_norm: np.ndarray) -> np.ndarray:
+    """Hypervolume contribution of each point on a normalized Pareto front ``[n, M]`` below ``1``."""
+    n, M = front_norm.shape
+    if n == 0:
+        return np.empty((0,), dtype=np.float64)
+    f = np.minimum(front_norm, 1.0)
+    if M == 2:
+        # front_norm arrives sorted ascending by objective 0 from pareto_front_indices.
+        x_next = np.append(f[1:, 0], 1.0)
+        y_prev = np.concatenate([[1.0], f[:-1, 1]])
+        return np.maximum(x_next - f[:, 0], 0.0) * np.maximum(y_prev - f[:, 1], 0.0)
+    probes = Sobol(M, scramble=False).random_base2(8)
+    dom = np.all(f[:, None, :] <= probes[None, :, :], axis=-1)  # [n, Z]
+    return (dom & (dom.sum(axis=0, keepdims=True) == 1)).mean(axis=1)
 
 
 def sample_pareto_slot_weights(
@@ -321,7 +338,7 @@ class Portfolio:
                 continue
             if self.basin_objs:
                 self.basin_objs[k] = merit.copy()
-                basin.best_y = float(np.mean(merit[1:]) if self.roles[k] == "interface" else np.sum(merit))
+                basin.best_y = float(np.sum(merit))
             else:
                 basin.best_y = float(merit[0])
 
@@ -333,9 +350,8 @@ class Portfolio:
         *,
         bounds: tuple[np.ndarray, np.ndarray] | None = None,
         bridge_idx: int | None = None,
-        has_fold: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Refresh the M-D Pareto frontier and synchronize ``[knee, interface, diverse|bridge]`` basin anchors.
+        """Refresh the M-D Pareto frontier and pick MORBO max-HVC trust-region centers (plus optional bridge basin).
 
         ``bounds`` gives the ``(lo, ref)`` normalization when ``objs_hist`` holds constrained merits.
         """
@@ -352,51 +368,66 @@ class Portfolio:
         else:
             lo, ref = bounds
         front_norm = normalize_objectives(front_objs, lo, ref)
-        M = objs_hist.shape[1]
 
-        knee_pos = int(np.argmin(_knee_score(front_norm)))
-        knee_idx, knee_obj = int(front_idx[knee_pos]), front_objs[knee_pos]
+        # MORBO center selection: rank frontier points by descending hypervolume contribution (tie-broken by knee
+        # score) and greedily accept separated centers, reserving the final slot for bridge_idx when present.
+        hvc = _front_hvc(front_norm)
+        knee = _knee_score(front_norm)
+        order = np.lexsort((knee, -hvc))
+        n_front_slots = self.K_max - 1 if (bridge_idx is not None and self.K_max >= 2) else self.K_max
+        chosen_pos: list[int] = []
+        for pos in order:
+            p = int(pos)
+            if len(chosen_pos) >= n_front_slots:
+                break
+            seq_p = seqs_hist_pad[int(front_idx[p])]
+            if all(
+                norm_chem_dist(seq_p, seqs_hist_pad[int(front_idx[c])], self.dist_aa, self.free_mask) >= self.sep_dist
+                for c in chosen_pos
+            ):
+                chosen_pos.append(p)
+        for pos in order:
+            p = int(pos)
+            if len(chosen_pos) >= n_front_slots:
+                break
+            if p not in chosen_pos:
+                chosen_pos.append(p)
 
-        if_start = 1 if (has_fold and M >= 2) else 0
-        order_if = np.argsort(
-            front_objs[:, if_start] if (M - if_start == 1) else _knee_score(front_norm[:, if_start:])
-        )
-        iface_pos = int(
-            order_if[1] if (int(front_idx[order_if[0]]) == knee_idx and len(front_idx) >= 2) else order_if[0]
-        )
-        iface_idx, iface_obj = int(front_idx[iface_pos]), front_objs[iface_pos]
-
-        desired: list[tuple[str, int, np.ndarray]] = [("knee", knee_idx, knee_obj)]
-        if self.K_max >= 2:
-            desired.append(("interface", iface_idx, iface_obj))
-        if self.K_max >= 3:
+        desired: list[tuple[str, int, np.ndarray]] = [
+            ("hvc", int(front_idx[p]), front_objs[p]) for p in chosen_pos
+        ]
+        # If the Pareto front has fewer than n_front_slots points (e.g. early in a run or when one strong design
+        # dominates), keep remaining trust regions active on the next-best chemically separated designs in history.
+        if len(desired) < n_front_slots and len(rep_indices) > len(desired):
+            used_rows = {idx for _, idx, _ in desired}
             if bridge_idx is not None:
-                b_hash = seq_hash_pair(seqs_hist_pad[bridge_idx], self.L)
-                b_obj = np.mean(objs_hist[by_hash[b_hash]], axis=0)
-                desired.append(("bridge", int(bridge_idx), b_obj))
-            elif len(front_idx) >= 3:
-                cands = [
-                    (pos_f, int(idx)) for pos_f, idx in enumerate(front_idx) if int(idx) not in (knee_idx, iface_idx)
-                ]
-                if cands:
-                    best_pos_f, div_idx = max(
-                        cands,
-                        key=lambda item: min(
-                            norm_chem_dist(
-                                seqs_hist_pad[item[1]], seqs_hist_pad[knee_idx], self.dist_aa, self.free_mask
-                            ),
-                            norm_chem_dist(
-                                seqs_hist_pad[item[1]], seqs_hist_pad[iface_idx], self.dist_aa, self.free_mask
-                            ),
-                        ),
-                    )
-                    desired.append(("diverse", div_idx, front_objs[best_pos_f]))
+                used_rows.add(int(bridge_idx))
+            rep_norm = normalize_objectives(rep_objs, lo, ref)
+            rep_order = np.argsort(_knee_score(rep_norm), kind="stable")
+            for require_sep in (True, False):
+                for r in rep_order:
+                    if len(desired) >= n_front_slots:
+                        break
+                    r_idx = int(rep_indices[int(r)])
+                    if r_idx in used_rows:
+                        continue
+                    seq_r = seqs_hist_pad[r_idx]
+                    if require_sep and any(
+                        norm_chem_dist(seq_r, seqs_hist_pad[idx], self.dist_aa, self.free_mask) < self.sep_dist
+                        for _, idx, _ in desired
+                    ):
+                        continue
+                    desired.append(("hvc", r_idx, rep_objs[int(r)]))
+                    used_rows.add(r_idx)
+        if bridge_idx is not None and self.K_max >= 2:
+            b_hash = seq_hash_pair(seqs_hist_pad[bridge_idx], self.L)
+            b_obj = np.mean(objs_hist[by_hash[b_hash]], axis=0)
+            desired.append(("bridge", int(bridge_idx), b_obj))
 
         while len(self.basins) < len(desired):
             role, idx, o = desired[len(self.basins)]
-            score = float(np.mean(o[if_start:])) if role == "interface" else float(np.sum(o))
             self.basins.append(
-                Basin(anchor=seqs_hist_pad[idx].copy(), rho=self.rho_init, best_y=score, last_improve_step=step)
+                Basin(anchor=seqs_hist_pad[idx].copy(), rho=self.rho_init, best_y=float(np.sum(o)), last_improve_step=step)
             )
             self.roles.append(role)
             self.basin_objs.append(o.copy())
@@ -411,19 +442,13 @@ class Portfolio:
             self.roles[k] = role
             if d_move > 1e-6:
                 old_obj = self.basin_objs[k]
-                if role == "interface" and (M - if_start == 1):
-                    better = float(cand_obj[if_start]) < float(old_obj[if_start]) - 1e-6 * max(
-                        float(ref[if_start] - lo[if_start]), 1e-12
-                    )
-                else:
-                    sl = slice(if_start, None) if role == "interface" else slice(None)
-                    better = (
-                        float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref)[:, sl])[0])
-                        < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref)[:, sl])[0]) - 1e-4
-                    )
+                better = (
+                    float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref))[0])
+                    < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref))[0]) - 1e-4
+                )
                 self.basins[k].anchor = cand_seq.copy()
                 self.basin_objs[k] = cand_obj.copy()
-                self.basins[k].best_y = float(np.mean(cand_obj[if_start:])) if role == "interface" else float(np.sum(cand_obj))
+                self.basins[k].best_y = float(np.sum(cand_obj))
                 if better:
                     self.basins[k].n_fail, self.basins[k].last_improve_step = 0, step
                 if d_move >= self.sep_dist:
@@ -446,9 +471,8 @@ class Portfolio:
         lo: np.ndarray | None = None,
         ref: np.ndarray | None = None,
         prev_front_objs: np.ndarray | None = None,
-        sigma_obs_iface: float | None = None,
     ) -> None:
-        """TuRBO trust-region update for scalar (``objs_obs=None``) or M-objective Pareto basins."""
+        """TuRBO / MORBO trust-region update for scalar (``objs_obs=None``) or M-objective Pareto basins."""
         if basin_idx >= len(self.basins) or len(y_obs) == 0:
             return
         b = self.basins[basin_idx]
@@ -460,54 +484,37 @@ class Portfolio:
         else:
             assert lo is not None
             assert ref is not None
-            role = self.roles[basin_idx]
             M = objs_obs.shape[1]
             norm_cand = normalize_objectives(objs_obs, lo, ref)
             norm_cur = normalize_objectives(self.basin_objs[basin_idx][None, :], lo, ref)[0]
-            if role == "interface":
+            scores_cand = _knee_score(norm_cand)
+            hv_gains = np.zeros(len(objs_obs), dtype=np.float64)
+            if prev_front_objs is not None and prev_front_objs.shape[0] > 0:
+                prev_norm = normalize_objectives(prev_front_objs, lo, ref)
                 if M == 2:
-                    sig_if = sigma_obs if sigma_obs_iface is None else sigma_obs_iface
-                    best_slot = int(np.argmin(objs_obs[:, 1]))
-                    improved = float(objs_obs[best_slot, 1]) < float(self.basin_objs[basin_idx][1]) - max(
-                        0.03 * sig_if, 1e-4 * max(float(ref[1] - lo[1]), 1e-12)
-                    )
-                else:
-                    if_scores = _knee_score(norm_cand[:, 1:])
-                    best_slot = int(np.argmin(if_scores))
-                    improved = float(if_scores[best_slot]) < float(_knee_score(norm_cur[None, 1:])[0]) - 1e-3
-            else:
-                scores_cand = _knee_score(norm_cand)
-                best_slot = int(np.argmin(scores_cand))
-                front_gain = False
-                if prev_front_objs is not None and prev_front_objs.shape[0] > 0:
-                    prev_norm = normalize_objectives(prev_front_objs, lo, ref)
-                    cand_p = norm_cand[best_slot]
-                    if M == 2:
-                        ref_unit = np.ones(2, dtype=np.float64)
+                    ref_unit = np.ones(2, dtype=np.float64)
+                    base_hv = hypervolume_2d(prev_norm[pareto_front_indices(prev_norm)], ref_unit)
+                    for i, cand_p in enumerate(norm_cand):
                         aug = np.vstack([prev_norm, cand_p[None, :]])
-                        front_gain = (
-                            hypervolume_2d(aug[pareto_front_indices(aug)], ref_unit)
-                            > hypervolume_2d(prev_norm, ref_unit) + 1e-4
-                        )
-                    else:
-                        front_gain = (
-                            bool(np.all(cand_p < 1.0))
-                            and float(np.min(np.max(prev_norm - cand_p[None, :], axis=1))) > 1e-3
-                        )
-                improved = (
-                    float(scores_cand[best_slot]) < float(_knee_score(norm_cur[None, :])[0]) - 1e-3
-                ) or front_gain
+                        hv_gains[i] = hypervolume_2d(aug[pareto_front_indices(aug)], ref_unit) - base_hv
+                else:
+                    for i, cand_p in enumerate(norm_cand):
+                        if bool(np.all(cand_p < 1.0)):
+                            hv_gains[i] = max(float(np.min(np.max(prev_norm - cand_p[None, :], axis=1))), 0.0)
+            max_gain = float(np.max(hv_gains))
+            if max_gain > (1e-4 if M == 2 else 1e-3):
+                best_slot = int(np.argmax(hv_gains))
+                improved = True
+            else:
+                best_slot = int(np.argmin(scores_cand))
+                improved = float(scores_cand[best_slot]) < float(_knee_score(norm_cur[None, :])[0]) - 1e-3
 
         if improved:
             realized = raw_chem_dist(slot_seqs_pad[best_slot], b.anchor, self.dist_aa, self.free_mask)
             b.anchor = slot_seqs_pad[best_slot].copy()
             if objs_obs is not None:
                 self.basin_objs[basin_idx] = objs_obs[best_slot].copy()
-                b.best_y = (
-                    float(np.mean(objs_obs[best_slot, 1:]))
-                    if self.roles[basin_idx] == "interface"
-                    else float(y_obs[best_slot])
-                )
+                b.best_y = float(np.sum(objs_obs[best_slot]))
             else:
                 b.best_y = float(y_obs[best_slot])
             b.n_fail, b.n_succ, b.last_improve_step, b.tunnel_steps_left = 0, b.n_succ + 1, step, 0
