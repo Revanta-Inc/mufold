@@ -219,7 +219,7 @@ def embed(
     loaded = model.result() if isinstance(model, Pending) else model
     params, _ = partition_params(loaded)
     trunk = run_stage("trunk", executable, params, features, total=settings["recycling_steps"] + 1, unit="recycles")
-    return EmbeddedSystem(prepared, features, trunk, mode, shape.config, padded=padded)
+    return EmbeddedSystem(prepared, features, hpf_jax.to_jax(trunk), mode, shape.config, padded=padded)
 
 
 def prepare(
@@ -499,7 +499,7 @@ def predict(
         unpadded.token_mask,
     )
     if n_tokens > stream_above():
-        trunk = eqx.tree_at(lambda t: t.distogram, trunk, jnp.empty((0,), trunk.distogram.dtype))
+        trunk = eqx.tree_at(lambda t: t.distogram, trunk, jnp.empty((0,), distogram.dtype))
     sampler_cfg: SamplerConfig = settings["sampler"]
     batch_size = min(sampler_cfg.sample_batch_size, settings["num_samples"])
     n_batches = 1 if sampler_cfg.algorithm != "edm" else -(-settings["num_samples"] // max(batch_size, 1))

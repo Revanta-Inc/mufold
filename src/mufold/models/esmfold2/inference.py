@@ -577,7 +577,6 @@ def _run_esmc(
         options=stage_compiler_options(1, tuned=None),
         plan=lambda params, arrs: (lambda _: (params, *arrs),),
         token_count=token_count,
-        materialize_jax=False,
     )
     params, _ = partition_params(esmc.result() if isinstance(esmc, Pending) else esmc)
     states = hpf_jax.to_numpy(run_stage("esmc", lm_fn, params, *lm_args))

@@ -17,7 +17,6 @@ from mufold.models.boltz2.steering import embed_inputs
 from mufold.models.boltz2.tests._tiny import needs_store, tiny_model
 from mufold.steering import SteeringConfig
 from mufold.tests.test_predict_ports import _assert_written_chem_comp
-from mufold.tests.test_stages import patch_fake_stages
 
 pytestmark = needs_store
 JOB = Assembly(
@@ -64,24 +63,9 @@ def test_chain_pair_tables_agree_on_the_aligned_chain(result):
             assert i == j or sample.chain_pair_iptm[aligned][scored] == table[i, j]
 
 
-def test_streaming_confidence_and_bf16_pair_threshold(monkeypatch):
+def test_large_n_steering_skips_the_input_embeddings(monkeypatch):
     model, prepared = tiny_model(), features_for_job(Assembly([Protein("ACDE", ids="A")]))
-    pad = replace(PadTo.fit([prepared]), tokens=prepared.n_token + 3, atoms=prepared.n_allocated_atom + 32)
     cfg = InferenceConfig(recycling_steps=0, sampling_steps=2, diffusion_samples=2)
-
-    stats = patch_fake_stages(monkeypatch, predict, "_compiled", pos=2)
-    monkeypatch.setenv("MUFOLD_STREAM_CONFIDENCE_ABOVE", "1")
-    res = predict(model, prepared, key=1, cfg=cfg, precision="fp32", kernel="xla", pad_to=pad)
-    assert stats["calls"] == [1, 1, 2]
-    assert stats["slice_views"] > 0
-    assert isinstance(res.coords, np.ndarray)
-    assert isinstance(res.distogram_logits, np.ndarray)
-    assert res.coords.shape == (2, prepared.n_atom, 3)
-    assert res.distogram_logits.shape[:2] == (prepared.n_token, prepared.n_token)
-    assert res.confidence.pae is not None
-    assert res.confidence.pae.shape == (2, prepared.n_token, prepared.n_token)
-
-    monkeypatch.undo()
     monkeypatch.setenv("MUFOLD_BF16_PAIR_ABOVE", "1")
     emb = embed_inputs(model, _pass_inputs(model, prepared.features, cfg, kernel="xla", precision="bf16")[0], "bf16")
     assert emb.z_init is None

@@ -104,4 +104,4 @@ def sample(
         return _sample(run, initial, steps, precision)
     initial_fn, advance_fn, decode_fn = _executables(run, initial, steps, precision=precision)
     params, _ = partition_params(run)
-    return decode_fn(params, advance_fn(params, initial_fn(params, initial), steps))
+    return hpf_jax.to_jax(decode_fn(params, advance_fn(params, initial_fn(params, initial), steps)))
