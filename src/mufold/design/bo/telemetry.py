@@ -490,24 +490,16 @@ def _eval_weighted_value_and_grad_with_telemetry(
     wrapped: _TelemetryOutputLoss | None,
     x: jax.Array,
     keys: jax.Array,
-    channel_weights: jax.Array | None,  # float32[B, 2]
     penalty_weights: jax.Array,  # float32[B]
 ) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    """Differentiate each slot's objective plus ``w_penalty`` times its constraint hinges in one backward pass.
-
-    With ``channel_weights`` the objective is ``w_fold * (fold + scalar) + w_iface * interface``.
-    """
+    """Differentiate each slot's objective plus ``w_penalty`` times its constraint hinges in one backward pass."""
     _validate_for_eval(loss, wrapped, require_grad=True)
     slots = jnp.arange(x.shape[0])
 
     def eval_weighted(sequence: jax.Array, k: jax.Array, b: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
         total, raw = _eval_one(loss, wrapped, sequence, k)
         telem = _telemetry_of(raw)
-        weighted = total
-        if channel_weights is not None:
-            weighted = channel_weights[b, 0] * jnp.mean(telem["fold_total"] + telem["scalar_total"])
-            weighted = weighted + channel_weights[b, 1] * jnp.mean(telem["interface_total"])
-        return weighted + penalty_weights[b] * jnp.mean(telem["penalty"]), (total, raw)
+        return total + penalty_weights[b] * jnp.mean(telem["penalty"]), (total, raw)
 
     def _map(fn: Callable[..., Any], xs: tuple[jax.Array, ...]) -> Any:
         return jax.vmap(fn)(xs) if loss.batch_size is None else jax.lax.map(fn, xs, batch_size=loss.batch_size)
@@ -573,7 +565,6 @@ class _BaseStructureTelemetryAdapter:
         x: jax.Array,
         *,
         key: jax.Array,
-        channel_weights: jax.Array | None = None,
         compute_grad: bool | None = None,
         penalty_weights: jax.Array | None = None,
     ) -> TelemetryBatch:
@@ -586,7 +577,6 @@ class _BaseStructureTelemetryAdapter:
                 self.wrapped_terms,
                 x,
                 key,
-                None if channel_weights is None else jnp.asarray(channel_weights, dtype=jnp.float32),
                 jnp.zeros(x.shape[0], dtype=jnp.float32)
                 if penalty_weights is None
                 else jnp.asarray(penalty_weights, dtype=jnp.float32),
@@ -688,18 +678,28 @@ class ScalarLossAdapter:
         if want_grad:
             if self._returns_telemetry is True:
                 return self._call_direct(x, key=key, want_grad=True)
-            if self._returns_telemetry is None:
+            if self._returns_telemetry is None and self._supports_compute_grad:
                 out = self._call_direct(x, key=key, want_grad=True)
                 if isinstance(out, TelemetryBatch):
                     self._returns_telemetry = True
                     return out
                 self._returns_telemetry = False
-            (values, aux), grad = batch_value_and_grad(self.loss, x, key)
-            return TelemetryBatch(
-                total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-                grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
-                aux=hpf_jax.to_numpy(aux),
-            )
+            try:
+                (values, aux), grad = batch_value_and_grad(self.loss, x, key)
+                self._returns_telemetry = False
+                return TelemetryBatch(
+                    total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
+                    grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
+                    aux=hpf_jax.to_numpy(aux),
+                )
+            except (TypeError, ValueError):
+                if self._returns_telemetry is not None:
+                    raise
+                out = self._call_direct(x, key=key, want_grad=True)
+                if isinstance(out, TelemetryBatch):
+                    self._returns_telemetry = True
+                    return out
+                raise
         if isinstance(self.loss, BatchLoss):
             values, aux = _eval_batch_loss(self.loss, x, key)
         else:
@@ -729,11 +729,9 @@ class _BatchConstraintAdapter(ScalarLossAdapter):
         x: jax.Array,
         *,
         key: jax.Array,
-        channel_weights: jax.Array | None = None,
         compute_grad: bool | None = None,
         penalty_weights: jax.Array | None = None,
     ) -> TelemetryBatch:
-        del channel_weights
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
         batch = super().__call__(x, key=key, compute_grad=want_grad and penalty_weights is not None)
         grad, over = batch.grad, batch.total - self.upper
@@ -780,7 +778,6 @@ class _CombinedTelemetryAdapter:
         x: jax.Array,
         *,
         key: jax.Array,
-        channel_weights: jax.Array | None = None,
         compute_grad: bool | None = None,
         penalty_weights: jax.Array | None = None,
     ) -> TelemetryBatch:
@@ -788,10 +785,8 @@ class _CombinedTelemetryAdapter:
         B, L = int(x.shape[0]), int(x.shape[1])
         total = np.zeros((B,), dtype=np.float64)
         per_res = fold_pr = iface_pr = fold_tot = iface_tot = contacts = plddt = mpnn_t = mpnn_lp = grad_acc = None
-        mpnn_w, aux, state_tots, state_prs, state_pos = 0.0, {}, [], [], 0
+        mpnn_w, aux, state_tots, state_prs = 0.0, {}, [], []
         con_values, con_upper, penalty, contacts_borrowed = [], [], np.zeros((B,), dtype=np.float64), False
-        self_has_fold = True if self.structure is None else self.structure.has_fold
-        fold_offset = 1 if self_has_fold else 0
 
         def _acc(cur: np.ndarray | None, val: np.ndarray | None, w: float) -> np.ndarray | None:
             if val is None:
@@ -802,26 +797,8 @@ class _CombinedTelemetryAdapter:
             sub_keys = jax.vmap(lambda k, idx=i: jax.random.fold_in(k, idx))(key)
             is_struct = isinstance(adapter, _STRUCT_ADAPTERS)
             sub_struct: ObjectiveStructure | None = adapter.structure if is_struct else None
-            if isinstance(adapter, _STRUCT_ADAPTERS):
-                n_sub_if = sub_struct.n_interface_states if sub_struct is not None else 1
-                cw = channel_weights
-                if cw is not None:
-                    w_fold = cw[:, 0] if self_has_fold else jnp.zeros((B,), dtype=jnp.float32)
-                    if n_sub_if == 0:
-                        cw_sub = jnp.stack([w_fold, jnp.zeros((B,), dtype=jnp.float32)], axis=1)
-                    elif isinstance(adapter, _BaseStructureTelemetryAdapter):
-                        idx_if = min(fold_offset + state_pos, cw.shape[-1] - 1)
-                        cw_sub = jnp.stack([w_fold, cw[:, idx_if]], axis=1)
-                    else:
-                        end_if = min(fold_offset + state_pos + n_sub_if, cw.shape[-1])
-                        cols = [w_fold] if (sub_struct is None or sub_struct.has_fold) else []
-                        cols.extend(cw[:, c] for c in range(fold_offset + state_pos, end_if))
-                        cw_sub = jnp.stack(cols, axis=1) if cols else cw
-                else:
-                    cw_sub = None
-                batch = adapter(
-                    x, key=sub_keys, channel_weights=cw_sub, compute_grad=want_grad, penalty_weights=penalty_weights
-                )
+            if is_struct:
+                batch = adapter(x, key=sub_keys, compute_grad=want_grad, penalty_weights=penalty_weights)
             elif isinstance(adapter, ScalarLossAdapter):
                 batch = adapter(x, key=sub_keys, compute_grad=want_grad)
             else:
@@ -848,8 +825,6 @@ class _CombinedTelemetryAdapter:
                     )
                 )
                 self._dyn_has_if[i] = has_sub_if
-            if is_struct:
-                state_pos += sub_struct.n_interface_states if sub_struct is not None else (1 if has_sub_if else 0)
             if has_sub_if:
                 if batch.state_interfaces is not None:
                     for s_k in range(batch.state_interfaces.shape[1]):
@@ -885,7 +860,7 @@ class _CombinedTelemetryAdapter:
                     if mpnn_lp is not None and batch.mpnn_log_probs is not None:
                         mpnn_lp = (mpnn_w * mpnn_lp + eff_w * batch.mpnn_log_probs) / max(new_w, 1e-8)
                     mpnn_w = new_w
-            if batch.grad is not None and (channel_weights is None or is_struct):
+            if batch.grad is not None:
                 wg = (w * batch.grad).astype(np.float32)
                 grad_acc = wg if grad_acc is None else grad_acc + wg
 

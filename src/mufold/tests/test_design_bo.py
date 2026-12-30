@@ -689,16 +689,13 @@ def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
     x, keys = inputs(batch=2)
 
     ref_full_vals, _ = loss_full(x, key=keys)
-    (_, _), ref_g_fold = loss_fold.value_and_grad(x, key=keys)
-    (_, _), ref_g_iface = loss_iface.value_and_grad(x, key=keys)
+    (_, _), ref_g_full = loss_full.value_and_grad(x, key=keys)
 
     adapter = StructureTelemetryAdapter(loss_full, with_grad=True)
-    w_ch = jnp.array([[1.0, 0.0], [0.0, 1.0]], dtype=jnp.float32)
-    telem = adapter(x, key=keys, channel_weights=w_ch)
+    telem = adapter(x, key=keys)
     assert telem.grad is not None
     np.testing.assert_allclose(telem.total, np.asarray(ref_full_vals), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(telem.grad[0], np.asarray(ref_g_fold[0]), rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(telem.grad[1], np.asarray(ref_g_iface[1]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(telem.grad, np.asarray(ref_g_full), rtol=1e-5, atol=1e-5)
 
     # Pure Pareto BO (zero gradients) and Grad-Pareto BO (per-slot Fold/Interface gradients).
     for use_g in (False, True):
@@ -720,8 +717,7 @@ def test_pareto_channel_weighted_gradients_and_end_to_end_bo(monkeypatch):
         assert ifaces == sorted(ifaces)
         assert "pareto_hv" in traj[-1]
         if use_g:
-            assert "grad_beta_fold" in traj[-1]
-            assert "grad_beta_iface" in traj[-1]
+            assert "grad_beta" in traj[-1]
 
 
 def test_matern52_rff_matches_exact_kernel():
@@ -920,9 +916,9 @@ def test_telemetry_adapter_rewrap_single_eval_pooled_fallback_and_edge_cases():
         config=_fast_config(),
     )
     assert np.isfinite(res_plain.best_loss)
-    # Step 0 probes once + JIT traces value_and_grad once (= 2); Step 1 reuses compiled JIT (= 0);
+    # Step 0 JIT traces value_and_grad once without a redundant probe (= 1); Step 1 reuses compiled JIT (= 0);
     # Step 2 (final step) runs forward-only without backprop (= +1 Python call for plain callable).
-    assert calls == 3
+    assert calls == 2
 
     # 4) Monomer with pareto=True, use_gradients=True resolves cleanly to "structured" without NaN or grad pollution.
     mono_loss = TinyAdapter(PLDDTLoss() + WithinBinderContact(), evaluation=EvaluationOptions(num_samples=1))
@@ -1443,7 +1439,7 @@ def test_pareto_mpnn_consistency_without_mpnn_field_and_imbalanced_grad(monkeypa
         key=jax.random.key(17),
         pareto=True,
         use_gradients=True,
-        config=_fast_config(grad_channel_split=False, soft_max_frac=0.0, verify_final=False),
+        config=_fast_config(soft_max_frac=0.0, verify_final=False),
     )
     monkeypatch.setattr(bo_optimizer, "_USE_MPNN_FIELD", True)
     assert res.mode == "pareto"
@@ -1514,7 +1510,7 @@ def test_multistate_cross_species_and_off_target_pareto():
         batch_size=4,
         key=jax.random.key(19),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, verify_final=False),
+        config=_fast_config(soft_max_frac=0.0, verify_final=False),
     )
     assert cross_res.mode == "pareto"
     assert len(cross_res.pareto_front) >= 1
@@ -1620,7 +1616,7 @@ def test_review_fix_step0_binder_grad_and_monomer_split_grad():
         batch_size=4,
         key=jax.random.key(5),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, soft_max_frac=0.0, verify_final=False),
+        config=_fast_config(soft_max_frac=0.0, verify_final=False),
     )
     assert res_m.mode == "structured"
     assert np.isfinite(res_m.best_loss)
@@ -1819,7 +1815,7 @@ def test_per_channel_scalar_pareto_and_knee_selector_scale_invariance():
         batch_size=4,
         key=jax.random.key(41),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, verify_final=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_sp.mode == "pareto"
     assert len(res_sp.pareto_front) >= 1
@@ -1961,7 +1957,7 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
         batch_size=4,
         key=jax.random.key(61),
         use_gradients=True,
-        config=_fast_config(grad_channel_split=True, verify_final=False),
+        config=_fast_config(verify_final=False),
     )
     assert res_mix_pr.mode == "pareto"
 
@@ -1980,30 +1976,20 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
     np.testing.assert_allclose(t_para.interface_per_residue.mean(-1), t_para.total, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(t_para.interface_per_residue[:, 1], 0.0, atol=1e-6)
 
-    # 4) Channel-split gradients are nonzero for UnigramExcess, BigramExcess, DistogramCE, and custom scalar losses.
+    # 4) Gradients are nonzero for UnigramExcess, BigramExcess, DistogramCE, and custom scalar losses.
     class CustomScalarLoss(OutputLoss):
         def __call__(self, sequence, output, *, key):
             del output, key
             v = jnp.square(sequence[:, 0]).mean()
             return v, {"custom": v}
 
-    w_fold = jnp.array([[1.0, 0.0], [1.0, 0.0]], dtype=jnp.float32)
     for term in (UnigramExcess(), BigramExcess(), DistogramCE(target=ce_target), CustomScalarLoss()):
         ad = StructureTelemetryAdapter(
             TinyAdapter(term, evaluation=EvaluationOptions(num_samples=1, batch_size=None)), with_grad=True
         )
-        tb = ad(x, key=keys, channel_weights=w_fold)
+        tb = ad(x, key=keys)
         assert tb.grad is not None
         assert float(np.max(np.abs(tb.grad))) > 1e-6
-
-    # Interface-only slot [0, 1] must NOT leak custom scalar gradients into the interface channel.
-    w_iface = jnp.array([[0.0, 1.0], [0.0, 1.0]], dtype=jnp.float32)
-    ad_custom = StructureTelemetryAdapter(
-        TinyAdapter(CustomScalarLoss(), evaluation=EvaluationOptions(num_samples=1, batch_size=None)), with_grad=True
-    )
-    tb_iface = ad_custom(x, key=keys, channel_weights=w_iface)
-    assert tb_iface.grad is not None
-    np.testing.assert_allclose(tb_iface.grad, 0.0, atol=1e-6)
 
 
 def test_pooled_distogram_and_confidence_scored_telemetry():
@@ -2047,7 +2033,7 @@ def test_pooled_distogram_and_confidence_scored_telemetry():
             batch_size=4,
             key=jax.random.key(67),
             use_gradients=True,
-            config=_fast_config(grad_channel_split=True, verify_final=False),
+            config=_fast_config(verify_final=False),
         )
         assert res_p.mode == "pareto"
         assert len(res_p.pareto_front) >= 1

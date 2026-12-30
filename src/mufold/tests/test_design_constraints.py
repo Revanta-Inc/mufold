@@ -322,8 +322,7 @@ def test_gradients_follow_the_objective_and_add_the_penalty_only_where_asked():
 
     # An off-target complex has no objective, so an objective's gradient step must not run its backward pass.
     guard = adapt_objective(ConfidentAdapter(OffTargetIPTM(0.0), evaluation=ONE_SAMPLE), with_grad=True)
-    for channel_weights in (None, jnp.ones((3, 2))):
-        assert guard(x, key=keys, channel_weights=channel_weights).grad is None
+    assert guard(x, key=keys).grad is None
     assert np.abs(guard(x, key=keys, penalty_weights=jnp.ones(3)).grad).max() > 0
 
 

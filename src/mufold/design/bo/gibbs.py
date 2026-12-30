@@ -91,19 +91,9 @@ def build_contact_graph_and_layout(
                 adj_sets[i][j] = max(adj_sets[i].get(j, 0.0), w_ij)
                 adj_sets[j][i] = max(adj_sets[j].get(i, 0.0), w_ij)
 
-    directed_pairs = {
-        (min(int(i), int(neighbors[i, k])), max(int(i), int(neighbors[i, k])))
-        for i in free_idx
-        for k in range(d_max)
-        if nb_weights[i, k] > 0.0
-    }
     for i in range(L):
         if len(adj_sets[i]) > D_adj:
-            items = sorted(
-                adj_sets[i].items(),
-                key=lambda kv: (1 if (min(i, kv[0]), max(i, kv[0])) in directed_pairs else 0, kv[1]),
-                reverse=True,
-            )
+            items = sorted(adj_sets[i].items(), key=lambda kv: kv[1], reverse=True)
             adj_sets[i] = dict(items[:D_adj])
             for dropped, _ in items[D_adj:]:
                 adj_sets[dropped].pop(i, None)

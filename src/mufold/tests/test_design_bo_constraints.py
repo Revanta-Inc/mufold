@@ -687,7 +687,7 @@ def test_pooled_constraints_run_with_split_gradients():
         n_steps=5,
         key=jax.random.key(0),
         use_gradients=True,
-        config=_fast(grad_channel_split=True, verify_final=True),
+        config=_fast(verify_final=True),
     )
     assert result.mode == "pareto"
     assert result.constraint_names == ("BinderTargetContact", "OffTargetIPTM")
