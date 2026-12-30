@@ -420,7 +420,11 @@ class OutputConstraint(_NestedOutputLoss):
     def constraint_spec(
         self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
     ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
-        if has_constraint_spec(self.term) and isinstance(self.upper, (int, float, np.number)) and float(self.upper) >= 0.0:
+        if (
+            has_constraint_spec(self.term)
+            and isinstance(self.upper, (int, float, np.number))
+            and float(self.upper) >= 0.0
+        ):
             # relu(raw - inner) <= upper exactly when raw <= inner + upper, for upper >= 0.
             raw, inner, metrics = self.term.constraint_spec(sequence, output, key=key)
             return raw, inner + self.upper, metrics

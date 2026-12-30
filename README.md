@@ -70,7 +70,7 @@ mufold/complex/
   a0001_pae.npz ... a0003_pae.npz    # PAE, PDE, token/atom pLDDT ([0, 1]), and token-to-chain mappings
 ```
 
-Supported `--model` specs include `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI default if `-m` is omitted), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
+Supported `--model` specs include `esmfold2:fast`, `esmfold2`, `boltz2` (the CLI default if `-m` is omitted), `opendde`, `opendde:abag`, `opendde2`, `opendde2:co`, `mol1`, `promera`, `promera2`, and the experimental ESMFold2 variants (`mufold predict --help`). See the [CLI reference](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/cli/README.md) for all flags and output schemas.
 
 ### Co-folding in Python
 
@@ -102,7 +102,7 @@ Exiting the `with` block unloads the model weights and frees device memory autom
 
 `result.ranking` orders sample indices best-first, so `result.samples()[result.best]` gives the top `Sample` with its `AtomArray` in `best.atoms` (call `best.atoms.to_biotite()` for Biotite interop) and per-chain pLDDT (`[0, 1]`) in `best.chain_plddt`. `write_prediction` writes `manifest.json` plus ranked `sample_<rank>.cif`, `.json`, and `.npz` files (pass `binary=True` for `.bcif`). You can also build inputs straight from UniProt or RCSB PDB: `Protein.from_uniprot("P0CG48", residues="1-76")`, `Protein.from_pdb("1UBQ", chain="A", residues="1-70")`, or `Assembly.from_pdb("4HHB", chains=("A", "B"))`.
 
-To add MSAs, call `fetch_msas(job)` (cached on disk by default; pass `cache=False` to disable, or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, `simplefold2`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for the embed-then-unload pattern on memory-constrained machines). `alphafold2` is protein-only and predicts one structure per call. `bioemu2` samples protein-only conformational ensembles without confidence scores.
+To add MSAs, call `fetch_msas(job)` (cached on disk by default; pass `cache=False` to disable, or pass `unpaired_msa=...`). To run the same `Assembly` through another co-folder, swap in `boltz2`, `opendde`, `promera`, `promera2`, `simplefold2`, or `esmfold2` (see the [ESMFold2 guide](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/esmfold2/README.md) for the embed-then-unload pattern on memory-constrained machines). `alphafold2` is protein-only and predicts one structure per call. `bioemu2` samples protein-only conformational ensembles without confidence scores.
 
 Shared prediction options across the diffusion folding ports:
 
@@ -127,6 +127,7 @@ Each model package has its own README with capability matrices, checkpoint varia
 | [`mufold.models.opendde`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/opendde/README.md) | Proteins, DNA/RNA, ligands, templates, RNA MSAs, Ab/Ag & v2 co-folding checkpoints, distance constraints, standalone TFG sampler, steering, design | Apache-2.0 (v1) / OpenDDE-v2 Community (v2) | [aurekaresearch/OpenDDE](https://github.com/aurekaresearch/OpenDDE) |
 | [`mufold.models.mol1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/mol1/README.md) | Proteins, DNA/RNA, ligands, templates, RNA MSAs, PairMixer architecture, steering, design | Apache-2.0 | [molence/Mol-1](https://github.com/molence/Mol-1) |
 | [`mufold.models.promera`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/promera/README.md) | Proteins, DNA/RNA, ligands, RNA MSAs, taxonomy/epitope/distance conditioning, steering, design | MIT | [bjing2016/promera](https://github.com/bjing2016/promera) |
+| [`mufold.models.promera2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/promera2/README.md) | Proteins, DNA/RNA, ligands, RNA MSAs on frozen ESM-C 6B, 3D RoPE diffusion, PAE-only confidence (no pLDDT/PDE), steering, design | MIT | [DivergenceLabs/promera2](https://github.com/DivergenceLabs/promera2) |
 | [`mufold.models.alphafold2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/alphafold2/README.md) | Protein monomers & Multimer v3 (cyclic supported), templates, DeepMind & ColabFold execution profiles | CC-BY-4.0 | [google-deepmind/alphafold](https://github.com/google-deepmind/alphafold) |
 | [`mufold.models.protenix2`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/protenix2/README.md) | Proteins, DNA/RNA, ligands, templates, RNA MSAs, steering, design *(not hosted publicly; requires authorized private checkpoint)* | Proprietary / restricted | [bytedance/Protenix](https://github.com/bytedance/Protenix) |
 

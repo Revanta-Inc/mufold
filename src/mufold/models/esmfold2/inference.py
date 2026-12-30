@@ -57,6 +57,7 @@ from mufold.nn.atoms import token_atom_table
 from mufold.nn.precision import Precision, bf16_pair_carry, large_n_above, resolve_precision
 from mufold.nn.recycling import resolve_recycling_steps
 from mufold.nn.stages import (
+    StageCache,
     call_consuming,
     offload_distogram,
     partition_params,
@@ -546,6 +547,44 @@ def _prepare_lm_args(
     return (lm_ids, jnp.asarray(padded.lm_sequence_id), jnp.asarray(token_lm_index), soft_tokens)
 
 
+def _run_esmc(
+    esmc: Pending[EsmcModel] | EsmcModel,
+    lm_args: tuple[Any, ...],
+    precision: Precision,
+    *,
+    cache: StageCache,
+    token_count: int,
+) -> np.ndarray:
+    """Hidden states for one job's ESM-C arguments, on the host. Compiles while a pending `esmc` still streams."""
+    target = esmc.shape if isinstance(esmc, Pending) else esmc
+    if not isinstance(target, EsmcModel):
+        raise TypeError("esmc must be an EsmcModel or a Pending[EsmcModel]")
+
+    def bind_lm(static: EsmcModel, _: Mapping[str, Any]) -> tuple[Callable[..., Any]]:
+        def esmc_stage(params: Any, ids: Any, seq_id: Any, tok_idx: Any, soft: Any) -> Any:
+            return lm_hidden_states(
+                eqx.combine(params, static), ids, seq_id, tok_idx, soft_tokens=soft, precision=precision
+            )
+
+        return (esmc_stage,)
+
+    (lm_fn,) = staged_executables(
+        cache,
+        target,
+        lm_args,
+        {"precision": precision},
+        bind=bind_lm,
+        options=stage_compiler_options(1, tuned=None),
+        plan=lambda params, arrs: (lambda _: (params, *arrs),),
+        token_count=token_count,
+        materialize_jax=False,
+    )
+    params, _ = partition_params(esmc.result() if isinstance(esmc, Pending) else esmc)
+    states = hpf_jax.to_numpy(run_stage("esmc", lm_fn, params, *lm_args))
+    release_device_weights(params, n_tokens=token_count)
+    return states
+
+
 def embed(
     esmc: Pending[EsmcModel] | EsmcModel,
     job: Assembly | JobFeatures,
@@ -574,34 +613,9 @@ def embed(
         soft_rows=soft_rows,
         soft_probs=soft_probs,
     )
-    loading = isinstance(esmc, Pending)
-    target = esmc.shape if loading else esmc
-    if not isinstance(target, EsmcModel):
-        raise TypeError("esmc must be an EsmcModel or a Pending[EsmcModel]")
-
-    def bind_lm(static: EsmcModel, _: Mapping[str, Any]) -> tuple[Callable[..., Any]]:
-        def esmc_stage(params: Any, ids: Any, seq_id: Any, tok_idx: Any, soft: Any) -> Any:
-            return lm_hidden_states(
-                eqx.combine(params, static), ids, seq_id, tok_idx, soft_tokens=soft, precision=resolved_precision
-            )
-
-        return (esmc_stage,)
-
-    (lm_fn,) = staged_executables(
-        compilation_cache,
-        target,
-        lm_args,
-        {"precision": resolved_precision},
-        bind=bind_lm,
-        options=stage_compiler_options(1, tuned=None),
-        plan=lambda params, arrs: (lambda _: (params, *arrs),),
-        token_count=resolved_job.n_allocated_token,
+    return _run_esmc(
+        esmc, lm_args, resolved_precision, cache=compilation_cache, token_count=resolved_job.n_allocated_token
     )
-    loaded_esmc = esmc.result() if loading else esmc
-    params, _ = partition_params(loaded_esmc)
-    states = hpf_jax.to_numpy(run_stage("esmc", lm_fn, params, *lm_args))
-    release_device_weights(params, n_tokens=resolved_job.n_allocated_token)
-    return states
 
 
 def _prepare(

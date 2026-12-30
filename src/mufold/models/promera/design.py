@@ -100,9 +100,25 @@ class PromeraDesignLoss(StructureDesignLoss):
             ),
         )
 
+    def _trunk_inputs(self, sequence: jax.Array) -> dict[str, Any]:
+        """Extra `pairformer_forward` arguments."""
+        del sequence
+        return {}
+
+    def _score_context(self, f: dict, trunk: Any) -> Any:
+        return self.model.structure_module.score_model.context(
+            f, trunk.s_inputs, trunk.s, trunk.z, trunk.relpos, self.num_samples
+        )
+
+    def _confidence(self, f: dict, trunk: Any, coordinates: jax.Array | None) -> dict[str, jax.Array]:
+        return self.model.sm_confidence_module(
+            f, trunk, coordinates, kernel=self.kernel, remat=self.remat, padded=False
+        )
+
     def trunk(self, sequence: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutputs]:
         geometry, msa = jax.random.split(key)
         f = self.features(sequence, key=geometry if self.augment_geometry else None)
+        extra = self._trunk_inputs(sequence)
         with autocast(precision_dtype(self.trunk_precision)):
             trunk = self.model.pairformer_forward(
                 f,
@@ -112,6 +128,7 @@ class PromeraDesignLoss(StructureDesignLoss):
                 stop_recycling_gradient=self.stop_recycling_gradient,
                 remat=self.remat,
                 padded=False,  # design features have no padding tokens
+                **extra,
             )
         if self.trunk_precision != "fp32":
             trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)
@@ -119,13 +136,10 @@ class PromeraDesignLoss(StructureDesignLoss):
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
         f, trunk = self.gradients.sampling_inputs(state)
-        ctx = self.model.structure_module.score_model.context(
-            f, trunk.s_inputs, trunk.s, trunk.z, trunk.relpos, self.num_samples
-        )
         coords = sample_diffusion(
             self.model.structure_module,
             f,
-            ctx,
+            self._score_context(f, trunk),
             self.diffusion,
             num_samples=self.num_samples,
             num_steps=self.sampling_steps,
@@ -162,21 +176,22 @@ class PromeraDesignLoss(StructureDesignLoss):
                 else None
             ),
         )
-        if not requirements.structure:
-            return output
-        if coordinates is None:
-            raise ValueError("structure outputs require sampled coordinates")
-        coords = self.gradients.coordinates(coordinates)
-        n_res = f["restype"].shape[0]
-        backbone_mask = jnp.broadcast_to(~self.features.ligand_tokens[:, None], (n_res, 4))
-        backbone = jnp.where(backbone_mask[..., None], coords[f["backbone_indices"]], 0)
-        output = eqx.tree_at(
-            lambda o: (o.structure_coordinates, o.structure_mask, o.backbone_coordinates, o.backbone_mask),
-            output,
-            (coords, f["atom_pad_mask"], backbone, backbone_mask),
-            is_leaf=lambda x: x is None,
-        )
+        coords = None
+        if self._needs_coordinates(requirements):
+            if coordinates is None:
+                raise ValueError("structure outputs require sampled coordinates")
+            coords = self.gradients.coordinates(coordinates)
+            n_res = f["restype"].shape[0]
+            backbone_mask = jnp.broadcast_to(~self.features.ligand_tokens[:, None], (n_res, 4))
+            backbone = jnp.where(backbone_mask[..., None], coords[f["backbone_indices"]], 0)
+            output = eqx.tree_at(
+                lambda o: (o.structure_coordinates, o.structure_mask, o.backbone_coordinates, o.backbone_mask),
+                output,
+                (coords, f["atom_pad_mask"], backbone, backbone_mask),
+                is_leaf=lambda x: x is None,
+            )
         if requirements.sidechain_context:
+            assert coords is not None
             output = eqx.tree_at(
                 lambda o: o.sidechain_context,
                 output,
@@ -187,13 +202,11 @@ class PromeraDesignLoss(StructureDesignLoss):
             )
         if requirements.confidence:
             with autocast(precision_dtype(self.trunk_precision)):
-                conf = self.model.sm_confidence_module(
-                    f, trunk, coords, kernel=self.kernel, remat=self.remat, padded=False
-                )
+                conf = self._confidence(f, trunk, coords)
             output = eqx.tree_at(
                 lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
                 output,
-                (conf["plddt"], conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5)),
+                (conf.get("plddt"), conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5)),
                 is_leaf=lambda x: x is None,
             )
         return output

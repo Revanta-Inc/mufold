@@ -28,20 +28,12 @@ __all__ = [
     "resolve_components",
 ]
 
-CAPABILITIES = InputCapabilities(
-    smiles=True,
-    templates=True,
-    cyclic=True,
-    rna_msa=True,
-    dna_letters="".join(DNA_ONE_TO_CCD),
-    rna_letters="".join(RNA_ONE_TO_CCD),
-)
-
 _SEQUENCE_TABLES: dict[str, dict[str, str]] = {
     "protein": PROTEIN_ONE_TO_CCD,
     "dna": DNA_ONE_TO_CCD,
     "rna": RNA_ONE_TO_CCD,
 }
+CAPABILITIES = InputCapabilities(smiles=True, templates=True, cyclic=True, rna_msa=True, letters=_SEQUENCE_TABLES)
 _SEQUENCE_CODES = {
     code: (mol_type, letter) for mol_type, table in _SEQUENCE_TABLES.items() for letter, code in table.items()
 }

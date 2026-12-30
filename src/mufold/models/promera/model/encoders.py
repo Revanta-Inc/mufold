@@ -127,6 +127,7 @@ class AtomAttentionEncoder(eqx.Module):
     atoms_per_window_queries: int = eqx.field(static=True)
     atoms_per_window_keys: int = eqx.field(static=True)
     structure_prediction: bool = eqx.field(static=True)
+    _transformer = AtomTransformer
 
     def __init__(
         self,
@@ -174,7 +175,7 @@ class AtomAttentionEncoder(eqx.Module):
             )
         else:
             self.c_to_p_trans_k = self.c_to_p_trans_q = self.p_mlp = None
-        self.atom_encoder = AtomTransformer(
+        self.atom_encoder = self._transformer(
             atoms_per_window_queries,
             atoms_per_window_keys,
             dim=atom_s,
@@ -217,14 +218,13 @@ class AtomAttentionEncoder(eqx.Module):
                 p = p + self.embed_atompair_mask(v) * v
 
             if self.structure_prediction:
-                assert s_trunk is not None
                 assert z is not None
-                assert self.s_to_c_trans is not None
                 assert self.z_to_p_trans is not None
                 assert p is not None
-                c = c + broadcast_to_atoms(
-                    _run(self.s_to_c_trans, s_trunk.astype(jnp.float32)), feats["atom_to_token"], feats["atom_pad_mask"]
-                )
+                if self.s_to_c_trans is not None:
+                    assert s_trunk is not None
+                    s_to_c = _run(self.s_to_c_trans, s_trunk.astype(jnp.float32))
+                    c = c + broadcast_to_atoms(s_to_c, feats["atom_to_token"], feats["atom_pad_mask"])
                 # A masked gather avoids materializing wide one-hot matrices for the contraction.
                 z_to_p = _run(self.z_to_p_trans, z.astype(jnp.float32))
                 tok = feats["atom_to_token"]
@@ -305,6 +305,7 @@ class AtomAttentionDecoder(eqx.Module):
     a_to_q_trans: Linear
     atom_decoder: AtomTransformer
     atom_feat_to_atom_pos_update: list  # nn.Sequential(LayerNorm, LinearNoBias)
+    _transformer = AtomTransformer
 
     def __init__(
         self,
@@ -320,7 +321,7 @@ class AtomAttentionDecoder(eqx.Module):
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
         self.a_to_q_trans = linear(2 * token_s, atom_s, k1, init="final")
-        self.atom_decoder = AtomTransformer(
+        self.atom_decoder = self._transformer(
             attn_window_queries,
             attn_window_keys,
             dim=atom_s,

@@ -26,6 +26,8 @@ class PairformerConfig:
     pairwise_head_width: int = 32
     pairwise_num_heads: int = 4
     no_update_s: bool = False
+    triangle_attention: bool = True
+    packed_transition: bool = False  # the checkpoint stores `fc12`, not `fc1` and `fc2`
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class MSAConfig:
     msa_blocks: int = 4
     pairwise_head_width: int = 32
     pairwise_num_heads: int = 4
+    triangle_attention: bool = True
 
 
 @dataclass(frozen=True)

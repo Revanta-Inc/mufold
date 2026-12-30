@@ -1,5 +1,4 @@
 import json
-import re
 
 import numpy as np
 import pytest
@@ -14,6 +13,7 @@ from mufold.models.nesso1.inference import predict
 from mufold.models.nesso1.tests._fixtures import load_fixture
 from mufold.weights import repo_path
 
+pytestmark = pytest.mark.usefixtures("any_letters")
 STORE = repo_path("nesso", "nesso_ccd.npz")
 
 needs_store = pytest.mark.skipif(
@@ -36,9 +36,8 @@ def job_from_schema(schema: dict, esm: dict[str, np.ndarray]) -> tuple[Assembly,
         ((kind, block),) = item.items()
         ids = block["id"]
         if kind == "protein":
-            sequence = re.sub("[BZ]", "X", block["sequence"])  # unknown residues in the reference too
-            entries.append(Protein(sequence, ids=ids))
-            esm_by_seq[sequence] = esm[ids if isinstance(ids, str) else ids[0]]
+            entries.append(Protein(block["sequence"], ids=ids))
+            esm_by_seq[block["sequence"]] = esm[ids if isinstance(ids, str) else ids[0]]
         else:
             entries.append(Ligand(block.get("ccd"), smiles=block.get("smiles"), ids=ids))
     binder = next((p["affinity"]["binder"] for p in schema.get("properties", ())), None)

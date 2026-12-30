@@ -1,5 +1,7 @@
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from itertools import combinations
+from typing import Any
 
 import numpy as np
 from scipy.special import expit
@@ -53,8 +55,8 @@ class Summary:
         }
 
 
-def rank_samples(summaries: "list[Summary] | tuple[Summary, ...]") -> np.ndarray:
-    """Sample indices, best first; ties keep sample order."""
+def rank_samples(summaries: Iterable[Any]) -> np.ndarray:
+    """Sample indices by `ranking_score`, best first; ties keep sample order."""
     return np.argsort(-np.asarray([s.ranking_score for s in summaries], np.float64), kind="stable")
 
 
@@ -94,6 +96,26 @@ def compute_ipsae(
     }
 
 
+def pae_scores(
+    pae: np.ndarray, asym_id: np.ndarray, frame_mask: np.ndarray, *, ptm_arr: np.ndarray, pair_ptm_arr: np.ndarray
+) -> dict[str, Any]:
+    """The PAE-derived fields of a `Summary`."""
+    asym_id = np.asarray(asym_id)
+    frame_mask = np.asarray(frame_mask, dtype=bool)
+    tm = (ptm_arr, pair_ptm_arr)
+    chains = {str(i): asym_id == i for i in np.unique(asym_id)}
+    pairs = {(a, b): chains[a] | chains[b] for a, b in combinations(chains, 2)}
+    return {
+        "ptm": compute_ptm(tm, frame_mask),
+        "iptm": compute_iptm(tm, frame_mask, asym_id) if pairs else None,
+        "chain_ptm": {c: compute_ptm(tm, frame_mask, sel) for c, sel in chains.items() if frame_mask[sel].any()},
+        "chain_pair_iptm": {
+            pair: compute_iptm(tm, frame_mask, asym_id, sel) for pair, sel in pairs.items() if frame_mask[sel].any()
+        },
+        "chain_pair_ipsae": compute_ipsae(pae, asym_id, frame_mask),
+    }
+
+
 def summarize_sample(
     pae: np.ndarray,
     plddt: np.ndarray,
@@ -107,20 +129,10 @@ def summarize_sample(
     pair_ptm_arr: np.ndarray,
 ) -> Summary:
     asym_id = np.asarray(asym_id)
-    frame_mask = np.asarray(frame_mask, dtype=bool)
-    tm = (ptm_arr, pair_ptm_arr)
-    chains = {str(i): asym_id == i for i in np.unique(asym_id)}
-    pairs = {(a, b): chains[a] | chains[b] for a, b in combinations(chains, 2)}
     return Summary(
+        **pae_scores(pae, asym_id, frame_mask, ptm_arr=ptm_arr, pair_ptm_arr=pair_ptm_arr),
         plddt=float(plddt.mean()),
-        ptm=compute_ptm(tm, frame_mask),
-        iptm=compute_iptm(tm, frame_mask, asym_id) if pairs else None,
-        chain_plddt={chain: float(plddt[sel].mean()) for chain, sel in chains.items()},
-        chain_ptm={chain: compute_ptm(tm, frame_mask, sel) for chain, sel in chains.items() if frame_mask[sel].any()},
-        chain_pair_iptm={
-            pair: compute_iptm(tm, frame_mask, asym_id, sel) for pair, sel in pairs.items() if frame_mask[sel].any()
-        },
-        chain_pair_ipsae=compute_ipsae(pae, asym_id, frame_mask),
+        chain_plddt={str(i): float(plddt[asym_id == i].mean()) for i in np.unique(asym_id)},
         contacts=compute_contact_stats(contact_logits, pred_dist, asym_id),
         msa_depth=dict(msa_depth or {}),
     )
