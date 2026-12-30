@@ -1785,7 +1785,6 @@ def test_review_fix_tmax_cap_compaction_and_pareto_layer2_verify():
         pred_tot_raw_tr=tot,
         pred_std_raw_tr=np.full(4, 0.1),
         sigma_obs_tot=0.1,
-        ell_scout=1.0,
         h_ch_mean=[np.zeros((runner.L_pad, 20), dtype=np.float32), np.zeros((runner.L_pad, 20), dtype=np.float32)],
         sigma_obs_iface=0.1,
     )

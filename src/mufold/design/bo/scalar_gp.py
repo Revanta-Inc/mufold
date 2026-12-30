@@ -163,7 +163,6 @@ def fit_and_sample_scalar_gp(
     asinh_kappa: float = 1.5,
     lml_steps: int = 8,
     lml_lr: float = 0.08,
-    energy_weight: float = 1.0,
 ) -> ScalarGPPosterior:
     """Fit warped scalar GP and emit posterior mean (slot 0) + ``B - 1`` Matheron draws."""
     T_max = seqs_pad.shape[0]
@@ -192,7 +191,7 @@ def fit_and_sample_scalar_gp(
     obs_noise_raw = scale * float(np.sqrt(sind * sind + skey * skey))
 
     U_tr = basis.phi1[np.asarray(seqs_pad, dtype=np.int32)[:T]] * fm_np[None, :, None]
-    eff_scale = float(scale * energy_weight)
+    eff_scale = float(scale)
     H_slots = np.zeros((B, L_pad, 20), dtype=np.float32)
     alpha_mat_slots = np.zeros((B, T_max), dtype=np.float32)
     rff_W_aa_slots = np.zeros((B, L_pad, 20, n_rff), dtype=np.float32)

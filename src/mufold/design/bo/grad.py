@@ -39,10 +39,8 @@ class BasinGradFit:
     g_bar_cal: np.ndarray  # float32[L, 20]
     alpha_cal: np.ndarray  # float64[T]
     beta: float
-    c0: float
     r_loo: float
     t_eff: float
-    sigma_res: float
 
 
 @dataclass
@@ -116,10 +114,8 @@ def _fit_single_basin_grad(
             np.zeros((L, 20), np.float32),
             alpha_cal,
             0.0,
-            float(np.dot(alpha_cal, y_struct_hist)),
             0.0,
             t_eff,
-            max(float(np.std(y_struct_hist)), 1e-12),
         )
 
     r_loo, beta = 0.0, float(np.clip(beta_prior, 0.0, beta_max))
@@ -152,19 +148,13 @@ def _fit_single_basin_grad(
                 prior_target = beta_prior * float(np.exp(-max(t_eff - 2.0, 0.0) / 8.0))
                 beta = float(np.clip((s_sy + shrink * prior_target) / (s_ss + shrink), 0.0, beta_max))
 
-    s_loc = np.sum(g_bar_loc[i_idx, seqs_hist], axis=1)
-    c0 = float(np.dot(alpha_cal, y_struct_hist) - beta * np.dot(alpha_cal, s_loc))
-    res = y_struct_hist - (c0 + beta * s_loc)
-    sigma_res = float(np.sqrt(max(float(np.dot(alpha_cal, res * res)), 1e-18)))
     return BasinGradFit(
         g_bar_loc.astype(np.float32),
         g_bar_cal.astype(np.float32),
         alpha_cal,
         beta,
-        c0,
         r_loo,
         t_eff,
-        sigma_res,
     )
 
 
@@ -391,16 +381,13 @@ class SoftSimplexContinuation:
         self.init_soft_y = np.full(self.K, float("inf"), dtype=np.float64)
         self.soft_stall = np.zeros(self.K, dtype=np.int32)
         self.sharpen_active = np.zeros(self.K, dtype=bool)
-        self.sharpen_steps = np.zeros(self.K, dtype=np.int32)
         self.sharpen_conc_hist: list[list[float]] = [[] for _ in range(self.K)]
         self.last_probe_step = np.full(self.K, -100, dtype=np.int32)
-        self.disc_n = np.zeros(self.K, dtype=np.int32)
         self.disc_best_y = np.full(self.K, float("inf"), dtype=np.float64)
         self.last_disc_track, self.best_disc_overall, self.disc_stall = 0, float("inf"), 0
         self.rounding_gap, self._obs_ys = float("inf"), []
         self._hermite_win: list[tuple[float, float, float]] = []
         self.uphill_streak, self.r_soft = 0, 0.0
-        self.aborted, self.handoff_ready = False, False
 
     def _loss_scale(self) -> float:
         if len(self._obs_ys) < 2:
@@ -447,11 +434,12 @@ class SoftSimplexContinuation:
                     pos_f = int(ambig[(attempt * 2 + j) % len(free_idx)])
                     alt[free_idx[pos_f]] = int(order_aa[pos_f, 1])
             else:
-                p_f = np.maximum(np.where(self.allowed_mask[None, :], p_L20[free_idx], 0.0), 0.0)
+                allowed_idx = np.flatnonzero(self.allowed_mask)
+                p_f = np.maximum(p_L20[free_idx][:, allowed_idx], 0.0)
                 p_f /= np.maximum(np.sum(p_f, axis=-1, keepdims=True), 1e-12)
-                alt[free_idx] = np.argmax(np.cumsum(p_f, axis=-1) >= rng.random((len(free_idx), 1)), axis=-1).astype(
-                    np.int32
-                )
+                u = rng.random((len(free_idx), 1))
+                picks = np.minimum(np.sum(u >= np.cumsum(p_f, axis=-1), axis=-1), len(allowed_idx) - 1)
+                alt[free_idx] = allowed_idx[picks].astype(np.int32)
             if not has_seen_fn(alt):
                 return alt
         return cand
@@ -507,7 +495,6 @@ class SoftSimplexContinuation:
             self.init_soft_y = y_s.copy()
         if y_disc is not None and np.isfinite(y_disc):
             kd = self.last_disc_track % self.K
-            self.disc_n[kd] += 1
             self.disc_best_y[kd] = min(self.disc_best_y[kd], float(y_disc))
             if float(y_disc) < self.best_disc_overall - 0.02 * ys_sc:
                 self.best_disc_overall, self.disc_stall = float(y_disc), 0
@@ -543,11 +530,9 @@ class SoftSimplexContinuation:
                 (self.r_soft < -0.25 and bool(np.all(self.soft_stall >= 2)))
                 or (self.uphill_streak >= 3 and self.r_soft < 0.0)
             ):
-                self.aborted = True
                 return False
 
         if len(self._hermite_win) >= 4 and step_idx >= 4 and self.r_soft < 0.05 and bool(np.all(self.soft_stall >= 3)):
-            self.aborted = True
             return False
 
         min_soft = float(np.min(self.best_soft_y))
@@ -600,7 +585,6 @@ class SoftSimplexContinuation:
                 sc = base_sc + (0.03 * gap_boost if concs[k] < 0.85 else 0.0)
                 if concs[k] >= 0.92:
                     sc = min(sc, 1.06)
-                self.sharpen_steps[k] += 1
             else:
                 lr, sc = self.soft_stepsize, 1.0
 
@@ -636,7 +620,6 @@ class SoftSimplexContinuation:
             and self.disc_stall >= 4
             and float(np.max(post_concs)) < 0.75
         ):
-            self.handoff_ready = True
             return False
         if (step_idx + 1) >= self.min_soft_steps:
             near = self.best_soft_y <= min_soft + 0.25 * ys_sc
@@ -648,7 +631,6 @@ class SoftSimplexContinuation:
                 and self.rounding_gap <= 0.10 * ys_sc
                 and (best_conc >= 0.75 or bool(np.all(self.soft_stall >= 2)))
             ):
-                self.handoff_ready = True
                 return False
         return True
 

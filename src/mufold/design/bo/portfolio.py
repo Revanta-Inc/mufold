@@ -103,18 +103,19 @@ def pareto_front_indices(objs: np.ndarray) -> np.ndarray:
     n = arr.shape[0]
     if n == 0:
         return np.empty((0,), dtype=np.int32)
+    tol = 1e-12 * np.maximum(np.ptp(arr, axis=0), 1e-300)
     if arr.shape[1] == 2:
         front: list[int] = []
         best_y = float("inf")
         for idx in np.lexsort((arr[:, 1], arr[:, 0])):
-            if float(arr[idx, 1]) < best_y - 1e-12:
+            if float(arr[idx, 1]) < best_y - float(tol[1]):
                 front.append(int(idx))
                 best_y = float(arr[idx, 1])
         return np.asarray(front, dtype=np.int32)
 
     is_dom = np.zeros(n, dtype=bool)
     for i in range(n):
-        if not is_dom[i] and np.any(np.all(arr <= arr[i] + 1e-12, axis=1) & np.any(arr < arr[i] - 1e-12, axis=1)):
+        if not is_dom[i] and np.any(np.all(arr <= arr[i] + tol, axis=1) & np.any(arr < arr[i] - tol, axis=1)):
             is_dom[i] = True
     keep = np.flatnonzero(~is_dom)
     return keep[np.argsort(arr[keep, 0])].astype(np.int32)
@@ -161,7 +162,7 @@ def utopia_distance(objs: np.ndarray, lo: np.ndarray, ref: np.ndarray) -> np.nda
 
 
 def _knee_score(norm_objs: np.ndarray) -> np.ndarray:
-    return np.max(norm_objs, axis=-1) + 0.05 * np.sum(norm_objs, axis=-1)
+    return np.max(norm_objs, axis=-1) + 0.05 * np.mean(norm_objs, axis=-1)
 
 
 def sample_pareto_slot_weights(
@@ -321,8 +322,10 @@ class Portfolio:
         step: int,
         *,
         bounds: tuple[np.ndarray, np.ndarray] | None = None,
+        bridge_idx: int | None = None,
+        has_fold: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Refresh the M-D Pareto frontier and synchronize ``[knee, interface, diverse]`` basin anchors.
+        """Refresh the M-D Pareto frontier and synchronize ``[knee, interface, diverse|bridge]`` basin anchors.
 
         ``bounds`` gives the ``(lo, ref)`` normalization when ``objs_hist`` holds constrained merits.
         """
@@ -344,7 +347,10 @@ class Portfolio:
         knee_pos = int(np.argmin(_knee_score(front_norm)))
         knee_idx, knee_obj = int(front_idx[knee_pos]), front_objs[knee_pos]
 
-        order_if = np.argsort(front_objs[:, 1] if M == 2 else _knee_score(front_norm[:, 1:]))
+        if_start = 1 if (has_fold and M >= 2) else 0
+        order_if = np.argsort(
+            front_objs[:, if_start] if (M - if_start == 1) else _knee_score(front_norm[:, if_start:])
+        )
         iface_pos = int(
             order_if[1] if (int(front_idx[order_if[0]]) == knee_idx and len(front_idx) >= 2) else order_if[0]
         )
@@ -353,26 +359,41 @@ class Portfolio:
         desired: list[tuple[str, int, np.ndarray]] = [("knee", knee_idx, knee_obj)]
         if self.K_max >= 2:
             desired.append(("interface", iface_idx, iface_obj))
-        if self.K_max >= 3 and len(front_idx) >= 3:
-            cands = [(pos_f, int(idx)) for pos_f, idx in enumerate(front_idx) if int(idx) not in (knee_idx, iface_idx)]
-            if cands:
-                best_pos_f, div_idx = max(
-                    cands,
-                    key=lambda item: min(
-                        norm_chem_dist(seqs_hist_pad[item[1]], seqs_hist_pad[knee_idx], self.dist_aa, self.free_mask),
-                        norm_chem_dist(seqs_hist_pad[item[1]], seqs_hist_pad[iface_idx], self.dist_aa, self.free_mask),
-                    ),
-                )
-                desired.append(("diverse", div_idx, front_objs[best_pos_f]))
+        if self.K_max >= 3:
+            if bridge_idx is not None:
+                b_hash = seq_hash_pair(seqs_hist_pad[bridge_idx], self.L)
+                b_obj = np.mean(objs_hist[by_hash[b_hash]], axis=0)
+                desired.append(("bridge", int(bridge_idx), b_obj))
+            elif len(front_idx) >= 3:
+                cands = [
+                    (pos_f, int(idx)) for pos_f, idx in enumerate(front_idx) if int(idx) not in (knee_idx, iface_idx)
+                ]
+                if cands:
+                    best_pos_f, div_idx = max(
+                        cands,
+                        key=lambda item: min(
+                            norm_chem_dist(
+                                seqs_hist_pad[item[1]], seqs_hist_pad[knee_idx], self.dist_aa, self.free_mask
+                            ),
+                            norm_chem_dist(
+                                seqs_hist_pad[item[1]], seqs_hist_pad[iface_idx], self.dist_aa, self.free_mask
+                            ),
+                        ),
+                    )
+                    desired.append(("diverse", div_idx, front_objs[best_pos_f]))
 
         while len(self.basins) < len(desired):
             role, idx, o = desired[len(self.basins)]
-            score = float(np.mean(o[1:])) if role == "interface" else float(np.sum(o))
+            score = float(np.mean(o[if_start:])) if role == "interface" else float(np.sum(o))
             self.basins.append(
                 Basin(anchor=seqs_hist_pad[idx].copy(), rho=self.rho_init, best_y=score, last_improve_step=step)
             )
             self.roles.append(role)
             self.basin_objs.append(o.copy())
+        if len(self.basins) > len(desired):
+            self.basins = self.basins[: len(desired)]
+            self.roles = self.roles[: len(desired)]
+            self.basin_objs = self.basin_objs[: len(desired)]
 
         for k, (role, idx, cand_obj) in enumerate(desired):
             cand_seq = seqs_hist_pad[idx]
@@ -380,17 +401,19 @@ class Portfolio:
             self.roles[k] = role
             if d_move > 1e-6:
                 old_obj = self.basin_objs[k]
-                if role == "interface" and M == 2:
-                    better = float(cand_obj[1]) < float(old_obj[1]) - 1e-6 * max(float(ref[1] - lo[1]), 1e-12)
+                if role == "interface" and (M - if_start == 1):
+                    better = float(cand_obj[if_start]) < float(old_obj[if_start]) - 1e-6 * max(
+                        float(ref[if_start] - lo[if_start]), 1e-12
+                    )
                 else:
-                    sl = slice(1, None) if role == "interface" else slice(None)
+                    sl = slice(if_start, None) if role == "interface" else slice(None)
                     better = (
                         float(_knee_score(normalize_objectives(cand_obj[None, :], lo, ref)[:, sl])[0])
                         < float(_knee_score(normalize_objectives(old_obj[None, :], lo, ref)[:, sl])[0]) - 1e-4
                     )
                 self.basins[k].anchor = cand_seq.copy()
                 self.basin_objs[k] = cand_obj.copy()
-                self.basins[k].best_y = float(np.mean(cand_obj[1:])) if role == "interface" else float(np.sum(cand_obj))
+                self.basins[k].best_y = float(np.mean(cand_obj[if_start:])) if role == "interface" else float(np.sum(cand_obj))
                 if better:
                     self.basins[k].n_fail, self.basins[k].last_improve_step = 0, step
                 if d_move >= self.delta_sep:

@@ -320,7 +320,6 @@ class _StepSurrogate:
     pred_tot_raw_tr: np.ndarray
     pred_std_raw_tr: np.ndarray
     sigma_obs_tot: float
-    ell_scout: float
     h_ch_mean: list[np.ndarray] = field(default_factory=list)
     sigma_obs_iface: float | None = None
     # Draws [S, N] of each additive part at a query, with the objective it belongs to (None: shared by all of them).
@@ -702,55 +701,67 @@ class _Runner:
         """Refresh the frontier and its basins; returns ``(front rows, their merits)``."""
         merits = self._merit_objs(judged)
         bounds = self._objective_bounds() if self.n_constraints else None
-        front, _, _ = self.portfolio.sync_pareto_from_history(self.seqs_hist_pad[: self.T], merits, step, bounds=bounds)
+        bridge_idx: int | None = None
         if self.n_constraints and np.any(judged.feasible) and np.any(~judged.feasible) and self.portfolio.K_max >= 3:
             lo, ref = bounds if bounds is not None else self._objective_bounds()
-            norm = normalize_objectives(self.objs_hist[: self.T, : self.n_objs], lo, ref)
-            scores = np.max(norm, axis=1) + 0.05 * np.sum(norm, axis=1)
-            best_f = float(np.min(scores[judged.feasible]))
-            inf_rows = np.flatnonzero(~judged.feasible)
-            better_inf = inf_rows[scores[inf_rows] < best_f - 0.05]
-            if len(better_inf):
-                bridge_idx = int(better_inf[int(np.argmin(scores[better_inf]))])
-                bridge_seq = self.seqs_hist_pad[bridge_idx]
-                bridge_obj = merits[bridge_idx]
-                if len(self.portfolio.basins) < 3:
-                    from .portfolio import Basin
-
-                    self.portfolio.basins.append(
-                        Basin(
-                            anchor=bridge_seq.copy(),
-                            rho=self.portfolio.rho_init,
-                            best_y=float(np.sum(bridge_obj)),
-                            last_improve_step=step,
-                        )
-                    )
-                    self.portfolio.roles.append("bridge")
-                    self.portfolio.basin_objs.append(bridge_obj.copy())
-                else:
-                    self.portfolio.roles[2] = "bridge"
-                    if norm_chem_dist(bridge_seq, self.portfolio.basins[2].anchor, self.basis.dist_aa, self.free_mask_L) > 1e-6:
-                        self.portfolio.basins[2].anchor = bridge_seq.copy()
-                        self.portfolio.basins[2].rho = max(self.portfolio.basins[2].rho, self.portfolio.rho_init)
-                        self.portfolio.basins[2].n_fail = self.portfolio.basins[2].n_succ = 0
-                    self.portfolio.basin_objs[2] = bridge_obj.copy()
-                    self.portfolio.basins[2].best_y = float(np.sum(bridge_obj))
+            rep_rows, rep_objs, _, rep_feas, rep_viol = self._aggregated_history(judged)
+            if np.any(rep_feas) and np.any(~rep_feas):
+                norm = normalize_objectives(rep_objs, lo, ref)
+                scores = np.max(norm, axis=1) + 0.05 * np.mean(norm, axis=1)
+                best_f = float(np.min(scores[rep_feas]))
+                inf = np.flatnonzero(~rep_feas)
+                better_inf = inf[scores[inf] < best_f - 0.05]
+                if len(better_inf):
+                    # Prefer a strong infeasible basin with moderate violation over an extreme violator.
+                    bridge_local = int(better_inf[int(np.argmin(scores[better_inf] + 0.25 * rep_viol[better_inf]))])
+                    bridge_idx = int(rep_rows[bridge_local])
+        front, _, _ = self.portfolio.sync_pareto_from_history(
+            self.seqs_hist_pad[: self.T],
+            merits,
+            step,
+            bounds=bounds,
+            bridge_idx=bridge_idx,
+            has_fold=self.pareto_has_fold,
+        )
         return front, merits[front].copy()
 
-    def _front_rows(self, judged: _Judgement) -> np.ndarray:
-        """Rows on the frontier of the feasible designs. With none, violation is traded off as one more objective."""
-        objs = self.objs_hist[: self.T, : self.n_objs]
-        if not np.any(judged.feasible):
-            return pareto_front_indices(np.column_stack([objs, judged.violation]))
-        rows = np.flatnonzero(judged.feasible)
-        return rows[pareto_front_indices(objs[rows])]
+    def _aggregated_history(
+        self, judged: _Judgement
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Group history rows by unique sequence: ``(rep_rows, mean_objs, mean_totals, feasible, violation)``."""
+        by_hash: dict[tuple[int, int], list[int]] = {}
+        for t in range(self.T):
+            by_hash.setdefault(seq_hash_pair(self.seqs_hist_pad[t], self.L), []).append(t)
+        rep_rows = np.array([idxs[0] for idxs in by_hash.values()], dtype=np.int32)
+        mean_objs = np.array(
+            [np.mean(self.objs_hist[idxs, : self.n_objs], axis=0) for idxs in by_hash.values()], dtype=np.float64
+        )
+        mean_totals = np.array([float(np.mean(self.y_tot_hist[idxs])) for idxs in by_hash.values()], dtype=np.float64)
+        feas = judged.feasible[rep_rows]
+        viol = judged.violation[rep_rows]
+        return rep_rows, mean_objs, mean_totals, feas, viol
 
-    def _knee_row(self, rows: np.ndarray) -> int:
-        return int(rows[np.argmin(utopia_distance(self.objs_hist[rows, : self.n_objs], *self._objective_bounds()))])
+    def _front_aggregated(self, judged: _Judgement) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Non-dominated unique designs: ``(rep_rows, mean_objs, mean_totals, feasible)``."""
+        rep_rows, mean_objs, mean_totals, feas, viol = self._aggregated_history(judged)
+        if not np.any(feas):
+            pick = pareto_front_indices(np.column_stack([mean_objs, viol]))
+        else:
+            ok = np.flatnonzero(feas)
+            pick = ok[pareto_front_indices(mean_objs[ok])]
+        return rep_rows[pick], mean_objs[pick], mean_totals[pick], feas[pick]
+
+    def _front_rows(self, judged: _Judgement) -> np.ndarray:
+        """Representative history rows on the frontier of unique designs."""
+        return self._front_aggregated(judged)[0]
+
+    def _knee_pos(self, mean_objs: np.ndarray) -> int:
+        return int(np.argmin(utopia_distance(mean_objs, *self._objective_bounds())))
 
     def _pick_leader(self, judged: _Judgement) -> np.ndarray:
         if self.cfg.pareto_select == "knee" and self.active_mode == "pareto" and np.any(judged.feasible):
-            return self.seqs_hist_pad[self._knee_row(self._front_rows(judged))].copy()
+            rows, objs, _, _ = self._front_aggregated(judged)
+            return self.seqs_hist_pad[int(rows[self._knee_pos(objs)])].copy()
         return self.tracker.leader()
 
     def _compact_history(self, n_rec: int) -> None:
@@ -907,11 +918,12 @@ class _Runner:
         L_Rg = np.linalg.cholesky((s_gind**2) * np.eye(self.T) + (s_gkey**2) * crn_sub + 1e-8 * np.eye(self.T))
         het_sqrt = np.ones((self.L, 1), dtype=np.float32) if het_pad is None else np.sqrt(het_pad[: self.L])[:, None]
 
+        n_free = len(self.free_idx)
         for m in range(B_m):
-            if self.cfg.n_rff > 0 and L_free * r1 > 0:
-                W_rff, b_rff = sample_matern52_rff(self.rng, L_free * r1, self.cfg.n_rff, ell_g * np.sqrt(L_free))
+            if self.cfg.n_rff > 0 and n_free * r1 > 0:
+                W_rff, b_rff = sample_matern52_rff(self.rng, n_free * r1, self.cfg.n_rff, ell_g * np.sqrt(n_free))
                 W_full = np.zeros((self.L_pad, r1, self.cfg.n_rff), dtype=np.float32)
-                W_full[self.free_idx] = W_rff.reshape(L_free, r1, self.cfg.n_rff)
+                W_full[self.free_idx] = W_rff.reshape(n_free, r1, self.cfg.n_rff)
                 c_rff = (s_g * np.sqrt(2.0 / self.cfg.n_rff) * self.rng.standard_normal(self.cfg.n_rff)).astype(
                     np.float32
                 )
@@ -999,8 +1011,7 @@ class _Runner:
             re=re,
             D_adj=self.cfg.D_adj,
         )
-        r_tt = np.sqrt(np.maximum(d2_global_np, 0.0)) / max(ell_g, 1e-4)
-        K_tt = (1.0 + np.sqrt(5.0) * r_tt + (5.0 / 3.0) * (r_tt**2)) * np.exp(-np.sqrt(5.0) * r_tt)
+        K_tt = matern52(d2_global_np / max(ell_g, 1e-4) ** 2)
         return {
             "H": H_j,
             "J": J_j,
@@ -1080,7 +1091,6 @@ class _Runner:
                 gp.pred_mean_train_raw,
                 gp.pred_std_train_raw,
                 gp.obs_noise_raw,
-                float(unpack_scalar_theta(gp.theta)[3]),
                 parts=[(None, self._scalar_part(gp))],
             )
 
@@ -1113,7 +1123,7 @@ class _Runner:
         h_all = jnp.zeros((B, self.L_pad, 20), jnp.float32)
         j_all = jnp.zeros((B, self.L_pad, cfg.D_adj, 20, 20), jnp.float32)
         pred_tot, pred_var = np.zeros(T, np.float64), np.zeros(T, np.float64)
-        sig_sq, sig_if, ell_sc, got_ell = 0.0, None, 1.0, False
+        sig_sq, sig_if = 0.0, None
         h_ch_mean = [np.zeros((self.L_pad, 20), np.float32) for _ in range(n_ch)]
         g_parts: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
         parts: list[tuple[int | None, Callable[[_Query], np.ndarray]]] = []
@@ -1190,8 +1200,6 @@ class _Runner:
                     jnp.asarray(rff_cw),
                 )
             )
-            if not got_ell:
-                ell_sc, got_ell = ch["ell_g"], True
 
             mu_w = mu_site[:, None] + ch["mu_loc_tr"] + ch["mu_g_tr"][None]
             pred_tot += agg(invert_asinh_warp(mu_w, q50_c, scale_c, cfg.asinh_kappa), axis=0)
@@ -1206,7 +1214,7 @@ class _Runner:
             pred_var += (sig_c**2) / np.maximum(np.sum(ch["K_tt"], axis=1), 1.0)
 
         def _accum_scalar(ex: ScalarGPPosterior, w_b: jax.Array | None = None) -> None:
-            nonlocal h_all, pred_tot, pred_var, sig_sq, ell_sc, got_ell
+            nonlocal h_all, pred_tot, pred_var, sig_sq
             if w_b is None:
                 h_all = h_all + ex.H_slots
                 g_parts.append((ex.alpha_mat_slots, ex.inv_ell2, ex.rff_w_aa_slots, ex.rff_b_slots, ex.rff_coef_slots))
@@ -1224,8 +1232,6 @@ class _Runner:
             pred_tot += ex.pred_mean_train_raw
             pred_var += ex.pred_std_train_raw**2
             sig_sq += ex.obs_noise_raw**2
-            if not got_ell:
-                ell_sc, got_ell = float(unpack_scalar_theta(ex.theta)[3]), True
 
         lml_extra = 8 if (cfg.fit_lml and (step <= 2 or step % cfg.fit_every == 0)) else 0
         if self.active_mode == "pareto":
@@ -1268,7 +1274,7 @@ class _Runner:
         pred_std = np.sqrt(np.maximum(pred_var, 1e-18))
         sig_tot = float(np.sqrt(max(sig_sq, 1e-18)))
         g_p = _pack_global_terms(g_parts, B, self.L_pad, self.T_max, cfg.n_rff)
-        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, ell_sc, h_ch_mean, sig_if, parts)
+        return _StepSurrogate(h_all, j_all, *g_p, pred_tot, pred_std, sig_tot, h_ch_mean, sig_if, parts)
 
     def _scalar_part(self, gp: ScalarGPPosterior) -> Callable[[_Query], np.ndarray]:
         crn = self.crn_mat_np[: self.T, : self.T].astype(np.float64)
@@ -1875,7 +1881,10 @@ class _Runner:
             )
             if self.n_constraints:
                 merits = self._merit_objs(judged) if self.active_mode == "pareto" else judged.merit[:, None]
-                rows = {seq_hash_pair(self.seqs_hist_pad[t], L): merits[t] for t in range(T)}
+                by_h: dict[tuple[int, int], list[int]] = {}
+                for t in range(T):
+                    by_h.setdefault(seq_hash_pair(self.seqs_hist_pad[t], L), []).append(t)
+                rows = {h: np.mean(merits[idxs], axis=0) for h, idxs in by_h.items()}
                 self.portfolio.restate(lambda anchor, rows=rows: rows.get(seq_hash_pair(anchor, L)))
             if self.active_mode == "pareto":
                 prev_f = prev_front_objs if prev_front_objs.shape[1] == self.n_objs else np.empty((0, self.n_objs))
@@ -2098,17 +2107,25 @@ class _Runner:
                         if c < len(surr.h_ch_mean):
                             surr.h_ch_mean[c] = surr.h_ch_mean[c] + gr_c.H_grad_slots[0]
             elif grad_res is not None and any(b > 1e-6 for b in grad_res.betas):
-                if self.active_mode == "pareto" and pareto_norm_w is not None and self.pareto_has_fold:
-                    gw = np.array(
-                        [
-                            0.0
-                            if float(np.sum(pareto_norm_w[b, 1:])) > 0.70
-                            else min(2.0 * float(pareto_norm_w[b, 0]), 1.0)
-                            for b in range(B)
-                        ],
-                        np.float32,
-                    )
-                    surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots) * gw[:, None, None]
+                if self.active_mode == "pareto" and pareto_norm_w is not None and pareto_raw_w is not None:
+                    # Rescale total-loss gradient field into geometric-mean Pareto slot units for scale invariance.
+                    s_tot = max(float(compute_objective_scales(self.y_tot_hist[:T, None])[1][0]), 1e-12)
+                    act_s = pareto_scales[pareto_scales > 1e-10 * max(float(np.max(pareto_scales)), 1e-300)]
+                    geo = float(np.exp(np.mean(np.log(act_s)))) if len(act_s) else s_tot
+                    g_unit = geo / s_tot
+                    if self.pareto_has_fold:
+                        gw = np.array(
+                            [
+                                0.0
+                                if float(np.sum(pareto_norm_w[b, 1:])) > 0.70
+                                else min(2.0 * float(pareto_norm_w[b, 0]), 1.0)
+                                for b in range(B)
+                            ],
+                            np.float32,
+                        )
+                        surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots) * (gw * g_unit)[:, None, None]
+                    else:
+                        surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots) * np.float32(g_unit)
                 else:
                     surr.h_all = surr.h_all + jnp.asarray(grad_res.H_grad_slots)
             if use_uk:
@@ -2182,7 +2199,13 @@ class _Runner:
                 surr.pred_tot_raw_tr, surr.pred_std_raw_tr, last_sigma_obs, active_seqs_pad=self.seqs_hist_pad[:T]
             )
             if self.active_mode != "pareto" and ranked_ucb:
-                self.portfolio.sync_primary_anchor(ranked_ucb[0][4], ranked_ucb[0][1], step)
+                top_seq, top_y = ranked_ucb[0][4], ranked_ucb[0][1]
+                if self.n_constraints:
+                    h_top = seq_hash_pair(top_seq, L)
+                    matches = [t for t in range(T) if seq_hash_pair(self.seqs_hist_pad[t], L) == h_top]
+                    if matches:
+                        top_y = float(np.mean(judged.merit[matches]))
+                self.portfolio.sync_primary_anchor(top_seq, top_y, step)
 
             # 7) Layer-3 CRN tournament OR global scout + Potts-Gibbs proposal.
             emp_n = self.tracker.empirical_noise()
@@ -2213,9 +2236,11 @@ class _Runner:
                     B, ranked_ucb, self.basis.dist_aa, self.free_mask_L, polish_cand=np.asarray(pol_s[0], jnp.int32)
                 )
                 if self.active_mode == "pareto" and self.portfolio.basins and B >= 2:
-                    seen_fin, rpos = {tuple(self.cur_seqs_pad[0, :L].tolist())}, B - 1
+                    seen_fin = {tuple(row[:L].tolist()) for row in self.cur_seqs_pad}
+                    rpos = B - 1
                     for pc in [b.anchor for b in self.portfolio.basins[:2]]:
                         if tuple(pc[:L].tolist()) not in seen_fin and rpos >= 1:
+                            seen_fin.discard(tuple(self.cur_seqs_pad[rpos, :L].tolist()))
                             self.cur_seqs_pad[rpos] = pc.copy()
                             seen_fin.add(tuple(pc[:L].tolist()))
                             rpos -= 1
@@ -2263,28 +2288,27 @@ class _Runner:
         pareto_front: tuple[ParetoPoint, ...] = ()
         if self.active_mode == "pareto" and self.T > 0:
             judged = self._judge()
-            objs, ff = self.objs_hist[: self.T, : self.n_objs], self._front_rows(judged)
-            ff = ff[
-                np.argsort(
-                    self.objs_hist[ff, 1]
-                    if (self.n_objs == 2 and self.pareto_has_fold)
-                    else np.mean(self.objs_hist[ff, (1 if self.pareto_has_fold else 0) : self.n_objs], axis=1)
-                )
-            ]
+            ff, ff_objs, ff_tots, ff_feas = self._front_aggregated(judged)
+            order = np.argsort(
+                ff_objs[:, 1]
+                if (self.n_objs == 2 and self.pareto_has_fold)
+                else np.mean(ff_objs[:, (1 if self.pareto_has_fold else 0) : self.n_objs], axis=1)
+            )
+            ff, ff_objs, ff_tots, ff_feas = ff[order], ff_objs[order], ff_tots[order], ff_feas[order]
             pareto_front = tuple(
                 ParetoPoint(
                     tokens=self.seqs_hist_pad[int(i), :L].copy(),
-                    objectives=tuple(float(v) for v in objs[int(i)]),
-                    total=float(self.y_tot_hist[int(i)]),
+                    objectives=tuple(float(v) for v in obj_row),
+                    total=float(tot_val),
                     eval_idx=int(i),
-                    feasible=bool(judged.feasible[i]),
+                    feasible=bool(is_feas),
                     constraint_values=self.tracker.constraint_values(self.seqs_hist_pad[int(i)]),
                 )
-                for i in ff
+                for i, obj_row, tot_val, is_feas in zip(ff, ff_objs, ff_tots, ff_feas, strict=True)
             )
             if cfg.pareto_select == "knee" and np.any(judged.feasible) and self.checked is None:
-                knee = self._knee_row(ff)
-                best_tokens, best_loss = self.seqs_hist_pad[knee, :L].copy(), float(self.y_tot_hist[knee])
+                kpos = self._knee_pos(ff_objs)
+                best_tokens, best_loss = self.seqs_hist_pad[int(ff[kpos]), :L].copy(), float(ff_tots[kpos])
 
         return BOResult(
             best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),

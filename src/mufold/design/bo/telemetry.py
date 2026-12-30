@@ -485,27 +485,6 @@ def _eval_with_telemetry(
 
 
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _eval_value_and_grad_with_telemetry(
-    loss: StructureDesignLoss, wrapped: _TelemetryOutputLoss | None, x: jax.Array, keys: jax.Array
-) -> tuple[tuple[jax.Array, Any], jax.Array]:
-    _validate_for_eval(loss, wrapped, require_grad=True)
-    if loss.evaluation.gradient_batching == "joint":
-
-        def objective(p: jax.Array) -> tuple[jax.Array, tuple[jax.Array, Any]]:
-            values, aux = loss._map_designs(lambda inp: _eval_one(loss, wrapped, *inp), p, keys)
-            return values.sum(), (values, aux)
-
-        (_, (values, aux)), grad = jax.value_and_grad(objective, has_aux=True)(x)
-        return (values, aux), grad
-
-    return loss._map_designs(
-        lambda inp: jax.value_and_grad(lambda p: _eval_one(loss, wrapped, p, inp[1]), has_aux=True)(inp[0]),
-        x,
-        keys,
-    )
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def _eval_weighted_value_and_grad_with_telemetry(
     loss: StructureDesignLoss,
     wrapped: _TelemetryOutputLoss | None,
@@ -601,19 +580,18 @@ class _BaseStructureTelemetryAdapter:
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
         # Without an objective, only the penalty has a gradient, which is not worth a backward pass while unused.
         want_grad = want_grad and not (self.constraint_only and penalty_weights is None)
-        if want_grad and (channel_weights is not None or (penalty_weights is not None and self.constraint_names)):
+        if want_grad:
             (values, raw), grad = _eval_weighted_value_and_grad_with_telemetry(
                 self.loss,
                 self.wrapped_terms,
                 x,
                 key,
                 None if channel_weights is None else jnp.asarray(channel_weights, dtype=jnp.float32),
-                jnp.zeros(x.shape[0]) if penalty_weights is None else jnp.asarray(penalty_weights, dtype=jnp.float32),
+                jnp.zeros(x.shape[0], dtype=jnp.float32)
+                if penalty_weights is None
+                else jnp.asarray(penalty_weights, dtype=jnp.float32),
             )
             grad_np: np.ndarray | None = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
-        elif want_grad:
-            (values, raw), grad = _eval_value_and_grad_with_telemetry(self.loss, self.wrapped_terms, x, key)
-            grad_np = np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32)
         else:
             values, raw = _eval_with_telemetry(self.loss, self.wrapped_terms, x, key)
             grad_np = None
@@ -742,7 +720,8 @@ class _BatchConstraintAdapter(ScalarLossAdapter):
 
     def __init__(self, constraint: BatchConstraint, *, with_grad: bool = False) -> None:
         super().__init__(constraint.term, with_grad=with_grad)
-        self.upper = np.full((1,), np.float32(constraint.upper), dtype=np.float64)  # rounded like the metric
+        # Round like the metric's JAX float dtype (float32 by default, float64 under x64).
+        self.upper = np.full((1,), float(jnp.asarray(constraint.upper)), dtype=np.float64)
         self.constraint_names = (type(constraint.term).__name__,)
 
     def __call__(
@@ -794,6 +773,7 @@ class _CombinedTelemetryAdapter:
                 n_interface_states=sum(s.n_interface_states for s in sub_structs),
             )
         self.constraint_names: tuple[str, ...] = sum((getattr(a, "constraint_names", ()) for a in self.adapters), ())
+        self._dyn_has_if: list[bool | None] = [None] * len(self.adapters)
 
     def __call__(
         self,
@@ -854,21 +834,20 @@ class _CombinedTelemetryAdapter:
             iface_pr = _acc(iface_pr, batch.interface_per_residue, w)
             fold_tot = _acc(fold_tot, batch.fold_total, w)
             iface_tot = _acc(iface_tot, batch.interface_total, w)
-            has_sub_if = (
-                (sub_struct.n_interface_states > 0)
-                if sub_struct is not None
-                else (
-                    is_struct
-                    and (
-                        batch.state_interfaces is not None
-                        or (batch.interface_total is not None and float(np.max(np.abs(batch.interface_total))) >= 1e-12)
-                        or (
-                            batch.interface_per_residue is not None
-                            and float(np.max(np.abs(batch.interface_per_residue))) >= 1e-12
-                        )
+            if sub_struct is not None:
+                has_sub_if = sub_struct.n_interface_states > 0
+            elif self._dyn_has_if[i] is not None:
+                has_sub_if = bool(self._dyn_has_if[i])
+            else:
+                has_sub_if = is_struct and (
+                    batch.state_interfaces is not None
+                    or (batch.interface_total is not None and float(np.max(np.abs(batch.interface_total))) >= 1e-12)
+                    or (
+                        batch.interface_per_residue is not None
+                        and float(np.max(np.abs(batch.interface_per_residue))) >= 1e-12
                     )
                 )
-            )
+                self._dyn_has_if[i] = has_sub_if
             if is_struct:
                 state_pos += sub_struct.n_interface_states if sub_struct is not None else (1 if has_sub_if else 0)
             if has_sub_if:

@@ -52,7 +52,6 @@ def build_contact_graph_and_layout(
     gamma_c_sq: float = 1.0,
     D_adj: int = 16,
     C_max: int = 16,
-    include_bb_local4: bool = True,
 ) -> GraphLayout:
     """Build bounded-degree 3D+backbone contact graph, symmetric adjacency, and chromatic coloring."""
     free_idx = np.flatnonzero(free_mask[:L])
@@ -91,13 +90,6 @@ def build_contact_graph_and_layout(
                 j, w_ij = int(neighbors[i, k]), float(nb_weights[i, k])
                 adj_sets[i][j] = max(adj_sets[i].get(j, 0.0), w_ij)
                 adj_sets[j][i] = max(adj_sets[j].get(i, 0.0), w_ij)
-        if include_bb_local4:
-            for d in range(1, 5):
-                for j in (i - d, i + d):
-                    if 0 <= j < L and free_mask[j]:
-                        w_bb = 0.05 * (0.7 ** (d - 1))
-                        adj_sets[i][j] = max(adj_sets[i].get(j, 0.0), w_bb)
-                        adj_sets[j][i] = max(adj_sets[j].get(i, 0.0), w_bb)
 
     directed_pairs = {
         (min(int(i), int(neighbors[i, k])), max(int(i), int(neighbors[i, k])))
@@ -135,8 +127,8 @@ def build_contact_graph_and_layout(
                 else:
                     nb_weights[i, k] = 0.0
 
-    # Fixed static M_c bucket so rebuilding the contact graph never triggers XLA recompiles.
-    M_c = max(16, (L_pad + 3) // 4)
+    # Fixed static M_c bucket covering all L_pad sites regardless of C_max so graph rebuilds never recompile XLA.
+    M_c = max(16, (L_pad + C_max - 1) // max(C_max, 1))
     node_color = np.full(L_pad, -1, dtype=np.int32)
     buckets: list[list[int]] = [[] for _ in range(C_max)]
     for i in sorted(free_idx.tolist(), key=lambda u: len(adj_sets[u]), reverse=True):
@@ -317,9 +309,12 @@ def _solve_single_chain(
     n_allow = jnp.maximum(jnp.sum(allowed_mask.astype(dtype)), 1.0)
     mean_a = jnp.sum(jnp.where(allowed_mask[None, :], h_loc_0, 0.0), axis=-1, keepdims=True) / n_allow
     var_a = jnp.sum(jnp.where(allowed_mask[None, :], (h_loc_0 - mean_a) ** 2, 0.0), axis=-1) / n_allow
-    std_sorted = jnp.sort(jnp.where(free_mask, jnp.sqrt(jnp.maximum(var_a, 0.0)), jnp.inf))
-    raw_de = std_sorted[jnp.maximum(jnp.sum(free_mask.astype(jnp.int32)), 1) // 2]
-    Delta_E = jnp.where(jnp.isfinite(raw_de) & (raw_de > 1e-15), jnp.maximum(raw_de, 1e-12), jnp.asarray(1.0, dtype))
+    site_std = jnp.sqrt(jnp.maximum(var_a, 0.0))
+    active_free = free_mask & (site_std > 1e-15)
+    n_active = jnp.sum(active_free.astype(jnp.int32))
+    std_sorted = jnp.sort(jnp.where(active_free, site_std, jnp.inf))
+    raw_de = std_sorted[jnp.maximum(n_active, 1) // 2]
+    Delta_E = jnp.where((n_active > 0) & jnp.isfinite(raw_de), jnp.maximum(raw_de, 1e-12), jnp.asarray(1.0, dtype))
     gain_tol = 1e-6 * Delta_E
 
     # 2) Bisection for initial Lagrangian multiplier lam_0.
