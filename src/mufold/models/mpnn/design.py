@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import equinox as eqx
 import jax
@@ -44,6 +44,7 @@ class InverseFoldingSequenceRecovery(OutputLoss):
     once per sampled structure.
     """
 
+    channel: ClassVar[str] = "fold"
     params: dict[str, jax.Array]
     kind: str = eqx.field(static=True)
     temp: float
@@ -223,7 +224,9 @@ class InverseFoldingSequenceRecovery(OutputLoss):
         target = jax.nn.one_hot(sequences, 20).mean(0)
         return jax.lax.stop_gradient(jnp.where((sequences >= 0).all(), target, jnp.nan))
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
-        target = self.recovery_target(output, key=key)
-        recovery = (target * sequence).sum(-1).mean()
-        return -recovery, {"sequence_recovery": recovery}
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
+        per_res = (self.recovery_target(output, key=key) * sequence).sum(-1)
+        recovery = per_res.mean()
+        return -recovery, {"sequence_recovery": recovery}, -per_res

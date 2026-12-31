@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 import equinox as eqx
 import jax
@@ -40,6 +40,7 @@ class AcidOnLoss(OutputLoss):
     backbone.
     """
 
+    channel: ClassVar[str] = "interface"
     model: ProtonPottsMPNN
     switch_sites: tuple[tuple[int, str], ...] = eqx.field(static=True)
     on_states: tuple[str, ...] = eqx.field(static=True)

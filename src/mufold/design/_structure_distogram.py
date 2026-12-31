@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -18,6 +18,8 @@ from .outputs import OutputRequirements
 
 
 class _DistogramLoss(OutputLoss):
+    channel: ClassVar[str] = "fold"
+
     @property
     def requires_sequence(self) -> bool:
         return False
@@ -28,6 +30,7 @@ class _DistogramLoss(OutputLoss):
 
 
 class BinderTargetContact(_DistogramLoss):
+    channel: ClassVar[str] = "interface"
     contact_distance: float = 20.0
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
     paratope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
@@ -44,7 +47,9 @@ class BinderTargetContact(_DistogramLoss):
             output.distogram_logits[binder[:, None], target[None, :]], self.contact_distance, output.distogram_bins
         )
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         binder, target = output.binder_rows, output.target_rows
         if self.epitope_idx is not None:
             target = target[jnp.asarray(self.epitope_idx)]
@@ -57,6 +62,7 @@ class BinderTargetContact(_DistogramLoss):
         scores = self.pair_scores(output, binder, target)
         if self.paratope_size is not None and not 1 <= self.paratope_size <= binder.size:
             raise ValueError("paratope_size must be between 1 and the number of selected binder rows")
+        full_per_res: jax.Array | None = None
         if output.shared_contact_rows:
             chains = output.asym_id[output.binder_rows]
             cross = output.asym_id[binder, None] != output.asym_id[target][None, :]
@@ -71,10 +77,20 @@ class BinderTargetContact(_DistogramLoss):
             per_residue = jnp.where(count > 0, per_residue, -jnp.inf)
         else:
             per_residue = largest(scores, 3).mean(-1)
+            if self.paratope_size is None:
+                if self.paratope_idx is None:
+                    full_per_res = -per_residue
+                else:
+                    scale = output.binder_rows.size / max(binder.size, 1)
+                    full_per_res = (
+                        jnp.zeros(output.binder_rows.size, dtype=per_residue.dtype)
+                        .at[jnp.asarray(self.paratope_idx)]
+                        .add(-per_residue * scale)
+                    )
         if self.paratope_size is not None:
             per_residue = jax.lax.top_k(per_residue, self.paratope_size)[0]
         score = per_residue.mean(where=per_residue != -jnp.inf) if output.shared_contact_rows else per_residue.mean()
-        return -score, {"target_contact": score}
+        return -score, {"target_contact": score}, full_per_res
 
 
 class SampledBinderTargetContact(BinderTargetContact):
@@ -128,7 +144,9 @@ class WithinBinderContact(_DistogramLoss):
     def distogram_cutoffs(self) -> tuple[float, ...]:
         return (self.max_contact_distance,)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.distogram_logits is None or output.distogram_bins is None:
             raise ValueError("WithinBinderContact requires distogram logits and bins")
         rows = output.binder_rows
@@ -139,8 +157,9 @@ class WithinBinderContact(_DistogramLoss):
         )
         positions = jnp.arange(rows.size)
         eligible = jnp.abs(positions[:, None] - positions[None, :]) > self.min_sequence_separation
-        score = largest(scores + (~eligible) * -30, self.num_contacts_per_residue).mean(-1).mean()
-        return -score, {"intra_contact": score}
+        per_res = largest(scores + (~eligible) * -30, self.num_contacts_per_residue).mean(-1)
+        score = per_res.mean()
+        return -score, {"intra_contact": score}, -per_res
 
 
 def _boundary_centers(boundaries: jax.Array) -> jax.Array:
@@ -155,6 +174,7 @@ def _boundary_centers(boundaries: jax.Array) -> jax.Array:
 
 
 class _PairRestraint(_DistogramLoss):
+    channel: ClassVar[str] = "dynamic"
     pairs: jax.Array
     target_probability: float = eqx.field(static=True)
     distance_weight: float = eqx.field(static=True)
@@ -335,6 +355,7 @@ class PairDistanceRange(_PairRestraint):
 class ESMFoldInterContact(_DistogramLoss):
     """Each target residue contributes its most confident binder contacts."""
 
+    channel: ClassVar[str] = "interface"
     contact_distance: float = 22.0
     num_contacts: int = eqx.field(static=True, default=1)
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
@@ -377,7 +398,9 @@ class HelixLoss(_DistogramLoss):
     def distogram_cutoffs(self) -> tuple[float, ...]:
         return (self.max_distance,)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.distogram_logits is None or output.distogram_bins is None:
             raise ValueError("HelixLoss requires distogram logits and bins")
         rows = output.binder_rows
@@ -386,8 +409,12 @@ class HelixLoss(_DistogramLoss):
         logp = contact_log_probability(
             output.distogram_logits[rows[:, None], rows[None, :]], self.max_distance, output.distogram_bins
         )
-        contact = jnp.diagonal(logp, 3).mean()
-        return jax.nn.elu(self.target_value - contact), {"helix": contact}
+        diag3 = jnp.diagonal(logp, 3)
+        contact = diag3.mean()
+        val = jax.nn.elu(self.target_value - contact)
+        per_pair = jax.nn.elu(self.target_value - diag3) * (rows.size / jnp.maximum(2.0 * diag3.size, 1.0))
+        per_res = jnp.zeros(rows.size, dtype=val.dtype).at[:-3].add(per_pair).at[3:].add(per_pair)
+        return val, {"helix": contact}, per_res
 
 
 class StrandLoss(_DistogramLoss):
@@ -402,7 +429,9 @@ class StrandLoss(_DistogramLoss):
     def distogram_cutoffs(self) -> tuple[float, ...]:
         return (self.min_distance,)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.distogram_logits is None or output.distogram_bins is None:
             raise ValueError("StrandLoss requires distogram logits and bins")
         rows = output.binder_rows
@@ -411,8 +440,12 @@ class StrandLoss(_DistogramLoss):
         near = contact_log_probability(
             output.distogram_logits[rows[:, None], rows[None, :]], self.min_distance, output.distogram_bins
         )
-        fraction = (1.0 - jnp.exp(jnp.diagonal(near, 3))).mean()
-        return jax.nn.elu(self.target_fraction - fraction), {"extended_fraction": fraction}
+        ext = 1.0 - jnp.exp(jnp.diagonal(near, 3))
+        fraction = ext.mean()
+        val = jax.nn.elu(self.target_fraction - fraction)
+        per_pair = jax.nn.elu(self.target_fraction - ext) * (rows.size / jnp.maximum(2.0 * ext.size, 1.0))
+        per_res = jnp.zeros(rows.size, dtype=val.dtype).at[:-3].add(per_pair).at[3:].add(per_pair)
+        return val, {"extended_fraction": fraction}, per_res
 
 
 def _expected_distance_power(
@@ -470,6 +503,7 @@ class ESMFoldGlobularity(_DistogramLoss):
 
 
 class ActualRadiusOfGyration(OutputLoss):
+    channel: ClassVar[str] = "fold"
     target_radius: float
 
     @property
@@ -497,8 +531,12 @@ class ActualRadiusOfGyration(OutputLoss):
 
 
 class TargetTemplateRMSD(OutputLoss):
-    """Template Cα coordinates follow target_rows order. The rigid fit excludes masked and nonfinite rows."""
+    """Template Cα coordinates follow target_rows order. The rigid fit excludes masked and nonfinite rows.
 
+    With a positive `tolerance`, `bayesian_optimize` treats the term as the constraint `rmsd <= tolerance`.
+    """
+
+    channel: ClassVar[str] = "fold"
     coordinates: jax.Array
     mask: jax.Array | None = None
     tolerance: float = 0.0
@@ -520,7 +558,7 @@ class TargetTemplateRMSD(OutputLoss):
     def backbone_atoms(self) -> tuple[str, ...]:
         return ("CA",)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def _rmsd(self, output: StructureOutput) -> jax.Array:
         if output.backbone_coordinates is None:
             raise ValueError("TargetTemplateRMSD requires backbone coordinates")
         rows = output.target_rows
@@ -537,7 +575,16 @@ class TargetTemplateRMSD(OutputLoss):
         predicted = jnp.where(resolved[:, None], output.backbone_coordinates[rows, 1], 0.0)[None]  # CA is index 1
         fitted = weighted_rigid_align(predicted, template, weight, weight)
         mean_square = (weight * jnp.square(fitted - template).sum(-1)).sum() / jnp.maximum(weight.sum(), 1.0)
-        rmsd = jnp.sqrt(mean_square + 1e-8)
+        return jnp.sqrt(mean_square + 1e-8)
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        rmsd = self._rmsd(output)
+        return rmsd, self.tolerance, {self.label: rmsd}
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        rmsd = self._rmsd(output)
         return jax.nn.relu(rmsd - self.tolerance), {self.label: rmsd}
 
 
@@ -547,18 +594,20 @@ class DistogramCE(_DistogramLoss):
     lower: float = float("-inf")
     upper: float = float("inf")
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.distogram_logits is None:
             raise ValueError("DistogramCE requires distogram logits")
         rows = output.binder_rows
         target = jnp.asarray(self.target)
         target = jnp.expand_dims(target, tuple(range(3 - target.ndim)))
         logp = jax.nn.log_softmax(output.distogram_logits[rows[:, None], rows[None, :]], axis=-1)
-        ce = -jnp.where(jnp.eye(rows.size, dtype=bool), 0, (logp * target).sum(-1)).mean()
-        return jnp.clip(ce, self.lower, self.upper), {
-            self.label: ce,
-            "pair_probability": (jnp.exp(logp) * target).sum(-1),
-        }
+        ce_mat = -jnp.where(jnp.eye(rows.size, dtype=bool), 0, (logp * target).sum(-1))
+        ce = ce_mat.mean()
+        val = jnp.clip(ce, self.lower, self.upper)
+        per_res = jnp.where((ce >= self.lower) & (ce <= self.upper), ce_mat.mean(-1), val)
+        return val, {self.label: ce, "pair_probability": (jnp.exp(logp) * target).sum(-1)}, per_res
 
 
 def _template_pairs(coordinates: jax.Array, mask: jax.Array | None, rows: int) -> tuple[jax.Array, jax.Array]:
@@ -605,6 +654,7 @@ class TargetTemplateDistogram(_DistogramLoss):
 
 
 class DistogramIPTMProxy(_DistogramLoss):
+    channel: ClassVar[str] = "interface"
     contact_distance: float = 8.0
 
     @property

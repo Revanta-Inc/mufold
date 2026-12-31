@@ -1,5 +1,6 @@
 import functools
 from pathlib import Path
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -11,6 +12,8 @@ from .outputs import OutputRequirements
 
 
 class _ConfidenceLoss(OutputLoss):
+    channel: ClassVar[str] = "interface"
+
     @property
     def requires_confidence(self) -> bool:
         return True
@@ -27,39 +30,56 @@ def _masked_mean(values: jax.Array, mask: jax.Array) -> jax.Array:
 class PLDDTLoss(_ConfidenceLoss):
     """Negative mean binder pLDDT, in [0,1] units (not the PDB's [0,100])."""
 
+    channel: ClassVar[str] = "fold"
+
     @property
     def requirements(self) -> OutputRequirements:
         return OutputRequirements(plddt_token=True)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.plddt_token is None:
             raise ValueError("PLDDTLoss requires plddt_token")
         rows = output.binder_rows
-        score = _masked_mean(output.plddt_token[rows], output.token_mask[rows].astype(bool))
-        return -score, {"plddt": score}
+        plddt = output.plddt_token[rows]
+        mask = output.token_mask[rows].astype(bool)
+        score = _masked_mean(plddt, mask)
+        return -score, {"plddt": score}, jnp.where(mask, -plddt, 0.0)
 
 
 class WithinBinderPAE(_ConfidenceLoss):
     """Penalize mean binder PAE above `target` Angstroms (default 6)."""
 
+    channel: ClassVar[str] = "fold"
     target: float = 6.0
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.pae is None:
             raise ValueError("WithinBinderPAE requires pae")
         rows = output.binder_rows
-        pae = output.pae[rows[:, None], rows[None, :]]
-        pae = jnp.where(jnp.eye(rows.size, dtype=bool), 0, pae)
+        pae = jnp.where(jnp.eye(rows.size, dtype=bool), 0, output.pae[rows[:, None], rows[None, :]])
         valid = output.token_mask[rows].astype(bool)
-        score = _masked_mean(pae, valid[:, None] & valid[None, :])
-        return jax.nn.relu(score - self.target), {"bb_pae": score}
+        pair_m = valid[:, None] & valid[None, :]
+        score = _masked_mean(pae, pair_m)
+        row_mean = jnp.where(pair_m, pae, 0).sum(-1) / jnp.maximum(pair_m.sum(-1), 1)
+        per_res = jnp.where(valid & (score > self.target), row_mean - self.target, 0.0)
+        return jax.nn.relu(score - self.target), {"bb_pae": score}, per_res
 
 
-def _directional_pae(output: StructureOutput, rows: jax.Array, columns: jax.Array) -> jax.Array:
+def _directional_pae(
+    output: StructureOutput, rows: jax.Array, columns: jax.Array, *, reduce_axis: int
+) -> tuple[jax.Array, jax.Array]:
     if output.pae is None:
         raise ValueError("directional PAE loss requires pae")
     valid = output.token_mask.astype(bool)
-    return _masked_mean(output.pae[rows[:, None], columns[None, :]], valid[rows, None] & valid[None, columns])
+    block = output.pae[rows[:, None], columns[None, :]]
+    pair_m = valid[rows, None] & valid[None, columns]
+    score = _masked_mean(block, pair_m)
+    per_res = jnp.where(pair_m, block, 0).sum(reduce_axis) / jnp.maximum(pair_m.sum(reduce_axis), 1)
+    return score, per_res
 
 
 def _select_rows(rows: jax.Array, idx: tuple[int, ...] | None, name: str) -> jax.Array:
@@ -79,10 +99,12 @@ class BinderTargetPAE(_ConfidenceLoss):
 
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         target = _select_rows(output.target_rows, self.epitope_idx, "epitope_idx")
-        score = _directional_pae(output, output.binder_rows, target)
-        return score, {"bt_pae": score}
+        score, per_res = _directional_pae(output, output.binder_rows, target, reduce_axis=-1)
+        return score, {"bt_pae": score}, per_res
 
 
 class TargetBinderPAE(_ConfidenceLoss):
@@ -92,10 +114,12 @@ class TargetBinderPAE(_ConfidenceLoss):
 
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         target = _select_rows(output.target_rows, self.epitope_idx, "epitope_idx")
-        score = _directional_pae(output, target, output.binder_rows)
-        return score, {"tb_pae": score}
+        score, per_res = _directional_pae(output, target, output.binder_rows, reduce_axis=0)
+        return score, {"tb_pae": score}, per_res
 
 
 class InterfacePDE(_ConfidenceLoss):
@@ -247,7 +271,10 @@ class BinderTargetIPTM(_ConfidenceLoss):
 
 
 class OffTargetIPTM(_ConfidenceLoss):
-    """Hinge on BinderTargetIPTM's score for a target the binder must not bind: `max(0, iptm - ceiling)`."""
+    """Hinge on BinderTargetIPTM's score for a target the binder must not bind: `max(0, iptm - ceiling)`.
+
+    `bayesian_optimize` treats it as the constraint `iptm <= ceiling`.
+    """
 
     ceiling: float
 
@@ -255,12 +282,20 @@ class OffTargetIPTM(_ConfidenceLoss):
     def requirements(self) -> OutputRequirements:
         return OutputRequirements(pae_logits=True)
 
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        score = _binder_target_iptm(output)
+        return score, self.ceiling, {"off_target_iptm": score}
+
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
         score = _binder_target_iptm(output)
         return jnp.maximum(score - self.ceiling, 0.0), {"off_target_iptm": score}
 
 
 class BinderPTMLoss(_ConfidenceLoss):
+    channel: ClassVar[str] = "fold"
+
     @property
     def requirements(self) -> OutputRequirements:
         return OutputRequirements(pae_logits=True)
@@ -276,7 +311,9 @@ class pTMEnergy(_ConfidenceLoss):  # noqa: N801 - public loss name
     def requirements(self) -> OutputRequirements:
         return OutputRequirements(pae_logits=True)
 
-    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
         if output.pae_logits is None or output.pae_bins is None:
             raise ValueError("pTMEnergy requires pae_logits and pae_bins")
         valid = output.token_mask.astype(bool)
@@ -285,10 +322,14 @@ class pTMEnergy(_ConfidenceLoss):  # noqa: N801 - public loss name
         energy = jax.scipy.special.logsumexp(jax.nn.log_softmax(output.pae_logits, axis=-1), b=per_bin, axis=-1)
         binder, target = output.binder_rows, output.target_rows
         pairs = valid[binder, None] & valid[None, target]
-        binder_target = _masked_mean(energy[binder[:, None], target[None, :]], pairs)
-        target_binder = _masked_mean(energy[target[:, None], binder[None, :]], pairs.T)
+        bt_block = energy[binder[:, None], target[None, :]]
+        tb_block = energy[target[:, None], binder[None, :]]
+        binder_target = _masked_mean(bt_block, pairs)
+        target_binder = _masked_mean(tb_block, pairs.T)
         loss = -(binder_target + target_binder) / 2
-        return loss, {"pTMEnergy": loss}
+        bt_res = jnp.where(pairs, bt_block, 0).sum(-1) / jnp.maximum(pairs.sum(-1), 1)
+        tb_res = jnp.where(pairs.T, tb_block, 0).sum(0) / jnp.maximum(pairs.sum(-1), 1)
+        return loss, {"pTMEnergy": loss}, -0.5 * (bt_res + tb_res)
 
 
 @functools.cache
@@ -299,6 +340,8 @@ def _natural_marginals() -> tuple[np.ndarray, np.ndarray]:
 
 
 class _SequenceLoss(OutputLoss):
+    channel: ClassVar[str] = "fold"
+
     @property
     def requirements(self) -> OutputRequirements:
         return OutputRequirements()

@@ -19,6 +19,7 @@ from .structure import (
     ESMFoldInterContact,
     HelixLoss,
     OutputCombination,
+    OutputConstraint,
     OutputLoss,
     StructureOutput,
     WithinBinderContact,
@@ -247,6 +248,9 @@ def _routing_paths(loss: OutputLoss, grid: np.ndarray) -> tuple[dict[str, tuple[
     binder_length = None
     representatives = (grid[:-2] + grid[1:-1]) / 2
     for path, term, weight in _leaves(loss):
+        if isinstance(term, OutputConstraint):
+            routes["member"].append(path)  # every member has to meet the bound, not their average
+            continue
         required = term.requirements
         if required == OutputRequirements():
             route = "sequence"
@@ -585,6 +589,7 @@ class PooledDistogramLoss(StructureDesignLoss):
         *,
         member: StructureDesignLoss,
         member_terms: OutputLoss | None,
+        scored_terms: OutputLoss | None = None,
     ) -> tuple[StructureOutput, jax.Array, tuple[jax.Array, Any] | None]:
         feature_key, sample_key, loss_key = member.evaluation.keys(member_key)
         with matmul_precision_scope(member.evaluation):
@@ -595,20 +600,28 @@ class PooledDistogramLoss(StructureDesignLoss):
             layout = _laid_out(output)
             if member_terms is None:
                 return layout, log, None
-            required = member_terms.requirements
+            terms = member_terms if scored_terms is None else scored_terms
             member_value, member_aux = member._score(
-                sequence, state, required, sample_key, loss_key, None, member_terms
+                sequence, state, terms.requirements, sample_key, loss_key, None, terms
             )
-            design = _per_design(member_aux, sampled=_has_sample_axis(member, required))
+            if scored_terms is not None:
+                return layout, log, (member_value, member_aux)
+            design = _per_design(member_aux, sampled=_has_sample_axis(member, member_terms.requirements))
             return layout, log, (member_value, design if _is_grouped(member_terms) else with_loss(design, member_value))
 
-    def _evaluate_pool(self, sequence: jax.Array, key: jax.Array) -> tuple:
+    def _evaluate_pool(self, sequence: jax.Array, key: jax.Array, *, telemetry: Any = None) -> tuple:
         pooled_loss, sequence_loss, member_terms = self.pooled_loss, self.sequence_loss, self.member_terms
-        layouts, logs, member_values, designs = [], [], [], []
+        scored_terms = telemetry.wrap(member_terms) if (telemetry is not None and member_terms is not None) else None
+        layouts, logs, member_values, member_auxes = [], [], [], []
         isolate = evaluation._isolates()
         for index, member in enumerate(self.members):
             member_key = jax.random.fold_in(key, index)
-            step = partial(self._evaluate_member, member=member, member_terms=member_terms)
+            step = partial(
+                self._evaluate_member,
+                member=member,
+                member_terms=member_terms,
+                scored_terms=scored_terms,
+            )
             if member.evaluation.remat:
                 # Checkpoint each member (and isolate it on GPU) so backward rematerializes one member at a time
                 # instead of keeping every member's trunk and confidence residuals live together; save detached
@@ -627,7 +640,7 @@ class PooledDistogramLoss(StructureDesignLoss):
             logs.append(log)
             if member_result is not None:
                 member_values.append(member_result[0])
-                designs.append(member_result[1])
+                member_auxes.append(member_result[1])
         _check_members(layouts)
         logits, disagreement = _pool(logs, self.weights)
         pooled_key = jax.random.fold_in(key, len(self.members))
@@ -635,37 +648,55 @@ class PooledDistogramLoss(StructureDesignLoss):
         pooled = replace(layouts[0], distogram_logits=logits, distogram_bins=bins)
         value, aux = jnp.zeros((), sequence.dtype), {}
         members: dict[str, dict[str, Any]] = {name: {} for name in self.names}
-        if pooled_loss is not None:
-            grouped = _is_grouped(pooled_loss)
+        if telemetry is not None:
+            telemetry.init(pooled)
 
-            def score_grid(target_output: StructureOutput) -> tuple:
-                term_value, term_metrics = pooled_loss(sequence, target_output, key=pooled_key)
-                _check_scalar(term_value)
-                return term_value, term_metrics if grouped else with_loss(term_metrics, term_value)
-
-            scored = [
-                score_grid(replace(layout, distogram_logits=_with_empty_disagreement(log), distogram_bins=bins))
-                for layout, log in zip(layouts, logs, strict=True)
-            ]
-            if self.mode == "distribution":
-                value, aux = score_grid(pooled)
+        def eval_term(term: OutputLoss, out: StructureOutput, weight: float | None) -> tuple:
+            if telemetry is not None and weight is not None:
+                term_value, term_metrics = telemetry.score(term, sequence, out, pooled_key, weight)
             else:
-                value, aux = _weighted(scored, self.weights)
+                term_value, term_metrics = term(sequence, out, key=pooled_key)
+            _check_scalar(term_value)
+            return term_value, (term_metrics if _is_grouped(term) else with_loss(term_metrics, term_value))
+
+        if pooled_loss is not None:
+            scored = [
+                eval_term(
+                    pooled_loss,
+                    replace(layout, distogram_logits=_with_empty_disagreement(log), distogram_bins=bins),
+                    None if self.mode == "distribution" else w_m,
+                )
+                for w_m, layout, log in zip(self.weights, layouts, logs, strict=True)
+            ]
+            value, aux = (
+                eval_term(pooled_loss, pooled, 1.0) if self.mode == "distribution" else _weighted(scored, self.weights)
+            )
             for name, (_, metrics) in zip(self.names, scored, strict=True):
                 members[name]["distogram"] = metrics
         if sequence_loss is not None:
-            sequence_value, sequence_aux = sequence_loss(sequence, pooled, key=pooled_key)
-            _check_scalar(sequence_value)
-            if not _is_grouped(sequence_loss):
-                sequence_aux = with_loss(sequence_aux, sequence_value)
+            sequence_value, sequence_aux = eval_term(sequence_loss, pooled, 1.0)
             value = value + sequence_value
             aux = _merge_aux(aux, {"sequence": sequence_aux})
         if member_terms is not None:
             value = value + sum(w * v for w, v in zip(self.weights, member_values, strict=True))
+            if telemetry is not None:
+                grouped = _is_grouped(member_terms)
+                designs = []
+                for w_m, member, member_value, raw in zip(
+                    self.weights, self.members, member_values, member_auxes, strict=True
+                ):
+                    m_aux = telemetry.consume_member(raw, w_m)
+                    design = _per_design(m_aux, sampled=_has_sample_axis(member, member_terms.requirements))
+                    designs.append(design if grouped else with_loss(design, member_value))
+            else:
+                designs = member_auxes
             aux = _merge_aux(aux, {"structure": _weighted(designs, self.weights)})
             for name, design in zip(self.names, designs, strict=True):
                 members[name]["structure"] = design
-        return value, _merge_aux(aux, {"pool": {"members": members, **self._disagreement(disagreement)}})
+        final_aux = _merge_aux(aux, {"pool": {"members": members, **self._disagreement(disagreement)}})
+        if telemetry is not None:
+            return value, {"aux": final_aux, "telemetry": telemetry.finish()}
+        return value, final_aux
 
     def _disagreement(self, disagreement: jax.Array) -> dict[str, jax.Array]:
         binder = self.design_length
