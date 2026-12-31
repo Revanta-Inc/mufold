@@ -208,9 +208,7 @@ def select_batch(
     open_, picks, first, n_capped = eligible.copy(), [], np.zeros(P), 0
     for _ in range(min(n_select, int(eligible.sum()))):
         if M == 1:
-            best = front[..., 0].min(axis=1, initial=1.0)
-            if clip_ref:
-                best = np.minimum(best, 1.0)
+            best = front[..., 0].min(axis=1, initial=1.0 if clip_ref else np.inf)
             log_hvi = _log_softplus(best[:, None] - candidates[..., 0], _TAU_HVI)
         elif M == 2:
             log_hvi = _log_hvi_2d(candidates, front, _TAU_HVI)

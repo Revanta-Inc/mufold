@@ -43,22 +43,23 @@ def scores_terms(loss: Any) -> TypeGuard[StructureDesignLoss]:
     return isinstance(loss, StructureDesignLoss) and type(loss).evaluate_one is StructureDesignLoss.evaluate_one
 
 
-def without_straight_through(loss: BatchLoss) -> BatchLoss:
+def unwrap_modifiers(loss: BatchLoss) -> tuple[BatchLoss, bool, bool]:
+    """Strip outer ``StraightThrough`` / ``NoGrad`` wrappers -> ``(inner, no_grad, straight_through)``."""
+    no_grad = straight_through = False
     while isinstance(loss, (StraightThrough, NoGrad)):
+        no_grad |= isinstance(loss, NoGrad)
+        straight_through |= isinstance(loss, StraightThrough)
         loss = loss.loss
-    return loss
+    return loss, no_grad, straight_through
 
 
-def has_no_grad(loss: BatchLoss) -> bool:
-    while isinstance(loss, (StraightThrough, NoGrad)):
-        if isinstance(loss, NoGrad):
-            return True
-        loss = loss.loss
-    return False
+def contains_no_grad(loss: BatchLoss) -> bool:
+    inner, no_grad, _ = unwrap_modifiers(loss)
+    return no_grad or (isinstance(inner, Combination) and any(contains_no_grad(t) for t in inner.terms))
 
 
 def _batch_leaves(loss: BatchLoss) -> list[BatchLoss]:
-    loss = without_straight_through(loss)
+    loss, _, _ = unwrap_modifiers(loss)
     if isinstance(loss, Combination):
         return [leaf for term in loss.terms for leaf in _batch_leaves(term)]
     return [loss]
@@ -102,7 +103,7 @@ def Constraint(term: Any, *, upper: float | None = None, lower: float | None = N
     terms = [t for leaf in leaves if scores_terms(leaf) for t in leaf_terms(leaf.terms)]
     if any(isinstance(t, BatchConstraint | OutputConstraint) for t in (*leaves, *terms)):
         raise ValueError("a Constraint cannot hold another Constraint")
-    averaged = StructureDesignLoss if isinstance(without_straight_through(term), Combination) else PooledDistogramLoss
+    averaged = StructureDesignLoss if isinstance(unwrap_modifiers(term)[0], Combination) else PooledDistogramLoss
     if any(isinstance(leaf, averaged) for leaf in leaves):
         raise ValueError(
             "a pool, or a weighted or summed design loss, reports only the mean over its samples and models; put the "

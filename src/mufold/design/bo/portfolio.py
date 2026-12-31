@@ -376,10 +376,6 @@ class IncumbentTracker:
     def has_seen(self, seq_pad: np.ndarray) -> bool:
         return seq_key(seq_pad, self.L) in self.by_hash
 
-    def leader(self) -> np.ndarray:
-        best = min(self.by_hash.values(), key=lambda v: (self._violation(v), len(v["ys"]) < 2, self._score(v)))
-        return best["seq"].copy()
-
     def mean_loss(self, seq_pad: np.ndarray) -> float:
         return self._score(self.by_hash[seq_key(seq_pad, self.L)])
 
@@ -411,14 +407,17 @@ class IncumbentTracker:
     def select_final_winner(
         self, finalists_pad: np.ndarray, y_ver: np.ndarray, sigma_obs_raw: float
     ) -> tuple[np.ndarray, float]:
+        grouped: dict[bytes, tuple[np.ndarray, list[float]]] = {}
+        for seq, yv in zip(finalists_pad, y_ver, strict=True):
+            grouped.setdefault(seq_key(seq, self.L), (seq, []))[1].append(float(yv))
         best_score, best_seq = float("inf"), finalists_pad[0].copy()
-        for b, yv_raw in enumerate(y_ver):
-            seq, yv = finalists_pad[b], float(yv_raw)
-            h = seq_key(seq, self.L)
-            prev_ys = self.by_hash[h]["ys"][:-1] if h in self.by_hash else []
+        for h, (seq, batch_ys) in grouped.items():
+            yv = float(np.mean(batch_ys))
+            all_ys = self.by_hash[h]["ys"] if h in self.by_hash else []
+            prev_ys = all_ys[: max(len(all_ys) - len(batch_ys), 0)]
             if prev_ys:
-                y_bar, n_u = float(np.mean(prev_ys)), len(prev_ys)
-                score = (n_u * y_bar + yv) / (n_u + 1.0) if yv <= y_bar + 2.0 * max(sigma_obs_raw, 1e-12) else yv
+                y_bar, n_u, n_v = float(np.mean(prev_ys)), len(prev_ys), len(batch_ys)
+                score = (n_u * y_bar + n_v * yv) / (n_u + n_v) if yv <= y_bar + 2.0 * max(sigma_obs_raw, 1e-12) else yv
             else:
                 score = yv
             if score < best_score:

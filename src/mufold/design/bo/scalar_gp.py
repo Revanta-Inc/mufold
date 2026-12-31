@@ -134,7 +134,7 @@ def fit_and_sample_scalar_gp(
     lml_steps: int = 12,
     multi_start: bool = False,
 ) -> ScalarGPPosterior:
-    """Fit warped scalar GP and emit posterior mean (slot 0) + ``B - 1`` unbiased pathwise draws."""
+    """Fit warped scalar GP and emit posterior mean (slot 0) + ``B - 1`` linear-prior Matheron draws for Gibbs."""
     T_max = seqs_pad.shape[0]
     y_w_sub, q50, scale = asinh_warp(y_raw_valid, kappa=asinh_kappa)
     y_warp_full = np.zeros(T_max, dtype=np.float32)

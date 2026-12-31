@@ -89,6 +89,8 @@ class SoftSimplexContinuation:
                 p_k = np.where(self.allowed_mask[None, :], np.maximum(init_soft_x[k], 0.0), 0.0)
                 p_k /= np.maximum(np.sum(p_k, axis=-1, keepdims=True), 1e-12)
                 z_k = self._to_logits(p_k)
+                if k > 0 and any(np.allclose(z_k, self.logits[j], atol=1e-6) for j in range(k)):
+                    z_k = z_k + 0.20 * rng.standard_normal((L, 20))
             else:
                 oh_k = np.zeros((L, 20), dtype=np.float64)
                 oh_k[np.arange(L), init_seqs_L[k]] = 1.0

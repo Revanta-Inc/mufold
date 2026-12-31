@@ -567,6 +567,7 @@ def test_atom_refresh_and_native_trunk_parity(port, extra):
             _model(port),
             _df(port, msa=extra),
             output_loss=BinderTargetContact(),
+            recycling_steps=0,
             augment_geometry=False,
             trunk_precision="fp32",
         )

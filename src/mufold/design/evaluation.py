@@ -48,7 +48,7 @@ def _isolates() -> bool:
 class EvaluationOptions:
     """Execution options shared by folding adapters."""
 
-    recycling_steps: int = 0
+    recycling_steps: int = 1
     sampling_steps: int = 25
     num_samples: int = 1
     batch_size: int | None = 1

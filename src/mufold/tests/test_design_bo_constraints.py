@@ -192,9 +192,12 @@ def test_feasibility_is_summed_in_log_space():
 
 def test_infeasible_batches_spread_over_uncertain_regions():
     cov = np.array([[[1.0, 0.99, 0.0], [0.99, 1.0, 0.0], [0.0, 0.0, 1.0]]])
-    posterior = ConstraintPosterior(np.array([[2.0, 2.01, 2.3]]), cov, np.zeros(1))
-    picks, _ = select_batch(None, None, posterior, eligible=np.ones(3, bool), n_select=2, rng=np.random.default_rng(0))
-    assert picks == [0, 2]
+    for base in (2.0, 5.0):
+        posterior = ConstraintPosterior(np.array([[base, base + 0.01, base + 0.3]]), cov, np.zeros(1))
+        picks, _ = select_batch(
+            None, None, posterior, eligible=np.ones(3, bool), n_select=2, rng=np.random.default_rng(0)
+        )
+        assert picks == [0, 2]
 
 
 def test_only_eligible_candidates_are_picked_even_when_every_score_is_zero():
@@ -315,7 +318,6 @@ def test_tracker_averages_constraint_evaluations():
     raw = np.array([[0.45, 5.0], [0.4, 21.0], [0.6, 5.0]])
     tracker.record(seqs, np.array([1.0, 0.0, -1.0]), constraints=(raw, upper))
     assert tracker.best_raw()[0] == 1.0
-    np.testing.assert_array_equal(tracker.leader(), seqs[0])
     assert tracker.violation(seqs[1]) == pytest.approx(0.1)
     assert tracker.violation(seqs[2]) == pytest.approx(1.0)
 
@@ -327,13 +329,6 @@ def test_tracker_averages_constraint_evaluations():
     tracker.record(noisy, np.array([0.5, 0.5]), constraints=(np.array([[0.15, 5.0], [0.55, 5.0]]), upper[:2]))
     assert tracker.violation(noisy[0]) == 0.0
     assert tracker.constraint_values(noisy[0]) == pytest.approx((0.35, 5.0))
-
-    twice, once = np.full((2, 3), 3, dtype=np.int32), np.full((1, 3), 4, dtype=np.int32)
-    held = np.array([[0.4, 5.0]] * 2)
-    tracker.record(twice, np.array([0.2, 0.2]), constraints=(held, upper[:2]))
-    tracker.record(once, np.array([0.1]), constraints=(held[:1], upper[:1]))
-    np.testing.assert_array_equal(tracker.best_raw()[1], once[0])
-    np.testing.assert_array_equal(tracker.leader(), twice[0])
 
 
 # --- inside a step ---
@@ -371,7 +366,8 @@ def test_constrained_runs_return_the_best_feasible_design(n_objectives, monkeypa
         orig_fit = bo_optimizer.fit_and_sample_scalar_gp
 
         def spy(**kwargs):
-            fitted.append(np.array(kwargs["y_raw_valid"]))
+            T_fit = kwargs["T"]
+            fitted.append((np.array(kwargs["seqs_pad"], dtype=np.int32)[:T_fit, :L], np.array(kwargs["y_raw_valid"])))
             return orig_fit(**kwargs)
 
         monkeypatch.setattr(bo_optimizer, "fit_and_sample_scalar_gp", spy)
@@ -392,8 +388,7 @@ def test_constrained_runs_return_the_best_feasible_design(n_objectives, monkeypa
 
     if n_objectives == 1:
         # Constraint GPs see raw margins (raw - upper), both negative and positive, not hinges.
-        raw_m = _distance(x, 3) - 0.62
-        margins = [y for y in fitted if np.allclose(y, raw_m[: len(y)])]
+        margins = [y for seqs_fit, y in fitted if np.allclose(y, _distance(jax.nn.one_hot(seqs_fit, 20), 3) - 0.62)]
         assert margins
         assert min(y.min() for y in margins) < 0 < max(y.max() for y in margins)
 

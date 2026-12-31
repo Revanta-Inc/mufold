@@ -174,6 +174,7 @@ def test_batched_design_gradient_matches_finite_differences(weights, tiny_weight
         sampling_steps=2,
         batch_size=None,
         coordinate_gradients=True,
+        stop_recycling_gradient=False,
         trunk_precision="fp32",
         sampler_precision="fp32",
     )

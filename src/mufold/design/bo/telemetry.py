@@ -27,16 +27,17 @@ from mufold.design._structure_core import (
 from mufold.design._structure_distogram import PairContacts, PairDistanceRange, _PairRestraint
 from mufold.design.constraint import (
     BatchConstraint,
-    has_no_grad,
+    contains_no_grad,
     promote_guardrails,
     scores_terms,
-    without_straight_through,
+    unwrap_modifiers,
 )
 from mufold.design.evaluation import StructureDesignLoss, matmul_precision_scope
 from mufold.design.losses import BatchLoss, Combination, NoGrad, StraightThrough
 from mufold.design.optimizers import COMPILER_OPTIONS, batch_value_and_grad
 from mufold.design.outputs import OutputRequirements
 from mufold.design.pooling import PooledDistogramLoss, _MemberLoss, _RoutedLoss
+from mufold.soft import rounded
 
 __all__ = [
     "StructureTelemetryAdapter",
@@ -53,6 +54,7 @@ _ADDITIVE_TELEM_KEYS = (
     "penalty",
 )
 _CONSTRAINT_KEYS = ("constraint_values", "constraint_upper")
+_DYN_TELEM_KEYS = ("dyn_fold", "dyn_iface")
 _ACTIVE_SINK: contextvars.ContextVar[_TelemetrySink | None] = contextvars.ContextVar("_bo_telemetry_sink", default=None)
 
 
@@ -93,8 +95,8 @@ def _is_pair_restraint(term: OutputLoss) -> bool:
 
 def _split_pair_telemetry(
     term: _PairRestraint, output: StructureOutput, pair_loss: jax.Array
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Split per-pair restraint losses into ``(fold_pr, iface_pr, fold_val, iface_val)``."""
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Split per-pair restraint losses into ``(fold_pr, iface_pr, fold_val, iface_val, has_fold, has_iface)``."""
     binder = output.binder_rows
     L, P = binder.size, max(int(term.pairs.shape[0]), 1)
     dtype = pair_loss.dtype
@@ -110,7 +112,7 @@ def _split_pair_telemetry(
     fold_pr = jnp.zeros((L,), dtype=dtype).at[idx0].add(intra_half).at[idx1].add(intra_half)
     cross_idx = jnp.where(in0, idx0, idx1)
     iface_pr = jnp.zeros((L,), dtype=dtype).at[cross_idx].add(jnp.where(is_cross, scale * pair_loss, 0.0))
-    return fold_pr, iface_pr, fold_val, iface_val
+    return fold_pr, iface_pr, fold_val, iface_val, (~is_cross).any(), is_cross.any()
 
 
 def _extract_contacts(output: StructureOutput) -> jax.Array:
@@ -167,10 +169,14 @@ class _TelemetrySink:
             "penalty": z_s,
         }
         self.constraints: list[tuple[jax.Array, jax.Array | float]] = []
+        self.dyn_fold: jax.Array = jnp.asarray(False)
+        self.dyn_iface: jax.Array = jnp.asarray(False)
 
     def finalize(self, output: StructureOutput) -> dict[str, jax.Array]:
         telem = {k: v if k == "objective" else v.astype(jnp.float32) for k, v in self.acc.items()}
         telem["contacts"] = _extract_contacts(output)
+        telem["dyn_fold"] = self.dyn_fold.astype(jnp.float32)
+        telem["dyn_iface"] = self.dyn_iface.astype(jnp.float32)
         if self.constraints:
             cols = zip(*self.constraints, strict=True)
             telem |= {
@@ -204,7 +210,12 @@ class _TelemetryLeaf(_NestedOutputLoss):
             return hinge, metrics
         if _is_pair_restraint(term):
             val, metrics = term(sequence, output, key=key)
-            f_pr, i_pr, f_v, i_v = _split_pair_telemetry(cast(_PairRestraint, term), output, metrics["pair_loss"])
+            f_pr, i_pr, f_v, i_v, has_f, has_i = _split_pair_telemetry(
+                cast(_PairRestraint, term), output, metrics["pair_loss"]
+            )
+            nz = w != 0
+            sink.dyn_fold = sink.dyn_fold | (nz & has_f)
+            sink.dyn_iface = sink.dyn_iface | (nz & has_i)
             sink.acc["objective"] = sink.acc["objective"] + w * val
             sink.acc["fold_per_residue"] = sink.acc["fold_per_residue"] + w * f_pr
             sink.acc["interface_per_residue"] = sink.acc["interface_per_residue"] + w * i_pr
@@ -268,44 +279,49 @@ class _PoolTelemetryCollector:
 
     def __init__(self) -> None:
         self.acc: dict[str, jax.Array] = {}
+        self._con: dict[str, tuple[jax.Array, jax.Array]] = {}
 
     def init(self, pooled: StructureOutput) -> None:
         self.acc = _TelemetrySink(pooled.binder_rows.size).finalize(pooled)
 
-    def _consume(self, raw: Any, weight: float) -> Any:
+    def _consume(self, raw: Any, weight: float, group: str) -> Any:
         aux, part = _split_samples_telemetry(raw, 0, jnp)
         if "constraint_values" in part:
-            new = tuple(part[k] for k in _CONSTRAINT_KEYS)
-            if _CONSTRAINT_KEYS[0] in self.acc:
-                seen = (self.acc[k] for k in _CONSTRAINT_KEYS)
-                new = _worst_case(*(jnp.stack(pair) for pair in zip(seen, new, strict=True)), 0, jnp)
-            self.acc |= zip(_CONSTRAINT_KEYS, new, strict=True)
+            new = (part["constraint_values"], part["constraint_upper"])
+            if group in self._con:
+                new = _worst_case(*(jnp.stack(pair) for pair in zip(self._con[group], new, strict=True)), 0, jnp)
+            self._con[group] = new
         for k in _ADDITIVE_TELEM_KEYS:
             if k in part:
                 self.acc[k] = self.acc[k] + weight * part[k]
+        for k in _DYN_TELEM_KEYS:
+            if k in part:
+                self.acc[k] = jnp.maximum(self.acc[k], part[k])
         return aux
 
     def score(
-        self, term: OutputLoss, sequence: jax.Array, output: StructureOutput, key: jax.Array, weight: float
+        self,
+        term: OutputLoss,
+        sequence: jax.Array,
+        output: StructureOutput,
+        key: jax.Array,
+        weight: float,
+        group: str = "pooled",
     ) -> tuple[jax.Array, Any]:
         val, raw = _TelemetryOutputLoss.from_base(term)(sequence, output, key=key)
-        return val, self._consume(raw, weight)
+        return val, self._consume(raw, weight, group)
 
-    def score_member(
-        self,
-        member: StructureDesignLoss,
-        terms: OutputLoss,
-        sequence: jax.Array,
-        state: object,
-        sample_key: jax.Array,
-        loss_key: jax.Array,
-        weight: float,
-    ) -> tuple[jax.Array, Any]:
-        wrapped = _TelemetryOutputLoss.from_base(terms)
-        val, raw = member._score(sequence, state, wrapped.requirements, sample_key, loss_key, None, wrapped)
-        return val, self._consume(raw, weight)
+    def wrap(self, terms: OutputLoss) -> _TelemetryOutputLoss:
+        return _TelemetryOutputLoss.from_base(terms)
+
+    def consume_member(self, raw: Any, weight: float) -> Any:
+        return self._consume(raw, weight, "member")
 
     def finish(self) -> dict[str, jax.Array]:
+        if self._con:
+            groups = [self._con[g] for g in ("pooled", "sequence", "member") if g in self._con]
+            for k, cols in zip(_CONSTRAINT_KEYS, zip(*groups, strict=True), strict=True):
+                self.acc[k] = jnp.concatenate(cols, axis=0)
         return self.acc
 
 
@@ -485,8 +501,8 @@ class StructureTelemetryAdapter:
             telem["fold_per_residue"].astype(np.float64),
             telem["interface_per_residue"].astype(np.float64),
         )
-        dyn_f = self._has_dynamic and bool(np.any(np.abs(f_tot_raw) >= 1e-12) or np.any(np.abs(f_pr_raw) >= 1e-12))
-        dyn_i = self._has_dynamic and bool(np.any(np.abs(i_tot_raw) >= 1e-12) or np.any(np.abs(i_pr_raw) >= 1e-12))
+        dyn_f = self._has_dynamic and bool(np.any(telem["dyn_fold"] > 0.0))
+        dyn_i = self._has_dynamic and bool(np.any(telem["dyn_iface"] > 0.0))
         f_tot = f_tot_raw if (self._has_fold or dyn_f) else None
         i_tot = i_tot_raw if (self._has_iface or dyn_i) else None
         f_pr = f_pr_raw if (self._has_fold_pr or dyn_f) else None
@@ -531,6 +547,14 @@ class ScalarLossAdapter:
     def _call_direct(self, x: jax.Array, *, key: jax.Array, want_grad: bool) -> Any:
         return self.loss(x, key=key, compute_grad=want_grad) if self._supports_compute_grad else self.loss(x, key=key)
 
+    def _grad_batch(self, x: jax.Array, key: jax.Array) -> TelemetryBatch:
+        (values, aux), grad = batch_value_and_grad(self.loss, x, key)
+        return TelemetryBatch(
+            total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
+            grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
+            aux=hpf_jax.to_numpy(aux),
+        )
+
     def __call__(
         self,
         x: jax.Array,
@@ -543,21 +567,12 @@ class ScalarLossAdapter:
         del penalty_weights, n_grad
         want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
         if want_grad and self._returns_telemetry is False:
-            (values, aux), grad = batch_value_and_grad(self.loss, x, key)
-            return TelemetryBatch(
-                total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-                grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
-                aux=hpf_jax.to_numpy(aux),
-            )
+            return self._grad_batch(x, key)
         if want_grad and self._returns_telemetry is None and not self._supports_compute_grad:
             try:
-                (values, aux), grad = batch_value_and_grad(self.loss, x, key)
+                batch = self._grad_batch(x, key)
                 self._returns_telemetry = False
-                return TelemetryBatch(
-                    total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-                    grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
-                    aux=hpf_jax.to_numpy(aux),
-                )
+                return batch
             except (TypeError, ValueError):
                 pass
         out = (
@@ -570,12 +585,7 @@ class ScalarLossAdapter:
             return out
         self._returns_telemetry = False
         if want_grad:
-            (values, aux), grad = batch_value_and_grad(self.loss, x, key)
-            return TelemetryBatch(
-                total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64),
-                grad=np.asarray(hpf_jax.to_numpy(grad), dtype=np.float32),
-                aux=hpf_jax.to_numpy(aux),
-            )
+            return self._grad_batch(x, key)
         values, aux = out
         return TelemetryBatch(total=np.asarray(hpf_jax.to_numpy(values), dtype=np.float64), aux=hpf_jax.to_numpy(aux))
 
@@ -727,15 +737,29 @@ class _CombinedTelemetryAdapter:
         )
 
 
-class _NoGradAdapter:
+class _WrappedAdapter:
+    """Shared metadata forwarding for adapter modifiers."""
+
+    def __init__(self, inner: Any, *, with_grad: bool | None = None) -> None:
+        self.inner = inner
+        self.loss = getattr(inner, "loss", inner)
+        self.with_grad: bool = bool(getattr(inner, "with_grad", False)) if with_grad is None else with_grad
+        self.constraint_only: bool = bool(getattr(inner, "constraint_only", False))
+        self.constraint_names: tuple[str, ...] = getattr(inner, "constraint_names", ())
+
+
+class _NoGradAdapter(_WrappedAdapter):
     """Forces an adapted loss to evaluate forward-only (``grad=None``), even during gradient-guided phases."""
 
     def __init__(self, inner: Any) -> None:
-        self.inner = inner
-        self.loss = getattr(inner, "loss", inner)
-        self.with_grad = False
-        self.constraint_only = getattr(inner, "constraint_only", False)
-        self.constraint_names: tuple[str, ...] = getattr(inner, "constraint_names", ())
+        super().__init__(inner, with_grad=False)
+
+    def __call__(self, x: jax.Array, *, key: jax.Array, **_: Any) -> TelemetryBatch:
+        return self.inner(x, key=key, compute_grad=False)
+
+
+class _StraightThroughAdapter(_WrappedAdapter):
+    """Evaluates an adapted loss on ``rounded(x)``, handing its gradient back to soft ``x`` unchanged."""
 
     def __call__(
         self,
@@ -746,11 +770,11 @@ class _NoGradAdapter:
         penalty_weights: jax.Array | None = None,
         n_grad: int | None = None,
     ) -> TelemetryBatch:
-        del compute_grad, penalty_weights, n_grad
-        return self.inner(x, key=key, compute_grad=False)
+        want_grad = self.with_grad if compute_grad is None else bool(compute_grad)
+        return self.inner(rounded(x), key=key, compute_grad=want_grad, penalty_weights=penalty_weights, n_grad=n_grad)
 
 
-_STRUCT_ADAPTERS = (StructureTelemetryAdapter, _BatchConstraintAdapter, _CombinedTelemetryAdapter, _NoGradAdapter)
+_STRUCT_ADAPTERS = (StructureTelemetryAdapter, _BatchConstraintAdapter, _CombinedTelemetryAdapter, _WrappedAdapter)
 
 
 def constraint_labels(adapter: Any, n_constraints: int) -> tuple[str, ...]:
@@ -773,6 +797,14 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0, 
     """Adapt a ``StructureDesignLoss``, ``PooledDistogramLoss``, ``BatchLoss``, or callable for BO."""
     if isinstance(loss, _NoGradAdapter):
         return loss
+    if isinstance(loss, _StraightThroughAdapter):
+        inner = adapt_objective(loss.inner, with_grad=with_grad)
+        return loss if inner is loss.inner else _StraightThroughAdapter(inner)
+    if isinstance(loss, _CombinedTelemetryAdapter):
+        updated = copy.copy(loss)
+        updated.adapters = [adapt_objective(a, with_grad=with_grad) for a in loss.adapters]
+        updated.with_grad = bool(with_grad) and any(a.with_grad for a in updated.adapters)
+        return updated
     if isinstance(loss, (*_STRUCT_ADAPTERS, ScalarLossAdapter)):
         if loss.with_grad != with_grad:
             loss = copy.copy(loss)
@@ -781,12 +813,13 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0, 
     if isinstance(loss, NoGrad):
         return _NoGradAdapter(adapt_objective(loss.loss, with_grad=False, weight=weight, _jit_forward=False))
     if isinstance(loss, StraightThrough):
-        return adapt_objective(loss.loss, with_grad=with_grad, weight=weight, _jit_forward=_jit_forward)
+        return _StraightThroughAdapter(
+            adapt_objective(loss.loss, with_grad=with_grad, weight=weight, _jit_forward=_jit_forward)
+        )
     if isinstance(loss, BatchConstraint):
         if not weight > 0:
             raise ValueError("bayesian_optimize needs a positive weight on every Constraint")
-        no_grad = has_no_grad(loss.term)
-        term = without_straight_through(loss.term)
+        term, no_grad, straight_through = unwrap_modifiers(loss.term)
         inner_grad = False if no_grad else with_grad
         if scores_terms(term):
             con_terms = (-term.terms) if loss.lower else term.terms
@@ -796,8 +829,14 @@ def adapt_objective(loss: Any, *, with_grad: bool = False, weight: float = 1.0, 
             )
         else:
             adapter = _BatchConstraintAdapter(
-                term, loss.upper, lower=loss.lower, with_grad=inner_grad, jit_forward=_jit_forward and not no_grad
+                term,
+                loss.upper,
+                lower=loss.lower,
+                with_grad=inner_grad,
+                jit_forward=_jit_forward and not contains_no_grad(loss.term),
             )
+        if straight_through:
+            adapter = _StraightThroughAdapter(adapter)
         return _NoGradAdapter(adapter) if no_grad else adapter
     if isinstance(loss, PooledDistogramLoss) or scores_terms(loss):
         return StructureTelemetryAdapter(loss, with_grad=with_grad, weight=weight)

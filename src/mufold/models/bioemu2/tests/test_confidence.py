@@ -51,7 +51,14 @@ def jobs(binder="GW", target="DC"):
 
 
 def transfer(
-    models, objective, *, num_samples=2, coordinate_gradients=False, batch_size=1, straight_through=frozenset()
+    models,
+    objective,
+    *,
+    num_samples=2,
+    coordinate_gradients=False,
+    stop_recycling_gradient=True,
+    batch_size=1,
+    straight_through=frozenset(),
 ):
     source_job, destination_job = jobs()
     source_features = BioEmu2DesignFeatures(
@@ -71,7 +78,9 @@ def transfer(
         source_features,
         output_loss=BinderTargetContact(),
         evaluation=options,
-        gradients=GradientPolicy(coordinate_gradients=coordinate_gradients),
+        gradients=GradientPolicy(
+            coordinate_gradients=coordinate_gradients, stop_recycling_gradient=stop_recycling_gradient
+        ),
         kernel="xla",
     )
     confidence = ESMFold2DesignLoss(
@@ -79,6 +88,7 @@ def transfer(
         destination_features,
         output_loss=BinderTargetPAE(),
         evaluation=options,
+        gradients=GradientPolicy(stop_recycling_gradient=stop_recycling_gradient),
         lm_dropout=0.0,
         trunk_precision="fp32",
         kernel="xla",
@@ -188,7 +198,9 @@ def test_scores_and_both_pae_axes_match_direct_evaluation(models, no_confidence_
 @pytest.mark.parametrize("straight_through", [frozenset(), frozenset({"residues"})])
 def test_frozen_samples_have_live_sequence_gradients_and_zero_confidence_coordinate_gradient(models, straight_through):
     objective = BinderTargetPAE() + TargetBinderPAE() + PLDDTLoss()
-    loss = transfer(models, objective, coordinate_gradients=True, straight_through=straight_through)
+    loss = transfer(
+        models, objective, coordinate_gradients=True, stop_recycling_gradient=False, straight_through=straight_through
+    )
     x, key = soft_binder(loss), jax.random.key(7)
     xyz = jax.random.normal(jax.random.key(6), (2, loss.source.features.capacity, 3)) * 6
     fn = eqx.filter_jit(lambda f, p, coords: f.evaluate_one(p, key=key, coordinates=coords)[0])

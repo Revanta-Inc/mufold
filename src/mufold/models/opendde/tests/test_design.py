@@ -86,7 +86,12 @@ def test_fixed_binder_template_native_parity_and_gradients(model, templates, sco
             np.testing.assert_array_equal(ref[k], exp, err_msg=k)
 
     loss = OpenDDEDesignLoss(
-        model, df, output_loss=BinderTargetContact(), augment_geometry=False, trunk_precision="fp32"
+        model,
+        df,
+        output_loss=BinderTargetContact(),
+        recycling_steps=0,
+        augment_geometry=False,
+        trunk_precision="fp32",
     )
 
     @eqx.filter_jit
@@ -140,7 +145,12 @@ def test_ligand_and_multipart_structural_tokens_match_native(model, templates):
     assert np.all(ref["restype"][np.asarray(df.ligand_tokens)].argmax(-1) == RESTYPE_INDEX["UNK"])
 
     loss = OpenDDEDesignLoss(
-        model, df, output_loss=BinderTargetContact(), augment_geometry=False, trunk_precision="fp32"
+        model,
+        df,
+        output_loss=BinderTargetContact(),
+        recycling_steps=0,
+        augment_geometry=False,
+        trunk_precision="fp32",
     )
     f, trunk = eqx.filter_jit(lambda m, p: m.trunk(p, key=jax.random.key(0)))(loss, _oh("W"))
     structural, _ = loss.structural_features(f)
@@ -184,6 +194,7 @@ def test_expansion_and_denoiser_match_native_without_phantom_glycine(model, temp
         model,
         df,
         output_loss=BackboneLoss(coordinate_gradients=False),
+        recycling_steps=0,
         augment_geometry=False,
         sampling_steps=2,
         trunk_precision="fp32",

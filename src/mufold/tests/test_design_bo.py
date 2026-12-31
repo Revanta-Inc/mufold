@@ -515,7 +515,7 @@ def test_pareto_portfolio_scaling_anchors_geometry_and_tracker():
     p6 = Portfolio(L=6, free_mask=np.ones(6, dtype=bool), dist_aa=basis.dist_aa, K_max=2)
     assert p6.rho_min < p6.rho_init < p6.rho_max < 1.4 * 6
 
-    # IncumbentTracker.select_final_winner outlier gate and no double-counting.
+    # IncumbentTracker.select_final_winner outlier gate and no double-counting (including duplicate tournament rows).
     seq0 = np.array([[0, 1, 2, 3]], dtype=np.int32)
     for y_ver, expected in ((13.0, 13.0), (11.0, 10.5)):
         tracker = IncumbentTracker(L=4)
@@ -523,6 +523,11 @@ def test_pareto_portfolio_scaling_anchors_geometry_and_tracker():
         tracker.record(seq0, np.array([y_ver]))
         _, score = tracker.select_final_winner(seq0, np.array([y_ver]), sigma_obs_raw=1.0)
         assert score == pytest.approx(expected)
+    dup = IncumbentTracker(L=4)
+    dup.record(seq0, np.array([10.0]))
+    dup.record(np.repeat(seq0, 2, axis=0), np.array([11.0, 12.0]))
+    _, dup_score = dup.select_final_winner(np.repeat(seq0, 2, axis=0), np.array([11.0, 12.0]), sigma_obs_raw=2.0)
+    assert dup_score == pytest.approx(11.0)
 
 
 def test_scalar_gp_joint_is_psd_and_consistent_with_interior_fixed_sites():
@@ -785,6 +790,12 @@ def test_soft_continuation_scale_invariance_decoy_exit_and_alphabet_invariance()
             break
     assert decoy_steps < 12
 
+    # Uniform soft x breaks symmetry across tracks k > 0 instead of running identical duplicates.
+    cont_u = SoftSimplexContinuation(
+        init_seqs, np.full((B, L, 20), 0.05), free, basis, n_soft_steps=6, rng=np.random.default_rng(5)
+    )
+    assert not np.allclose(cont_u.state[0], cont_u.state[1])
+
     for n_allow in (2, 20):
         rng_a = np.random.default_rng(13 + n_allow)
         lm = np.ones(20, dtype=bool)
@@ -965,6 +976,15 @@ def test_builtin_output_loss_channel_coverage_pair_restraints_distogram_ce_and_s
     np.testing.assert_allclose(t_cross.interface_total, t_cross.total, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(t_cross.interface_per_residue.mean(-1), t_cross.interface_total, rtol=1e-5, atol=1e-5)
 
+    # A PairContacts whose batch loss cancels to zero still keeps its topology-assigned channel.
+    zero_pc = ConfidentAdapter(
+        PairContacts(pairs=[[0, 1]], cutoff=10.0) - PairContacts(pairs=[[0, 1]], cutoff=10.0), evaluation=ONE_SAMPLE
+    )
+    t_zero = StructureTelemetryAdapter(zero_pc, with_grad=False)(x, key=keys)
+    assert t_zero.interface_total is not None
+    assert t_zero.fold_total is None
+    np.testing.assert_allclose(t_zero.interface_total, 0.0, atol=1e-6)
+
     t_mix = StructureTelemetryAdapter(mixed_pr, with_grad=True)(x, key=keys)
     assert t_mix.fold_per_residue is not None
     assert t_mix.interface_per_residue is not None
@@ -1125,6 +1145,14 @@ def test_no_grad_mixes_differentiable_and_forward_only_models():
         config=fast_bo_config(),
     )
     assert np.isfinite(res_mix.best_loss)
+    for pt in res_mix.pareto_front:
+        assert sum(pt.objectives) == pytest.approx(pt.total, rel=1e-4, abs=1e-4)
+
+    # Re-adapting an all-NoGrad combination stays forward-only, and Constraint over a combo with NoGrad skips JIT.
+    all_ng = adapt_objective(NoGrad(grad_model) + NoGrad(other_struct), with_grad=False)
+    assert adapt_objective(all_ng, with_grad=True).with_grad is False
+    con_mix = adapt_objective(Constraint(GradBatchLoss() + NoGrad(np_loss), upper=1.0), with_grad=False)(x, key=keys)
+    assert con_mix.constraint_values is not None
 
     # 3) Constraint(NoGrad(...)) and NoGrad(Constraint(...)) report raw constraints with zero constraint backprop.
     for con_term in (

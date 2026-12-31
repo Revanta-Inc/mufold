@@ -651,9 +651,9 @@ class PooledDistogramLoss(StructureDesignLoss):
         if telemetry is not None:
             telemetry.init(pooled)
 
-        def eval_term(term: OutputLoss, out: StructureOutput, weight: float | None) -> tuple:
+        def eval_term(term: OutputLoss, out: StructureOutput, weight: float | None, group: str = "pooled") -> tuple:
             if telemetry is not None and weight is not None:
-                term_value, term_metrics = telemetry.score(term, sequence, out, pooled_key, weight)
+                term_value, term_metrics = telemetry.score(term, sequence, out, pooled_key, weight, group=group)
             else:
                 term_value, term_metrics = term(sequence, out, key=pooled_key)
             _check_scalar(term_value)
@@ -674,7 +674,7 @@ class PooledDistogramLoss(StructureDesignLoss):
             for name, (_, metrics) in zip(self.names, scored, strict=True):
                 members[name]["distogram"] = metrics
         if sequence_loss is not None:
-            sequence_value, sequence_aux = eval_term(sequence_loss, pooled, 1.0)
+            sequence_value, sequence_aux = eval_term(sequence_loss, pooled, 1.0, group="sequence")
             value = value + sequence_value
             aux = _merge_aux(aux, {"sequence": sequence_aux})
         if member_terms is not None:

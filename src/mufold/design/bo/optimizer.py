@@ -58,7 +58,7 @@ from .scalar_gp import (
     fit_and_sample_scalar_gp,
     scalar_gp_joint,
 )
-from .telemetry import _STRUCT_ADAPTERS, TelemetryBatch, adapt_objective, constraint_labels, infer_design_length
+from .telemetry import TelemetryBatch, adapt_objective, constraint_labels, infer_design_length
 from .woodbury import (
     SFP_THETA_INIT,
     build_phi_base,
@@ -414,7 +414,6 @@ class _Runner:
         self.crn_j = jnp.zeros((self.T_max, self.T_max), jnp.float32)
         self.valid_mask_j = jnp.zeros((self.T_max,), jnp.bool_)
 
-        self.ev_supports_penalty = isinstance(self.evaluator, _STRUCT_ADAPTERS)
         has_grad = bool(getattr(self.evaluator, "with_grad", cfg.use_gradients))
         self.soft_steps = (
             min(max(round(cfg.soft_max_frac * n_steps), 0), 30, max(n_steps - 3, 0))
@@ -479,13 +478,18 @@ class _Runner:
         violation = np.array([self.tracker.violation(seq) for seq in self.seqs_hist_pad[: self.T]])
         return _Judgement(violation == 0.0, violation, constrained_merit(loss[:, None], violation)[:, 0])
 
+    def _pareto_objs(self) -> np.ndarray:
+        objs = self.objs_hist[: self.T, : self.n_objs]
+        shared = self.y_tot_hist[: self.T] - objs.sum(axis=1)
+        return objs if _is_rounding(shared, self.y_tot_hist[: self.T]) else objs + (shared / self.n_objs)[:, None]
+
     def _merit_objs(self, judged: _Judgement) -> np.ndarray:
-        return constrained_merit(self.objs_hist[: self.T, : self.n_objs], judged.violation)
+        return constrained_merit(self._pareto_objs(), judged.violation)
 
     def _select_anchors(self, judged: _Judgement) -> list[np.ndarray]:
         if self.active_mode != "pareto":
             return self.portfolio.select_anchors(self.seqs_hist_pad[: self.T], judged.merit, pareto=False)
-        bounds = compute_objective_scales(self.objs_hist[: self.T, : self.n_objs])[::2] if self.n_constraints else None
+        bounds = compute_objective_scales(self._pareto_objs())[::2] if self.n_constraints else None
         bridge_idx: int | None = None
         if self.n_constraints and np.any(judged.feasible) and not np.all(judged.feasible):
             infeas = np.flatnonzero(~judged.feasible)
@@ -500,7 +504,8 @@ class _Runner:
     def _front_aggregated(self, judged: _Judgement) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         groups = group_by_seq(self.seqs_hist_pad[: self.T], self.L)
         rep_rows = np.array([g[0] for g in groups], dtype=np.int32)
-        mean_objs = np.array([np.mean(self.objs_hist[g, : self.n_objs], axis=0) for g in groups], dtype=np.float64)
+        objs = self._pareto_objs()
+        mean_objs = np.array([np.mean(objs[g], axis=0) for g in groups], dtype=np.float64)
         mean_totals = np.array([float(np.mean(self.y_tot_hist[g])) for g in groups], dtype=np.float64)
         feas = np.array([bool(judged.feasible[g[0]]) for g in groups], dtype=bool)
         if not np.any(feas):
@@ -1078,11 +1083,7 @@ class _Runner:
         scouts: np.ndarray,
     ) -> list[int]:
         pareto = self.active_mode == "pareto"
-        targets = self.objs_hist[: self.T, : self.n_objs] if pareto else self.y_tot_hist[: self.T, None]
-        if pareto:
-            shared = self.y_tot_hist[: self.T] - targets.sum(axis=1)
-            if not _is_rounding(shared, self.y_tot_hist[: self.T]):
-                targets = targets + shared[:, None]
+        targets = self._pareto_objs() if pareto else self.y_tot_hist[: self.T, None]
         lo, scale, ref = compute_objective_scales(targets)
         active = np.flatnonzero(active_scale_mask(scale))
         max_scouts = max(1, n_select // 3) if (self.constraint_gps and n_select >= 2) else None
@@ -1115,7 +1116,8 @@ class _Runner:
         query = self._query(np.concatenate([self.seqs_hist_pad[np.resize(rows, _N_INCUMBENTS)], pool]))
         draws = np.zeros((_N_MC_SAMPLES, targets.shape[1], len(query.seqs_pad)))
         for c, draw in surr.parts:
-            draws[:, slice(None) if c is None else [c]] += draw(query)[:, None]
+            vals = draw(query)[:, None]
+            draws[:, slice(None) if c is None else [c]] += vals / targets.shape[1] if c is None else vals
         if len(active) == 0:
             active = np.arange(1)
         inc_draws, pool_draws = draws[:, :, :n_inc], draws[:, :, _N_INCUMBENTS:]
@@ -1235,27 +1237,25 @@ class _Runner:
                 ex_np, disc_pad = self.soft_cont.build_batch(
                     step, template_pad=self.template_pad, has_seen_fn=self.tracker.has_seen, rng=self.rng
                 )
-                evaluated, rec_seqs_pad, disc_slots, n_rec, do_grad = (
+                evaluated, rec_seqs_pad, disc_slots, n_rec = (
                     jnp.asarray(ex_np, jnp.float32),
                     disc_pad[None],
                     slice(B - 1, B),
                     1,
-                    True,
                 )
             else:
                 evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
-                rec_seqs_pad, disc_slots, n_rec, do_grad = self.cur_seqs_pad, slice(0, B), B, False
+                rec_seqs_pad, disc_slots, n_rec = self.cur_seqs_pad, slice(0, B), B
 
             final_evaluated = evaluated
             te0 = time.perf_counter()
-            ev_any: Any = self.evaluator
-            if self.in_soft_phase and self.ev_supports_penalty:
+            if self.in_soft_phase:
                 pw = jnp.asarray(np.arange(B) < B - 1, jnp.float32)
-                batch: TelemetryBatch = ev_any(
+                batch: TelemetryBatch = self.evaluator(
                     evaluated, key=self.cur_eval_keys, compute_grad=True, penalty_weights=pw, n_grad=B - 1
                 )
             else:
-                batch = ev_any(evaluated, key=self.cur_eval_keys, compute_grad=do_grad)
+                batch = self.evaluator(evaluated, key=self.cur_eval_keys, compute_grad=False)
             eval_time_s += time.perf_counter() - te0
             total_evals += B
 
@@ -1267,7 +1267,7 @@ class _Runner:
             constraints = self._constraints_of(batch)
 
             grad_b_full: np.ndarray | None = None
-            if do_grad and batch.grad is not None:
+            if self.in_soft_phase and batch.grad is not None:
                 grad_b_full = np.asarray(batch.grad, dtype=np.float32)
                 if grad_b_full.shape != (B, L, 20):
                     raise ValueError(f"gradient must have shape ({B}, {L}, 20), got {grad_b_full.shape}")
@@ -1337,9 +1337,10 @@ class _Runner:
                 if self.active_mode == "pareto":
                     metrics["pareto_size"] = len(cur_f)
                     if self.n_objs == 2:
-                        lo_m, _, ref_m = compute_objective_scales(self.objs_hist[:T, :2])
+                        p_objs = self._pareto_objs()
+                        lo_m, _, ref_m = compute_objective_scales(p_objs[:, :2])
                         metrics["pareto_hv"] = hypervolume_2d(
-                            normalize_objectives(self.objs_hist[cur_f, :2], lo_m, ref_m), np.ones(2)
+                            normalize_objectives(p_objs[cur_f, :2], lo_m, ref_m), np.ones(2)
                         )
                 stop = bool(stop_fn(metrics, evaluated)) if stop_fn is not None else False
                 if stop_fn is not None or wall_hit:
@@ -1426,9 +1427,7 @@ class _Runner:
                 last_graph_step, last_best_y = step, merit_min
 
             pareto_scales = (
-                compute_objective_scales(self.objs_hist[:T, : self.n_objs])[1]
-                if self.active_mode == "pareto"
-                else np.ones(1)
+                compute_objective_scales(self._pareto_objs())[1] if self.active_mode == "pareto" else np.ones(1)
             )
             pareto_raw_w = (
                 sample_pareto_slot_weights(

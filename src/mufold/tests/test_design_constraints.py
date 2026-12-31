@@ -359,6 +359,14 @@ def test_at_most_and_at_least_methods_cover_output_and_batch_losses():
     assert telem_ng.constraint_values is not None
     np.testing.assert_allclose(telem_ng.grad, np.asarray(bare_g), atol=2e-6)
 
+    # StraightThrough evaluates on rounded(x) even for soft inputs.
+    soft_x, soft_keys = inputs(3)
+    st_loss = StraightThrough(on)
+    (st_v, _), st_g = batch_value_and_grad(st_loss, soft_x, soft_keys)
+    st_t = adapt_objective(st_loss, with_grad=True)(soft_x, key=soft_keys)
+    np.testing.assert_allclose(st_t.total, np.asarray(st_v), rtol=1e-5)
+    np.testing.assert_allclose(st_t.grad, np.asarray(st_g), atol=2e-6)
+
     with pytest.raises(ValueError, match="exactly one of upper or lower"):
         Constraint(PLDDTLoss())
     with pytest.raises(ValueError, match="exactly one of upper or lower"):
