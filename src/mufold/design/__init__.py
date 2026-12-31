@@ -1,6 +1,7 @@
 from mufold.alphabet import AMINO_ACIDS
 
 from .bias import ResidueProximityBias, SidechainProximityBias
+from .bo import BOConfig, BOResult, ParetoPoint, TelemetryBatch, bayesian_optimize, stop_on_convergence
 from .confidence import ConfidenceScoredDesignLoss, ProteinAtomMapping, StructureAtomLayout
 from .constraint import Constraint
 from .evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss
@@ -64,6 +65,8 @@ __all__ = [
     "AMINO_ACIDS",
     "IPSAE",
     "ActualRadiusOfGyration",
+    "BOConfig",
+    "BOResult",
     "BatchLoss",
     "BeamSearchResult",
     "BigramExcess",
@@ -99,6 +102,7 @@ __all__ = [
     "PLDDTLoss",
     "PairContacts",
     "PairDistanceRange",
+    "ParetoPoint",
     "PooledDistogramLoss",
     "ProteinAtomMapping",
     "Refolded",
@@ -117,6 +121,7 @@ __all__ = [
     "TargetBinderPAE",
     "TargetTemplateDistogram",
     "TargetTemplateRMSD",
+    "TelemetryBatch",
     "Trajectory",
     "UnigramExcess",
     "WithinBinderContact",
@@ -124,6 +129,7 @@ __all__ = [
     "batch_evaluate",
     "batch_value_and_grad",
     "batched_simplex_APGM",
+    "bayesian_optimize",
     "beam_search",
     "evaluation_keys",
     "optimize_then_sharpen",
@@ -131,5 +137,6 @@ __all__ = [
     "pool_distograms",
     "sample_sequence",
     "simplex_APGM",
+    "stop_on_convergence",
     "validate_output",
 ]
