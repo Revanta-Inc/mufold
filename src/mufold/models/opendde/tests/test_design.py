@@ -255,3 +255,38 @@ def test_sidechain_context_uses_atomic_numbers_not_opendde_element_indices(model
     selected = eqx.tree_at(lambda o: (o.binder_rows, o.target_rows), res, (jnp.array([3, 4]), jnp.array([2])))
     bias = SidechainProximityBias(2, 1.0)(selected)
     assert np.asarray(bias[:, [AMINO_ACIDS.index("D"), AMINO_ACIDS.index("E")]]).min() > 0.9
+
+
+def test_design_loss_msa_sampling_and_depth(model, templates):
+    a3m = "".join(f">s{i}\nDCAA{c}\n" for i, c in enumerate("AGHIKLMNP"))
+    base = features_for_job(Assembly((Protein("DCAAA", unpaired_msa=a3m), Protein("WWW"))))
+    assert base.features["msa"].shape[0] == 9
+    df = OpenDDEDesignFeatures(base, np.arange(5, 8), templates=templates, straight_through=())
+
+    for bad in (0, -2, True, 1.5):
+        with pytest.raises(ValueError, match="msa_depth"):
+            OpenDDEDesignLoss(model, df, output_loss=BinderTargetContact(), msa_depth=bad)  # type: ignore[arg-type]
+
+    kw: dict[str, Any] = {
+        "output_loss": BinderTargetContact(),
+        "augment_geometry": False,
+        "recycling_steps": 1,
+        "msa_depth": 3,
+        "trunk_precision": "fp32",
+        "kernel": "xla",
+    }
+    sub, full = (
+        OpenDDEDesignLoss(model, df, msa_sampling=True, **kw),
+        OpenDDEDesignLoss(model, df, msa_sampling=False, **kw),
+    )
+    run = eqx.filter_jit(lambda m, q, k: m.trunk(q, key=k)[1].z)
+    p = _oh("AGW")
+    z_sub0, z_sub1 = run(sub, p, jax.random.key(0)), run(sub, p, jax.random.key(1))
+    z_full0, z_full1 = run(full, p, jax.random.key(0)), run(full, p, jax.random.key(1))
+    np.testing.assert_allclose(np.asarray(z_full0), np.asarray(z_full1), atol=1e-6)
+    assert np.abs(np.asarray(z_sub0) - np.asarray(z_sub1)).max() > 1e-5
+    assert np.abs(np.asarray(z_sub0) - np.asarray(z_full0)).max() > 1e-5
+
+    (vals, _), grad = batch_value_and_grad(sub, soft_probabilities("AGW")[None], jax.random.split(jax.random.key(2), 1))
+    assert np.isfinite(np.asarray(vals)).all()
+    assert float(jnp.linalg.norm(grad)) > 0.0

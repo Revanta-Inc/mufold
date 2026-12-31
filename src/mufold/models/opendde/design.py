@@ -27,7 +27,7 @@ from mufold.models.opendde.summary import DISTOGRAM_BINS, PAE_BINS, PLDDT_BINS, 
 from mufold.nn.alphafold3.embedders import relative_position_features
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
 from mufold.weights import resolve_model
 
 
@@ -49,6 +49,8 @@ class OpenDDEDesignLoss(StructureDesignLoss):
 
     kernel: TriangleKernel = eqx.field(static=True)
     trunk_precision: Precision = eqx.field(static=True)
+    msa_sampling: bool = eqx.field(static=True)
+    msa_depth: int | None = eqx.field(static=True)
     role_pairs: tuple[int, ...] = eqx.field(static=True)
     fold_templates: bool = eqx.field(static=True)
 
@@ -69,6 +71,8 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         num_samples: int | Unset = Unset.DEFAULT,
         coordinate_gradients: bool | None = None,
         plddt_token_atom: Literal["ca", "contact"] = "ca",
+        msa_sampling: bool = True,
+        msa_depth: int | None = None,
         kernel: TriangleKernel = "auto",
         trunk_precision: Precision | None = None,
         fold_templates: bool = True,
@@ -76,7 +80,11 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         gradients: GradientPolicy | None = None,
     ) -> None:
         check_kernel(kernel)
+        if msa_depth is not None and (not isinstance(msa_depth, int) or isinstance(msa_depth, bool) or msa_depth < 1):
+            raise ValueError("msa_depth must be a positive integer")
         self.kernel = kernel
+        self.msa_sampling = bool(msa_sampling)
+        self.msa_depth = msa_depth
         self.fold_templates = fold_templates
         self.trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
         self.evaluation = evaluation_options(
@@ -153,14 +161,35 @@ class OpenDDEDesignLoss(StructureDesignLoss):
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
         return self.sample_coordinates(*state, key=key)
 
+    def _prepare_confidence(self, trunk: TrunkOutputs) -> tuple[jax.Array, jax.Array, Any]:
+        head = self.model.confidence_head
+        s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+        prepared_groups = head.pairformer_stack.prepare_pair(z, trimul_kernel=self.kernel, triattn_kernel=self.kernel)
+        return s, z, prepared_groups
+
+    def prepare_output(self, state: Any, *, requirements: OutputRequirements) -> Any:
+        if not requirements.confidence:
+            return state
+        f, trunk = state
+        with autocast(precision_dtype(self.trunk_precision)):
+            return f, trunk, self._prepare_confidence(trunk)
+
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
-        return self.model_output(*state, coordinates=coordinates, requirements=requirements)
+        f, trunk, *rest = state
+        return self.model_output(
+            f,
+            trunk,
+            coordinates=coordinates,
+            requirements=requirements,
+            prepared_confidence=rest[0] if rest else None,
+        )
 
     def trunk(self, probabilities: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutputs]:
         """One geometry refresh and residue trunk, shared by all output terms."""
         f = self.features(probabilities, key=key if self.augment_geometry else None)
         f = f | {"relp": self.relp}
         msa = None if "msa" not in f else {k: f[k] for k in ("msa", "has_deletion", "deletion_value")}
+        msa_key = jax.random.fold_in(key, 1) if self.msa_sampling else None
         with autocast(precision_dtype(self.trunk_precision)):
             trunk = self.model.embed_trunk(
                 f,
@@ -169,13 +198,20 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 template_features=self.template_features,
                 template_multiplicity=self.template_multiplicity,
                 msa=msa,
+                msa_key=msa_key,
+                msa_depth=self.msa_depth,
                 stop_recycling_gradient=self.stop_recycling_gradient,
                 remat=self.remat,
                 trimul_kernel=self.kernel,
                 triattn_kernel=self.kernel,
             )
         if self.trunk_precision != "fp32":
-            trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)
+            keep_z = bf16_pair_carry(len(self.features.counts), precision=self.trunk_precision, remat=self.remat)
+            trunk = TrunkOutputs(
+                s_inputs=trunk.s_inputs.astype(jnp.float32),
+                s=trunk.s.astype(jnp.float32),
+                z=trunk.z if keep_z else trunk.z.astype(jnp.float32),
+            )
         return f, trunk
 
     def structural_features(self, f: dict) -> tuple[dict, dict]:
@@ -208,22 +244,23 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         """[S,A,3] structures sharing a trunk; padding atoms are zero."""
         f, trunk = self.gradients.sampling_inputs((f, trunk))
         structural, batch = self.structural_features(f)
-        expanded, bias = self.model.expand_structural_tokens(
-            trunk,
-            structural,
-            role_pairs=self.role_pairs,
-            remat=self.remat,
-            trimul_kernel=self.kernel,
-            triattn_kernel=self.kernel,
-        )
-        coords = self.model.sample_coordinates(
-            batch,
-            expanded,
-            key=key,
-            config=SamplerConfig(num_steps=self.sampling_steps, num_samples=self.num_samples),
-            extra_attn_bias=bias,
-            atom_mask=f["atom_mask"],
-        )
+        with autocast(precision_dtype(self.trunk_precision)):
+            expanded, bias = self.model.expand_structural_tokens(
+                trunk,
+                structural,
+                role_pairs=self.role_pairs,
+                remat=self.remat,
+                trimul_kernel=self.kernel,
+                triattn_kernel=self.kernel,
+            )
+            coords = self.model.sample_coordinates(
+                batch,
+                expanded,
+                key=key,
+                config=SamplerConfig(num_steps=self.sampling_steps, num_samples=self.num_samples),
+                extra_attn_bias=bias,
+                atom_mask=f["atom_mask"],
+            )
         coords = jnp.where(f["atom_mask"][None, :, None], coords, 0)
         return self.gradients.coordinates(coords)
 
@@ -235,6 +272,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         key: jax.Array | None = None,
         coordinates: jax.Array | None = None,
         requirements: OutputRequirements | None = None,
+        prepared_confidence: tuple[jax.Array, jax.Array, Any] | None = None,
     ) -> StructureOutput:
         """Supplied [atoms, 3] coordinates bypass sampling and hold geometry fixed for confidence evaluation."""
         required = self.terms.requirements if requirements is None else requirements
@@ -299,7 +337,9 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             compute.add("pae")
         head = self.model.confidence_head
         with autocast(precision_dtype(self.trunk_precision)):
-            s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+            s, z, prepared_groups = (
+                self._prepare_confidence(trunk) if prepared_confidence is None else prepared_confidence
+            )
             confidence = head.score(
                 s,
                 z,
@@ -310,6 +350,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 trimul_kernel=self.kernel,
                 triattn_kernel=self.kernel,
                 remat=self.remat,
+                prepared_groups=prepared_groups,
             )
         plddt_token = atom_plddt = ca = contact = pae = pae_bins = None
         if confidence.plddt is not None:

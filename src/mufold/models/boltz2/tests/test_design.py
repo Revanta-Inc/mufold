@@ -137,7 +137,9 @@ def test_trunk_precision_scoping_and_stopped_recycling(monkeypatch):
         def sc(q):
             f, t = loss.trunk(q, key=jax.random.key(0))
             assert f["res_type"].dtype == jnp.float32
-            assert all(a.dtype == jnp.float32 for a in t)
+            assert t.s_inputs.dtype == t.s.dtype == t.relpos.dtype == t.pdistogram.dtype == jnp.float32
+            expected_z = jnp.bfloat16 if (loss.trunk_precision == "bf16" and loss.remat) else jnp.float32
+            assert t.z.dtype == expected_z
             assert compute_dtype() is None
             return jnp.square(t.pdistogram).mean(), t.z
 
@@ -149,6 +151,8 @@ def test_trunk_precision_scoping_and_stopped_recycling(monkeypatch):
     assert not np.array_equal(fp[0][1], bf[0][1])
     assert jnp.isfinite(bf[1]).all()
     assert jnp.linalg.norm(bf[1]) > 0
+    l_bf_noremat = design.BoltzDesignLoss(*args, output_loss=BinderTargetContact(), trunk_precision="bf16", remat=False)
+    ev(l_bf_noremat, seq)
     assert all(a.dtype == jnp.float32 for a in jax.tree.leaves(l_bf.model))
     with pytest.raises(ValueError, match="unknown precision"):
         design.BoltzDesignLoss(*args, output_loss=BinderTargetContact(), trunk_precision="invalid")  # ty: ignore[invalid-argument-type]
@@ -180,6 +184,28 @@ def test_trunk_precision_scoping_and_stopped_recycling(monkeypatch):
     np.testing.assert_allclose(v_f, v_s)
     np.testing.assert_array_equal(g_f, 7)
     np.testing.assert_array_equal(g_s, 1)
+
+
+def test_boltz_design_compacts_features():
+    model, feats = prepared_synthetic()
+    n = feats["token_pad_mask"].shape[0]
+    n_atom = feats["atom_pad_mask"].shape[0]
+    feats = feats | {
+        "atom_to_token": feats["atom_to_token"] * feats["atom_pad_mask"][:, None],
+        "r_set_to_rep_atom": np.zeros((n, n_atom), np.float32),
+        "token_to_center_atom": np.zeros((n, n_atom), np.float32),
+        "token_to_rep_atom": np.eye(n_atom, dtype=np.float32)[:n] * feats["token_pad_mask"][:, None],
+    }
+    loss = design.BoltzDesignLoss(model, feats, np.array([2, 0]), output_loss=BinderTargetContact())
+    assert "r_set_to_rep_atom" not in loss.features
+    assert "token_to_center_atom" not in loss.features
+    assert loss.features["atom_to_token"].ndim == 1
+    assert loss.features["atom_to_token"].dtype == jnp.int32
+    assert loss.features["token_to_rep_atom"].ndim == 1
+    assert loss.features["token_to_rep_atom"].dtype == jnp.int32
+    assert "token_atom_index" in loss.features
+    assert "token_atom_mask" in loss.features
+    assert loss.features["msa"].dtype == jnp.int8
 
 
 def test_pool_uses_prepared_contact_members_for_backbone_and_confidence(monkeypatch):

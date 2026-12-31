@@ -62,6 +62,8 @@ class Promera2DesignLoss(PromeraDesignLoss):
         _validate_esmc(resolved.esmc, resolved.config)
         if resolved.esmc.config.vocab_size != ESMC_VOCAB:
             raise ValueError(f"design expects an ESM-C with a {ESMC_VOCAB}-token vocabulary")
+        if options.get("sampler_precision") is None:
+            options["sampler_precision"] = "fp32"
         super().__init__(resolved, features, **options)  # ty: ignore[invalid-argument-type]
 
     @property
@@ -89,10 +91,21 @@ class Promera2DesignLoss(PromeraDesignLoss):
     def _score_context(self, f: dict, trunk: TrunkOutputs) -> ScoreContext:
         return self.model.structure_module.score_model.context(f, trunk.s_inputs, trunk.z, trunk.relpos)
 
-    def _confidence(self, f: dict, trunk: TrunkOutputs, coordinates: jax.Array | None) -> dict[str, jax.Array]:
+    def _confidence_module(self) -> Any:
+        return (
+            self.model.sm_confidence_module
+            if self.confidence_source == "sample"
+            else self.model.trunk_confidence_module
+        )
+
+    def _confidence(
+        self, f: dict, trunk: TrunkOutputs, coordinates: jax.Array | None, *, prepared_stack: Any = None
+    ) -> dict[str, jax.Array]:
         if self.confidence_source == "sample":
-            return super()._confidence(f, trunk, coordinates)
-        return self.model.trunk_confidence_module(f, trunk, kernel=self.kernel, remat=self.remat, padded=False)
+            return super()._confidence(f, trunk, coordinates, prepared_stack=prepared_stack)
+        return self.model.trunk_confidence_module(
+            f, trunk, kernel=self.kernel, remat=self.remat, padded=False, prepared_stack=prepared_stack
+        )
 
     def language_model_states(self, sequence: jax.Array) -> jax.Array:
         feats, esmc = self.features, self.model.esmc
