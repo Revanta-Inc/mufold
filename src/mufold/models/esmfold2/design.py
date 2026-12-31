@@ -29,7 +29,7 @@ from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.esmfold2.model.release import ESMFold2
 from mufold.models.esmfold2.model.sampler import draw_sampler_noise
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import Precision, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
 from mufold.weights import resolve_model
 
 __all__ = [
@@ -279,7 +279,8 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         schedule = self.model.structure_head.schedule(self.sampling_steps)
         draws = draw_sampler_noise(key, schedule.num_steps, self.features.atom_capacity, self.num_samples)
         remat = self.remat and self.gradients.coordinate_gradients
-        coords = self.model.sample_structures(f, inputs, z, schedule, draws, batch_size=1, remat=remat)
+        with autocast(precision_dtype(self.trunk_precision)):
+            coords = self.model.sample_structures(f, inputs, z, schedule, draws, batch_size=1, remat=remat)
         coords = jnp.where(f["atom_attention_mask"][None, :, None], coords, 0)
         return self.gradients.coordinates(coords)
 

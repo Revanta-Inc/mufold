@@ -21,14 +21,20 @@ from mufold.design.evaluation import (
 from mufold.design.inputs import design_target_rows, token_rows
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
+from mufold.models.boltz2._inference_stages import (
+    _NARROW_DEVICE_DTYPES,
+    _compact_index_matrices,
+    _widen_trunk,
+)
 from mufold.models.boltz2.config import DiffusionConfig
 from mufold.models.boltz2.data import const
 from mufold.models.boltz2.metrics import confidence_features
 from mufold.models.boltz2.model.boltz2 import Boltz2, TrunkOutput
+from mufold.models.boltz2.model.encoders import token_atom_features
 from mufold.models.boltz2.model.trunk import has_templates
 from mufold.models.boltz2.sampler import sample
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
 from mufold.soft import (
     DEFAULT_STRAIGHT_THROUGH,
     SEQUENCE_INPUTS,
@@ -163,11 +169,18 @@ class BoltzDesignLoss(StructureDesignLoss):
         self.ligand_indices = jnp.asarray(ligand_indices, jnp.int32)
         self.ligand_atomic_numbers = jnp.asarray(numbers, jnp.int32)
         features = features | confidence_features(features, num_chains=len(np.unique(features["asym_id"][real])))
+        features = _compact_index_matrices(features)
+        if "atom_to_token" in features and "atom_pad_mask" in features and "token_pad_mask" in features:
+            features = features | token_atom_features(features)
         self.model = resolve_model(model)
         check_weight_precision(self.model, self.trunk_precision)
         self.templates = has_templates(features)
         self.padded = not real.all()
-        self.features = {k: jnp.asarray(v) for k, v in features.items() if isinstance(v, (np.ndarray, jax.Array))}
+        self.features = {
+            k: jnp.asarray(np.asarray(v, dtype=target) if (target := _NARROW_DEVICE_DTYPES.get(k)) is not None else v)
+            for k, v in features.items()
+            if isinstance(v, (np.ndarray, jax.Array))
+        }
         self.binder_rows = jnp.asarray(binder_rows, jnp.int32)
         self.validate_requirements()
 
@@ -207,11 +220,14 @@ class BoltzDesignLoss(StructureDesignLoss):
                 padded=self.padded,
             )
         if self.trunk_precision != "fp32":
-            trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)
+            keep_z = bf16_pair_carry(
+                int(feats["token_pad_mask"].shape[0]), precision=self.trunk_precision, remat=self.remat
+            )
+            trunk = _widen_trunk(trunk, keep_z_dtype=keep_z)
             # Discard the autocast head; XLA removes that unused computation,
             # keeping the distogram head outside BF16.
             with autocast(None):
-                trunk = trunk._replace(pdistogram=self.model.distogram_module(trunk.z)[:, :, 0])
+                trunk = trunk._replace(pdistogram=self.model.distogram_module(trunk.z.astype(jnp.float32))[:, :, 0])
         return feats, trunk
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
@@ -223,18 +239,19 @@ class BoltzDesignLoss(StructureDesignLoss):
     def sample_coordinates(self, feats: dict, trunk: Any, *, key: jax.Array) -> jax.Array:
         """[S,A,3] independent structures sharing one trunk and conditioning."""
         trunk, feats = self.gradients.sampling_inputs((trunk, feats))
-        with jax.named_scope("diffusion_context"):
-            context = self.model.score_context(feats, trunk)
-        with jax.named_scope("diffusion_steps"):
-            coords = sample(
-                self.model.structure_module,
-                context,
-                self.diffusion,
-                num_samples=self.num_samples,
-                num_steps=self.sampling_steps,
-                key=jax.random.fold_in(key, 2),
-                remat=self.remat and self.coordinate_gradients,
-            )
+        with autocast(precision_dtype(self.trunk_precision)):
+            with jax.named_scope("diffusion_context"):
+                context = self.model.score_context(feats, trunk)
+            with jax.named_scope("diffusion_steps"):
+                coords = sample(
+                    self.model.structure_module,
+                    context,
+                    self.diffusion,
+                    num_samples=self.num_samples,
+                    num_steps=self.sampling_steps,
+                    key=jax.random.fold_in(key, 2),
+                    remat=self.remat and self.coordinate_gradients,
+                )
         return self.gradients.coordinates(coords)
 
     def model_output(

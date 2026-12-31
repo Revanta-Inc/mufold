@@ -23,7 +23,7 @@ from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_
 from mufold.models.protenix2.summary import DISTOGRAM_BINS, PAE_BINS, PLDDT_BINS
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
 from mufold.weights import resolve_model
 
 __all__ = ["ProtenixDesignLoss"]
@@ -140,8 +140,28 @@ class ProtenixDesignLoss(StructureDesignLoss):
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
         return self.sample_coordinates(*state, key=key)
 
+    def _prepare_confidence(self, trunk: TrunkOutputs) -> tuple[jax.Array, jax.Array, Any]:
+        head = self.model.confidence_head
+        s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+        prepared_groups = head.pairformer_stack.prepare_pair(z, trimul_kernel=self.kernel, triattn_kernel=self.kernel)
+        return s, z, prepared_groups
+
+    def prepare_output(self, state: Any, *, requirements: OutputRequirements) -> Any:
+        if not requirements.confidence:
+            return state
+        f, trunk = state
+        with autocast(precision_dtype(self.trunk_precision)):
+            return f, trunk, self._prepare_confidence(trunk)
+
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
-        return self.model_output(*state, coordinates=coordinates, requirements=requirements)
+        f, trunk, *rest = state
+        return self.model_output(
+            f,
+            trunk,
+            coordinates=coordinates,
+            requirements=requirements,
+            prepared_confidence=rest[0] if rest else None,
+        )
 
     def trunk(self, probabilities: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutputs]:
         """One geometry refresh and trunk pass, shared by every output term."""
@@ -168,15 +188,25 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 padded=False,
             )
         if self.trunk_precision != "fp32":
-            trunk = jax.tree.map(lambda x: x.astype(jnp.float32), trunk)
+            keep_z = bf16_pair_carry(len(self.features.counts), precision=self.trunk_precision, remat=self.remat)
+            trunk = TrunkOutputs(
+                s_inputs=trunk.s_inputs.astype(jnp.float32),
+                s=trunk.s.astype(jnp.float32),
+                z=trunk.z if keep_z else trunk.z.astype(jnp.float32),
+            )
         return f, trunk
 
     def sample_coordinates(self, f: dict, trunk: TrunkOutputs, *, key: jax.Array) -> jax.Array:
         """``[S, A, 3]`` structures sharing a trunk; padding atoms are zero."""
         f, trunk = self.gradients.sampling_inputs((f, trunk))
-        coords = self.model.sample_coordinates(
-            f, trunk, key=key, config=SamplerConfig(num_steps=self.sampling_steps, num_samples=self.num_samples)
-        )
+        with autocast(precision_dtype(self.trunk_precision)):
+            coords = self.model.sample_coordinates(
+                f,
+                trunk,
+                key=key,
+                config=SamplerConfig(num_steps=self.sampling_steps, num_samples=self.num_samples),
+                padded=False,
+            )
         return self.gradients.coordinates(coords)
 
     def model_output(
@@ -187,6 +217,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
         key: jax.Array | None = None,
         coordinates: jax.Array | None = None,
         requirements: OutputRequirements | None = None,
+        prepared_confidence: tuple[jax.Array, jax.Array, Any] | None = None,
     ) -> StructureOutput:
         """Evaluate only the requested stages; supplied ``[A, 3]`` coordinates freeze a structure."""
         required = self.terms.requirements if requirements is None else requirements
@@ -250,7 +281,9 @@ class ProtenixDesignLoss(StructureDesignLoss):
             compute.add("pae")
         head = self.model.confidence_head
         with autocast(precision_dtype(self.trunk_precision)):
-            s, z = head.condition(trunk.s_inputs, trunk.s, trunk.z)
+            s, z, prepared_groups = (
+                self._prepare_confidence(trunk) if prepared_confidence is None else prepared_confidence
+            )
             confidence = head.score(
                 s,
                 z,
@@ -261,6 +294,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 trimul_kernel=self.kernel,
                 triattn_kernel=self.kernel,
                 remat=self.remat,
+                prepared_groups=prepared_groups,
             )
         plddt_token = plddt_atom = ca = contact = pae = pae_bins = None
         if confidence.plddt is not None:

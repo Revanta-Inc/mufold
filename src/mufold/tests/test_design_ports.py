@@ -344,6 +344,7 @@ def _loss(port: str, obj: OutputLoss, **o):
     )
     gp = GradientPolicy(stop_recycling_gradient=o.get("stop_rec", True), coordinate_gradients=o.get("cg", False))
     st, tr, lc, ex = o.get("st", ()), o.get("tr"), o.get("lc"), o.get("ex", {})
+    prec = o.get("prec", "fp32")
     c: dict[str, Any] = {"output_loss": obj, "evaluation": ev, "gradients": gp, **ex}
     if port == "boltz2":
         m, f = bz_synth()
@@ -353,28 +354,31 @@ def _loss(port: str, obj: OutputLoss, **o):
             np.array([2, 0]),
             target_rows=None if tr is None else np.asarray(tr, int),
             straight_through=st,
-            trunk_precision="fp32",
+            trunk_precision=prec,
             **c,
         )
     if port == "protenix2":
         return px_des.ProtenixDesignLoss(
             _model(port),
             _df(port, st=st),
-            output_loss=obj,
             augment_geometry=False,
-            sampling_steps=ev.sampling_steps,
-            batch_size=ev.batch_size,
             kernel="xla",
-            trunk_precision="fp32",
-            **ex,
+            trunk_precision=prec,
+            **c,
         )
     if port == "opendde":
         return od_des.OpenDDEDesignLoss(
-            _model(port), _df(port, st=st), augment_geometry=False, ligand_context=lc, trunk_precision="fp32", **c
+            _model(port), _df(port, st=st), augment_geometry=False, ligand_context=lc, trunk_precision=prec, **c
         )
     if port == "promera":
         return pm_des.PromeraDesignLoss(
-            _model(port), _df(port, st=st), target_rows=tr, ligand_context=lc, augment_geometry=False, **c
+            _model(port),
+            _df(port, st=st),
+            target_rows=tr,
+            ligand_context=lc,
+            augment_geometry=False,
+            trunk_precision=prec,
+            **c,
         )
     if port == "promera2":
         return pm2_des.Promera2DesignLoss(
@@ -384,7 +388,7 @@ def _loss(port: str, obj: OutputLoss, **o):
             ligand_context=lc,
             augment_geometry=False,
             kernel="xla",
-            trunk_precision="fp32",
+            trunk_precision=prec,
             lm_input="soft",
             **c,
         )
@@ -395,6 +399,7 @@ def _loss(port: str, obj: OutputLoss, **o):
             target_rows=tr,
             lm_dropout=0.3,
             kernel="xla",
+            trunk_precision=prec,
             **c,
         )
     if port == "bioemu2":
@@ -1267,3 +1272,161 @@ def test_unpadded_job_skips_pair_masks_exactly(port):
         np.testing.assert_allclose(getattr(u_t, k), getattr(m_t, k), rtol=1e-6, atol=1e-6, err_msg=k)
     for k in conf_keys:
         np.testing.assert_allclose(u_c[k], m_c[k], rtol=1e-6, atol=1e-6, err_msg=k)
+
+
+@pytest.mark.parametrize("port", ["opendde", "boltz2", "protenix2", "promera", "promera2", "esmfold2"])
+def test_sampling_stage_matches_precision_autocast(port, monkeypatch):
+    from mufold.models.opendde.model.opendde import OpenDDE
+    from mufold.models.protenix2.model.protenix import Protenix
+    from mufold.nn.precision import compute_dtype
+
+    _require(port)
+    seen: list[tuple[str, Any]] = []
+    rec = lambda tag, val: (seen.append((tag, compute_dtype())), val)[1]  # noqa: E731
+    zeros = lambda n: jnp.zeros((1, n, 3), dtype=jnp.float32)  # noqa: E731
+
+    loss = _loss(port, BinderTargetContact(), prec="bf16")
+    seq = _soft(PORTS[port].seq_a)
+    if port == "opendde":
+        n = loss.features.atom_capacity
+        monkeypatch.setattr(
+            OpenDDE, "expand_structural_tokens", lambda *a, **kw: (rec("expand", a[1]), jnp.zeros((1, 1)))
+        )
+        monkeypatch.setattr(OpenDDE, "sample_coordinates", lambda *a, **kw: rec("sample", zeros(n)))
+        loss.sample((loss.features(seq), None), key=K0)
+        assert seen == [("expand", jnp.bfloat16), ("sample", jnp.bfloat16)]
+    elif port == "boltz2":
+        n = loss.features["atom_pad_mask"].shape[0]
+        monkeypatch.setattr(TinyBoltz, "score_context", lambda *a, **kw: rec("context", None))
+        monkeypatch.setattr(bz_des, "sample", lambda *a, **kw: rec("sample", zeros(n)))
+        loss.sample((loss.features, None), key=K0)
+        assert seen == [("context", jnp.bfloat16), ("sample", jnp.bfloat16)]
+    elif port == "protenix2":
+        n = loss.features.atom_capacity
+        padded_flags: list[bool] = []
+
+        def fake_px(*a, padded=True, **kw):
+            padded_flags.append(padded)
+            return rec("sample", zeros(n))
+
+        monkeypatch.setattr(Protenix, "sample_coordinates", fake_px)
+        loss.sample((loss.features(seq), None), key=K0)
+        assert seen == [("sample", jnp.bfloat16)]
+        assert padded_flags == [False]
+    elif port in ("promera", "promera2"):
+        f = loss.features(seq)
+        n = f["atom_pad_mask"].shape[0]
+        monkeypatch.setattr(type(loss), "_score_context", lambda *a, **kw: rec("context", None))
+        monkeypatch.setattr(pm_des, "sample_diffusion", lambda *a, **kw: rec("sample", zeros(n)))
+        expected = ("fp32", None) if port == "promera2" else ("bf16", jnp.bfloat16)
+        assert loss.sampler_precision == expected[0]
+        loss.sample((f, None), key=K0)
+        assert seen == [("context", expected[1]), ("sample", expected[1])]
+        if port == "promera2":
+            seen.clear()
+            loss_bf16 = _loss(port, BinderTargetContact(), prec="bf16", ex={"sampler_precision": "bf16"})
+            assert loss_bf16.sampler_precision == "bf16"
+            loss_bf16.sample((f, None), key=K0)
+            assert seen == [("context", jnp.bfloat16), ("sample", jnp.bfloat16)]
+    else:
+        n = loss.features.atom_capacity
+        monkeypatch.setattr(ef_exp.ESMFold2Experimental, "sample_structures", lambda *a, **kw: rec("sample", zeros(n)))
+        loss.sample((loss.sequence_inputs(seq), None, None), key=K0)
+        assert seen == [("sample", jnp.bfloat16)]
+
+
+@pytest.mark.parametrize("port", ["opendde", "protenix2", "promera", "promera2"])
+def test_confidence_preparation_hoisted_across_samples(port, monkeypatch):
+    from jax.core import Tracer
+
+    from mufold.models.promera.model.trunk import PairformerModule
+    from mufold.nn.alphafold3.heads import ConfidenceHead
+    from mufold.nn.alphafold3.pairformer import PairformerStack
+
+    _require(port)
+    extra = {"confidence_source": "sample"} if port == "promera2" else {}
+    loss = _loss(port, BinderTargetPAE(), ns=3, remat=False, ex=extra)
+    cond_eager, prep_eager, got_prepared = [], [], []
+
+    if port in ("opendde", "protenix2"):
+        stack = loss.model.confidence_head.pairformer_stack
+        orig_cond, orig_prep, orig_score = ConfidenceHead.condition, PairformerStack.prepare_pair, ConfidenceHead.score
+        monkeypatch.setattr(
+            ConfidenceHead,
+            "condition",
+            lambda s, si, st, z, *a, **kw: (
+                cond_eager.append(not isinstance(z, Tracer)),
+                orig_cond(s, si, st, z, *a, **kw),
+            )[1],
+        )
+        monkeypatch.setattr(
+            PairformerStack,
+            "prepare_pair",
+            lambda s, z, *a, **kw: (
+                prep_eager.append(not isinstance(z, Tracer)) if s is stack else None,
+                orig_prep(s, z, *a, **kw),
+            )[1],
+        )
+        monkeypatch.setattr(
+            ConfidenceHead,
+            "score",
+            lambda s, *a, **kw: (got_prepared.append(kw.get("prepared_groups") is not None), orig_score(s, *a, **kw))[
+                1
+            ],
+        )
+        n_atom = loss.features.atom_capacity
+    else:
+        conf_mod = loss.model.sm_confidence_module
+        stack, conf_cls = conf_mod.pairformer_stack, type(conf_mod)
+        orig_prep, orig_call = PairformerModule.prepare_pair, conf_cls.__call__
+        monkeypatch.setattr(
+            PairformerModule,
+            "prepare_pair",
+            lambda s, z, *a, **kw: (
+                prep_eager.append(not isinstance(z, Tracer)) if s is stack else None,
+                orig_prep(s, z, *a, **kw),
+            )[1],
+        )
+        monkeypatch.setattr(
+            conf_cls,
+            "__call__",
+            lambda s, *a, **kw: (
+                got_prepared.append(kw.get("prepared_stack") is not None) if s is conf_mod else None,
+                orig_call(s, *a, **kw),
+            )[1],
+        )
+        n_atom = loss.features(_soft(PORTS[port].seq_a))["atom_pad_mask"].shape[0]
+
+    coords = 2.0 * jax.random.normal(jax.random.key(7), (3, n_atom, 3))
+    val, aux = loss.evaluate_one(_soft(PORTS[port].seq_a), key=K0, coordinates=coords)
+    assert np.isfinite(float(val))
+    assert aux["samples"]["bt_pae"].shape == (3,)
+    if port in ("opendde", "protenix2"):
+        assert cond_eager == [True]
+    assert prep_eager == [True]
+    assert got_prepared == [True]
+
+
+@pytest.mark.parametrize("port", ["opendde", "protenix2"])
+def test_trunk_keeps_bf16_z_when_remat_active(port, monkeypatch):
+    from mufold.models.opendde.model.opendde import OpenDDE
+    from mufold.models.opendde.model.opendde import TrunkOutputs as OdTrunk
+    from mufold.models.protenix2.model.protenix import Protenix
+    from mufold.models.protenix2.model.protenix import TrunkOutputs as PxTrunk
+
+    _require(port)
+    cls, trunk_cls = (OpenDDE, OdTrunk) if port == "opendde" else (Protenix, PxTrunk)
+
+    def fake_embed(self, f, *a, **kw):
+        n = int(f["asym_id"].shape[0])
+        return trunk_cls(
+            jnp.zeros((n, 4), jnp.float32), jnp.zeros((n, 4), jnp.float32), jnp.zeros((n, n, 4), jnp.bfloat16)
+        )
+
+    monkeypatch.setattr(cls, "embed_trunk", fake_embed)
+    seq = _soft(PORTS[port].seq_a)
+    _, t_remat = _loss(port, BinderTargetContact(), prec="bf16", remat=True).trunk(seq, key=K0)
+    _, t_noremat = _loss(port, BinderTargetContact(), prec="bf16", remat=False).trunk(seq, key=K0)
+    assert t_remat.z.dtype == jnp.bfloat16
+    assert t_remat.s.dtype == t_remat.s_inputs.dtype == jnp.float32
+    assert t_noremat.z.dtype == jnp.float32

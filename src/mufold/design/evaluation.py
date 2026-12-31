@@ -154,6 +154,11 @@ class StructureDesignLoss(BatchLoss):
         """Return [S,A,3] coordinates using self.evaluation and self.gradients."""
         raise NotImplementedError
 
+    def prepare_output(self, state: Any, *, requirements: OutputRequirements) -> Any:
+        """Per-trunk setup shared across every sampled structure."""
+        del requirements
+        return state
+
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
         raise NotImplementedError
 
@@ -190,9 +195,9 @@ class StructureDesignLoss(BatchLoss):
         """
         terms = self.terms if terms is None else terms
 
-        def evaluate(xyz: jax.Array | None, k: jax.Array) -> tuple:
+        def evaluate(output_state: Any, xyz: jax.Array | None, k: jax.Array) -> tuple:
             with jax.named_scope("design_output"):
-                output = self.output(state, xyz, requirements=required)
+                output = self.output(output_state, xyz, requirements=required)
             validate_output(output, required)
             with jax.named_scope("design_losses"):
                 value, aux = terms(sequence, output, key=k)
@@ -201,16 +206,18 @@ class StructureDesignLoss(BatchLoss):
             return value, aux
 
         if not self._needs_coordinates(required):
-            return evaluate(None, loss_key)
+            output_state = self.prepare_output(state, requirements=required)
+            return evaluate(output_state, None, loss_key)
         with jax.named_scope("design_sampling"):
             coords = self.sample(state, key=sample_key) if coordinates is None else coordinates
         if coords.ndim != 3 or coords.shape[0] != self.num_samples or coords.shape[-1] != 3:
             raise ValueError("sampled coordinates must have shape [num_samples,A,3]")
         coords = self.gradients.coordinates(coords)
+        output_state = self.prepare_output(state, requirements=required)
         keys = self.evaluation.loss_keys(loss_key)
         if self.num_samples == 1 and self.evaluation.sample_aux == "multiple":
-            return evaluate(coords[0], keys[0])
-        values, aux = jax.lax.map(lambda sample: evaluate(*sample), (coords, keys))
+            return evaluate(output_state, coords[0], keys[0])
+        values, aux = jax.lax.map(lambda sample: evaluate(output_state, *sample), (coords, keys))
         return values.mean(), {"samples": aux}
 
     def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple:

@@ -41,6 +41,7 @@ class PromeraDesignLoss(StructureDesignLoss):
     augment_geometry: bool = eqx.field(static=True)
     kernel: TriangleKernel = eqx.field(static=True)
     trunk_precision: Precision = eqx.field(static=True)
+    sampler_precision: Precision = eqx.field(static=True)
 
     def __init__(
         self,
@@ -56,14 +57,21 @@ class PromeraDesignLoss(StructureDesignLoss):
         augment_geometry: bool = True,
         kernel: TriangleKernel = "auto",
         trunk_precision: Precision | None = None,
+        sampler_precision: Precision | None = None,
     ) -> None:
         check_kernel(kernel)
         self.kernel = kernel
-        self.trunk_precision = resolve_precision(trunk_precision)
+        self.trunk_precision = resolve_precision(trunk_precision, allow_cpu_bf16=True)
+        self.sampler_precision = (
+            self.trunk_precision
+            if sampler_precision is None
+            else resolve_precision(sampler_precision, allow_cpu_bf16=True)
+        )
         self.capabilities.validate(output_loss.requirements)
         rows = design_target_rows(len(features.counts), features.binder_rows, target_rows)
         resolved = resolve_model(model)
         check_weight_precision(resolved.pairformer_module, self.trunk_precision)
+        check_weight_precision(resolved.structure_module, self.sampler_precision)
         check_windows(
             (features.query_window,), (resolved.input_embedder.atom_attention_encoder.atoms_per_window_queries,)
         )
@@ -110,10 +118,22 @@ class PromeraDesignLoss(StructureDesignLoss):
             f, trunk.s_inputs, trunk.s, trunk.z, trunk.relpos, self.num_samples
         )
 
-    def _confidence(self, f: dict, trunk: Any, coordinates: jax.Array | None) -> dict[str, jax.Array]:
+    def _confidence_module(self) -> Any:
+        return self.model.sm_confidence_module
+
+    def _confidence(
+        self, f: dict, trunk: Any, coordinates: jax.Array | None, *, prepared_stack: Any = None
+    ) -> dict[str, jax.Array]:
         return self.model.sm_confidence_module(
-            f, trunk, coordinates, kernel=self.kernel, remat=self.remat, padded=False
+            f, trunk, coordinates, kernel=self.kernel, remat=self.remat, padded=False, prepared_stack=prepared_stack
         )
+
+    def prepare_output(self, state: Any, *, requirements: OutputRequirements) -> Any:
+        if not requirements.confidence:
+            return state
+        f, trunk = state
+        with autocast(precision_dtype(self.trunk_precision)):
+            return f, trunk, self._confidence_module().pairformer_stack.prepare_pair(trunk.z, self.kernel)
 
     def trunk(self, sequence: jax.Array, *, key: jax.Array) -> tuple[dict, TrunkOutputs]:
         geometry, msa = jax.random.split(key)
@@ -136,23 +156,25 @@ class PromeraDesignLoss(StructureDesignLoss):
 
     def sample(self, state: Any, *, key: jax.Array) -> jax.Array:
         f, trunk = self.gradients.sampling_inputs(state)
-        coords = sample_diffusion(
-            self.model.structure_module,
-            f,
-            self._score_context(f, trunk),
-            self.diffusion,
-            num_samples=self.num_samples,
-            num_steps=self.sampling_steps,
-            key=key,
-            remat=self.remat and self.gradients.coordinate_gradients,
-        )
+        with autocast(precision_dtype(self.sampler_precision)):
+            coords = sample_diffusion(
+                self.model.structure_module,
+                f,
+                self._score_context(f, trunk),
+                self.diffusion,
+                num_samples=self.num_samples,
+                num_steps=self.sampling_steps,
+                key=key,
+                remat=self.remat and self.gradients.coordinate_gradients,
+            )
         # Preserve native padding inside the rollout (it enters centering), then
         # expose zero padded coordinates with an explicit mask to shared losses.
         return self.gradients.coordinates(jnp.where(f["atom_pad_mask"][None, :, None], coords, 0))
 
     def output(self, state: Any, coordinates: jax.Array | None, *, requirements: OutputRequirements) -> StructureOutput:
         self.capabilities.validate(requirements)
-        f, trunk = state
+        f, trunk, *rest = state
+        prepared_stack = rest[0] if rest else None
         assert trunk.distogram_logits is not None
         output = StructureOutput(
             distogram_logits=trunk.distogram_logits,
@@ -202,7 +224,7 @@ class PromeraDesignLoss(StructureDesignLoss):
             )
         if requirements.confidence:
             with autocast(precision_dtype(self.trunk_precision)):
-                conf = self._confidence(f, trunk, coords)
+                conf = self._confidence(f, trunk, coords, prepared_stack=prepared_stack)
             output = eqx.tree_at(
                 lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
                 output,
