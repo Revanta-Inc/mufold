@@ -20,6 +20,7 @@ class OutputRequirements:
     plddt_contact_rep: bool = False
     pae: bool = False
     pae_logits: bool = False
+    pde: bool = False
     coordinate_gradients: bool = False
     ligand_context: bool = False
     sidechain_context: bool = False
@@ -36,6 +37,7 @@ class OutputRequirements:
             or self.plddt_contact_rep
             or self.pae
             or self.pae_logits
+            or self.pde
         )
 
     @property
@@ -109,8 +111,9 @@ def validate_output(output: "StructureOutput", required: OutputRequirements, *, 
         if output.structure_mask is None or output.structure_mask.ndim != 1:
             raise ValueError("structure_mask must have shape [A]")
         shape("plddt_atom", output.structure_mask.shape)
-    if required.pae:
-        shape("pae", (n, n))
+    for name in ("pae", "pde"):
+        if getattr(required, name):
+            shape(name, (n, n))
     if not check_values:
         return
 
@@ -133,18 +136,20 @@ def validate_output(output: "StructureOutput", required: OutputRequirements, *, 
         bins = getattr(output, name)
         if bins is not None and (not np.isfinite(bins).all() or np.any(np.diff(bins) <= 0)):
             raise ValueError(f"{name} must be finite and increasing")
-    for name in ("distogram_logits", "pae_logits", "pae", "plddt_token", "plddt_ca", "plddt_contact_rep"):
+    for name in ("distogram_logits", "pae_logits", "pae", "pde", "plddt_token", "plddt_ca", "plddt_contact_rep"):
         values = getattr(output, name)
         if values is None:
             continue
         values = np.asarray(values)
-        selected = values[valid][:, valid] if name in ("distogram_logits", "pae_logits", "pae") else values[valid]
+        selected = (
+            values[valid][:, valid] if name in ("distogram_logits", "pae_logits", "pae", "pde") else values[valid]
+        )
         if not np.isfinite(selected).all():
             raise ValueError(f"nonfinite {name}")
         if name.startswith("plddt") and ((selected < 0).any() or (selected > 1).any()):
             raise ValueError("pLDDT must use [0,1] units")
-        if name == "pae" and (selected < 0).any():
-            raise ValueError("PAE must be nonnegative")
+        if name in ("pae", "pde") and (selected < 0).any():
+            raise ValueError(f"{name.upper()} must be nonnegative")
     if output.plddt_atom is not None:
         mask = output.structure_mask
         if mask is None or mask.shape != output.plddt_atom.shape or not np.isin(mask, (0, 1)).all():

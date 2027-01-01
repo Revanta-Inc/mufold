@@ -48,6 +48,7 @@ class TinyModel(eqx.Module):
             "plddt": jax.nn.sigmoid(trunk.s.mean(-1))[None],
             "pae": jnp.ones((1, n, n)),
             "pae_logits": jnp.zeros((1, n, n, 64)),
+            "pde": jax.nn.softplus(trunk.z.mean(-1))[None],
         }
 
 

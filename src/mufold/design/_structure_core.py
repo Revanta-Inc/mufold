@@ -210,6 +210,7 @@ class StructureOutput(eqx.Module):
     pae: jax.Array | None = None
     pae_logits: jax.Array | None = None
     pae_bins: jax.Array | None = None
+    pde: jax.Array | None = None
     structure_mask: jax.Array | None = None  # [A], real atoms in a fixed-capacity buffer
     plddt_ca: jax.Array | None = None  # [N], protein backbone CA
     plddt_contact_rep: jax.Array | None = None  # [N], CB or glycine CA

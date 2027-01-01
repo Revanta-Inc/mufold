@@ -22,6 +22,7 @@ from mufold.design import (
     EvaluationOptions,
     GradientPolicy,
     HelixLoss,
+    InterfacePDE,
     IPTMLoss,
     LigandContext,
     OutputLoss,
@@ -772,6 +773,7 @@ def test_contact_only_skips_sampling_and_confidence(port, monkeypatch):
     [
         ("opendde", PLDDTLoss()),
         ("opendde", BinderTargetPAE()),
+        ("opendde", InterfacePDE()),
         ("opendde", BinderTargetIPSAE()),
         ("opendde", TargetBinderIPSAE()),
         ("esmfold2", PLDDTLoss()),
@@ -788,6 +790,7 @@ def test_only_requested_outputs_run(port, term):
     assert out.distogram_logits is None
     assert (out.plddt_token is not None) == term.requirements.plddt_token
     assert (out.pae is not None) == term.requirements.pae
+    assert (out.pde is not None) == term.requirements.pde
     if port == "esmfold2":
         assert out.plddt_ca is None
         assert (out.pae_logits is not None) == term.requirements.pae_logits
@@ -805,18 +808,19 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
     _require(port)
     if port == "boltz2":
         monkeypatch.setattr(bz_des, "sample", lambda *a, **kw: jnp.zeros((1, 24, 3)))
-        loss, p = _loss("boltz2", PLDDTLoss() + BinderTargetPAE()), jnp.full((1, 2, 20), 0.05)
+        loss, p = _loss("boltz2", PLDDTLoss() + BinderTargetPAE() + InterfacePDE()), jnp.full((1, 2, 20), 0.05)
         _assert_grad(batch_value_and_grad(loss, p, jax.random.split(jax.random.key(1), 1))[1])
         out = loss.output(
             loss.trunk(p[0], key=K0),
             jnp.zeros((24, 3)),
-            requirements=OutputRequirements(plddt_token=True, pae_logits=True),
+            requirements=OutputRequirements(plddt_token=True, pae_logits=True, pde=True),
         )
+        validate_output(out, OutputRequirements(plddt_token=True, pae_logits=True, pde=True), check_values=True)
         np.testing.assert_array_equal(out.pae_bins, jnp.arange(0.25, 32, 0.5))
         return
     if port == "protenix2":
         (vals, _), grad = batch_value_and_grad(
-            _loss(port, PLDDTLoss() + IPTMLoss()),
+            _loss(port, PLDDTLoss() + IPTMLoss() + InterfacePDE()),
             jnp.stack([_soft("AGWD"), _soft("GWAK")]),
             jax.random.split(jax.random.key(1), 2),
         )
@@ -824,7 +828,7 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
         _assert_grad(grad, per_row=True)
         return
     if port == "simplefold2":
-        obj, p = _sf2_obj() + BinderTargetPAE() + IPTMLoss(), _soft("WARCK")
+        obj, p = _sf2_obj() + BinderTargetPAE() + IPTMLoss() + InterfacePDE(), _soft("WARCK")
         v1, g1 = jax.value_and_grad(lambda q: _loss(port, obj, remat=False).evaluate_one(q, key=K0)[0])(p)
         v2, g2 = jax.value_and_grad(lambda q: _loss(port, obj, remat=True).evaluate_one(q, key=K0)[0])(p)
         np.testing.assert_allclose(float(v1), float(v2), atol=1e-5, rtol=1e-5)
@@ -835,6 +839,7 @@ def test_confidence_objectives_and_frozen_coordinate_gradients(port, monkeypatch
         *((PLDDTLoss(),) if port != "promera2" else ()),
         BinderTargetPAE(),
         IPTMLoss(),
+        *((InterfacePDE(),) if port in ("opendde", "promera") else ()),
         *((BinderTargetIPSAE(32), TargetBinderIPSAE(32)) if port == "opendde" else ()),
     )
     obj = functools.reduce(lambda a, b: a + b, terms)
@@ -1505,3 +1510,16 @@ def test_fixed_chain_plms_are_cached_during_design(port, fixed_len, binder_len, 
                 )
             )(seq)
             np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), atol=1e-5, rtol=1e-5)
+
+
+def test_pde_capabilities_across_release_and_no_pde_ports():
+    for port in ("promera2", "esmfold2", "bioemu2"):
+        _require(port)
+        with pytest.raises(ValueError, match="pde"):
+            _loss(port, InterfacePDE())
+    loss = _loss("esmfold2", InterfacePDE(), variant="release")
+    p = _soft(PORTS["esmfold2"].seq_a)
+    xyz = 5.0 * jax.random.normal(jax.random.key(42), (loss.features.atom_capacity, 3))
+    out = eqx.filter_jit(lambda m, q: m.output(m.trunk(q, key=K0), xyz, requirements=m.terms.requirements))(loss, p)
+    validate_output(out, OutputRequirements(pde=True), check_values=True)
+    _assert_grad(batch_value_and_grad(loss, p[None], jax.random.split(K0, 1))[1])

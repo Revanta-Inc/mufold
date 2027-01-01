@@ -62,12 +62,14 @@ def _directional_pae(output: StructureOutput, rows: jax.Array, columns: jax.Arra
     return _masked_mean(output.pae[rows[:, None], columns[None, :]], valid[rows, None] & valid[None, columns])
 
 
-def _epitope_rows(output: StructureOutput, epitope_idx: tuple[int, ...] | None) -> jax.Array:
-    if epitope_idx is None:
-        return output.target_rows
-    if not epitope_idx:
-        raise ValueError("epitope_idx must be nonempty")
-    return output.target_rows[jnp.asarray(epitope_idx)]
+def _select_rows(rows: jax.Array, idx: tuple[int, ...] | None, name: str) -> jax.Array:
+    if idx is None:
+        return rows
+    if not idx:
+        raise ValueError(f"{name} must be nonempty")
+    if any(isinstance(i, bool) or not isinstance(i, int) or not -rows.size <= i < rows.size for i in idx):
+        raise ValueError(f"{name} indices must be integers in [{-rows.size}, {rows.size})")
+    return rows[jnp.asarray(idx)]
 
 
 class BinderTargetPAE(_ConfidenceLoss):
@@ -78,7 +80,8 @@ class BinderTargetPAE(_ConfidenceLoss):
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
-        score = _directional_pae(output, output.binder_rows, _epitope_rows(output, self.epitope_idx))
+        target = _select_rows(output.target_rows, self.epitope_idx, "epitope_idx")
+        score = _directional_pae(output, output.binder_rows, target)
         return score, {"bt_pae": score}
 
 
@@ -90,8 +93,50 @@ class TargetBinderPAE(_ConfidenceLoss):
     epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
-        score = _directional_pae(output, _epitope_rows(output, self.epitope_idx), output.binder_rows)
+        target = _select_rows(output.target_rows, self.epitope_idx, "epitope_idx")
+        score = _directional_pae(output, target, output.binder_rows)
         return score, {"tb_pae": score}
+
+
+class InterfacePDE(_ConfidenceLoss):
+    """Mean of the ``top_k`` smallest valid inter-chain PDE entries in Angstroms (``top_k=1`` is ``min_ipde``;
+    ``top_k=None`` averages all valid pairs). Optional ``paratope_idx`` / ``epitope_idx`` restrict binder / target rows.
+    """
+
+    top_k: int | None = eqx.field(static=True, default=16)
+    epitope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
+    paratope_idx: tuple[int, ...] | None = eqx.field(static=True, default=None)
+
+    def __post_init__(self) -> None:
+        if self.top_k is not None and (
+            isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1
+        ):
+            raise ValueError("top_k must be a positive integer or None")
+
+    @property
+    def requirements(self) -> OutputRequirements:
+        return OutputRequirements(pde=True)
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        del sequence, key
+        if output.pde is None:
+            raise ValueError("InterfacePDE requires pde")
+        binder = _select_rows(output.binder_rows, self.paratope_idx, "paratope_idx")
+        target = _select_rows(output.target_rows, self.epitope_idx, "epitope_idx")
+        valid = output.token_mask.astype(bool)
+        pairs = valid[binder, None] & valid[None, target]
+        pde = output.pde.astype(jnp.result_type(output.pde.dtype, jnp.float32))
+        sym = 0.5 * (pde[binder[:, None], target[None, :]] + pde[target[None, :], binder[:, None]])
+        if self.top_k is None:
+            score = _masked_mean(sym, pairs)
+            min_raw = jnp.where(pairs, jax.lax.stop_gradient(sym), jnp.inf).min(initial=jnp.inf)
+        else:
+            flat = jnp.where(pairs, sym, jnp.inf).reshape(-1)
+            smallest = -jax.lax.top_k(-flat, min(self.top_k, flat.size))[0]
+            score = _masked_mean(smallest, jnp.isfinite(smallest))
+            min_raw = jax.lax.stop_gradient(smallest[0]) if smallest.size else jnp.asarray(jnp.inf, pde.dtype)
+        min_ipde = jnp.where(jnp.isfinite(min_raw), min_raw, 0.0)
+        return score, {"ipde": score, "min_ipde": min_ipde}
 
 
 def _directional_ipsae(

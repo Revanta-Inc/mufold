@@ -243,6 +243,8 @@ def test_output_shape_units_and_padding_contract():
         ({"structure_mask": None}, "structure_mask"),
         ({"token_mask": jnp.ones(5) * 2}, "binary"),
         ({"pae": jnp.full((5, 5), jnp.nan)}, "nonfinite"),
+        ({"pde": jnp.full((5, 5), -1.0)}, "PDE"),
+        ({"pde": jnp.full((5, 5), jnp.nan)}, "nonfinite"),
     ):
         with pytest.raises(ValueError, match=message):
             validate_output(replace(out, **changed), required, check_values=True)

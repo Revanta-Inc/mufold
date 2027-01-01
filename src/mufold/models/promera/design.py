@@ -105,6 +105,7 @@ class PromeraDesignLoss(StructureDesignLoss):
                 plddt_token=True,
                 pae=True,
                 pae_logits=True,
+                pde=True,
             ),
         )
 
@@ -226,9 +227,9 @@ class PromeraDesignLoss(StructureDesignLoss):
             with autocast(precision_dtype(self.trunk_precision)):
                 conf = self._confidence(f, trunk, coords, prepared_stack=prepared_stack)
             output = eqx.tree_at(
-                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
+                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins, o.pde),
                 output,
-                (conf.get("plddt"), conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5)),
+                (conf.get("plddt"), conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5), conf.get("pde")),
                 is_leaf=lambda x: x is None,
             )
         return output
