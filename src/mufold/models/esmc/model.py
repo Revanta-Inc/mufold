@@ -110,6 +110,7 @@ class EsmcModel(EsmcPreTrainedModel):
         compute_sae: bool = True,
         normalize_sae: bool = False,
         remat: bool = False,
+        position_ids: Array | None = None,
         precision: Precision | None = None,
     ) -> EsmcOutput | tuple:
         if sum(value is not None for value in (input_ids, soft_tokens, inputs_embeds)) != 1:
@@ -141,6 +142,8 @@ class EsmcModel(EsmcPreTrainedModel):
             raise ValueError("Embeddings must have shape [batch, length, hidden_size]")
         if attention_mask is not None and attention_mask.shape != x.shape[:2]:
             raise ValueError("attention_mask must match [batch, length]")
+        if position_ids is not None and position_ids.shape != (x.shape[1],):
+            raise ValueError("position_ids must match [length]")
         if sequence_id is not None:
             if sequence_id.shape != x.shape[:2]:
                 raise ValueError("sequence_id must match [batch, length]")
@@ -164,7 +167,12 @@ class EsmcModel(EsmcPreTrainedModel):
                     collect.add(layer.layer - 1)
         indices = sorted(collect)
         last, prenorm, states, attentions = self.transformer(
-            x, mask, layers_to_collect=indices, output_attentions=output_attentions, remat=remat
+            x,
+            mask,
+            layers_to_collect=indices,
+            output_attentions=output_attentions,
+            remat=remat,
+            position_ids=position_ids,
         )
         sae_outputs = None
         if output_sae:

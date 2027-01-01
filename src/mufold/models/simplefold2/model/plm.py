@@ -1,5 +1,5 @@
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +28,7 @@ __all__ = [
     "esmc_layers_from_plan",
     "plan_esmc_full_seq_rows",
     "soft_esmc_tokens",
+    "split_plan",
     "tokenize_esmc",
 ]
 
@@ -334,6 +335,58 @@ def _esmc_81_layers(
     return _esmc_81_layers_from_ids(esmc, jnp.asarray(ids), jnp.asarray(seq_id), precision=precision)
 
 
+def _subset_plan(plan: EsmcPlan | E1Plan, keep_rows: np.ndarray) -> EsmcPlan | E1Plan | None:
+    if keep_rows.size == 0:
+        return None
+    old_to_new = np.full(plan.input_ids.shape[0], -1, dtype=np.int32)
+    old_to_new[keep_rows] = np.arange(len(keep_rows), dtype=np.int32)
+    s_b = np.asarray(plan.scatter_b, dtype=np.int32)
+    keep_s = old_to_new[s_b] >= 0
+    if not np.any(keep_s):
+        return None
+    seq_id = (plan.sequence_id if isinstance(plan, EsmcPlan) else plan.sequence_ids)[keep_rows]
+    valid_cols = np.flatnonzero(np.any(np.asarray(seq_id) >= 0, axis=0))
+    width = int(valid_cols[-1]) + 1 if valid_cols.size else 1
+    b_b = np.asarray(plan.binder_b, dtype=np.int32)
+    keep_b = old_to_new[b_b] >= 0
+    ids = plan.input_ids[keep_rows, :width]
+    scatter_rows = plan.scatter_rows[keep_s]
+    scatter_b = jnp.asarray(old_to_new[s_b[keep_s]], dtype=jnp.int32)
+    binder_b = jnp.asarray(old_to_new[b_b[keep_b]], dtype=jnp.int32)
+    binder_pos = plan.binder_pos[keep_b]
+    if isinstance(plan, EsmcPlan):
+        return EsmcPlan(
+            ids, seq_id[:, :width], scatter_rows, scatter_b, plan.scatter_pos[keep_s], binder_b, binder_pos
+        )
+    q_width = int(np.asarray(plan.scatter_q, dtype=np.int32)[keep_s].max()) + 1
+    return E1Plan(
+        ids,
+        plan.within_pos[keep_rows, :width],
+        plan.global_pos[keep_rows, :width],
+        seq_id[:, :width],
+        plan.gather[keep_rows, :q_width],
+        scatter_rows,
+        scatter_b,
+        plan.scatter_q[keep_s],
+        binder_b,
+        binder_pos,
+    )
+
+
+@overload
+def split_plan(plan: EsmcPlan) -> tuple[EsmcPlan | None, EsmcPlan]: ...
+@overload
+def split_plan(plan: E1Plan) -> tuple[E1Plan | None, E1Plan]: ...
+def split_plan(plan: EsmcPlan | E1Plan) -> tuple[EsmcPlan | E1Plan | None, EsmcPlan | E1Plan]:
+    """Split an ``EsmcPlan`` or ``E1Plan`` into fixed-chain rows (cached once) and compact mutable-chain rows."""
+    mut_rows = np.unique(np.asarray(plan.binder_b, dtype=np.int32))
+    fix_rows = np.setdiff1d(np.arange(plan.input_ids.shape[0], dtype=np.int32), mut_rows)
+    mutable = _subset_plan(plan, mut_rows)
+    if mutable is None:
+        raise ValueError("plan has no mutable binder rows")
+    return _subset_plan(plan, fix_rows), mutable
+
+
 def esmc_layers_from_plan(
     esmc: EsmcModel,
     plan: EsmcPlan,
@@ -341,13 +394,14 @@ def esmc_layers_from_plan(
     n_tokens: int,
     input_ids: Int[Array, "b s"] | None = None,
     soft_tokens: Float[Array, "b s v"] | None = None,
+    base: Float[Array, "1 t n_layers d"] | None = None,
     remat: bool = False,
     precision: Precision | None = None,
 ) -> Float[Array, "1 t n_layers d"]:
     """Pure-JAX differentiable ESMC forward + scatter into ``(1, T, n_layers, D)``."""
     n_layers, d_model = esmc.config.num_hidden_layers + 1, esmc.config.hidden_size
     if plan.scatter_rows.size == 0:
-        return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32)
+        return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32) if base is None else base
     ids = plan.input_ids if input_ids is None else input_ids
     layers = _esmc_81_layers_from_ids(
         esmc,
@@ -358,11 +412,12 @@ def esmc_layers_from_plan(
         precision=precision,
     )
     gathered = jnp.transpose(layers[:, plan.scatter_b, plan.scatter_pos, :], (1, 0, 2))
-    return (
+    out = (
         jnp.zeros((1, n_tokens, layers.shape[0], layers.shape[-1]), dtype=layers.dtype)
-        .at[0, plan.scatter_rows]
-        .set(gathered)
+        if base is None
+        else base.astype(layers.dtype)
     )
+    return out.at[0, plan.scatter_rows].set(gathered)
 
 
 def e1_layers_from_plan(
@@ -372,13 +427,14 @@ def e1_layers_from_plan(
     n_tokens: int,
     input_ids: Int[Array, "b l"] | None = None,
     soft_tokens: Float[Array, "b l v"] | None = None,
+    base: Float[Array, "1 t n_layers d"] | None = None,
     remat: bool = False,
     precision: Precision | None = None,
 ) -> Float[Array, "1 t n_layers d"]:
     """Pure-JAX differentiable E1 forward + scatter into ``(1, T, n_layers, D)``."""
     n_layers, d_model = e1.config.num_hidden_layers + 1, e1.config.hidden_size
     if plan.scatter_rows.size == 0:
-        return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32)
+        return jnp.zeros((1, n_tokens, n_layers, d_model), dtype=jnp.float32) if base is None else base
     ids = plan.input_ids if input_ids is None else input_ids
     states = e1(
         None if soft_tokens is not None else ids,
@@ -391,11 +447,12 @@ def e1_layers_from_plan(
         precision=precision,
     )
     gathered = jnp.transpose(states[:, plan.scatter_b, plan.scatter_q, :], (1, 0, 2))
-    return (
+    out = (
         jnp.zeros((1, n_tokens, states.shape[0], states.shape[-1]), dtype=states.dtype)
-        .at[0, plan.scatter_rows]
-        .set(gathered)
+        if base is None
+        else base.astype(states.dtype)
     )
+    return out.at[0, plan.scatter_rows].set(gathered)
 
 
 def esmc_hidden_states(

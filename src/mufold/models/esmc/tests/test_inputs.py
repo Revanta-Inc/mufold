@@ -8,6 +8,7 @@ import pytest
 
 from mufold.models.esmc import (
     EsmcForSequenceClassification,
+    EsmcModel,
     EsmcTokenizer,
     amino_acid_probabilities,
 )
@@ -51,6 +52,30 @@ def test_mask_and_sequence_ids_are_combined_as_in_reference():
     combined = model(ids, attention_mask=mask, sequence_id=chains).logits
     folded = model(ids, sequence_id=jnp.where(mask, chains, -1)).logits
     close(combined, folded)
+
+
+def test_position_ids_preserves_packed_chain_states(on_cpu):
+    model = EsmcModel(CONFIG, key=jax.random.key(0))
+    tok = EsmcTokenizer()
+    chain_a, chain_b = tok.encode("ACD"), tok.encode("EFGH")
+    ids = jnp.asarray([chain_a + chain_b], dtype=jnp.int32)
+    seq_id = jnp.asarray([[0] * len(chain_a) + [1] * len(chain_b)], dtype=jnp.int32)
+    packed = model(ids, sequence_id=seq_id, output_hidden_states=True).hidden_states
+    split_b = model(
+        jnp.asarray([chain_b], dtype=jnp.int32),
+        sequence_id=jnp.ones((1, len(chain_b)), dtype=jnp.int32),
+        position_ids=jnp.arange(len(chain_a), len(chain_a) + len(chain_b), dtype=jnp.int32),
+        output_hidden_states=True,
+    ).hidden_states
+    assert packed is not None
+    assert split_b is not None
+    close(split_b, packed[:, :, len(chain_a) :])
+    with pytest.raises(ValueError, match="position_ids"):
+        model(ids, position_ids=jnp.arange(3, dtype=jnp.int32))
+    with pytest.raises(ValueError, match="seqlen_offset"):
+        model.transformer.blocks[0].attn.rotary.cos_sin(
+            4, jnp.float32, seqlen_offset=1, position_ids=jnp.arange(4, dtype=jnp.int32)
+        )
 
 
 def test_sdpa_all_masked_queries_are_zero_with_finite_zero_gradients(on_cpu):

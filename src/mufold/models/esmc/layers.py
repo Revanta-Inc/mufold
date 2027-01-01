@@ -60,9 +60,19 @@ class EsmcRotaryEmbedding(eqx.Module):
             raise ValueError("Rotary dimension must be even")
         self.dim, self.base = dim, base
 
-    def cos_sin(self, seq_len: int, dtype: Any, *, seqlen_offset: int = 0) -> tuple[Array, Array]:
+    def cos_sin(
+        self, seq_len: int, dtype: Any, *, seqlen_offset: int = 0, position_ids: Array | None = None
+    ) -> tuple[Array, Array]:
         inv_freq = 1.0 / (self.base ** (jnp.arange(0, self.dim, 2, dtype=jnp.float32) / self.dim))
-        angles = (jnp.arange(seq_len, dtype=jnp.float32) + seqlen_offset)[:, None] * inv_freq
+        if position_ids is None:
+            positions = jnp.arange(seq_len, dtype=jnp.float32) + seqlen_offset
+        else:
+            if seqlen_offset:
+                raise ValueError("pass either position_ids or seqlen_offset, not both")
+            if position_ids.shape != (seq_len,):
+                raise ValueError("position_ids must match [length]")
+            positions = position_ids.astype(jnp.float32)
+        angles = positions[:, None] * inv_freq
         return jnp.cos(angles)[None, :, None, :].astype(dtype), jnp.sin(angles)[None, :, None, :].astype(dtype)
 
     def __call__(
@@ -205,6 +215,7 @@ class EsmcTransformerStack(eqx.Module):
         layers_to_collect: Sequence[int] = (),
         output_attentions: bool = False,
         remat: bool = False,
+        position_ids: Array | None = None,
     ) -> tuple[Array, Array, tuple[Array, ...], tuple[Array, ...]]:
         if (dtype := compute_dtype()) is not None:
             # Start the residual stream in the dtype produced by adding a projected update.
@@ -213,7 +224,7 @@ class EsmcTransformerStack(eqx.Module):
         if self.blocks:
             first_attn = self.blocks.static.attn if isinstance(self.blocks, Stacked) else self.blocks[0].attn
             attn_dtype = compute_dtype() or x.dtype
-            rotary_cos_sin = first_attn.rotary.cos_sin(x.shape[1], attn_dtype)
+            rotary_cos_sin = first_attn.rotary.cos_sin(x.shape[1], attn_dtype, position_ids=position_ids)
             if sequence_id is not None and not output_attentions:
                 any_valid = _any_valid(sequence_id)
                 if sequence_id.ndim == 4 and sequence_id.shape[-2] > 1:
