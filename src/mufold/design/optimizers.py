@@ -70,6 +70,24 @@ def _bounded(grad: jax.Array, norms: jax.Array, limit: float | jax.Array, normal
 COMPILER_OPTIONS = XLA_CUDA_COMPILER_OPTIONS
 
 
+def _apply_fixed(arr: jax.Array, fixed: jax.Array, fixed_mask: jax.Array | None) -> jax.Array:
+    return arr if fixed_mask is None else jnp.where(fixed_mask[..., None], fixed, arr)
+
+
+def _gradient_step_stats(
+    values: jax.Array, grad: jax.Array, fixed_mask: jax.Array | None, letter_mask: jax.Array | None
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    is_finite = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(grad))
+    eff_grad = _effective_gradient(grad, fixed_mask, letter_mask)
+    norms = jnp.sqrt(jnp.sum(eff_grad**2, axis=(-2, -1)))
+    return is_finite, eff_grad, norms
+
+
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
+def batch_evaluate(loss: Any, x: jax.Array, keys: jax.Array) -> tuple:
+    return loss(x, key=keys)
+
+
 @hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def batch_value_and_grad(loss: Any, x: jax.Array, keys: jax.Array) -> tuple:
     if isinstance(loss, BatchLoss):
@@ -101,10 +119,7 @@ def _prepare_apgm_step(
         evaluated = _softmax(probe, letter_mask)
     else:
         evaluated = state if no_momentum else projection_simplex(probe, letter_mask)
-    if fixed_mask is not None:
-        evaluated = jnp.where(fixed_mask[..., None], fixed, evaluated)
-    keys = evaluation_keys(key, batch_size, step)
-    return probe, evaluated, keys
+    return probe, _apply_fixed(evaluated, fixed, fixed_mask), evaluation_keys(key, batch_size, step)
 
 
 @functools.partial(jax.jit, static_argnames=("logspace", "normalize_gradient", "do_update"))
@@ -127,22 +142,18 @@ def _finish_apgm_step(
     normalize_gradient: bool,
     do_update: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    is_finite = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(grad))
-    better = values < best_values
-    best_x = jnp.where(better[:, None, None], evaluated, best_x)
+    is_finite, eff_grad, norms = _gradient_step_stats(values, grad, fixed_mask, letter_mask)
+    best_x = jnp.where((values < best_values)[:, None, None], evaluated, best_x)
     best_values = jnp.minimum(best_values, values)
-    eff_grad = _effective_gradient(grad, fixed_mask, letter_mask)
-    norms = jnp.sqrt(jnp.sum(eff_grad**2, axis=(-2, -1)))
     if not do_update:
         return is_finite, best_x, best_values, norms, state
     bounded = _bounded(eff_grad, norms, max_gradient_norm, normalize_gradient)
-    if logspace:
-        next_state = scale * (probe - stepsize * bounded)
-    else:
-        next_state = projection_simplex(scale * (evaluated - stepsize * bounded), letter_mask)
-    if fixed_mask is not None:
-        next_state = jnp.where(fixed_mask[..., None], held, next_state)
-    return is_finite, best_x, best_values, norms, next_state
+    next_state = (
+        scale * (probe - stepsize * bounded)
+        if logspace
+        else projection_simplex(scale * (evaluated - stepsize * bounded), letter_mask)
+    )
+    return is_finite, best_x, best_values, norms, _apply_fixed(next_state, held, fixed_mask)
 
 
 @functools.partial(jax.jit, static_argnames=("logspace", "normalize_gradient", "do_propose"))
@@ -161,9 +172,7 @@ def _backtrack_propose(
     normalize_gradient: bool,
     do_propose: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    is_finite = jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(grad))
-    eff_grad = _effective_gradient(grad, fixed_mask, letter_mask)
-    norms = jnp.sqrt(jnp.sum(eff_grad**2, axis=(-2, -1)))
+    is_finite, eff_grad, norms = _gradient_step_stats(values, grad, fixed_mask, letter_mask)
     if not do_propose:
         return is_finite, norms, x
     bounded = _bounded(eff_grad, norms, max_gradient_norm, normalize_gradient)
@@ -172,9 +181,7 @@ def _backtrack_propose(
         if logspace
         else projection_simplex(scale * (x - stepsize * bounded), letter_mask)
     )
-    if fixed_mask is not None:
-        proposal = jnp.where(fixed_mask[..., None], fixed, proposal)
-    return is_finite, norms, proposal
+    return is_finite, norms, _apply_fixed(proposal, fixed, fixed_mask)
 
 
 @jax.jit
@@ -188,9 +195,7 @@ def _backtrack_candidate(
     fixed_mask: jax.Array | None,
 ) -> jax.Array:
     candidate = jnp.where(accepted[:, None, None], next_x, base + alpha * (proposal - base))
-    if fixed_mask is not None:
-        candidate = jnp.where(fixed_mask[..., None], fixed, candidate)
-    return candidate
+    return _apply_fixed(candidate, fixed, fixed_mask)
 
 
 @jax.jit

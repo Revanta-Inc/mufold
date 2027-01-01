@@ -29,16 +29,12 @@ class OutputRequirements:
         return OutputRequirements(**{f.name: getattr(self, f.name) or getattr(other, f.name) for f in fields(self)})
 
     @property
+    def plddt(self) -> bool:
+        return self.plddt_token or self.plddt_atom or self.plddt_ca or self.plddt_contact_rep
+
+    @property
     def confidence(self) -> bool:
-        return (
-            self.plddt_token
-            or self.plddt_atom
-            or self.plddt_ca
-            or self.plddt_contact_rep
-            or self.pae
-            or self.pae_logits
-            or self.pde
-        )
+        return self.plddt or self.pae or self.pae_logits or self.pde
 
     @property
     def structure(self) -> bool:

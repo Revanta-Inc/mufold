@@ -166,10 +166,6 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
             raise ValueError("confidence transfer needs atom_layout support on both adapters")
 
     @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
-
-    @property
     def design_length(self) -> int:
         return self.source.design_length
 

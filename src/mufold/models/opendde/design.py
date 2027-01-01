@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any, Literal
 
 import equinox as eqx
@@ -131,10 +132,6 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             np.asarray(features.struct_role), resolved.structural_token_expander.n_roles
         )
         self.validate_requirements()
-
-    @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
 
     @property
     def design_length(self) -> int:
@@ -307,37 +304,33 @@ class OpenDDEDesignLoss(StructureDesignLoss):
         coordinates = self.gradients.coordinates(coordinates)
         n_res = len(self.features.counts)
         backbone_mask = jnp.broadcast_to(~self.features.ligand_tokens[:, None], (n_res, 4))
-        backbone = jnp.where(backbone_mask[..., None], coordinates[f["backbone_indices"]], 0)
-        output = eqx.tree_at(
-            lambda o: (o.backbone_coordinates, o.backbone_mask, o.structure_coordinates, o.structure_mask),
-            output,
-            (backbone, backbone_mask, coordinates, f["atom_mask"]),
-            is_leaf=lambda x: x is None,
-        )
+        updates: dict[str, Any] = {
+            "backbone_coordinates": jnp.where(backbone_mask[..., None], coordinates[f["backbone_indices"]], 0),
+            "backbone_mask": backbone_mask,
+            "structure_coordinates": coordinates,
+            "structure_mask": f["atom_mask"],
+        }
         if required.sidechain_context:
-            output = eqx.tree_at(
-                lambda o: o.sidechain_context,
-                output,
-                SidechainContext.from_atom_features(
-                    coordinates,
-                    # OpenDDE uses H=0 in its periodic-table one-hot; shared
-                    # atom context uses atomic numbers H=1, C=6, N=7.
-                    f["ref_element"].argmax(-1) + 1,
-                    f["atom_to_token_idx"],
-                    f["ref_atom_name_chars"],
-                    f["atom_mask"],
-                ),
-                is_leaf=lambda x: x is None,
+            updates["sidechain_context"] = SidechainContext.from_atom_features(
+                coordinates,
+                # OpenDDE uses H=0 in its periodic-table one-hot; shared
+                # atom context uses atomic numbers H=1, C=6, N=7.
+                f["ref_element"].argmax(-1) + 1,
+                f["atom_to_token_idx"],
+                f["ref_atom_name_chars"],
+                f["atom_mask"],
             )
         if not required.confidence:
-            return output
-        compute = set()
-        if required.plddt_token or required.plddt_atom or required.plddt_ca or required.plddt_contact_rep:
-            compute.add("plddt")
-        if required.pae or required.pae_logits:
-            compute.add("pae")
-        if required.pde:
-            compute.add("pde")
+            return replace(output, **updates)
+        compute = {
+            name
+            for name, on in (
+                ("plddt", required.plddt),
+                ("pae", required.pae or required.pae_logits),
+                ("pde", required.pde),
+            )
+            if on
+        }
         head = self.model.confidence_head
         with autocast(precision_dtype(self.trunk_precision)):
             s, z, prepared_groups = (
@@ -355,40 +348,24 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 remat=self.remat,
                 prepared_groups=prepared_groups,
             )
-        plddt_token = atom_plddt = ca = contact = pae = pae_bins = pde = None
         if confidence.plddt is not None:
             raw_atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
             atom_plddt = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
             ca, contact = atom_plddt[f["backbone_indices"][:, 1]], atom_plddt[f["distogram_rep_atoms"]]
-            plddt_token = ca if self.plddt_token_atom == "ca" else contact
-        pae_logits = None
+            updates |= {
+                "plddt_token": ca if self.plddt_token_atom == "ca" else contact,
+                "plddt_atom": atom_plddt,
+                "plddt_ca": ca,
+                "plddt_contact_rep": contact,
+            }
         if confidence.pae is not None:
             pae_logits = confidence.pae.astype(jnp.float32)
             pae_bins = jnp.asarray(PAE_BINS.centers())
-            pae = jax.nn.softmax(pae_logits, -1) @ pae_bins
+            updates |= {
+                "pae": jax.nn.softmax(pae_logits, -1) @ pae_bins,
+                "pae_logits": pae_logits,
+                "pae_bins": pae_bins,
+            }
         if confidence.pde is not None:
-            pde = jax.nn.softmax(confidence.pde.astype(jnp.float32), -1) @ jnp.asarray(PDE_BINS.centers())
-        return eqx.tree_at(
-            lambda o: (
-                o.plddt_token,
-                o.plddt_atom,
-                o.plddt_ca,
-                o.plddt_contact_rep,
-                o.pae,
-                o.pae_logits,
-                o.pae_bins,
-                o.pde,
-            ),
-            output,
-            (
-                plddt_token,
-                atom_plddt,
-                ca,
-                contact,
-                pae,
-                pae_logits,
-                pae_bins,
-                pde,
-            ),
-            is_leaf=lambda x: x is None,
-        )
+            updates["pde"] = jax.nn.softmax(confidence.pde.astype(jnp.float32), -1) @ jnp.asarray(PDE_BINS.centers())
+        return replace(output, **updates)

@@ -67,10 +67,8 @@ def gradient_metrics(candidate: Any, reference: Any) -> dict[str, Any]:
 def _eval_vag(
     adapter: StructureDesignLoss, sequence: jax.Array, *, key: jax.Array, coordinates: jax.Array | None = None
 ) -> tuple[float, np.ndarray, float]:
-    vag = jax.jit(jax.value_and_grad(lambda s: adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]))
     t0 = time.perf_counter()
-    with hpf_jax.allow_fp8(False):
-        val_h, grad_h = jax.device_get(vag(sequence))
+    val_h, grad_h = jax.device_get(ad.eval_scalar_value_and_grad(adapter, sequence, key, coordinates))
     return float(val_h), np.asarray(grad_h, dtype=np.float32), time.perf_counter() - t0
 
 
@@ -136,12 +134,9 @@ def check_path_fd(
 ) -> dict[str, Any]:
     """Tier 1 check on one path: central FD across random simplex tangents + ``grad(jit)`` parity."""
     t0 = time.perf_counter()
-    scalar_fwd = lambda s: adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]  # noqa: E731
-    jitted_fwd = jax.jit(scalar_fwd)
-    with hpf_jax.allow_fp8(False):
-        val_vag, g_vag = jax.jit(jax.value_and_grad(scalar_fwd))(sequence)
-        g_jit = jax.grad(jitted_fwd)(sequence)
-        val_h, g_vag_h, g_jit_h = jax.device_get((val_vag, g_vag, g_jit))
+    val_vag, g_vag = ad.eval_scalar_value_and_grad(adapter, sequence, key, coordinates)
+    g_jit = ad.eval_scalar_grad_of_jit(adapter, sequence, key, coordinates)
+    val_h, g_vag_h, g_jit_h = jax.device_get((val_vag, g_vag, g_jit))
 
     val_f, vag_vs_jit = float(val_h), gradient_metrics(g_jit_h, g_vag_h)
     grad_norm = float(np.linalg.norm(np.asarray(g_vag_h, dtype=np.float64)))
@@ -165,38 +160,37 @@ def check_path_fd(
     g_vag_arr, g_jit_arr = jnp.asarray(g_vag_h, jnp.float32), jnp.asarray(g_jit_h, jnp.float32)
     dir_reports, analytic_vec, fd_vec, best_rels = [], [], [], []
     all_fd_finite = True
-    with hpf_jax.allow_fp8(False):
-        for idx, d_key in enumerate(jax.random.split(jax.random.fold_in(key, 7919), num_directions)):
-            direction = tangent_direction(jax.random.normal(d_key, sequence.shape, dtype=jnp.float32))
-            raw = check_directional_derivatives(
-                jitted_fwd,
-                sequence,
-                g_vag_arr,
-                direction,
-                epsilons=epsilons,
-                preserve_argmax=preserve_argmax,
-                rtol=1e12,
-                atol=1e12,
-                require_all=True,
-            )
-            fin = [c for c in raw if math.isfinite(c["finite_difference"])]
-            all_fd_finite = all_fd_finite and len(fin) == len(raw)
-            best = min(fin, key=lambda c: c["relative_error"]) if fin else raw[-1]
-            best_rels.append(float(best["relative_error"]))
-            analytic_vec.append(float(best["autodiff"]))
-            fd_vec.append(float(best["finite_difference"]))
-            dir_reports.append(
-                {
-                    "index": idx,
-                    "autodiff": _finite(best["autodiff"]),
-                    "autodiff_grad_jit": _finite(float(jnp.sum(g_jit_arr * direction))),
-                    "finite_difference": _finite(best["finite_difference"]),
-                    "best_epsilon": float(best["epsilon"]),
-                    "relative_error": _finite(best["relative_error"]),
-                    "absolute_error": _finite(best["absolute_error"]),
-                    "per_epsilon": [{k: _finite(v) for k, v in item.items()} for item in raw],
-                }
-            )
+    for idx, d_key in enumerate(jax.random.split(jax.random.fold_in(key, 7919), num_directions)):
+        direction = tangent_direction(jax.random.normal(d_key, sequence.shape, dtype=jnp.float32))
+        raw = check_directional_derivatives(
+            lambda s: ad.eval_scalar_forward(adapter, s, key, coordinates),
+            sequence,
+            g_vag_arr,
+            direction,
+            epsilons=epsilons,
+            preserve_argmax=preserve_argmax,
+            rtol=1e12,
+            atol=1e12,
+            require_all=True,
+        )
+        fin = [c for c in raw if math.isfinite(c["finite_difference"])]
+        all_fd_finite = all_fd_finite and len(fin) == len(raw)
+        best = min(fin, key=lambda c: c["relative_error"]) if fin else raw[-1]
+        best_rels.append(float(best["relative_error"]))
+        analytic_vec.append(float(best["autodiff"]))
+        fd_vec.append(float(best["finite_difference"]))
+        dir_reports.append(
+            {
+                "index": idx,
+                "autodiff": _finite(best["autodiff"]),
+                "autodiff_grad_jit": _finite(float(jnp.sum(g_jit_arr * direction))),
+                "finite_difference": _finite(best["finite_difference"]),
+                "best_epsilon": float(best["epsilon"]),
+                "relative_error": _finite(best["relative_error"]),
+                "absolute_error": _finite(best["absolute_error"]),
+                "per_epsilon": [{k: _finite(v) for k, v in item.items()} for item in raw],
+            }
+        )
 
     max_rel = max(best_rels) if best_rels else float("inf")
     dir_m = gradient_metrics(np.asarray(analytic_vec), np.asarray(fd_vec))

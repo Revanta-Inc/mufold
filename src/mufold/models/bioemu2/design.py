@@ -1,5 +1,4 @@
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array
@@ -17,7 +16,13 @@ from mufold.design.evaluation import (
 )
 from mufold.design.inputs import design_target_rows
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
+from mufold.design.structure import (
+    LigandContext,
+    OutputLoss,
+    SidechainContext,
+    StructureOutput,
+    check_distogram_cutoffs,
+)
 from mufold.models.bioemu2.design_features import BioEmu2DesignFeatures
 from mufold.models.bioemu2.distogram import distogram_bin_centers
 from mufold.models.bioemu2.distogram import distogram_boundaries as default_distogram_boundaries
@@ -112,26 +117,12 @@ class BioEmu2DesignLoss(StructureDesignLoss):
             array = np.asarray(values)
             if not np.isfinite(array).all() or np.any(array < 0) or np.any(np.diff(array) <= 0):
                 raise ValueError("distogram bins and boundaries must be finite, nonnegative and increasing")
-        last = float(np.asarray(distogram_boundaries)[-1])
-        too_far: set[float] = set()
-        for cutoff in output_loss.distogram_cutoffs:
-            try:
-                if float(cutoff) > last:
-                    too_far.add(float(cutoff))
-            except jax.errors.ConcretizationTypeError:
-                continue
-        if too_far:
-            raise ValueError(
-                f"distogram cutoffs {sorted(too_far)} A exceed BioEmu2's last finite bin boundary, {last:g} A: "
-                f"its last bin is open-ended. Use a cutoff of at most {last:g} A"
-            )
+        check_distogram_cutoffs(
+            output_loss.distogram_cutoffs, distogram_boundaries, label="BioEmu2's last finite bin boundary"
+        )
         self.distogram_bins = jnp.asarray(distogram_bins)
         self.distogram_boundaries = jnp.asarray(distogram_boundaries)
         self.validate_requirements()
-
-    @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
 
     @property
     def design_length(self) -> int:

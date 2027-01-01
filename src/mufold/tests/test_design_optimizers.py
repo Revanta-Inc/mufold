@@ -7,6 +7,7 @@ import pytest
 
 import mufold.design.optimizers as optimizers
 from mufold.design import (
+    batch_evaluate,
     batch_value_and_grad,
     batched_simplex_APGM,
     evaluation_keys,
@@ -456,3 +457,48 @@ def test_a_normalized_gradient_moves_the_same_distance_whatever_its_size(scale):
 def test_clipping_only_limits_a_large_gradient():
     np.testing.assert_allclose(_moved(1e3), 0.01, rtol=1e-4)
     assert _moved(1e-3).max() < 1e-4
+
+
+def test_batch_evaluate_and_value_and_grad_route_through_stage_backend(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from highpairformer.jax import _runtime as hpf_runtime
+
+    from mufold.design.losses import BatchLoss
+
+    class LocalQuadratic(BatchLoss):
+        def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple:
+            return quadratic(x, key=key)
+
+    compiles = [0]
+    tracing = [False]
+
+    def _compile_stage(fn: Any, args: tuple[Any, ...]) -> Any:
+        compiles[0] += 1
+        tracing[0] = True
+        try:
+            closed, out_struct = jax.make_jaxpr(fn, return_shape=True)(*args)
+        finally:
+            tracing[0] = False
+        return lambda *a: jax.tree.unflatten(
+            jax.tree.structure(out_struct),
+            jax.core.eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(a)),
+        )
+
+    mock_stage = SimpleNamespace(is_tracing=lambda: tracing[0], compile_stage=_compile_stage)
+    monkeypatch.setattr(hpf_runtime, "_stage_backend", lambda: mock_stage)
+
+    loss = LocalQuadratic()
+    x = jax.random.uniform(jax.random.key(11), (2, 4, 20))
+    keys = jax.random.split(jax.random.key(12), 2)
+    ref_v, ref_aux = loss(x, key=keys)
+    got_v, got_aux = batch_evaluate(loss, x, keys)
+    (vg_v, _), vg_g = batch_value_and_grad(loss, x, keys)
+
+    assert compiles[0] == 2
+    np.testing.assert_allclose(np.asarray(got_v), np.asarray(ref_v), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(got_aux["squared_error"]), np.asarray(ref_aux["squared_error"]), rtol=1e-5, atol=1e-6
+    )
+    np.testing.assert_allclose(np.asarray(vg_v), np.asarray(ref_v), rtol=1e-5, atol=1e-6)
+    assert np.isfinite(np.asarray(vg_g)).all()

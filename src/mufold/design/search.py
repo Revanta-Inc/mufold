@@ -87,8 +87,7 @@ class Refolded(BatchLoss):
         if sequences.ndim != 3 or sequences.shape[-1] != 20:
             raise ValueError("designer must return [L,20] or a nonempty pool [K,L,20]")
         values, aux = self.loss(sequences, key=keys[:, 1])
-        sequence = jnp.where(jnp.any(sequences != 0, axis=-1), sequences.argmax(-1), 20)
-        return values, {"sequence": sequence, "loss": aux, "designer": metrics}
+        return values, {"sequence": _hard_tokens(sequences), "loss": aux, "designer": metrics}
 
     def _pool(self, sequences: Array, metrics: Any, keys: Array) -> tuple:
         batch, count, _, alphabet = sequences.shape
@@ -99,12 +98,7 @@ class Refolded(BatchLoss):
             values, aux = self.loss(sequence, key=keys)
             if values.shape != (batch,):
                 raise ValueError("sequence loss must return one value per sequence")
-
-            def broadcast(leaf: Any) -> Array:
-                array = jnp.asarray(leaf)
-                return array if array.shape[:1] == (batch,) else jnp.broadcast_to(array, (batch, *array.shape))
-
-            return values, jax.tree.map(broadcast, aux)
+            return values, _broadcast_batch(aux, batch)
 
         values, aux = evaluate(sequences[:, 0])
 
@@ -128,9 +122,13 @@ class Refolded(BatchLoss):
         )
         rows = jnp.arange(batch)
         selected = sequences[rows, winners]
-        sequence = jnp.where(jnp.any(selected != 0, axis=-1), selected.argmax(-1), 20)
         designer_aux = jax.tree.map(lambda leaf: leaf[rows, winners] if leaf.shape[1:2] == (count,) else leaf, metrics)
-        return values, {"sequence": sequence, "sequence_index": winners, "loss": loss_aux, "designer": designer_aux}
+        return values, {
+            "sequence": _hard_tokens(selected),
+            "sequence_index": winners,
+            "loss": loss_aux,
+            "designer": designer_aux,
+        }
 
     def resample(
         self, candidates: "Candidates", n: int, *, key: PRNGKeyArray, batch_size: int | None = None
@@ -409,6 +407,18 @@ def _lookahead(
     )
 
 
+def _hard_tokens(sequences: Array) -> Array:
+    return jnp.where(jnp.any(sequences != 0, axis=-1), sequences.argmax(-1), 20)
+
+
+def _broadcast_batch(aux: Any, count: int) -> Any:
+    def broadcast(leaf: Any) -> Array:
+        array = jnp.asarray(leaf)
+        return array if array.shape[:1] == (count,) else jnp.broadcast_to(array, (count, *array.shape))
+
+    return jax.tree.map(broadcast, aux)
+
+
 # This top-level executable includes the reward's model forwards, so disable
 # costly Triton GEMM autotuning here as in design optimization.
 @hpf_jax.filter_jit(compiler_options=NO_TRITON_GEMM_OPTIONS)
@@ -418,11 +428,6 @@ def _score(reward: Callable[..., tuple], samples: Any, keys: Array, batch_size: 
         values, aux = reward(x, key=key)
         if values.shape != (count,):
             raise ValueError(f"reward must return one value per candidate, shape ({count},), got {values.shape}")
-
-        def broadcast(leaf: Any) -> Array:
-            array = jnp.asarray(leaf)
-            return array if array.shape[:1] == (count,) else jnp.broadcast_to(array, (count, *array.shape))
-
-        return values, jax.tree.map(broadcast, aux)
+        return values, _broadcast_batch(aux, count)
 
     return _chunks(evaluate, (samples, keys), batch_size)

@@ -1,4 +1,5 @@
 from collections.abc import Collection
+from dataclasses import replace
 from typing import Any
 
 import equinox as eqx
@@ -185,10 +186,6 @@ class BoltzDesignLoss(StructureDesignLoss):
         self.validate_requirements()
 
     @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
-
-    @property
     def design_length(self) -> int:
         return self.binder_rows.shape[0]
 
@@ -286,37 +283,22 @@ class BoltzDesignLoss(StructureDesignLoss):
                 raise ValueError("structure outputs require coordinates or a random key")
             coordinates = self.sample_coordinates(feats, trunk, key=key)[0]
         coords = self.gradients.coordinates(coordinates)
-        output = eqx.tree_at(
-            lambda o: (o.structure_coordinates, o.backbone_coordinates, o.backbone_mask, o.structure_mask),
-            output,
-            (
-                coords,
-                jnp.where(self.backbone_mask[..., None], coords[self.backbone_indices], 0),
-                self.backbone_mask,
-                feats["atom_pad_mask"],
-            ),
-            is_leaf=lambda x: x is None,
-        )
+        updates: dict[str, Any] = {
+            "structure_coordinates": coords,
+            "backbone_coordinates": jnp.where(self.backbone_mask[..., None], coords[self.backbone_indices], 0),
+            "backbone_mask": self.backbone_mask,
+            "structure_mask": feats["atom_pad_mask"],
+        }
         if required.sidechain_context:
             owners = feats["atom_to_token"]
             owners = owners.argmax(-1) if owners.ndim == 2 else owners
             protein = feats["mol_type"] == const.chain_type_ids["PROTEIN"]
             valid = feats["atom_pad_mask"].astype(bool) & output.token_mask[owners].astype(bool) & protein[owners]
-            output = eqx.tree_at(
-                lambda o: o.sidechain_context,
-                output,
-                SidechainContext.from_atom_features(
-                    coords, feats["ref_element"], owners, feats["ref_atom_name_chars"], valid
-                ),
-                is_leaf=lambda x: x is None,
+            updates["sidechain_context"] = SidechainContext.from_atom_features(
+                coords, feats["ref_element"], owners, feats["ref_atom_name_chars"], valid
             )
         if required.ligand_context:
-            output = eqx.tree_at(
-                lambda o: o.ligand_context,
-                output,
-                LigandContext(coords[self.ligand_indices], self.ligand_atomic_numbers),
-                is_leaf=lambda x: x is None,
-            )
+            updates["ligand_context"] = LigandContext(coords[self.ligand_indices], self.ligand_atomic_numbers)
         if required.confidence:
             with autocast(precision_dtype(self.trunk_precision)):
                 conf = self.model.confidence(
@@ -328,10 +310,11 @@ class BoltzDesignLoss(StructureDesignLoss):
                     padded=self.padded,
                     keep_pair_logits=True,
                 )
-            output = eqx.tree_at(
-                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins, o.pde),
-                output,
-                (conf["plddt"][0], conf["pae"][0], conf["pae_logits"][0], jnp.arange(0.25, 32.0, 0.5), conf["pde"][0]),
-                is_leaf=lambda x: x is None,
-            )
-        return output
+            updates |= {
+                "plddt_token": conf["plddt"][0],
+                "pae": conf["pae"][0],
+                "pae_logits": conf["pae_logits"][0],
+                "pae_bins": jnp.arange(0.25, 32.0, 0.5),
+                "pde": conf["pde"][0],
+            }
+        return replace(output, **updates)

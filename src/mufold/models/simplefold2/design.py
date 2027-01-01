@@ -21,7 +21,13 @@ from mufold.design.evaluation import (
 )
 from mufold.design.inputs import design_target_rows
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
+from mufold.design.structure import (
+    LigandContext,
+    OutputLoss,
+    SidechainContext,
+    StructureOutput,
+    check_distogram_cutoffs,
+)
 from mufold.models.simplefold2.confidence.head import SimpleFold2Confidence, expected_value
 from mufold.models.simplefold2.config import SamplerConfig
 from mufold.models.simplefold2.design_features import E1_VOCAB_SIZE, ESMC_VOCAB, SimpleFold2DesignFeatures
@@ -177,23 +183,11 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         )
 
     def validate_cutoffs(self) -> None:
-        assert self.confidence_model is not None
-        last = float(distogram_boundaries(self.confidence_model.head.config.num_distogram_bins)[-1])
-        too_far: set[float] = set()
-        for cutoff in self.output_loss.distogram_cutoffs:
-            try:
-                if float(cutoff) > last:
-                    too_far.add(float(cutoff))
-            except jax.errors.ConcretizationTypeError:
-                continue
-        if too_far:
-            raise ValueError(
-                f"distogram cutoffs {sorted(too_far)} A exceed SimpleFold2's last finite bin boundary ({last:g} A)"
-            )
-
-    @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
+        check_distogram_cutoffs(
+            self.output_loss.distogram_cutoffs,
+            self.distogram_boundaries,
+            label="SimpleFold2's last finite bin boundary",
+        )
 
     @property
     def design_length(self) -> int:
@@ -369,12 +363,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
                 "distogram_bins": self.distogram_bins,
                 "distogram_boundaries": self.distogram_boundaries,
             }
-        if (
-            requirements.plddt_token
-            or requirements.plddt_atom
-            or requirements.plddt_ca
-            or requirements.plddt_contact_rep
-        ):
+        if requirements.plddt:
             atom_plddt = conf["plddt"][0]
             if requirements.plddt_atom:
                 fields["plddt_atom"] = atom_plddt
