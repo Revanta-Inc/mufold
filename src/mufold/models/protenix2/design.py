@@ -20,7 +20,7 @@ from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
 from mufold.models.protenix2.design_features import AA_COLUMNS, ProtenixDesignFeatures
 from mufold.models.protenix2.model.protenix import Protenix, TrunkOutputs, draw_trunk
-from mufold.models.protenix2.summary import DISTOGRAM_BINS, PAE_BINS, PLDDT_BINS
+from mufold.models.protenix2.summary import DISTOGRAM_BINS, PAE_BINS, PDE_BINS, PLDDT_BINS
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
 from mufold.nn.precision import Precision, autocast, bf16_pair_carry, precision_dtype, resolve_precision
@@ -134,6 +134,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 plddt_contact_rep=True,
                 pae=True,
                 pae_logits=True,
+                pde=True,
             )
         )
 
@@ -279,6 +280,8 @@ class ProtenixDesignLoss(StructureDesignLoss):
             compute.add("plddt")
         if required.pae or required.pae_logits:
             compute.add("pae")
+        if required.pde:
+            compute.add("pde")
         head = self.model.confidence_head
         with autocast(precision_dtype(self.trunk_precision)):
             s, z, prepared_groups = (
@@ -296,7 +299,7 @@ class ProtenixDesignLoss(StructureDesignLoss):
                 remat=self.remat,
                 prepared_groups=prepared_groups,
             )
-        plddt_token = plddt_atom = ca = contact = pae = pae_bins = None
+        plddt_token = plddt_atom = ca = contact = pae = pae_bins = pde = None
         if confidence.plddt is not None:
             raw_atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
             plddt_atom = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
@@ -305,9 +308,20 @@ class ProtenixDesignLoss(StructureDesignLoss):
         if confidence.pae is not None:
             pae_bins = jnp.asarray(PAE_BINS.centers())
             pae = jax.nn.softmax(confidence.pae, -1) @ pae_bins
+        if confidence.pde is not None:
+            pde = jax.nn.softmax(confidence.pde.astype(jnp.float32), -1) @ jnp.asarray(PDE_BINS.centers())
         return eqx.tree_at(
-            lambda o: (o.plddt_token, o.plddt_atom, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
+            lambda o: (
+                o.plddt_token,
+                o.plddt_atom,
+                o.plddt_ca,
+                o.plddt_contact_rep,
+                o.pae,
+                o.pae_logits,
+                o.pae_bins,
+                o.pde,
+            ),
             output,
-            (plddt_token, plddt_atom, ca, contact, pae, confidence.pae, pae_bins),
+            (plddt_token, plddt_atom, ca, contact, pae, confidence.pae, pae_bins, pde),
             is_leaf=lambda x: x is None,
         )

@@ -19,7 +19,7 @@ from .structure import (
     decode_protein_atom_names,
 )
 
-_CONFIDENCE_FIELDS = ("plddt_token", "plddt_ca", "plddt_contact_rep", "pae", "pae_logits")
+_CONFIDENCE_FIELDS = ("plddt_token", "plddt_ca", "plddt_contact_rep", "pae", "pae_logits", "pde")
 
 
 def confidence_requirements(required: OutputRequirements) -> OutputRequirements:
@@ -218,7 +218,7 @@ class ConfidenceScoredDesignLoss(StructureDesignLoss):
             for name in _CONFIDENCE_FIELDS:
                 if getattr(required_confidence, name):
                     values = getattr(scored, name)[order]
-                    if name in ("pae", "pae_logits"):
+                    if name in ("pae", "pae_logits", "pde"):
                         values = values[:, order]
                     fields[name] = jnp.where(valid, values, jnp.nan)
             if required_confidence.pae_logits:

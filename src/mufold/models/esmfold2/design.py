@@ -25,7 +25,13 @@ from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESMC_VOCAB, ESMFold2DesignFeatures, soft_lm_tokens
 from mufold.models.esmfold2.model.common import TrunkDraws
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
-from mufold.models.esmfold2.model.heads import PAE_RANGE, bin_centers, distogram_bin_centers, distogram_boundaries
+from mufold.models.esmfold2.model.heads import (
+    PAE_RANGE,
+    ConfidenceHead,
+    bin_centers,
+    distogram_bin_centers,
+    distogram_boundaries,
+)
 from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.esmfold2.model.release import ESMFold2
 from mufold.models.esmfold2.model.sampler import draw_sampler_noise
@@ -325,6 +331,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
                 plddt_contact_rep=confidence,
                 pae=confidence,
                 pae_logits=confidence,
+                pde=isinstance(self.model.confidence_head, ConfidenceHead),
             )
         )
 
@@ -448,7 +455,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
     def _confidence_fields(
         self, f: dict[str, jax.Array], inputs: Any, z: jax.Array, coords: jax.Array, requirements: OutputRequirements
     ) -> dict[str, Any]:
-        """The confidence head on one structure: pLDDT (of CA and of the contact representative) and PAE."""
+        """The confidence head on one structure: pLDDT (of CA and of the contact representative), PAE, and PDE."""
         feats = self.features
         confidence = self.model.score(
             f,
@@ -485,4 +492,6 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         if requirements.pae_logits:
             fields["pae_logits"] = confidence["pae_logits"][0]
             fields["pae_bins"] = jnp.asarray(pae_bin_centers(fields["pae_logits"].shape[-1]))
+        if requirements.pde:
+            fields["pde"] = confidence["pde"][0]
         return fields

@@ -30,6 +30,8 @@ def output_for(logits, length):
 
 def confidence_output(n=25, binder_length=8):
     logits = jax.random.normal(jax.random.key(1), (n, n, 64))
+    pde_logits = jax.random.normal(jax.random.key(5), (n, n, 64))
+    pde_logits = pde_logits + jnp.swapaxes(pde_logits, 0, 1)
     bins = jnp.arange(0.25, 32, 0.5)
     return replace(
         output_for(logits, binder_length),
@@ -37,6 +39,7 @@ def confidence_output(n=25, binder_length=8):
         pae=(jax.nn.softmax(logits, -1) * bins).sum(-1),
         pae_logits=logits,
         pae_bins=bins,
+        pde=(jax.nn.softmax(pde_logits, -1) * bins).sum(-1),
         asym_id=jnp.where(jnp.arange(n) < binder_length, 0, 1 + jnp.arange(n) % 2),
     )
 

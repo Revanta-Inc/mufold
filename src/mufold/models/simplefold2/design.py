@@ -215,6 +215,7 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
                 plddt_contact_rep=conf,
                 pae=conf,
                 pae_logits=conf,
+                pde=conf,
             )
         )
 
@@ -392,4 +393,6 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         if requirements.pae_logits:
             pae_logits = conf["pae_logits"][0]
             fields |= {"pae_logits": pae_logits, "pae_bins": jnp.asarray(pae_bin_centers(pae_logits.shape[-1]))}
+        if requirements.pde:
+            fields["pde"] = expected_value(conf["pde_logits"][0], end=32.0)
         return fields

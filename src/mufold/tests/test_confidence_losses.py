@@ -11,6 +11,7 @@ from mufold.design import (
     BinderTargetIPSAE,
     BinderTargetIPTM,
     BinderTargetPAE,
+    InterfacePDE,
     IPSAEMin,
     IPTMLoss,
     OffTargetIPTM,
@@ -28,6 +29,7 @@ TERMS = (
     WithinBinderPAE,
     BinderTargetPAE,
     TargetBinderPAE,
+    InterfacePDE,
     BinderTargetIPSAE,
     TargetBinderIPSAE,
     IPSAE,
@@ -53,12 +55,21 @@ def test_padding_reordering_values_and_gradients(cls):
         target_rows=indices[output.target_rows],
         plddt_token=jnp.full(padded_n, 1000.0).at[indices].set(output.plddt_token),
         pae=jnp.full((padded_n, padded_n), 1000.0).at[indices[:, None], indices[None, :]].set(output.pae),
+        pde=jnp.full((padded_n, padded_n), 1000.0).at[indices[:, None], indices[None, :]].set(output.pde),
         pae_logits=jnp.full((padded_n, padded_n, 64), 10.0)
         .at[indices[:, None], indices[None, :]]
         .set(output.pae_logits),
     )
     logit_terms = (IPTMLoss, BinderTargetIPTM, BinderPTMLoss, pTMEnergy)
-    field = "pae_logits" if cls in logit_terms else "plddt_token" if cls is PLDDTLoss else "pae"
+    field = (
+        "pae_logits"
+        if cls in logit_terms
+        else "plddt_token"
+        if cls is PLDDTLoss
+        else "pde"
+        if cls is InterfacePDE
+        else "pae"
+    )
     seq, key = output.full_sequence[output.binder_rows], jax.random.key(0)
 
     def evaluate(out):
@@ -215,3 +226,67 @@ def test_off_target_iptm_has_no_gradient_below_the_ceiling_and_lowers_the_score_
     np.testing.assert_array_equal(gradient(OffTargetIPTM(score + 0.1)), 0)
     np.testing.assert_allclose(gradient(OffTargetIPTM(score - 0.1)), -gradient(BinderTargetIPTM()), atol=1e-7)
     assert float(jnp.abs(gradient(OffTargetIPTM(score - 0.1))).sum()) > 0
+
+
+def test_interface_pde_modes_selections_and_masked_nans():
+    output = confidence_output(6, binder_length=3)
+    # Deliberately asymmetric PDE with NaNs on masked token row 2 to test symmetrization and NaN-safe gradients.
+    pde = jnp.full((6, 6), 10.0)
+    pde = pde.at[0, 3].set(0.4).at[3, 0].set(0.8)  # sym = 0.6 (smallest)
+    pde = pde.at[1, 4].set(1.2).at[4, 1].set(1.2)  # sym = 1.2 (2nd)
+    pde = pde.at[0, 5].set(3.0).at[5, 0].set(3.0)  # sym = 3.0 (3rd)
+    pde = pde.at[2, :].set(jnp.nan).at[:, 2].set(jnp.nan)
+    output = replace(output, pde=pde, token_mask=jnp.array([1, 1, 0, 1, 1, 1], bool))
+    seq, key = output.full_sequence[output.binder_rows], jax.random.key(0)
+
+    def eval_vg(term):
+        return jax.jit(jax.value_and_grad(lambda x: term(seq, replace(output, pde=x), key=key), has_aux=True))(pde)
+
+    (v1, m1), g1 = eval_vg(InterfacePDE(top_k=1))
+    np.testing.assert_allclose(v1, 0.6, atol=1e-6)
+    np.testing.assert_allclose(m1["min_ipde"], 0.6, atol=1e-6)
+    expected_g1 = jnp.zeros((6, 6)).at[0, 3].set(0.5).at[3, 0].set(0.5)
+    np.testing.assert_allclose(g1, expected_g1, atol=1e-6)
+
+    (v2, _), g2 = eval_vg(InterfacePDE(top_k=2))
+    np.testing.assert_allclose(v2, 0.9, atol=1e-6)
+    assert np.isfinite(g2).all()
+    np.testing.assert_array_equal(np.asarray(g2)[2, :], 0)
+    np.testing.assert_array_equal(np.asarray(g2)[:, 2], 0)
+
+    # top_k larger than the 6 valid interface pairs averages only finite valid pairs and matches top_k=None.
+    (v_over, _), g_over = eval_vg(InterfacePDE(top_k=32))
+    (v_all, _), g_all = eval_vg(InterfacePDE(top_k=None))
+    np.testing.assert_allclose(v_over, v_all, atol=1e-6)
+    np.testing.assert_allclose(g_over, g_all, atol=1e-6)
+
+    # Paratope / epitope subselection
+    v_sub, m_sub = InterfacePDE(top_k=1, paratope_idx=(1,), epitope_idx=(1, 2))(seq, output, key=key)
+    np.testing.assert_allclose(v_sub, 1.2, atol=1e-6)
+    np.testing.assert_allclose(m_sub["min_ipde"], 1.2, atol=1e-6)
+
+    # Empty target or all-masked NaN interface returns zero with finite zero gradients.
+    for edge in (
+        replace(output, target_rows=jnp.zeros((0,), jnp.int32)),
+        replace(output, token_mask=jnp.zeros(6, bool), pde=jnp.full((6, 6), jnp.nan)),
+    ):
+        for tk in (1, 16, None):
+            (ve, me), ge = jax.jit(
+                jax.value_and_grad(
+                    lambda x, _e=edge, _k=tk: InterfacePDE(top_k=_k)(seq, replace(_e, pde=x), key=key),
+                    has_aux=True,
+                )
+            )(edge.pde)
+            np.testing.assert_array_equal(ve, 0.0)
+            np.testing.assert_array_equal(me["min_ipde"], 0.0)
+            np.testing.assert_array_equal(ge, 0.0)
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="top_k"):
+            InterfacePDE(top_k=bad)  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="paratope_idx"):
+        InterfacePDE(paratope_idx=())(seq, output, key=key)
+    with pytest.raises(ValueError, match="epitope_idx"):
+        InterfacePDE(epitope_idx=())(seq, output, key=key)
+    with pytest.raises(ValueError, match="epitope_idx"):
+        InterfacePDE(epitope_idx=(3,))(seq, output, key=key)

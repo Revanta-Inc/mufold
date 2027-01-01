@@ -204,7 +204,7 @@ from mufold.design import batch_value_and_grad, batched_simplex_APGM, simplex_AP
 
 It exports the loss contract (`BatchLoss`, `OutputLoss`, `StructureOutput`) and
 ready-made terms — `BinderTargetContact`, `WithinBinderContact`,
-`BinderTargetPAE`, `TargetBinderPAE`, `WithinBinderPAE`, `PLDDTLoss`,
+`BinderTargetPAE`, `TargetBinderPAE`, `WithinBinderPAE`, `InterfacePDE`, `PLDDTLoss`,
 `IPTMLoss`, `pTMEnergy` — plus `optimize_then_sharpen`. Model weights stay
 fixed; only the amino-acid probabilities are differentiated.
 

@@ -23,7 +23,7 @@ from mufold.models.opendde.design_features import AA_COLUMNS, OpenDDEDesignFeatu
 from mufold.models.opendde.inference import _template_block, _template_slots
 from mufold.models.opendde.model.opendde import OpenDDE, TrunkOutputs
 from mufold.models.opendde.model.structural import present_role_pairs
-from mufold.models.opendde.summary import DISTOGRAM_BINS, PAE_BINS, PLDDT_BINS, BinSpec
+from mufold.models.opendde.summary import DISTOGRAM_BINS, PAE_BINS, PDE_BINS, PLDDT_BINS, BinSpec
 from mufold.nn.alphafold3.embedders import relative_position_features
 from mufold.nn.alphafold3.sampler import SamplerConfig
 from mufold.nn.kernels import TriangleKernel, check_kernel
@@ -155,6 +155,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 plddt_contact_rep=True,
                 pae=True,
                 pae_logits=True,
+                pde=True,
             ),
         )
 
@@ -335,6 +336,8 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             compute.add("plddt")
         if required.pae or required.pae_logits:
             compute.add("pae")
+        if required.pde:
+            compute.add("pde")
         head = self.model.confidence_head
         with autocast(precision_dtype(self.trunk_precision)):
             s, z, prepared_groups = (
@@ -352,7 +355,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 remat=self.remat,
                 prepared_groups=prepared_groups,
             )
-        plddt_token = atom_plddt = ca = contact = pae = pae_bins = None
+        plddt_token = atom_plddt = ca = contact = pae = pae_bins = pde = None
         if confidence.plddt is not None:
             raw_atom_plddt = jax.nn.softmax(confidence.plddt, -1) @ jnp.asarray(PLDDT_BINS.centers())
             atom_plddt = jnp.where(f["atom_mask"], raw_atom_plddt, 0.0)
@@ -363,8 +366,19 @@ class OpenDDEDesignLoss(StructureDesignLoss):
             pae_logits = confidence.pae.astype(jnp.float32)
             pae_bins = jnp.asarray(PAE_BINS.centers())
             pae = jax.nn.softmax(pae_logits, -1) @ pae_bins
+        if confidence.pde is not None:
+            pde = jax.nn.softmax(confidence.pde.astype(jnp.float32), -1) @ jnp.asarray(PDE_BINS.centers())
         return eqx.tree_at(
-            lambda o: (o.plddt_token, o.plddt_atom, o.plddt_ca, o.plddt_contact_rep, o.pae, o.pae_logits, o.pae_bins),
+            lambda o: (
+                o.plddt_token,
+                o.plddt_atom,
+                o.plddt_ca,
+                o.plddt_contact_rep,
+                o.pae,
+                o.pae_logits,
+                o.pae_bins,
+                o.pde,
+            ),
             output,
             (
                 plddt_token,
@@ -374,6 +388,7 @@ class OpenDDEDesignLoss(StructureDesignLoss):
                 pae,
                 pae_logits,
                 pae_bins,
+                pde,
             ),
             is_leaf=lambda x: x is None,
         )

@@ -204,6 +204,7 @@ class BoltzDesignLoss(StructureDesignLoss):
                 plddt_token=True,
                 pae=True,
                 pae_logits=True,
+                pde=True,
             ),
         )
 
@@ -328,9 +329,9 @@ class BoltzDesignLoss(StructureDesignLoss):
                     keep_pair_logits=True,
                 )
             output = eqx.tree_at(
-                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins),
+                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins, o.pde),
                 output,
-                (conf["plddt"][0], conf["pae"][0], conf["pae_logits"][0], jnp.arange(0.25, 32.0, 0.5)),
+                (conf["plddt"][0], conf["pae"][0], conf["pae_logits"][0], jnp.arange(0.25, 32.0, 0.5), conf["pde"][0]),
                 is_leaf=lambda x: x is None,
             )
         return output
