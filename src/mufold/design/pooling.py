@@ -519,10 +519,6 @@ class PooledDistogramLoss(StructureDesignLoss):
         )
 
     @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
-
-    @property
     def pooled_loss(self) -> OutputLoss | None:
         return _selected(self.output_loss, self._pooled_paths)
 

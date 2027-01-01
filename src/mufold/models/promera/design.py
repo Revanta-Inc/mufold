@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 import equinox as eqx
@@ -84,10 +85,6 @@ class PromeraDesignLoss(StructureDesignLoss):
         self.diffusion = DiffusionConfig() if diffusion is None else diffusion
         self.augment_geometry = augment_geometry
         self.validate_requirements()
-
-    @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
 
     @property
     def design_length(self) -> int:
@@ -200,36 +197,32 @@ class PromeraDesignLoss(StructureDesignLoss):
             ),
         )
         coords = None
+        updates: dict[str, Any] = {}
         if self._needs_coordinates(requirements):
             if coordinates is None:
                 raise ValueError("structure outputs require sampled coordinates")
             coords = self.gradients.coordinates(coordinates)
             n_res = f["restype"].shape[0]
             backbone_mask = jnp.broadcast_to(~self.features.ligand_tokens[:, None], (n_res, 4))
-            backbone = jnp.where(backbone_mask[..., None], coords[f["backbone_indices"]], 0)
-            output = eqx.tree_at(
-                lambda o: (o.structure_coordinates, o.structure_mask, o.backbone_coordinates, o.backbone_mask),
-                output,
-                (coords, f["atom_pad_mask"], backbone, backbone_mask),
-                is_leaf=lambda x: x is None,
-            )
+            updates |= {
+                "structure_coordinates": coords,
+                "structure_mask": f["atom_pad_mask"],
+                "backbone_coordinates": jnp.where(backbone_mask[..., None], coords[f["backbone_indices"]], 0),
+                "backbone_mask": backbone_mask,
+            }
         if requirements.sidechain_context:
             assert coords is not None
-            output = eqx.tree_at(
-                lambda o: o.sidechain_context,
-                output,
-                SidechainContext.from_atom_features(
-                    coords, f["ref_element"], f["atom_to_token"], f["ref_atom_name_chars"], f["atom_pad_mask"]
-                ),
-                is_leaf=lambda x: x is None,
+            updates["sidechain_context"] = SidechainContext.from_atom_features(
+                coords, f["ref_element"], f["atom_to_token"], f["ref_atom_name_chars"], f["atom_pad_mask"]
             )
         if requirements.confidence:
             with autocast(precision_dtype(self.trunk_precision)):
                 conf = self._confidence(f, trunk, coords, prepared_stack=prepared_stack)
-            output = eqx.tree_at(
-                lambda o: (o.plddt_token, o.pae, o.pae_logits, o.pae_bins, o.pde),
-                output,
-                (conf.get("plddt"), conf["pae"], conf["pae_logits"], jnp.arange(0.25, 32.0, 0.5), conf.get("pde")),
-                is_leaf=lambda x: x is None,
-            )
-        return output
+            updates |= {
+                "plddt_token": conf.get("plddt"),
+                "pae": conf["pae"],
+                "pae_logits": conf["pae_logits"],
+                "pae_bins": jnp.arange(0.25, 32.0, 0.5),
+                "pde": conf.get("pde"),
+            }
+        return replace(output, **updates) if updates else output

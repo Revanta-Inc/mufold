@@ -125,6 +125,9 @@ class StructureDesignLoss(BatchLoss):
 
     @property
     def terms(self) -> OutputLoss:
+        loss = getattr(self, "output_loss", None)
+        if loss is not None:
+            return loss
         raise NotImplementedError
 
     @property

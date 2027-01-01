@@ -60,10 +60,6 @@ class TinyAdapter(StructureDesignLoss):
         return 2
 
     @property
-    def terms(self):
-        return self.output_loss
-
-    @property
     def capabilities(self):
         return OutputCapabilities(OutputRequirements(distogram=True, backbone=True, coordinates=True, plddt_token=True))
 

@@ -14,10 +14,7 @@ from typing import Any, Literal
 
 import jax
 import numpy as np
-from highpairformer import jax as hpf_jax
 
-from mufold.design.evaluation import StructureDesignLoss
-from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.job import Protein
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.precision import Precision
@@ -44,23 +41,6 @@ def _default_msa_mode(model_name: str, option: targets.MsaModeOption) -> targets
         return "seq"
     spec = targets.MODEL_SPECS.get(model_name)
     return spec.default_msa_mode if spec is not None else "msa"
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _design_value_and_grad(
-    adapter: StructureDesignLoss, seq: jax.Array, key: jax.Array, coords: jax.Array | None
-) -> tuple[jax.Array, jax.Array]:
-    def scalar_loss(s: jax.Array) -> jax.Array:
-        with hpf_jax.allow_fp8(False):
-            return adapter.evaluate_one(s, key=key, coordinates=coords)[0]
-
-    return jax.value_and_grad(scalar_loss)(seq)
-
-
-@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
-def _sample_frozen_coords(adapter: StructureDesignLoss, seq: jax.Array, key: jax.Array) -> jax.Array:
-    with hpf_jax.allow_fp8(False):
-        return _adapters.frozen_coordinates(adapter, seq, key=key)
 
 
 def _make_record(base: dict[str, Any], *, warm_runs: Sequence[float] = (), **extra: Any) -> dict[str, Any]:
@@ -108,28 +88,26 @@ def _run_design_case(bundle: _adapters.ModelBundle, base: dict[str, Any], *, run
     )
     adapter = _adapters.build_design_loss(bundle, loss_obj, cfg)
     seq, key = bundle.task.init_sequence, jax.random.key(base["seed"])
-    with hpf_jax.allow_fp8(False):
-        coords = hpf_jax.to_jax(_sample_frozen_coords(adapter, seq, key)) if case == "design_confidence" else None
-        if coords is not None:
-            _accel.sync_device(coords)
+    coords = _adapters.frozen_coordinates(adapter, seq, key=key) if case == "design_confidence" else None
+    if coords is not None:
+        _accel.sync_device(coords)
 
-        _accel.reset_peak_memory()
+    _accel.reset_peak_memory()
+    _accel.sync_device()
+    t0 = time.perf_counter()
+    val, grad = _adapters.eval_scalar_value_and_grad(adapter, seq, key, coords)
+    _accel.sync_device((val, grad))
+    compile_s, warm_runs = time.perf_counter() - t0, []
+    for i in range(runs):
         _accel.sync_device()
-        t0 = time.perf_counter()
-        val, grad = _design_value_and_grad(adapter, seq, key, coords)
+        t1 = time.perf_counter()
+        val, grad = _adapters.eval_scalar_value_and_grad(adapter, seq, jax.random.fold_in(key, i + 1), coords)
         _accel.sync_device((val, grad))
-        compile_s, warm_runs = time.perf_counter() - t0, []
-        for i in range(runs):
-            _accel.sync_device()
-            t1 = time.perf_counter()
-            val, grad = _design_value_and_grad(adapter, seq, jax.random.fold_in(key, i + 1), coords)
-            _accel.sync_device((val, grad))
-            warm_runs.append(time.perf_counter() - t1)
+        warm_runs.append(time.perf_counter() - t1)
 
-    g_arr = hpf_jax.to_jax(grad)
-    gm = checks.gradient_metrics(g_arr, g_arr)
+    gm = checks.gradient_metrics(grad, grad)
     grad_norm = None if gm["cand_norm"] is None else round(gm["cand_norm"], 6)
-    finite = math.isfinite(float(np.asarray(hpf_jax.to_jax(val)))) and bool(gm["finite"])
+    finite = math.isfinite(float(np.asarray(val))) and bool(gm["finite"])
     return _make_record(
         base,
         tokens=tokens,

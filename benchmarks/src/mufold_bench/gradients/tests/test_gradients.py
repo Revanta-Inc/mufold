@@ -67,10 +67,6 @@ class SyntheticDesignLoss(StructureDesignLoss):
         self.validate_requirements()
 
     @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
-
-    @property
     def design_length(self) -> int:
         return 4
 
@@ -288,3 +284,52 @@ def test_report_exit_codes(tmp_path: Path, capsys, written, tiers: str, rc: int,
         _write_record(tmp_path, tier, passed=passed, device=device)
     assert report_main(["--source", str(tmp_path), "--models", "boltz2", "--tiers", tiers]) == rc
     assert text in capsys.readouterr().out
+
+
+def test_gradient_checks_route_through_stage_backend(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from highpairformer.jax import _runtime as hpf_runtime
+
+    from mufold_bench.gradients import _adapters as ad
+
+    class LocalSynthetic(SyntheticDesignLoss):
+        pass
+
+    compiles = [0]
+    tracing = [False]
+
+    def _compile_stage(fn: Any, args: tuple[Any, ...]) -> Any:
+        compiles[0] += 1
+        tracing[0] = True
+        try:
+            closed, out_struct = jax.make_jaxpr(fn, return_shape=True)(*args)
+        finally:
+            tracing[0] = False
+        return lambda *a: jax.tree.unflatten(
+            jax.tree.structure(out_struct),
+            jax.core.eval_jaxpr(closed.jaxpr, closed.consts, *jax.tree.leaves(a)),
+        )
+
+    mock_stage = SimpleNamespace(is_tracing=lambda: tracing[0], compile_stage=_compile_stage)
+    monkeypatch.setattr(hpf_runtime, "_stage_backend", lambda: mock_stage)
+
+    w, seq, key = _weights(), make_smooth_simplex_sequence("ACDE", seed=42), jax.random.key(42)
+    adapter = LocalSynthetic(w, st_loss.PLDDTLoss())
+    coords = ad.frozen_coordinates(adapter, seq, key=key)
+    _, g_vag, _ = checks._eval_vag(adapter, seq, key=key, coordinates=coords)
+    assert np.isfinite(g_vag).all()
+    res = checks.check_path_fd(adapter, seq, key=key, coordinates=coords, num_directions=1)
+    assert res["passed"] is True
+    # frozen_coordinates, eval_scalar_value_and_grad, eval_scalar_grad_of_jit, eval_scalar_forward
+    assert compiles[0] == 4
+
+    bad = checks.check_path_fd(
+        LocalSynthetic(w, st_loss.BinderTargetContact(contact_distance=20.0), fault="grad_jit_diverge"),
+        seq,
+        key=key,
+        num_directions=1,
+    )
+    assert (bad["passed"], bad["status"]) == (False, "fail")
+    assert bad["grad_jit_cosine"] is not None
+    assert bad["grad_jit_cosine"] < 0.0

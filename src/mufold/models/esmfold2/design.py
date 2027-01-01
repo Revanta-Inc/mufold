@@ -20,7 +20,13 @@ from mufold.design.evaluation import (
 )
 from mufold.design.inputs import design_target_rows
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
-from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
+from mufold.design.structure import (
+    LigandContext,
+    OutputLoss,
+    SidechainContext,
+    StructureOutput,
+    check_distogram_cutoffs,
+)
 from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESMC_VOCAB, ESMFold2DesignFeatures, soft_lm_tokens
 from mufold.models.esmfold2.model.common import TrunkDraws
@@ -291,25 +297,11 @@ class ESMFold2DesignLoss(StructureDesignLoss):
 
     def validate_cutoffs(self) -> None:
         """Refuse a distogram cutoff above the last finite bin boundary, at construction (not under `jit`)."""
-        kind, n_bins = self.model.config.type, self.model.config.structure_head.distogram_bins
-        last = float(distogram_boundaries(kind, n_bins)[-1])
-        too_far: set[float] = set()
-        for cutoff in self.output_loss.distogram_cutoffs:
-            try:
-                if float(cutoff) > last:
-                    too_far.add(float(cutoff))
-            except jax.errors.ConcretizationTypeError:  # built under jit with a traced cutoff: nothing to check
-                continue
-        if too_far:
-            raise ValueError(
-                f"distogram cutoffs {sorted(too_far)} A exceed the {kind} model's last finite bin boundary, "
-                f"{last:g} A: its last bin is open-ended, so a contact term could not tell contact from far. "
-                f"Use a cutoff of at most {last:g} A (for ESMFoldInterContact, contact_distance=20.0)"
-            )
-
-    @property
-    def terms(self) -> OutputLoss:
-        return self.output_loss
+        check_distogram_cutoffs(
+            self.output_loss.distogram_cutoffs,
+            self.distogram_boundaries,
+            label=f"{self.model.config.type} model's last finite bin boundary",
+        )
 
     @property
     def design_length(self) -> int:
@@ -468,12 +460,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
             trunk_dtype=precision_dtype(self.trunk_precision),
         )
         fields: dict[str, Any] = {}
-        if (
-            requirements.plddt_token
-            or requirements.plddt_atom
-            or requirements.plddt_ca
-            or requirements.plddt_contact_rep
-        ):
+        if requirements.plddt:
             atom_plddt = confidence["plddt_per_atom"][0]
             if requirements.plddt_atom:
                 fields["plddt_atom"] = atom_plddt

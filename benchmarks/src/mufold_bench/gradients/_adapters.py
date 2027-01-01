@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -12,10 +12,12 @@ from typing import Any, Literal
 import jax
 import jax.numpy as jnp
 import numpy as np
+from highpairformer import jax as hpf_jax
 
 from mufold.alphabet import AMINO_ACIDS
 from mufold.design import structure as st_loss
-from mufold.design.evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss
+from mufold.design.evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss, matmul_precision_scope
+from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.structure import OutputLoss
 from mufold.job import Assembly, Protein
 from mufold.nn.kernels import TriangleKernel
@@ -401,9 +403,40 @@ def resolve_path_loss(
     raise ValueError(f"unknown gradient path {path!r}")
 
 
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
+def eval_scalar_forward(
+    adapter: StructureDesignLoss, sequence: jax.Array, key: jax.Array, coordinates: jax.Array | None = None
+) -> jax.Array:
+    with hpf_jax.allow_fp8(False):
+        return adapter.evaluate_one(sequence, key=key, coordinates=coordinates)[0]
+
+
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
+def eval_scalar_value_and_grad(
+    adapter: StructureDesignLoss, sequence: jax.Array, key: jax.Array, coordinates: jax.Array | None = None
+) -> tuple[jax.Array, jax.Array]:
+    def scalar_loss(s: jax.Array) -> jax.Array:
+        with hpf_jax.allow_fp8(False):
+            return adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]
+
+    return jax.value_and_grad(scalar_loss)(sequence)
+
+
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
+def eval_scalar_grad_of_jit(
+    adapter: StructureDesignLoss, sequence: jax.Array, key: jax.Array, coordinates: jax.Array | None = None
+) -> jax.Array:
+    @jax.jit
+    def scalar_loss(s: jax.Array) -> jax.Array:
+        with hpf_jax.allow_fp8(False):
+            return adapter.evaluate_one(s, key=key, coordinates=coordinates)[0]
+
+    return jax.grad(scalar_loss)(sequence)
+
+
+@hpf_jax.filter_jit(compiler_options=COMPILER_OPTIONS)
 def frozen_coordinates(adapter: StructureDesignLoss, sequence: jax.Array, *, key: jax.Array) -> jax.Array:
     feature_key, sample_key, _ = adapter.evaluation.keys(key)
-    prec = adapter.evaluation.matmul_precision
-    with jax.default_matmul_precision(prec) if prec is not None else nullcontext():
+    with hpf_jax.allow_fp8(False), matmul_precision_scope(adapter.evaluation):
         coords = adapter.sample(adapter.trunk(sequence, key=feature_key), key=sample_key)
     return jax.lax.stop_gradient(coords)
