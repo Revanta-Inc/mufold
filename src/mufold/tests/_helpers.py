@@ -189,3 +189,21 @@ def sampler_draws(
 def relative_deviation(a: jax.Array | np.ndarray, b: jax.Array | np.ndarray) -> float:
     a_np, b_np = np.asarray(a, np.float64), np.asarray(b, np.float64)
     return float(np.abs(a_np - b_np).max() / max(float(np.abs(b_np).max()), 1e-6))
+
+
+def record_token_shapes(monkeypatch: Any, cls: type) -> list[tuple[int, int]]:
+    """Record ``(batch, length)`` of each ``cls.__call__`` invocation's primary token/embedding input."""
+    calls: list[tuple[int, int]] = []
+    orig = cls.__call__
+
+    def spy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        tok = next(
+            v
+            for v in (*args[:1], *(kwargs.get(k) for k in ("input_ids", "inputs_embeds", "soft_tokens")))
+            if v is not None
+        )
+        calls.append((int(tok.shape[0]), int(tok.shape[1])))
+        return orig(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, "__call__", spy)
+    return calls

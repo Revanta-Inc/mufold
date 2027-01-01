@@ -24,9 +24,11 @@ from mufold.design import (
 )
 from mufold.design.outputs import OutputRequirements, validate_output
 from mufold.design.validation import check_native_parity
+from mufold.models.esmc.model import EsmcModel
 from mufold.models.esmfold2.data import features_for_job
 from mufold.models.esmfold2.data.lm import lm_inputs
 from mufold.models.esmfold2.design import (
+    CachedFixedLm,
     ESMFold2DesignLoss,
     distogram_bin_centers,
     distogram_boundaries,
@@ -45,7 +47,13 @@ from mufold.models.esmfold2.tests import _fixtures as fx_
 from mufold.models.esmfold2.tests._fixtures import CCD_STORE, random_lm_states, tiny_model
 from mufold.nn.recycling import RecyclingState
 from mufold.tests._fixtures import highest_precision as highest_precision
-from mufold.tests._helpers import one_hot_sequence, randomize_tree, relative_deviation, soft_probabilities
+from mufold.tests._helpers import (
+    one_hot_sequence,
+    randomize_tree,
+    record_token_shapes,
+    relative_deviation,
+    soft_probabilities,
+)
 
 pytestmark = fx_.needs_ccd_store
 K0 = jax.random.key(0)
@@ -499,3 +507,93 @@ def test_esmc_straight_through_grad_scale_fp32_compute_and_default_dropout(featu
         precision="fp32",
     )
     np.testing.assert_allclose(np.asarray(fp32_from_bf), np.asarray(fp32_ref), rtol=1e-5, atol=1e-5)
+
+
+def test_fixed_chain_esmc_cache_sandwich_bf16_and_monomer(templates, monkeypatch, on_cpu):
+    exp = design_model("experimental")
+    calls = record_token_shapes(monkeypatch, EsmcModel)
+
+    def ref_lm(esmc, feats, q, lm_input, precision="fp32"):
+        soft = lm_input != "hard"
+        toks = feats.lm_tokens(q, soft=soft, straight_through=(lm_input == "straight_through"))
+        return lm_hidden_states(
+            esmc,
+            feats.lm_input_ids if soft else toks,
+            feats.lm_sequence_id,
+            feats.token_lm_index,
+            soft_tokens=toks if soft else None,
+            precision="fp32" if soft else precision,
+        )
+
+    # Binder sandwiched between two fixed target chains plus a ligand: preserves non-contiguous RoPE positions.
+    sandwiched = features_for_job(
+        Assembly(
+            (Protein("DCEN", ids="T1"), Protein("GGGGG", ids="B"), Protein("MKTA", ids="T2"), Ligand("EDO", ids="L"))
+        ),
+        ccd=CCD_STORE,
+    )
+    df = ESMFold2DesignFeatures(sandwiched, binder_rows_of_chain(sandwiched, "B"), templates=templates)
+    p_soft = soft_probabilities("WARCK")
+    w = jax.random.normal(
+        jax.random.key(19), (df.n_tokens, exp.esmc.config.num_hidden_layers + 1, exp.esmc.config.hidden_size)
+    )
+
+    calls.clear()
+    loss_st = ESMFold2DesignLoss(
+        exp, df, output_loss=BinderTargetContact(), lm_input="straight_through", kernel="xla", trunk_precision="fp32"
+    )
+    assert calls == [(1, 12)]  # T1 (4+2) + T2 (4+2) once in __init__
+    calls.clear()
+    got_st = loss_st.language_model_states(p_soft)
+    assert calls == [(1, 7)]  # B (5+2) only per step
+    np.testing.assert_allclose(
+        np.asarray(got_st),
+        np.asarray(ref_lm(exp.esmc, df, p_soft, "straight_through")),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    g_got = jax.grad(lambda q: (loss_st.language_model_states(q) * w).mean())(p_soft)
+    g_ref = jax.grad(lambda q: (ref_lm(exp.esmc, df, q, "straight_through") * w).mean())(p_soft)
+    np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-5, atol=1e-5)
+
+    # bf16 ESM-C weights keep exact dtype and parity in both bf16 hard and fp32 soft modes.
+    bf_exp = eqx.tree_at(
+        lambda m: m.esmc,
+        exp,
+        jax.tree.map(lambda x: x.astype(jnp.bfloat16) if eqx.is_inexact_array(x) else x, exp.esmc),
+    )
+    for lm_input, dtype, tol in (("hard", jnp.bfloat16, 2e-2), ("soft", jnp.float32, 1e-5)):
+        loss_bf = ESMFold2DesignLoss(
+            bf_exp, df, output_loss=BinderTargetContact(), lm_input=lm_input, kernel="xla", trunk_precision="bf16"
+        )
+        got_bf = loss_bf.language_model_states(p_soft)
+        ref_bf = ref_lm(bf_exp.esmc, df, p_soft, lm_input, precision="bf16")
+        assert got_bf.dtype == ref_bf.dtype == dtype
+        np.testing.assert_allclose(np.asarray(got_bf, np.float32), np.asarray(ref_bf, np.float32), rtol=tol, atol=tol)
+
+    # Monomer and binder+ligand have no fixed protein chains: __init__ skips ESM-C entirely.
+    for comps in ((Protein("GGGGG", ids="B"),), (Protein("GGGGG", ids="B"), Ligand("EDO", ids="L"))):
+        job = features_for_job(Assembly(comps), ccd=CCD_STORE)
+        solo_df = ESMFold2DesignFeatures(job, binder_rows_of_chain(job, "B"), templates=templates)
+        calls.clear()
+        solo_loss = ESMFold2DesignLoss(
+            exp, solo_df, output_loss=WithinBinderContact(), lm_input="hard", kernel="xla", trunk_precision="fp32"
+        )
+        assert calls == []
+        assert solo_loss.fixed_lm.base_states is None
+        got_solo = solo_loss.language_model_states(p_soft)
+        assert calls == [(1, 7)]
+        np.testing.assert_allclose(
+            np.asarray(got_solo), np.asarray(ref_lm(exp.esmc, solo_df, p_soft, "hard")), rtol=1e-5, atol=1e-5
+        )
+
+    with pytest.raises(ValueError, match="mutable binder position"):
+        CachedFixedLm.build(
+            exp.esmc,
+            df.lm_input_ids,
+            df.lm_sequence_id,
+            df.token_lm_index,
+            jnp.empty((0,), jnp.int32),
+            lm_input="hard",
+            precision="fp32",
+        )

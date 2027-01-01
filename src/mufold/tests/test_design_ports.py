@@ -93,6 +93,7 @@ from mufold.tests._helpers import (
     BackboneLoss,
     one_hot_sequence,
     randomize_tree,
+    record_token_shapes,
     soft_probabilities,
     synthetic_backbone_atoms,
 )
@@ -389,8 +390,7 @@ def _loss(port: str, obj: OutputLoss, **o):
             augment_geometry=False,
             kernel="xla",
             trunk_precision=prec,
-            lm_input="soft",
-            **c,
+            **({"lm_input": "soft"} | c),
         )
     if port == "esmfold2":
         return ef_des.ESMFold2DesignLoss(
@@ -412,8 +412,7 @@ def _loss(port: str, obj: OutputLoss, **o):
         confidence_model=conf if wc else None,
         kernel="xla",
         trunk_precision="fp32",
-        lm_input="soft",
-        **c,
+        **({"lm_input": "soft"} | c),
     )
 
 
@@ -1430,3 +1429,79 @@ def test_trunk_keeps_bf16_z_when_remat_active(port, monkeypatch):
     assert t_remat.z.dtype == jnp.bfloat16
     assert t_remat.s.dtype == t_remat.s_inputs.dtype == jnp.float32
     assert t_noremat.z.dtype == jnp.float32
+
+
+@pytest.mark.parametrize(
+    ("port", "fixed_len", "binder_len"),
+    [("esmfold2", 6, 7), ("promera2", 4, 5), ("simplefold2", 6, 7)],
+)
+def test_fixed_chain_plms_are_cached_during_design(port, fixed_len, binder_len, monkeypatch):
+    from mufold.models.simplefold2.model.e1 import E1Model
+    from mufold.models.simplefold2.model.plm import e1_layers_from_plan, esmc_layers_from_plan
+
+    _require(port)
+    esmc_calls = record_token_shapes(monkeypatch, EsmcModel)
+    e1_calls = record_token_shapes(monkeypatch, E1Model) if port == "simplefold2" else []
+    seq = _soft(PORTS[port].seq_a)
+
+    for lm_input in ("hard", "soft"):
+        esmc_calls.clear()
+        e1_calls.clear()
+        loss = _loss(port, BinderTargetContact(), ex={"lm_input": lm_input})
+        assert esmc_calls == [(1, fixed_len)]
+        if port == "simplefold2":
+            assert e1_calls == [(1, fixed_len + 2)]
+
+        esmc_calls.clear()
+        e1_calls.clear()
+        got = loss.language_model_states(seq)
+        assert esmc_calls == [(1, binder_len)]
+        if port == "simplefold2":
+            assert e1_calls == [(1, binder_len + 2)]
+
+        soft = lm_input == "soft"
+        if port == "simplefold2":
+            feats = loss.features
+
+            def ref_fn(q, *, _m=loss.model, _f=feats, _s=soft):
+                e1_t, esmc_t = _f.e1_tokens(q, soft=_s), _f.esmc_tokens(q, soft=_s)
+                return (
+                    e1_layers_from_plan(
+                        _m.e1, _f.e1_plan, n_tokens=_f.n_tokens, input_ids=None if _s else e1_t,
+                        soft_tokens=e1_t if _s else None, precision="fp32",
+                    ),
+                    esmc_layers_from_plan(
+                        _m.esmc, _f.esmc_plan, n_tokens=_f.n_tokens, input_ids=None if _s else esmc_t,
+                        soft_tokens=esmc_t if _s else None, precision="fp32",
+                    ),
+                )
+        else:
+            feats = loss.features
+
+            def ref_fn(q, *, _m=loss.model, _f=feats, _s=soft):
+                toks = _f.lm_tokens(q, soft=_s)
+                return ef_lm.lm_hidden_states(
+                    _m.esmc,
+                    _f.lm_input_ids if _s else toks,
+                    _f.lm_sequence_id,
+                    _f.token_lm_index,
+                    soft_tokens=toks if _s else None,
+                    precision="fp32",
+                )
+
+        ref = ref_fn(seq)
+        for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-5, rtol=1e-5)
+        if soft:
+            weights = [jax.random.normal(jax.random.key(30 + i), x.shape) for i, x in enumerate(jax.tree.leaves(got))]
+            g_got = jax.grad(
+                lambda q, fn=loss.language_model_states, ws=weights: sum(
+                    (x * w).mean() for x, w in zip(jax.tree.leaves(fn(q)), ws, strict=True)
+                )
+            )(seq)
+            g_ref = jax.grad(
+                lambda q, fn=ref_fn, ws=weights: sum(
+                    (x * w).mean() for x, w in zip(jax.tree.leaves(fn(q)), ws, strict=True)
+                )
+            )(seq)
+            np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), atol=1e-5, rtol=1e-5)

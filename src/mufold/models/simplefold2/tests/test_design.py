@@ -20,9 +20,11 @@ from mufold.models.simplefold2.design_features import (
     build_atom_templates,
 )
 from mufold.models.simplefold2.inference import embed, prepare
+from mufold.models.simplefold2.model.e1 import E1Model
+from mufold.models.simplefold2.model.plm import e1_layers_from_plan, esmc_layers_from_plan, split_plan
 from mufold.models.simplefold2.tests._tiny import spread_tree, tiny_confidence_model, tiny_e1_model, tiny_model
 from mufold.tests._fixtures import highest_precision as highest_precision
-from mufold.tests._helpers import BackboneLoss, one_hot_sequence, soft_probabilities
+from mufold.tests._helpers import BackboneLoss, one_hot_sequence, record_token_shapes, soft_probabilities
 
 
 @functools.cache
@@ -101,3 +103,72 @@ def test_gradient_on_the_active_backend_matches_finite_differences(templates, ob
         check_directional_derivatives(
             lambda p: batch_value_and_grad(loss, p, keys)[0][0][0], x, grad, tangent_direction(grad), rtol=0.01
         )
+
+
+def test_fixed_chain_plm_cache_trims_msa_handles_monomer_and_cpu_bf16(templates, monkeypatch, on_cpu):
+    model, conf = _bundle()
+    # Target (12 aa + 1 MSA homolog) is much longer than binder (5 aa), testing E1 MSA gather + length trimming.
+    msa_asm = Assembly(
+        (
+            Protein("DCENAKLMNPQR", ids="T", unpaired_msa=">q\nDCENAKLMNPQR\n>h1\nDCENAKLMNPQA\n"),
+            Protein("GGGGG", ids="B"),
+            Ligand("ATP", ids="L"),
+        )
+    )
+    msa_job = features_for_job(msa_asm)
+    feats = SimpleFold2DesignFeatures(
+        msa_job, binder_rows_of_chain(msa_job, "B"), templates=templates, straight_through=()
+    )
+    esmc_calls = record_token_shapes(monkeypatch, EsmcModel)
+    e1_calls = record_token_shapes(monkeypatch, E1Model)
+
+    loss = SimpleFold2DesignLoss(
+        model, feats, confidence_model=conf, output_loss=PLDDTLoss(), kernel="xla", trunk_precision="fp32"
+    )
+    assert esmc_calls == [(1, 14)]  # T (12+2) once in __init__
+    assert e1_calls == [(1, 32)]  # T query (12+4) + homolog (12+4) once in __init__
+
+    esmc_calls.clear()
+    e1_calls.clear()
+    p_soft = soft_probabilities("WARCK")
+    got_e1, got_esmc = loss.language_model_states(p_soft)
+    assert esmc_calls == [(1, 7)]  # B (5+2) trimmed from 14
+    assert e1_calls == [(1, 9)]  # B (5+4) trimmed from 32
+
+    ref_e1 = e1_layers_from_plan(
+        model.e1,
+        feats.e1_plan,
+        n_tokens=feats.n_tokens,
+        soft_tokens=feats.e1_tokens(p_soft, soft=True),
+        precision="fp32",
+    )
+    ref_esmc = esmc_layers_from_plan(
+        model.esmc,
+        feats.esmc_plan,
+        n_tokens=feats.n_tokens,
+        soft_tokens=feats.esmc_tokens(p_soft, soft=True),
+        precision="fp32",
+    )
+    np.testing.assert_allclose(np.asarray(got_e1), np.asarray(ref_e1), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(got_esmc), np.asarray(ref_esmc), atol=1e-5, rtol=1e-5)
+
+    # trunk_precision="bf16" stays constructible and callable on XLA CPU (matching ESMFold2/Promera2).
+    bf_loss = SimpleFold2DesignLoss(
+        model, feats, confidence_model=conf, output_loss=PLDDTLoss(), kernel="xla", trunk_precision="bf16"
+    )
+    assert np.isfinite(np.asarray(bf_loss.language_model_states(p_soft)[0])).all()
+
+    # Monomer skips fixed-chain PLM calls entirely; empty binder_b is rejected.
+    solo_job = features_for_job(Assembly((Protein("GGGGG", ids="B"),)))
+    solo_feats = SimpleFold2DesignFeatures(solo_job, binder_rows_of_chain(solo_job, "B"), templates=templates)
+    esmc_calls.clear()
+    e1_calls.clear()
+    solo_loss = SimpleFold2DesignLoss(
+        model, solo_feats, confidence_model=conf, output_loss=PLDDTLoss(), kernel="xla", trunk_precision="fp32"
+    )
+    assert esmc_calls == []
+    assert e1_calls == []
+    assert solo_loss.fixed_esmc_states is None
+    assert solo_loss.fixed_e1_states is None
+    with pytest.raises(ValueError, match="mutable binder rows"):
+        split_plan(feats.esmc_plan._replace(binder_b=jnp.empty((0,), jnp.int32)))

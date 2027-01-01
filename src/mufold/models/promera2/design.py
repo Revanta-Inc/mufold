@@ -8,9 +8,8 @@ from tensorferry import Pending
 from mufold.design import OutputCapabilities, OutputRequirements
 from mufold.design.bias import ResidueProximityBias as ResidueProximityBias
 from mufold.design.confidence import StructureAtomLayout
-from mufold.models.esmfold2.design import DesignLmInput, _scale_gradient
+from mufold.models.esmfold2.design import CachedFixedLm, DesignLmInput
 from mufold.models.esmfold2.design_features import ESMC_VOCAB
-from mufold.models.esmfold2.model.lm import lm_hidden_states
 from mufold.models.promera.design import PromeraDesignLoss
 from mufold.models.promera2.design_features import Promera2DesignFeatures
 from mufold.models.promera2.inference import _validate_esmc
@@ -29,6 +28,7 @@ class Promera2DesignLoss(PromeraDesignLoss):
 
     model: Promera2Model  # ty: ignore[incompatible-attribute-override]
     features: Promera2DesignFeatures  # ty: ignore[incompatible-mutable-override]
+    fixed_lm: CachedFixedLm
     confidence_source: ConfidenceSource = eqx.field(static=True)
     lm_dropout: float = eqx.field(static=True)
     lm_input: DesignLmInput = eqx.field(static=True)
@@ -65,6 +65,15 @@ class Promera2DesignLoss(PromeraDesignLoss):
         if options.get("sampler_precision") is None:
             options["sampler_precision"] = "fp32"
         super().__init__(resolved, features, **options)  # ty: ignore[invalid-argument-type]
+        self.fixed_lm = CachedFixedLm.build(
+            resolved.esmc,
+            features.lm_input_ids,
+            features.lm_sequence_id,
+            features.token_lm_index,
+            features.binder_lm_positions,
+            lm_input=self.lm_input,
+            precision=self.trunk_precision,
+        )
 
     @property
     def capabilities(self) -> OutputCapabilities:
@@ -108,26 +117,15 @@ class Promera2DesignLoss(PromeraDesignLoss):
         )
 
     def language_model_states(self, sequence: jax.Array) -> jax.Array:
-        feats, esmc = self.features, self.model.esmc
-        assert esmc is not None  # checked in __init__
-        if self.lm_input == "hard":
-            return lm_hidden_states(
-                esmc,
-                feats.lm_tokens(sequence, soft=False),
-                feats.lm_sequence_id,
-                feats.token_lm_index,
-                precision=self.trunk_precision,
-            )
-        states = lm_hidden_states(
-            esmc,
-            feats.lm_input_ids,
-            feats.lm_sequence_id,
-            feats.token_lm_index,
+        assert self.model.esmc is not None  # checked in __init__
+        return self.fixed_lm.states(
+            self.model.esmc,
+            sequence,
+            lm_input=self.lm_input,
+            precision=self.trunk_precision,
             remat=self.remat,
-            soft_tokens=feats.lm_tokens(sequence, soft=True, straight_through=self.lm_input == "straight_through"),
-            precision="fp32",
+            lm_grad_scale=self.lm_grad_scale,
         )
-        return _scale_gradient(states, self.lm_grad_scale)
 
     def atom_layout(self, state: Any) -> StructureAtomLayout:
         f = state[0]

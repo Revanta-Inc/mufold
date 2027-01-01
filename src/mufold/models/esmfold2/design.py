@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import equinox as eqx
 import jax
@@ -21,7 +21,8 @@ from mufold.design.evaluation import (
 from mufold.design.inputs import design_target_rows
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import LigandContext, OutputLoss, SidechainContext, StructureOutput
-from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESMC_VOCAB, ESMFold2DesignFeatures
+from mufold.models.esmc.model import EsmcModel
+from mufold.models.esmfold2.design_features import AA_RES_TYPES, ESMC_VOCAB, ESMFold2DesignFeatures, soft_lm_tokens
 from mufold.models.esmfold2.model.common import TrunkDraws
 from mufold.models.esmfold2.model.experimental import ESMFold2Experimental
 from mufold.models.esmfold2.model.heads import PAE_RANGE, bin_centers, distogram_bin_centers, distogram_boundaries
@@ -55,6 +56,124 @@ def _scale_gradient(x: jax.Array, scale: float) -> jax.Array:
     return scale * x + (1.0 - scale) * jax.lax.stop_gradient(x)
 
 
+class CachedFixedLm(eqx.Module):
+    """Precomputed ESM-C hidden states for fixed chains paired with the mutable chain's compact slice.
+
+    ESM-C attends strictly within each chain (`sequence_id`), so fixed chains' states never change across design
+    steps. Retaining each slice's packed ``position_ids`` preserves exact RoPE parity with the packed complex.
+    """
+
+    base_states: jax.Array | None
+    mutable_input_ids: jax.Array
+    mutable_sequence_id: jax.Array
+    mutable_position_ids: jax.Array
+    mutable_binder_positions: jax.Array
+    mutable_token_rows: jax.Array
+    mutable_token_lm_index: jax.Array
+    n_tokens: int = eqx.field(static=True)
+
+    @classmethod
+    def build(
+        cls,
+        esmc: EsmcModel,
+        lm_input_ids: jax.Array,
+        lm_sequence_id: jax.Array,
+        token_lm_index: jax.Array,
+        binder_lm_positions: jax.Array,
+        *,
+        lm_input: DesignLmInput,
+        precision: Precision | None,
+    ) -> Self:
+        ids = np.asarray(lm_input_ids, dtype=np.int32)
+        seq_id = np.asarray(lm_sequence_id, dtype=np.int32)
+        tok_idx = np.asarray(token_lm_index, dtype=np.int32)
+        binder_pos = np.asarray(binder_lm_positions, dtype=np.int32)
+        if binder_pos.size == 0:
+            raise ValueError("expected at least one mutable binder position")
+        lm_len, n_tokens = len(ids), len(tok_idx)
+
+        mutable_seq_ids = np.unique(seq_id[binder_pos])
+        if np.any(mutable_seq_ids < 0):
+            raise ValueError("every mutable binder position must belong to a non-padding ESM-C chain")
+        is_mutable = np.isin(seq_id, mutable_seq_ids)
+        mutable_pos = np.flatnonzero(is_mutable).astype(np.int32)
+        fixed_pos = np.flatnonzero((seq_id >= 0) & ~is_mutable).astype(np.int32)
+
+        def remap(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            lookup = np.full(lm_len, -1, dtype=np.int32)
+            lookup[positions] = np.arange(len(positions), dtype=np.int32)
+            return lookup, np.where(tok_idx >= 0, lookup[np.maximum(tok_idx, 0)], -1).astype(np.int32)
+
+        old_to_mut, mapped_mut = remap(mutable_pos)
+        mutable_token_rows = np.flatnonzero(mapped_mut >= 0).astype(np.int32)
+
+        base_states: jax.Array | None = None
+        if fixed_pos.size:
+            _, fixed_tok_idx = remap(fixed_pos)
+            if np.any(fixed_tok_idx >= 0):
+                base_states = lm_hidden_states(
+                    esmc,
+                    jnp.asarray(ids[fixed_pos], jnp.int32),
+                    jnp.asarray(seq_id[fixed_pos], jnp.int32),
+                    jnp.asarray(fixed_tok_idx, jnp.int32),
+                    position_ids=jnp.asarray(fixed_pos, jnp.int32),
+                    precision=precision if lm_input == "hard" else "fp32",
+                )
+
+        return cls(
+            base_states=base_states,
+            mutable_input_ids=jnp.asarray(ids[mutable_pos], jnp.int32),
+            mutable_sequence_id=jnp.asarray(seq_id[mutable_pos], jnp.int32),
+            mutable_position_ids=jnp.asarray(mutable_pos, jnp.int32),
+            mutable_binder_positions=jnp.asarray(old_to_mut[binder_pos], jnp.int32),
+            mutable_token_rows=jnp.asarray(mutable_token_rows, jnp.int32),
+            mutable_token_lm_index=jnp.asarray(mapped_mut[mutable_token_rows], jnp.int32),
+            n_tokens=n_tokens,
+        )
+
+    def states(
+        self,
+        esmc: EsmcModel,
+        sequence: jax.Array,
+        *,
+        lm_input: DesignLmInput,
+        precision: Precision | None,
+        remat: bool = False,
+        lm_grad_scale: float = 1.0,
+    ) -> jax.Array:
+        if sequence.shape != (len(self.mutable_binder_positions), 20):
+            raise ValueError("expected [L_design,20] sequence probabilities")
+        soft = lm_input != "hard"
+        tokens = soft_lm_tokens(
+            self.mutable_input_ids,
+            self.mutable_binder_positions,
+            sequence,
+            soft=soft,
+            straight_through=(lm_input == "straight_through"),
+        )
+        # Differentiating through 80-layer ESM-C in bf16 amplifies soft-input cotangents by >16x;
+        # run ESM-C compute in fp32 (weights stay bf16) when backpropagating through it.
+        mut_states = lm_hidden_states(
+            esmc,
+            self.mutable_input_ids if soft else tokens,
+            self.mutable_sequence_id,
+            self.mutable_token_lm_index,
+            remat=remat and soft,
+            soft_tokens=tokens if soft else None,
+            position_ids=self.mutable_position_ids,
+            precision="fp32" if soft else precision,
+        )
+        if soft:
+            mut_states = _scale_gradient(mut_states, lm_grad_scale)
+        if self.base_states is None:
+            if len(self.mutable_token_rows) == self.n_tokens:
+                return mut_states
+            base = jnp.zeros((self.n_tokens, *mut_states.shape[1:]), dtype=mut_states.dtype)
+        else:
+            base = self.base_states.astype(mut_states.dtype)
+        return base.at[self.mutable_token_rows].set(mut_states)
+
+
 def soft_alignment(model: Model) -> bool:
     return model.config.type == "release" and model.msa_encoder is not None
 
@@ -72,6 +191,7 @@ class ESMFold2DesignLoss(StructureDesignLoss):
     target_rows: jax.Array
     distogram_bins: jax.Array
     distogram_boundaries: jax.Array
+    fixed_lm: CachedFixedLm
     lm_dropout: float | None = eqx.field(static=True)
     lm_input: DesignLmInput = eqx.field(static=True)
     lm_grad_scale: float = eqx.field(static=True)
@@ -153,6 +273,15 @@ class ESMFold2DesignLoss(StructureDesignLoss):
         self.distogram_boundaries = jnp.asarray(distogram_boundaries(kind, n_bins))
         self.validate_requirements()
         self.validate_cutoffs()
+        self.fixed_lm = CachedFixedLm.build(
+            resolved.esmc,
+            features.lm_input_ids,
+            features.lm_sequence_id,
+            features.token_lm_index,
+            features.lm_binder_positions,
+            lm_input=self.lm_input,
+            precision=self.trunk_precision,
+        )
 
     def validate_cutoffs(self) -> None:
         """Refuse a distogram cutoff above the last finite bin boundary, at construction (not under `jit`)."""
@@ -214,30 +343,14 @@ class ESMFold2DesignLoss(StructureDesignLoss):
     def language_model_states(self, sequence: jax.Array) -> jax.Array:
         """ESM-C hidden states ``[n, layers + 1, d_model]`` of the design (hard ids, soft, or straight-through)."""
         assert self.model.esmc is not None
-        feats = self.features
-        differentiable = self.lm_input != "hard"
-        if not differentiable:
-            return lm_hidden_states(
-                self.model.esmc,
-                feats.lm_tokens(sequence, soft=False),
-                feats.lm_sequence_id,
-                feats.token_lm_index,
-                remat=False,
-                soft_tokens=None,
-                precision=self.trunk_precision,
-            )
-        # Differentiating through 80-layer ESM-C in bf16 amplifies soft-input cotangents by >16x;
-        # run ESM-C compute in fp32 (weights stay bf16) when backpropagating through it.
-        states = lm_hidden_states(
+        return self.fixed_lm.states(
             self.model.esmc,
-            feats.lm_input_ids,
-            feats.lm_sequence_id,
-            feats.token_lm_index,
+            sequence,
+            lm_input=self.lm_input,
+            precision=self.trunk_precision,
             remat=self.remat,
-            soft_tokens=feats.lm_tokens(sequence, soft=True, straight_through=(self.lm_input == "straight_through")),
-            precision="fp32",
+            lm_grad_scale=self.lm_grad_scale,
         )
-        return _scale_gradient(states, self.lm_grad_scale)
 
     def trunk_draws(self, key: jax.Array) -> TrunkDraws:
         """The trunk's random draws for one design (the LM dropout mask, the release recurrence's initial state)."""

@@ -16,6 +16,7 @@ def lm_hidden_states(
     *,
     remat: bool = False,
     soft_tokens: Float[Array, "lm_len vocab"] | None = None,
+    position_ids: Int[Array, " lm_len"] | None = None,
     precision: Precision | None = None,
 ) -> Float[Array, "n_token n_layers_plus_1 d_model"]:
     """Pack each chain with its own BOS and EOS. Padding has sequence ID -1, and attention stays within each chain."""
@@ -38,6 +39,7 @@ def lm_hidden_states(
         sequence_id=lm_sequence_id[None],
         output_hidden_states=True,
         remat=remat,
+        position_ids=position_ids,
         precision=esmc_precision,
     )
     assert isinstance(out, EsmcOutput)

@@ -26,11 +26,19 @@ from mufold.models.simplefold2.confidence.head import SimpleFold2Confidence, exp
 from mufold.models.simplefold2.config import SamplerConfig
 from mufold.models.simplefold2.design_features import E1_VOCAB_SIZE, ESMC_VOCAB, SimpleFold2DesignFeatures
 from mufold.models.simplefold2.inference import _without_plms
+from mufold.models.simplefold2.model.e1 import soft_e1_tokens
 from mufold.models.simplefold2.model.flow_transformer import BioMoleculeFlowTransformer
-from mufold.models.simplefold2.model.plm import e1_layers_from_plan, esmc_layers_from_plan
+from mufold.models.simplefold2.model.plm import (
+    E1Plan,
+    EsmcPlan,
+    e1_layers_from_plan,
+    esmc_layers_from_plan,
+    soft_esmc_tokens,
+    split_plan,
+)
 from mufold.models.simplefold2.model.sampler import sample_structure
 from mufold.nn.kernels import TriangleKernel, check_kernel
-from mufold.nn.precision import Precision, autocast, precision_dtype, resolve_precision
+from mufold.nn.precision import Precision, autocast, default_precision, precision_dtype, resolve_precision
 from mufold.weights import resolve_model
 
 __all__ = [
@@ -67,6 +75,10 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
     target_rows: jax.Array
     distogram_bins: jax.Array
     distogram_boundaries: jax.Array
+    mutable_esmc_plan: EsmcPlan
+    mutable_e1_plan: E1Plan
+    fixed_esmc_states: jax.Array | None
+    fixed_e1_states: jax.Array | None
     sampler: SamplerConfig = eqx.field(static=True)
     lm_input: Literal["soft", "hard"] = eqx.field(static=True)
     plddt_token_atom: Literal["ca", "contact"] = eqx.field(static=True)
@@ -150,6 +162,19 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
         self.validate_requirements()
         if resolved_conf is not None:
             self.validate_cutoffs()
+        fixed_esmc_plan, self.mutable_esmc_plan = split_plan(features.esmc_plan)
+        fixed_e1_plan, self.mutable_e1_plan = split_plan(features.e1_plan)
+        plm_prec = self._plm_precision
+        self.fixed_esmc_states = (
+            None
+            if fixed_esmc_plan is None
+            else esmc_layers_from_plan(resolved.esmc, fixed_esmc_plan, n_tokens=features.n_tokens, precision=plm_prec)
+        )
+        self.fixed_e1_states = (
+            None
+            if fixed_e1_plan is None
+            else e1_layers_from_plan(resolved.e1, fixed_e1_plan, n_tokens=features.n_tokens, precision=plm_prec)
+        )
 
     def validate_cutoffs(self) -> None:
         assert self.confidence_model is not None
@@ -196,27 +221,39 @@ class SimpleFold2DesignLoss(StructureDesignLoss):
     def _needs_coordinates(self, required: OutputRequirements) -> bool:
         return required.structure or required.distogram
 
+    @property
+    def _plm_precision(self) -> Precision | None:
+        if self.trunk_precision == "fp32":
+            return "fp32"
+        return self.trunk_precision if default_precision(non_mlx="fp32") == "bf16" else None
+
     def language_model_states(self, sequence: jax.Array) -> tuple[jax.Array, jax.Array]:
         assert self.model.esmc is not None
         assert self.model.e1 is not None
+        if sequence.shape != (self.design_length, 20):
+            raise ValueError("expected [L_design,20] sequence probabilities")
         feats, soft = self.features, self.lm_input == "soft"
-        remat, prec = self.remat and soft, self.trunk_precision
-        e1_tok, esmc_tok = feats.e1_tokens(sequence, soft=soft), feats.esmc_tokens(sequence, soft=soft)
+        remat, prec = self.remat and soft, self._plm_precision
+        e1_p, esmc_p = self.mutable_e1_plan, self.mutable_esmc_plan
+        e1_tok = soft_e1_tokens(e1_p.input_ids, e1_p.binder_b, e1_p.binder_pos, sequence, soft=soft)
+        esmc_tok = soft_esmc_tokens(esmc_p.input_ids, esmc_p.binder_b, esmc_p.binder_pos, sequence, soft=soft)
         e1_layers = e1_layers_from_plan(
             self.model.e1,
-            feats.e1_plan,
+            e1_p,
             n_tokens=feats.n_tokens,
             input_ids=None if soft else e1_tok,
             soft_tokens=e1_tok if soft else None,
+            base=self.fixed_e1_states,
             remat=remat,
             precision=prec,
         )
         esmc_layers = esmc_layers_from_plan(
             self.model.esmc,
-            feats.esmc_plan,
+            esmc_p,
             n_tokens=feats.n_tokens,
             input_ids=None if soft else esmc_tok,
             soft_tokens=esmc_tok if soft else None,
+            base=self.fixed_esmc_states,
             remat=remat,
             precision=prec,
         )
