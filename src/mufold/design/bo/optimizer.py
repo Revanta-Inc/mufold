@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
@@ -341,10 +342,16 @@ class _Runner:
         letter_mask: jax.Array | np.ndarray | None,
         cfg: BOConfig,
         pareto: bool,
+        eval_device: jax.Device | None = None,
+        cpu_device: jax.Device | None = None,
     ) -> None:
         self.cfg, self.pareto, self.n_steps = cfg, pareto, n_steps
-        self.evaluator = adapt_objective(loss, with_grad=cfg.use_gradients)
+        self.eval_device, self.cpu_device = eval_device, cpu_device
+        with self._eval_ctx():
+            self.evaluator = adapt_objective(loss, with_grad=cfg.use_gradients)
         self.basis = build_aa_basis(letter_mask=letter_mask, r_epistasis=_R_EPISTASIS)
+        if cpu_device is not None:
+            key = jax.device_put(key, cpu_device)
         self.rng = np.random.default_rng(int(jax.random.bits(key, dtype=jnp.uint32)))
         self.jax_key = key
 
@@ -399,7 +406,7 @@ class _Runner:
         self.thetas_ch: list[jax.Array] = []
         self.thetas_extra_ch: list[jax.Array] = []
         self.thetas_constraint: list[jax.Array] = []
-        self.theta_scalar = SCALAR_THETA_INIT
+        self.theta_scalar = jnp.asarray(SCALAR_THETA_INIT)
 
         self.portfolio = Portfolio(
             L=self.L, free_mask=self.free_mask_L, dist_aa=self.basis.dist_aa, K_max=min(3, max(self.B, 2))
@@ -437,14 +444,17 @@ class _Runner:
         self.jax_key, k0 = jax.random.split(self.jax_key)
         self.cur_eval_keys = jax.random.split(k0, self.B)
 
+    def _eval_ctx(self) -> AbstractContextManager[Any]:
+        return nullcontext() if self.eval_device is None else jax.default_device(self.eval_device)
+
     def _ensure_channel_buffers(self, n_ch: int) -> None:
         if n_ch > self.y_ch_hist.shape[1]:
             self.y_ch_hist = np.zeros((self.T_max, n_ch, self.L), dtype=np.float64)
             self.objs_hist = np.zeros((self.T_max, n_ch), dtype=np.float64)
         while len(self.thetas_ch) < n_ch:
-            self.thetas_ch.append(SFP_THETA_INIT)
+            self.thetas_ch.append(jnp.asarray(SFP_THETA_INIT))
         while len(self.thetas_extra_ch) < n_ch:
-            self.thetas_extra_ch.append(SCALAR_THETA_INIT)
+            self.thetas_extra_ch.append(jnp.asarray(SCALAR_THETA_INIT))
 
     @property
     def n_constraints(self) -> int:
@@ -939,7 +949,7 @@ class _Runner:
             self.constraint_gps = []
             return
         while len(self.thetas_constraint) < self.n_constraints:
-            self.thetas_constraint.append(SCALAR_THETA_INIT)
+            self.thetas_constraint.append(jnp.asarray(SCALAR_THETA_INIT))
         lml_steps = _LML_INIT_STEPS if step <= 2 else (_LML_STEPS if step % _FIT_EVERY == 0 else 0)
         ms = step <= 4 or step % 4 == 0
         gps = []
@@ -1230,33 +1240,40 @@ class _Runner:
         n_steps_completed = total_evals = n_grad_steps_run = phase2_start = 0
         last_graph_step, final_tournament_done = -999, False
         last_best_y, prev_best_min, last_sigma_obs = float("inf"), float("inf"), 0.0
-        final_evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
+        with self._eval_ctx():
+            final_evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
 
         for step in range(n_steps + 1):
             if self.in_soft_phase and self.soft_cont is not None:
                 ex_np, disc_pad = self.soft_cont.build_batch(
                     step, template_pad=self.template_pad, has_seen_fn=self.tracker.has_seen, rng=self.rng
                 )
-                evaluated, rec_seqs_pad, disc_slots, n_rec = (
-                    jnp.asarray(ex_np, jnp.float32),
-                    disc_pad[None],
-                    slice(B - 1, B),
-                    1,
-                )
+                rec_seqs_pad, disc_slots, n_rec = disc_pad[None], slice(B - 1, B), 1
             else:
-                evaluated = jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
+                ex_np = None
                 rec_seqs_pad, disc_slots, n_rec = self.cur_seqs_pad, slice(0, B), B
 
-            final_evaluated = evaluated
-            te0 = time.perf_counter()
-            if self.in_soft_phase:
-                pw = jnp.asarray(np.arange(B) < B - 1, jnp.float32)
-                batch: TelemetryBatch = self.evaluator(
-                    evaluated, key=self.cur_eval_keys, compute_grad=True, penalty_weights=pw, n_grad=B - 1
+            with self._eval_ctx():
+                evaluated = (
+                    jnp.asarray(ex_np, jnp.float32)
+                    if ex_np is not None
+                    else jax.nn.one_hot(jnp.asarray(self.cur_seqs_pad[:, :L], jnp.int32), 20, dtype=jnp.float32)
                 )
-            else:
-                batch = self.evaluator(evaluated, key=self.cur_eval_keys, compute_grad=False)
-            eval_time_s += time.perf_counter() - te0
+                final_evaluated = evaluated
+                eval_keys = (
+                    self.cur_eval_keys
+                    if self.eval_device is None
+                    else jax.device_put(self.cur_eval_keys, self.eval_device)
+                )
+                te0 = time.perf_counter()
+                if self.in_soft_phase:
+                    pw = jnp.asarray(np.arange(B) < B - 1, jnp.float32)
+                    batch: TelemetryBatch = self.evaluator(
+                        evaluated, key=eval_keys, compute_grad=True, penalty_weights=pw, n_grad=B - 1
+                    )
+                else:
+                    batch = self.evaluator(evaluated, key=eval_keys, compute_grad=False)
+                eval_time_s += time.perf_counter() - te0
             total_evals += B
 
             tot_y = np.asarray(batch.total, dtype=np.float64)
@@ -1320,7 +1337,6 @@ class _Runner:
             if stop_fn is not None or trajectory_fn is not None:
                 metrics: dict[str, Any] = {
                     "step": step,
-                    "loss": jnp.asarray(tot_y, jnp.float32),
                     "best_loss": cur_min,
                     "mode": self.active_mode,
                     "phase": "soft" if self.in_soft_phase else "discrete",
@@ -1342,11 +1358,13 @@ class _Runner:
                         metrics["pareto_hv"] = hypervolume_2d(
                             normalize_objectives(p_objs[cur_f, :2], lo_m, ref_m), np.ones(2)
                         )
-                stop = bool(stop_fn(metrics, evaluated)) if stop_fn is not None else False
-                if stop_fn is not None or wall_hit:
-                    metrics["stopped_early"] = (stop or wall_hit) and step < n_steps
-                if trajectory_fn is not None:
-                    trajectory.append(trajectory_fn(metrics, evaluated))
+                with self._eval_ctx():
+                    metrics["loss"] = jnp.asarray(tot_y, jnp.float32)
+                    stop = bool(stop_fn(metrics, evaluated)) if stop_fn is not None else False
+                    if stop_fn is not None or wall_hit:
+                        metrics["stopped_early"] = (stop or wall_hit) and step < n_steps
+                    if trajectory_fn is not None:
+                        trajectory.append(trajectory_fn(metrics, evaluated))
             if stop or wall_hit or step >= n_steps:
                 break
 
@@ -1492,8 +1510,11 @@ class _Runner:
                 )
             )
 
+        with self._eval_ctx():
+            best_one_hot = jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32)
+
         return BOResult(
-            best_one_hot=jax.nn.one_hot(jnp.asarray(best_tokens, jnp.int32), 20, dtype=jnp.float32),
+            best_one_hot=best_one_hot,
             best_tokens=best_tokens,
             best_sequence="".join(AMINO_ACIDS[int(i)] for i in best_tokens),
             best_loss=float(best_loss),
@@ -1555,16 +1576,32 @@ def bayesian_optimize(
     if use_gradients is not None:
         cfg = replace(cfg, use_gradients=bool(use_gradients))
 
-    runner = _Runner(
-        loss,
-        x,
-        n_steps=n_steps,
-        key=key,
-        length=length,
-        batch_size=batch_size,
-        fixed_mask=fixed_mask,
-        letter_mask=letter_mask,
-        cfg=cfg,
-        pareto=pareto,
-    )
-    return runner.run(trajectory_fn=trajectory_fn, stop_fn=stop_fn, max_wall_s=max_wall_s)
+    # When JAX's active device is an accelerator (GPU/TPU), keep BO's small GP/Woodbury/Gibbs
+    # kernels on CPU to avoid ~40s of XLA GPU compilation. When JAX is already on CPU (including
+    # cuda_rt/MLX stage backends under JAX_PLATFORMS=cpu), leave jax_default_device untouched.
+    outer = jax.config.jax_default_device
+    active_dev = jax.devices()[0] if outer is None else outer
+    if active_dev.platform != "cpu":
+        eval_device: jax.Device | None = active_dev
+        cpu_device: jax.Device | None = jax.devices("cpu")[0]
+        bo_ctx: AbstractContextManager[Any] = jax.default_device(cpu_device)
+    else:
+        eval_device = cpu_device = None
+        bo_ctx = nullcontext()
+
+    with bo_ctx:
+        runner = _Runner(
+            loss,
+            x,
+            n_steps=n_steps,
+            key=key,
+            length=length,
+            batch_size=batch_size,
+            fixed_mask=fixed_mask,
+            letter_mask=letter_mask,
+            cfg=cfg,
+            pareto=pareto,
+            eval_device=eval_device,
+            cpu_device=cpu_device,
+        )
+        return runner.run(trajectory_fn=trajectory_fn, stop_fn=stop_fn, max_wall_s=max_wall_s)

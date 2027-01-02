@@ -35,9 +35,9 @@ __all__ = [
 _PREC = jax.lax.Precision.HIGHEST
 
 # Log-space LogNormal MAP priors: [log_s1, log_s_ctx, log_s2, log_s_g, log_ell_g, log_s_loc, log_s_gind, log_s_gkey].
-SFP_THETA_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.0, -2.5, -3.5, -4.0], dtype=jnp.float32)
-_SFP_ALT_INIT = jnp.array([-0.3, -1.0, -1.2, -0.3, 0.4, -1.5, -1.5, -1.5], dtype=jnp.float32)
-_SFP_PRIOR_SIG = jnp.array([1.2, 1.2, 1.2, 1.2, 0.70, 1.5, 1.5, 1.5], dtype=jnp.float32)
+SFP_THETA_INIT = np.array([-0.3, -1.0, -1.2, -0.3, 0.0, -2.5, -3.5, -4.0], dtype=np.float32)
+_SFP_ALT_INIT = np.array([-0.3, -1.0, -1.2, -0.3, 0.4, -1.5, -1.5, -1.5], dtype=np.float32)
+_SFP_PRIOR_SIG = np.array([1.2, 1.2, 1.2, 1.2, 0.70, 1.5, 1.5, 1.5], dtype=np.float32)
 
 
 def unpack_sfp_theta(theta: jax.Array) -> tuple[jax.Array, ...]:
@@ -190,7 +190,9 @@ def _sylvester_nll(
     )
     alpha = _woodbury_apply(R_res[None, :, :], V_all, L_g, L_M, inv_d)[0]
     nll = 0.5 * (jnp.sum(R_res * alpha) + logdet + jnp.sum(active_it.astype(dtype)) * jnp.log(2.0 * jnp.pi))
-    prior = 0.5 * jnp.sum(((theta - SFP_THETA_INIT.astype(dtype)) / _SFP_PRIOR_SIG.astype(dtype)) ** 2)
+    prior = 0.5 * jnp.sum(
+        ((theta - jnp.asarray(SFP_THETA_INIT, dtype=dtype)) / jnp.asarray(_SFP_PRIOR_SIG, dtype=dtype)) ** 2
+    )
     return nll + prior
 
 

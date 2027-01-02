@@ -26,9 +26,9 @@ __all__ = [
 ]
 
 # Log-space LogNormal MAP priors: [log_s0, log_s1, log_s3, log_ell, log_sind, log_skey].
-SCALAR_THETA_INIT = jnp.array([-0.3, -0.3, -0.3, 0.0, -3.5, -4.0], dtype=jnp.float32)
-_SCALAR_ALT_INIT = jnp.array([-0.3, -0.3, -0.3, 0.4, -1.5, -1.5], dtype=jnp.float32)
-_SCALAR_PRIOR_SIG = jnp.array([1.2, 1.2, 1.2, 0.70, 1.5, 1.5], dtype=jnp.float32)
+SCALAR_THETA_INIT = np.array([-0.3, -0.3, -0.3, 0.0, -3.5, -4.0], dtype=np.float32)
+_SCALAR_ALT_INIT = np.array([-0.3, -0.3, -0.3, 0.4, -1.5, -1.5], dtype=np.float32)
+_SCALAR_PRIOR_SIG = np.array([1.2, 1.2, 1.2, 0.70, 1.5, 1.5], dtype=np.float32)
 
 
 def unpack_scalar_theta(theta: jax.Array) -> tuple[jax.Array, ...]:
@@ -58,7 +58,9 @@ def _scalar_nll_and_grad(
         alpha = jax.scipy.linalg.cho_solve((L_C, True), y_m)
         logdet = 2.0 * jnp.sum(jnp.log(jnp.maximum(jnp.diag(L_C), 1e-12)))
         nll = 0.5 * (jnp.dot(y_m, alpha) + logdet + jnp.sum(valid_mask.astype(dtype)) * jnp.log(2.0 * jnp.pi))
-        prior = 0.5 * jnp.sum(((th - SCALAR_THETA_INIT.astype(dtype)) / _SCALAR_PRIOR_SIG.astype(dtype)) ** 2)
+        prior = 0.5 * jnp.sum(
+            ((th - jnp.asarray(SCALAR_THETA_INIT, dtype=dtype)) / jnp.asarray(_SCALAR_PRIOR_SIG, dtype=dtype)) ** 2
+        )
         return nll + prior
 
     return jax.value_and_grad(nll_fn)(theta)
@@ -66,11 +68,11 @@ def _scalar_nll_and_grad(
 
 def fit_lml_lbfgs(
     val_and_grad_fn: Any,
-    theta_init: jax.Array,
+    theta_init: jax.Array | np.ndarray,
     bounds: list[tuple[float, float]],
     *,
     maxiter: int,
-    alt_start: jax.Array | None = None,
+    alt_start: jax.Array | np.ndarray | None = None,
 ) -> jax.Array:
     """Bounded L-BFGS-B optimization of a JIT-compiled GP marginal likelihood."""
 
@@ -92,7 +94,7 @@ def fit_lml_lbfgs(
         res = minimize(_obj, x0, jac=True, method="L-BFGS-B", bounds=bounds, options=opts)
         if np.isfinite(res.fun) and float(res.fun) < 1e29 and float(res.fun) < best_f:
             best_x, best_f = np.asarray(res.x, dtype=np.float64), float(res.fun)
-    return jnp.asarray(best_x, dtype=jnp.float32) if np.isfinite(best_f) else theta_init
+    return jnp.asarray(best_x if np.isfinite(best_f) else theta_init, dtype=jnp.float32)
 
 
 class ScalarGPPosterior(NamedTuple):
