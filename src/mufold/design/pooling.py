@@ -1,4 +1,5 @@
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from typing import Any, Literal, Self
 
 import equinox as eqx
@@ -6,6 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import evaluation
 from .evaluation import StructureDesignLoss, matmul_precision_scope
 from .losses import loss_weight
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
@@ -323,7 +325,7 @@ def _check_weights(weights: Sequence[float], members: int) -> tuple[float, ...]:
     return weights
 
 
-def _laid_out(first: StructureOutput, logits: jax.Array, bins: jax.Array) -> StructureOutput:
+def _laid_out(first: StructureOutput, logits: jax.Array | None, bins: jax.Array | None) -> StructureOutput:
     rows = jnp.concatenate([first.binder_rows, first.target_rows])
     binder = len(first.binder_rows)
     return StructureOutput(
@@ -573,22 +575,62 @@ class PooledDistogramLoss(StructureDesignLoss):
         validate_output(output, DISTOGRAM)
         return output
 
+    def _evaluate_member(
+        self,
+        member: StructureDesignLoss,
+        sequence: jax.Array,
+        member_key: jax.Array,
+        member_terms: OutputLoss | None,
+    ) -> tuple[StructureOutput, jax.Array, tuple[jax.Array, Any] | None]:
+        feature_key, sample_key, loss_key = member.evaluation.keys(member_key)
+        with matmul_precision_scope(member.evaluation):
+            with jax.named_scope("design_trunk"):
+                state = member.trunk(sequence, key=feature_key)
+            output = self._member_distogram(member, state)
+            log = _log_rebinned(output, self.edges)
+            layout = _laid_out(output, None, None)
+            if member_terms is None:
+                return layout, log, None
+            required = member_terms.requirements
+            member_value, member_aux = member._score(
+                sequence, state, required, sample_key, loss_key, None, member_terms
+            )
+            design = _per_design(member_aux, sampled=_has_sample_axis(member, required))
+            return layout, log, (member_value, design if _is_grouped(member_terms) else with_loss(design, member_value))
+
     def _evaluate_pool(self, sequence: jax.Array, key: jax.Array) -> tuple:
-        states, outputs, logs, keys = [], [], [], []
+        pooled_loss, sequence_loss, member_terms = self.pooled_loss, self.sequence_loss, self.member_terms
+        layouts, logs, member_values, designs = [], [], [], []
+        isolate = evaluation._isolates()
         for index, member in enumerate(self.members):
-            feature_key, sample_key, loss_key = member.evaluation.keys(jax.random.fold_in(key, index))
-            with matmul_precision_scope(member.evaluation):
-                with jax.named_scope("design_trunk"):
-                    states.append(member.trunk(sequence, key=feature_key))
-                outputs.append(self._member_distogram(member, states[-1]))
-                logs.append(_log_rebinned(outputs[-1], self.edges))
-            keys.append((sample_key, loss_key))
-        _check_members(outputs)
+            member_key = jax.random.fold_in(key, index)
+
+            def step(
+                seq: jax.Array, k: jax.Array, _member: StructureDesignLoss = member
+            ) -> tuple[StructureOutput, jax.Array, tuple[jax.Array, Any] | None]:
+                return self._evaluate_member(_member, seq, k, member_terms)
+
+            if len(self.members) > 1 and member.evaluation.remat:
+                # Checkpoint each member (and isolate it on GPU) so backward rematerializes one member at a time
+                # instead of keeping every member's trunk and confidence residuals live together.
+                checkpointed = jax.checkpoint(step)
+                layout, log, member_result = (
+                    evaluation.isolated(checkpointed, sequence, member_key)
+                    if isolate
+                    else checkpointed(sequence, member_key)
+                )
+            else:
+                layout, log, member_result = step(sequence, member_key)
+            layouts.append(layout)
+            logs.append(log)
+            if member_result is not None:
+                member_values.append(member_result[0])
+                designs.append(member_result[1])
+        _check_members(layouts)
         logits, disagreement = _pool(logs, self.weights)
         pooled_key = jax.random.fold_in(key, len(self.members))
         bins = _pooled_bins(self.edges)
-        pooled = _laid_out(outputs[0], logits, bins)
-        pooled_loss, sequence_loss, member_terms = self.pooled_loss, self.sequence_loss, self.member_terms
+        pooled = replace(layouts[0], distogram_logits=logits, distogram_bins=bins)
         value, aux = jnp.zeros((), sequence.dtype), {}
         members: dict[str, dict[str, Any]] = {name: {} for name in self.names}
         if pooled_loss is not None:
@@ -600,8 +642,8 @@ class PooledDistogramLoss(StructureDesignLoss):
                 return term_value, term_metrics if grouped else with_loss(term_metrics, term_value)
 
             scored = [
-                score_grid(_laid_out(output, _with_empty_disagreement(log), bins))
-                for output, log in zip(outputs, logs, strict=True)
+                score_grid(replace(layout, distogram_logits=_with_empty_disagreement(log), distogram_bins=bins))
+                for layout, log in zip(layouts, logs, strict=True)
             ]
             if self.mode == "distribution":
                 value, aux = score_grid(pooled)
@@ -617,17 +659,7 @@ class PooledDistogramLoss(StructureDesignLoss):
             value = value + sequence_value
             aux = _merge_aux(aux, {"sequence": sequence_aux})
         if member_terms is not None:
-            required = member_terms.requirements
-            structure = []
-            for member, state, (sample_key, loss_key) in zip(self.members, states, keys, strict=True):
-                with matmul_precision_scope(member.evaluation):
-                    structure.append(member._score(sequence, state, required, sample_key, loss_key, None, member_terms))
-            value = value + sum(w * v for w, (v, _) in zip(self.weights, structure, strict=True))
-            grouped = _is_grouped(member_terms)
-            designs = []
-            for member, (member_value, member_aux) in zip(self.members, structure, strict=True):
-                design = _per_design(member_aux, sampled=_has_sample_axis(member, required))
-                designs.append(design if grouped else with_loss(design, member_value))
+            value = value + sum(w * v for w, v in zip(self.weights, member_values, strict=True))
             aux = _merge_aux(aux, {"structure": _weighted(designs, self.weights)})
             for name, design in zip(self.names, designs, strict=True):
                 members[name]["structure"] = design
