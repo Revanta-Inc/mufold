@@ -43,6 +43,18 @@ class BatchLoss(eqx.Module):
     def __sub__(self, other: Any) -> "Combination":
         return self + (-other)
 
+    def at_most(self, bound: float) -> Any:
+        """Require ``self <= bound`` as a constraint (hinge under APGM, GP constraint under BO)."""
+        from .constraint import Constraint
+
+        return Constraint(self, upper=bound)
+
+    def at_least(self, bound: float) -> Any:
+        """Require ``self >= bound`` as a constraint (hinge under APGM, GP constraint under BO)."""
+        from .constraint import Constraint
+
+        return Constraint(self, lower=bound)
+
 
 class StraightThrough(BatchLoss):
     """`loss` scored on each design's rounding, its gradient handed back to the soft sequence unchanged."""
@@ -55,6 +67,18 @@ class StraightThrough(BatchLoss):
 
     def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
         return self.loss.value_and_grad(rounded(x), key=key)
+
+
+class NoGrad(BatchLoss):
+    """`loss` evaluated forward-only, contributing zero sequence gradient (no backward pass)."""
+
+    loss: BatchLoss
+
+    def __call__(self, x: jax.Array, *, key: jax.Array) -> tuple:
+        return self.loss(jax.lax.stop_gradient(x), key=key)
+
+    def value_and_grad(self, x: jax.Array, *, key: jax.Array) -> tuple:
+        return self.loss(x, key=key), jax.tree.map(jnp.zeros_like, x)
 
 
 class Combination(BatchLoss):

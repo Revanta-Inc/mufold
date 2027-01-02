@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import equinox as eqx
 import jax
@@ -237,6 +237,8 @@ class StructureOutput(eqx.Module):
 class OutputLoss(eqx.Module):
     """Scalar loss on a shared output. Compose these *inside* the model adapter."""
 
+    channel: ClassVar[str] = "scalar"
+
     @property
     def requires_structure(self) -> bool:
         return False
@@ -270,6 +272,25 @@ class OutputLoss(eqx.Module):
         return ()
 
     def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        if type(self).per_residue_score is not OutputLoss.per_residue_score:
+            value, metrics, _ = self.per_residue_score(sequence, output, key=key)
+            return value, metrics
+        raise NotImplementedError
+
+    def per_residue_score(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, dict[str, Any], jax.Array | None]:
+        """Evaluate ``(value, metrics, per_residue[L] | None)`` in one pass."""
+        value, metrics = self(sequence, output, key=key)
+        return value, metrics, None
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        """Unhinged ``(raw, upper, metrics)``, for a guardrail to define when its value is ``relu(raw - upper)``.
+
+        ``bayesian_optimize`` then holds ``raw`` to ``upper`` as a constraint instead of optimizing the hinge.
+        """
         raise NotImplementedError
 
     def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
@@ -294,6 +315,18 @@ class OutputLoss(eqx.Module):
     def __sub__(self, other: Any) -> "OutputCombination":
         return self + (-other)
 
+    def at_most(self, bound: float) -> "OutputConstraint":
+        """Require ``self <= bound`` as a constraint (hinge under APGM, GP constraint under BO)."""
+        from .constraint import Constraint
+
+        return Constraint(self, upper=bound)
+
+    def at_least(self, bound: float) -> "OutputConstraint":
+        """Require ``self >= bound`` as a constraint (hinge under APGM, GP constraint under BO)."""
+        from .constraint import Constraint
+
+        return Constraint(self, lower=bound)
+
 
 def with_loss(metrics: dict[str, Any], value: jax.Array) -> dict[str, Any]:
     if "loss" in metrics:
@@ -301,7 +334,9 @@ def with_loss(metrics: dict[str, Any], value: jax.Array) -> dict[str, Any]:
     return {**metrics, "loss": value}
 
 
-class _CompositeOutputLoss(OutputLoss):
+class _NestedOutputLoss(OutputLoss):
+    """A term built from other terms, whose requirements are the union of theirs."""
+
     @property
     def _child_terms(self) -> tuple[OutputLoss, ...]:
         raise NotImplementedError
@@ -335,6 +370,10 @@ class _CompositeOutputLoss(OutputLoss):
         return tuple(cutoff for term in self._child_terms for cutoff in term.distogram_cutoffs)
 
 
+class _CompositeOutputLoss(_NestedOutputLoss):
+    """A sum of terms whose metrics already record each term's loss."""
+
+
 class OutputCombination(_CompositeOutputLoss):
     terms: tuple[OutputLoss, ...]
     weights: tuple[jax.Array, ...]
@@ -361,6 +400,60 @@ class OutputCombination(_CompositeOutputLoss):
                 return None
             checks.append((weight > 0) & flag)
         return jnp.all(jnp.stack(checks)) if checks else None
+
+
+def leaf_terms(term: OutputLoss) -> list[OutputLoss]:
+    if isinstance(term, _CompositeOutputLoss):
+        return [leaf for child in term._child_terms for leaf in leaf_terms(child)]
+    return [term]
+
+
+def defines(term: OutputLoss, name: str, *scores: str) -> bool:
+    """Whether the term's class defines `name` at least as specifically as the `scores` it must agree with."""
+    mro = type(term).__mro__
+
+    def position(*names: str) -> int:
+        return next((i for i, cls in enumerate(mro) if any(n in cls.__dict__ for n in names)), len(mro))
+
+    return position(name) < mro.index(OutputLoss) and position(name) <= position(*scores)
+
+
+def has_constraint_spec(term: OutputLoss) -> bool:
+    return defines(term, "constraint_spec", "__call__", "per_residue_score")
+
+
+class OutputConstraint(_NestedOutputLoss):
+    """`term <= upper` on the structure its neighbours are scored on. Build it with `Constraint`."""
+
+    channel: ClassVar[str] = "constraint"
+    term: OutputLoss
+    upper: jax.Array | float
+
+    @property
+    def _child_terms(self) -> tuple[OutputLoss, ...]:
+        return (self.term,)
+
+    def constraint_spec(
+        self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array
+    ) -> tuple[jax.Array, jax.Array | float, dict[str, Any]]:
+        if (
+            has_constraint_spec(self.term)
+            and isinstance(self.upper, (int, float, np.number))
+            and float(self.upper) >= 0.0
+        ):
+            # relu(raw - inner) <= upper exactly when raw <= inner + upper, for upper >= 0.
+            raw, inner, metrics = self.term.constraint_spec(sequence, output, key=key)
+            return raw, inner + self.upper, metrics
+        value, metrics = self.term(sequence, output, key=key)
+        return value, self.upper, metrics
+
+    def __call__(self, sequence: jax.Array, output: StructureOutput, *, key: jax.Array) -> tuple:
+        raw, upper, metrics = self.constraint_spec(sequence, output, key=key)
+        return jax.nn.relu(raw - upper), metrics
+
+    def margin_satisfied(self, metrics: dict[str, Any]) -> jax.Array | None:
+        # Only a combination records the term's loss beside its metrics.
+        return metrics["loss"] <= 0 if "loss" in metrics else None
 
 
 def largest(x: jax.Array, k: int) -> jax.Array:

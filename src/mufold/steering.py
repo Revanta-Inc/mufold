@@ -14,6 +14,7 @@ from mufold.design.optimizers import COMPILER_OPTIONS
 from mufold.design.outputs import OutputCapabilities, OutputRequirements
 from mufold.design.structure import (
     OutputCombination,
+    OutputConstraint,
     OutputLoss,
     StructureOutput,
     _PairRestraint,
@@ -362,6 +363,8 @@ def _advance(adapter: SteeringAdapter, carry: RecyclingState, key: jax.Array) ->
 def _restraint_tokens(objective: OutputLoss) -> np.ndarray:
     if isinstance(objective, _PairRestraint):
         return np.unique(np.asarray(objective.pairs, dtype=np.int64))
+    if isinstance(objective, OutputConstraint):
+        return _restraint_tokens(objective.term)
     if isinstance(objective, OutputCombination):
         parts = [p for t in objective.terms if (p := _restraint_tokens(t)).size]
         return np.unique(np.concatenate(parts)) if parts else np.empty(0, dtype=np.int64)

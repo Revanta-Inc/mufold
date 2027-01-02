@@ -98,3 +98,64 @@ class TinyAdapter(StructureDesignLoss):
 def inputs(batch=3):
     x = jax.nn.softmax(jax.random.normal(jax.random.key(3), (batch, 2, 20)) * 0.1, -1)
     return x, jax.random.split(jax.random.key(4), batch)
+
+
+ONE_SAMPLE = EvaluationOptions(num_samples=1, batch_size=None)
+
+
+class ConfidentAdapter(TinyAdapter):
+    """TinyAdapter with PAE and distogram boundaries. ``trunks`` counts traced folding passes."""
+
+    trunks = 0
+
+    @property
+    def capabilities(self):
+        return OutputCapabilities(
+            OutputRequirements(
+                distogram=True, backbone=True, coordinates=True, plddt_token=True, pae=True, pae_logits=True
+            )
+        )
+
+    def trunk(self, sequence, *, key):
+        ConfidentAdapter.trunks += 1
+        return super().trunk(sequence, key=key)
+
+    def output(self, state, coordinates, *, requirements):
+        out = super().output(state, coordinates, requirements=requirements)
+        # Confidence varies by sample, so aggregation over samples is visible.
+        s = state[1] + (0.0 if coordinates is None else coordinates.mean())
+        logits = (s[:, None, None] + s[None, :, None]) * jnp.linspace(-0.5, 0.5, 8)
+        bins = jnp.linspace(0.5, 31.5, 8)
+        return replace(
+            out,
+            pae=(jax.nn.softmax(logits, axis=-1) * bins).sum(-1),
+            pae_logits=logits,
+            pae_bins=bins,
+            distogram_boundaries=jnp.array([4.0, 10.0, 22.0]),
+        )
+
+
+def patch_fast_bo_solver(monkeypatch) -> None:
+    """Use compact surrogate/Gibbs sizes and L<=16 padding bucket so BO tests run fast on CPU."""
+    from mufold.design.bo import optimizer as bo_optimizer
+
+    for name, val in (
+        ("_D_MAX", 3),
+        ("_R_EPISTASIS", 3),
+        ("_LML_STEPS", 4),
+        ("_LML_INIT_STEPS", 6),
+        ("_N_RESTARTS", 2),
+        ("_N_GIBBS_SWEEPS", 3),
+        ("_N_MC_SAMPLES", 16),
+        ("_N_SCOUTS", 64),
+        ("_N_HV_PROBES", 64),
+        ("_MC_FEATURES", 64),
+        ("pad_length_bucket", lambda L: 16 if L <= 16 else ((L + 15) // 16) * 16),
+    ):
+        monkeypatch.setattr(bo_optimizer, name, val)
+
+
+def fast_bo_config(**overrides):
+    from mufold.design import BOConfig
+
+    return BOConfig(**{"T_max": 32, "verify_final": False} | overrides)

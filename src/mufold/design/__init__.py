@@ -1,10 +1,12 @@
 from mufold.alphabet import AMINO_ACIDS
 
 from .bias import ResidueProximityBias, SidechainProximityBias
+from .bo import BOConfig, BOResult, ParetoPoint, TelemetryBatch, bayesian_optimize, stop_on_convergence
 from .confidence import ConfidenceScoredDesignLoss, ProteinAtomMapping, StructureAtomLayout
+from .constraint import Constraint
 from .evaluation import EvaluationOptions, GradientPolicy, StructureDesignLoss
 from .inverse_folding import InverseFolding, SequenceSampler
-from .losses import BatchLoss, StraightThrough
+from .losses import BatchLoss, NoGrad, StraightThrough
 from .optimizers import batch_evaluate, batch_value_and_grad, batched_simplex_APGM, evaluation_keys, simplex_APGM
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
 from .pooling import PooledDistogramLoss, pool_distograms
@@ -63,6 +65,8 @@ __all__ = [
     "AMINO_ACIDS",
     "IPSAE",
     "ActualRadiusOfGyration",
+    "BOConfig",
+    "BOResult",
     "BatchLoss",
     "BeamSearchResult",
     "BigramExcess",
@@ -73,6 +77,7 @@ __all__ = [
     "BinderTargetPAE",
     "Candidates",
     "ConfidenceScoredDesignLoss",
+    "Constraint",
     "DesignedSequence",
     "DistogramCE",
     "DistogramIPTMProxy",
@@ -89,6 +94,7 @@ __all__ = [
     "LigandContext",
     "LookaheadTrajectory",
     "MAERadiusOfGyration",
+    "NoGrad",
     "OffTargetIPTM",
     "OutputCapabilities",
     "OutputLoss",
@@ -96,6 +102,7 @@ __all__ = [
     "PLDDTLoss",
     "PairContacts",
     "PairDistanceRange",
+    "ParetoPoint",
     "PooledDistogramLoss",
     "ProteinAtomMapping",
     "Refolded",
@@ -114,6 +121,7 @@ __all__ = [
     "TargetBinderPAE",
     "TargetTemplateDistogram",
     "TargetTemplateRMSD",
+    "TelemetryBatch",
     "Trajectory",
     "UnigramExcess",
     "WithinBinderContact",
@@ -121,6 +129,7 @@ __all__ = [
     "batch_evaluate",
     "batch_value_and_grad",
     "batched_simplex_APGM",
+    "bayesian_optimize",
     "beam_search",
     "evaluation_keys",
     "optimize_then_sharpen",
@@ -128,5 +137,6 @@ __all__ = [
     "pool_distograms",
     "sample_sequence",
     "simplex_APGM",
+    "stop_on_convergence",
     "validate_output",
 ]

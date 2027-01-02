@@ -223,9 +223,46 @@ print(best.iptm, best.chain_plddt)
 
 More building blocks in `mufold.design`:
 
-- **Multi-model & negative design:** Combine ESMFold2, Boltz-2, OpenDDE, Promera, Mol-1, Protenix-v2, or BioEmu2 adapters via `PooledDistogramLoss` to suppress single-model hallucination exploits. Add `OffTargetIPTM(ceiling=...)` against an off-target complex for specificity. *(See each model's README for its `*DesignFeatures` / `*DesignLoss` helper.)*
+- **Multi-model & negative design:** Combine ESMFold2, Boltz-2, OpenDDE, Promera, Mol-1, Protenix-v2, or BioEmu2 adapters via `PooledDistogramLoss` to suppress single-model hallucination exploits. Add `OffTargetIPTM(ceiling=...)` against an off-target complex for specificity, or bound any other term with `.at_most(...)` / `.at_least(...)`. *(See each model's README for its `*DesignFeatures` / `*DesignLoss` helper.)*
 - **Confidence & geometry terms:** Compose `PLDDTLoss`, `IPTMLoss`, `BinderTargetIPTM`, `IPSAE`, `BinderTargetPAE`, `WithinBinderPAE`, `pTMEnergy`, `ConfidenceScoredDesignLoss`, `HelixLoss`, `StrandLoss`, and `DistogramRadiusOfGyration`.
 - **Standalone differentiable signals:** Optimize directly against binding affinity in [`mufold.models.nesso1`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/nesso1/README.md) (`affinity_of_sequence`), ESM-C sparse autoencoder features in `mufold.models.esmc` (`EsmcDesigner`), or pH-switch electrostatics in [`mufold.models.proton_potts`](https://github.com/Revanta-Inc/mufold/blob/main/src/mufold/models/proton_potts/README.md) (`AcidOnLoss`).
+
+### Bayesian sequence optimization (`bayesian_optimize`)
+
+For discrete sequence optimization with adaptive soft-to-hard continuation and Pareto Bayesian optimization, swap `optimize_then_sharpen` for `bayesian_optimize` using the exact same `loss`:
+
+```python
+from mufold.design import bayesian_optimize, stop_on_convergence
+
+# Gradient-accelerated Pareto BO (fold vs interface, or multi-state cross-species / off-target)
+res = bayesian_optimize(loss, n_steps=60, batch_size=4, key=jax.random.key(0), stop_fn=stop_on_convergence)
+print(res.best_sequence, res.best_loss, len(res.pareto_front))
+```
+
+`bayesian_optimize` accepts any `StructureDesignLoss`, `Combination` (including cross-species `human + cyno` or negative design with `OffTargetIPTM`), `BatchLoss`, or custom callable, and shares `fixed_mask` and `letter_mask` semantics with `batched_simplex_APGM`. Pass `pareto=False` to optimize the scalarized weighted sum as a single objective, and `stop_fn=stop_on_convergence` (or a custom predicate) to stop early once the surrogate predicts negligible remaining improvement. Every run starts on continuous designs and moves to discrete ones once they are close to one-hot or lose little by rounding. Wrap a non-differentiable or forward-only term in `NoGrad(term)` (e.g. `grad_model + NoGrad(other_model)` or `NoGrad(other_model).at_most(...)`) to combine differentiable and forward-only models in one run without backpropagating through the wrapped term.
+
+#### Constraints
+
+Call `.at_most(bound)` or `.at_least(bound)` on any `OutputLoss` or `BatchLoss` to require it rather than trade it off (terms are minimized, so a floor on a score like pLDDT is an upper bound on its loss):
+
+```python
+from mufold.design import OffTargetIPTM, PLDDTLoss
+from mufold.models.boltz2.design import BoltzDesignLoss
+
+on_target = BoltzDesignLoss(
+    model, on_features, on_rows,
+    output_loss=2.0 * BinderTargetContact() + WithinBinderContact() + PLDDTLoss().at_most(-0.8),
+)
+off_target = BoltzDesignLoss(model, off_features, off_rows, output_loss=OffTargetIPTM(ceiling=0.3))
+
+res = bayesian_optimize(on_target + off_target, n_steps=60, key=jax.random.key(0))
+print(res.feasible, dict(zip(res.constraint_names, res.constraint_values)))
+```
+
+- A constraint on an `OutputLoss` reads the structure its neighbours are scored on, with no extra trunk pass. Structures are sampled once if any term, constrained or not, needs coordinates or confidence. Call `.at_most(...)` / `.at_least(...)` on a `BatchLoss` to constrain another complex or a standalone scorer.
+- Each constraint gets its own Gaussian process on the raw metric and stays out of the objectives. `OffTargetIPTM`, and `TargetTemplateRMSD` with a positive `tolerance`, act as constraints without being wrapped. A constraint's weight must be positive, and only scales its penalty in the soft gradient phase; a guardrail with a zero or negative weight stays an ordinary objective.
+- A design is feasible when its mean evaluation meets every bound. The result is the best feasible design, or the least violating one if none was found. The last step scores it again on fresh random draws, and `res.feasible` is `True` when the mean of those evaluations holds.
+- Under `batched_simplex_APGM` the same term is the hinge `relu(term - bound)` (or `relu(bound - term)` for `.at_least`), scaled by its weight. `bayesian_optimize` also sees only that hinge when the constraint sits inside a custom loss or a function, so pass it the loss itself.
 
 ### Generative design & trajectory search (RFD4, MPNN, BioEmu2)
 

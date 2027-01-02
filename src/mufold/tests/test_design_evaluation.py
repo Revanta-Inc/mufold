@@ -258,6 +258,10 @@ def test_invalid_evaluation_options(kwargs):
         EvaluationOptions(**kwargs)
 
 
+def test_default_recycling_steps():
+    assert EvaluationOptions().recycling_steps == 1
+
+
 def test_invalid_batch_and_sample_shapes():
     loss = TinyAdapter(SampledLoss())
     x, keys = inputs(1)
