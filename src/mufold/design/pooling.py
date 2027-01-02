@@ -1,5 +1,6 @@
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any, Literal, Self
 
 import equinox as eqx
@@ -325,7 +326,9 @@ def _check_weights(weights: Sequence[float], members: int) -> tuple[float, ...]:
     return weights
 
 
-def _laid_out(first: StructureOutput, logits: jax.Array | None, bins: jax.Array | None) -> StructureOutput:
+def _laid_out(
+    first: StructureOutput, logits: jax.Array | None = None, bins: jax.Array | None = None
+) -> StructureOutput:
     rows = jnp.concatenate([first.binder_rows, first.target_rows])
     binder = len(first.binder_rows)
     return StructureOutput(
@@ -577,9 +580,10 @@ class PooledDistogramLoss(StructureDesignLoss):
 
     def _evaluate_member(
         self,
-        member: StructureDesignLoss,
         sequence: jax.Array,
         member_key: jax.Array,
+        *,
+        member: StructureDesignLoss,
         member_terms: OutputLoss | None,
     ) -> tuple[StructureOutput, jax.Array, tuple[jax.Array, Any] | None]:
         feature_key, sample_key, loss_key = member.evaluation.keys(member_key)
@@ -588,7 +592,7 @@ class PooledDistogramLoss(StructureDesignLoss):
                 state = member.trunk(sequence, key=feature_key)
             output = self._member_distogram(member, state)
             log = _log_rebinned(output, self.edges)
-            layout = _laid_out(output, None, None)
+            layout = _laid_out(output)
             if member_terms is None:
                 return layout, log, None
             required = member_terms.requirements
@@ -604,13 +608,8 @@ class PooledDistogramLoss(StructureDesignLoss):
         isolate = evaluation._isolates()
         for index, member in enumerate(self.members):
             member_key = jax.random.fold_in(key, index)
-
-            def step(
-                seq: jax.Array, k: jax.Array, _member: StructureDesignLoss = member
-            ) -> tuple[StructureOutput, jax.Array, tuple[jax.Array, Any] | None]:
-                return self._evaluate_member(_member, seq, k, member_terms)
-
-            if len(self.members) > 1 and member.evaluation.remat:
+            step = partial(self._evaluate_member, member=member, member_terms=member_terms)
+            if member.evaluation.remat:
                 # Checkpoint each member (and isolate it on GPU) so backward rematerializes one member at a time
                 # instead of keeping every member's trunk and confidence residuals live together.
                 checkpointed = jax.checkpoint(step)
