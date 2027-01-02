@@ -13,14 +13,14 @@ from mufold.models.esmfold2.model.embedders import lm_dropout_keep
 from mufold.models.esmfold2.model.heads import ConfidenceHead
 from mufold.models.esmfold2.model.msa import MSAEncoder
 from mufold.models.esmfold2.model.pair import FoldingTrunk
-from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, scan_loops, starting_pair
+from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, starting_pair
 from mufold.nn.chunk import map_rows, row_chunk_size, update_rows_inplace
 from mufold.nn.host_stash import host_stash_needed
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, recycle
 
 __all__ = ["ESMFold2"]
 
@@ -149,6 +149,7 @@ class ESMFold2(ESMFold2Common):
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
         return_state: bool = True,
+        readout: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         cfg = self.config
         steps = max(1, (cfg.num_loops if num_loops is None else num_loops) + 1)
@@ -330,7 +331,7 @@ class ESMFold2(ESMFold2Common):
                 remat=False,
             )
 
-        def step(z: Array, xs: Any) -> tuple[Array, None]:
+        def step(z: Array, xs: Any) -> Array:
             rows, drop = xs
             if stash:
                 z = host_residual(z, injected, parcae, lm_hidden_states, drop, rows, inputs, chunk_size=rc)
@@ -353,9 +354,12 @@ class ESMFold2(ESMFold2Common):
                 prepared=q_folding,
                 progress_offset=n_lm,
                 progress_total=total_blocks,
-            ), None
+            )
 
-        carry = scan_loops(step, start, (rows_xs, drop_xs), steps=steps, stop_gradient=stop_recycling_gradient)
+        carry = recycle(step, start, steps, (rows_xs, drop_xs), stop_gradient=stop_recycling_gradient)
+        if not readout:
+            c_out = carry.astype(work_dtype)
+            return c_out, (RecyclingState(None, c_out) if return_state else None)
         if not return_state and large_n:
             z = update_rows_inplace(
                 carry, lambda c_sl, _i0, _sz: self.parcae_readout(c_sl), chunk_size=128, remat=False

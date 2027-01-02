@@ -11,13 +11,13 @@ from mufold.models.esmfold2.model.common import ESMFold2Common, TrunkDraws
 from mufold.models.esmfold2.model.embedders import lm_dropout_keep
 from mufold.models.esmfold2.model.heads import ExperimentalConfidenceHead
 from mufold.models.esmfold2.model.msa import ExperimentalMSAEncoder
-from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, scan_loops, starting_pair
+from mufold.models.esmfold2.model.recurrence import build_msa_encoder, draw_msa, msa_loop, starting_pair
 from mufold.nn.chunk import update_rows_inplace
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, bf16_pair_carry, large_n_above
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, recycle
 
 __all__ = ["ESMFold2Experimental"]
 
@@ -116,7 +116,9 @@ class ESMFold2Experimental(ESMFold2Common):
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
         return_state: bool = True,
+        readout: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
+        del readout
         cfg = self.config
         steps = (cfg.num_loops if num_loops is None else num_loops) + 1
         assert inputs.token_mask is not None
@@ -203,12 +205,12 @@ class ESMFold2Experimental(ESMFold2Common):
 
             return update_rows_inplace(z_carry, slab, chunk_size=128, remat=False)
 
-        def step(z: Array, rows: Array) -> tuple[Array, None]:
+        def step(z: Array, rows: Array) -> Array:
             z = _recycle_pair(z)
             if active_loop is not None:
                 z = z + active_loop.encode(rows, z, inputs, kernel, remat=remat, prepared=q_msa)
-            return self.folding_trunk(z, pair_mask, kernel=kernel, remat=remat, prepared=q_folding), None
+            return self.folding_trunk(z, pair_mask, kernel=kernel, remat=remat, prepared=q_folding)
 
-        z = scan_loops(step, start_z, xs, steps=steps, stop_gradient=stop_recycling_gradient)
+        z = recycle(step, start_z, steps, xs, stop_gradient=stop_recycling_gradient)
         z_out = z.astype(work_dtype)
         return z_out, (RecyclingState(None, z_out) if return_state else None)

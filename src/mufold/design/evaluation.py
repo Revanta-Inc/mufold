@@ -5,8 +5,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import equinox as eqx
 import jax
+import jax.ad_checkpoint
 import jax.extend.core as jax_core
 import jax.numpy as jnp
+
+from mufold.nn.recycling import stop_gradient_call
 
 from .losses import BatchLoss
 from .outputs import OutputCapabilities, OutputRequirements, validate_output
@@ -212,7 +215,13 @@ class StructureDesignLoss(BatchLoss):
             output_state = self.prepare_output(state, requirements=required)
             return evaluate(output_state, None, loss_key)
         with jax.named_scope("design_sampling"):
-            coords = self.sample(state, key=sample_key) if coordinates is None else coordinates
+            if coordinates is not None:
+                coords = coordinates
+            elif self.gradients.coordinate_gradients:
+                coords = self.sample(state, key=sample_key)
+            else:
+                coords = stop_gradient_call(lambda loss_, s_, k_: loss_.sample(s_, key=k_), self, state, sample_key)
+                coords = jax.ad_checkpoint.checkpoint_name(coords, "detached_coords")
         if coords.ndim != 3 or coords.shape[0] != self.num_samples or coords.shape[-1] != 3:
             raise ValueError("sampled coordinates must have shape [num_samples,A,3]")
         coords = self.gradients.coordinates(coords)

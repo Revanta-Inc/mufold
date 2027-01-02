@@ -611,8 +611,11 @@ class PooledDistogramLoss(StructureDesignLoss):
             step = partial(self._evaluate_member, member=member, member_terms=member_terms)
             if member.evaluation.remat:
                 # Checkpoint each member (and isolate it on GPU) so backward rematerializes one member at a time
-                # instead of keeping every member's trunk and confidence residuals live together.
-                checkpointed = jax.checkpoint(step)
+                # instead of keeping every member's trunk and confidence residuals live together; save detached
+                # coordinates and early-recycle state so backward does not recompute diffusion or early recycles.
+                checkpointed = jax.checkpoint(
+                    step, policy=jax.checkpoint_policies.save_only_these_names("detached_coords", "detached_recycle")
+                )
                 layout, log, member_result = (
                     evaluation.isolated(checkpointed, sequence, member_key)
                     if isolate

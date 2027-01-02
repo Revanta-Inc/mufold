@@ -3,6 +3,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, PRNGKeyArray
 
 from mufold.models.promera.config import PromeraConfig
@@ -14,7 +15,7 @@ from mufold.nn.embedding import Embedding
 from mufold.nn.kernels import TriangleKernelSpec
 from mufold.nn.linear import Linear, linear
 from mufold.nn.norm import LayerNorm
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle, split_recycling, split_step_keys
 
 __all__ = ["MSA_KEYS", "PromeraModel", "TrunkOutputs", "subsample_msa"]
 
@@ -131,6 +132,20 @@ class PromeraModel(eqx.Module):
         compute_distogram: bool = True,
     ) -> TrunkOutputs:
         emb = self.embed_inputs(feats, padded=padded) if embedded is None else embedded
+        if stop_recycling_gradient and recycling_steps > 1 and hpf_jax.is_differentiating():
+            keys = split_step_keys(key, recycling_steps)
+            return split_recycling(
+                lambda m, f, k, st, e: m.pairformer_forward(
+                    f, recycling_steps - 1, key=k, kernel=kernel, initial_state=st,
+                    remat=remat, padded=padded, embedded=e, compute_distogram=False,
+                ),
+                lambda early: self.pairformer_forward(
+                    feats, 1, key=keys[-1:], kernel=kernel, initial_state=RecyclingState(early.s, early.z),
+                    remat=remat, padded=padded, embedded=emb, compute_distogram=compute_distogram,
+                ),
+                recycling_steps,
+                self, feats, keys[:-1], initial_state, emb,
+            )
         assert emb.s_init is not None
         assert emb.z_init is not None
         assert emb.relpos is not None
@@ -170,7 +185,7 @@ class PromeraModel(eqx.Module):
             return s.astype(jnp.float32), z.astype(jnp.float32)
 
         start = initial_carry(initial_state, s_init, z_init, jnp.float32)
-        keys = jax.random.split(key, recycling_steps)
+        keys = split_step_keys(key, recycling_steps)
         s, z = recycle(cycle, start, recycling_steps, keys, stop_gradient=stop_recycling_gradient)
         return TrunkOutputs(
             s_inputs=s_inputs,

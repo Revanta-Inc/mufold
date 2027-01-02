@@ -1,14 +1,80 @@
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import equinox as eqx
 import jax
+import jax.ad_checkpoint
 import jax.numpy as jnp
-from jaxtyping import Array, DTypeLike
+from highpairformer import jax as hpf_jax
+from jax.custom_derivatives import SymbolicZero
+from jaxtyping import Array, DTypeLike, PRNGKeyArray
 
 from mufold.progress import emit_step, recycle_progress, step_callbacks_enabled
 
-__all__ = ["EmbeddedInputs", "RecyclingState", "initial_carry", "recycle", "resolve_recycling_steps"]
+__all__ = [
+    "EmbeddedInputs",
+    "RecyclingState",
+    "initial_carry",
+    "recycle",
+    "resolve_recycling_steps",
+    "split_recycling",
+    "split_step_keys",
+    "stop_gradient_call",
+]
+
+
+def stop_gradient_call(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Evaluate ``fn(*args, **kwargs)`` as a gradient-stopped subgraph with forward-only inference kernels enabled."""
+    impl = getattr(hpf_jax, "stop_gradient_call", None)
+    if callable(impl):
+        return impl(fn, *args, **kwargs)
+    stopped = jax.tree.map(lambda x: jax.lax.stop_gradient(x) if eqx.is_inexact_array(x) else x, (args, kwargs))
+    if not hpf_jax.is_differentiating():
+        return fn(*stopped[0], **stopped[1])
+    dyn, static = eqx.partition(stopped, eqx.is_array)
+
+    @jax.custom_jvp
+    def _op(d: Any) -> Any:
+        a, kw = eqx.combine(d, static)
+        return fn(*a, **kw)
+
+    _op.defjvp(
+        lambda p, _t: ((out := _op(*p)), jax.tree.map(lambda o: SymbolicZero(o.aval), out)),
+        symbolic_zeros=True,
+    )
+    return _op(dyn)
+
+
+_RECYCLE_WINDOW: ContextVar[tuple[int, int] | None] = ContextVar("mufold_recycle_window", default=None)
+
+
+@contextmanager
+def _recycle_window(offset: int, total: int) -> Generator[None]:
+    tok = _RECYCLE_WINDOW.set((offset, total))
+    try:
+        yield
+    finally:
+        _RECYCLE_WINDOW.reset(tok)
+
+
+def split_recycling[T](early: Callable[..., Any], final: Callable[[Any], T], steps: int, *args: Any) -> T:
+    """Run ``steps - 1`` early passes in ``stop_gradient_call``, then the final live pass with continuous progress."""
+    with _recycle_window(0, steps):
+        state = stop_gradient_call(early, *args)
+        state = jax.tree.map(
+            lambda x: jax.ad_checkpoint.checkpoint_name(x, "detached_recycle") if eqx.is_array(x) else x,
+            state,
+        )
+    with _recycle_window(steps - 1, steps):
+        return final(state)
+
+
+def split_step_keys(key: PRNGKeyArray, steps: int) -> Array:
+    """Split a single PRNG key into ``steps`` keys, or pass through an already-split ``[steps, ...]`` key array."""
+    expected_ndim = 1 if jax.dtypes.issubdtype(key.dtype, jax.dtypes.prng_key) else 2
+    return key if key.ndim == expected_ndim else jax.random.split(key, steps)
 
 
 def resolve_recycling_steps(value: int | None, *, default: int) -> int:
@@ -67,16 +133,18 @@ def recycle[T](step: Callable[[T, Any], T], carry: T, steps: int, xs: Any = None
         return carry
 
     tracked = step_callbacks_enabled()
-    indices = jnp.arange(steps) if tracked else None
+    window = _RECYCLE_WINDOW.get() if tracked else None
+    step_offset, total = (0, steps) if window is None else window
+    indices = jnp.arange(step_offset, step_offset + steps) if tracked else None
     scan_xs = xs if not tracked else (indices if xs is None else (xs, indices))
 
     def run_step(c: T, item: Any) -> T:
         if not tracked:
             return step(c, item)
         x, idx = (None, item) if xs is None else item
-        with recycle_progress(idx, steps):
+        with recycle_progress(idx, total):
             out = step(c, x)
-        emit_step("trunk", idx, steps, out)
+        emit_step("trunk", idx, total, out)
         return out
 
     def body(c: T, item: Any) -> tuple[T, None]:

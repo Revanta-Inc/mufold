@@ -5,6 +5,7 @@ from typing import Any, NamedTuple
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, DTypeLike, Float, PRNGKeyArray
 
 from mufold.models.esmc.model import EsmcModel
@@ -18,7 +19,7 @@ from mufold.nn.chunk import map_rows, row_chunk_size
 from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.precision import Precision, autocast, compute_dtype, precision_dtype
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, split_recycling
 from mufold.sampling import SamplerDraws, SamplerSchedule
 
 __all__ = [
@@ -322,6 +323,86 @@ class ESMFold2Common(eqx.Module):
 
     # ------------------------------------------------------------------ trunk
 
+    def _run_trunk(
+        self,
+        f: Mapping[str, Any],
+        inputs: EmbeddedInputs,
+        lm_hidden_states: Float[Array, "n layers d_model"] | None,
+        draws: TrunkDraws,
+        *,
+        num_loops: int | None,
+        lm_dropout: float | None,
+        kernel: TriangleKernel,
+        remat: bool,
+        stop_recycling_gradient: bool,
+        precision: Precision,
+        initial_state: RecyclingState | None,
+        return_state: bool,
+    ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
+        compute = precision_dtype(precision)
+        steps = max(1, (self.config.num_loops if num_loops is None else num_loops) + 1)
+        with autocast(compute):
+            if stop_recycling_gradient and steps > 1 and hpf_jax.is_differentiating():
+                per_loop_lm = self.config.type == "release"
+
+                def _slice(sl: slice, *, keep_init: bool) -> TrunkDraws:
+                    return TrunkDraws(
+                        parcae_init=draws.parcae_init if keep_init else None,
+                        lm_dropout_keep=(
+                            draws.lm_dropout_keep[sl]
+                            if (per_loop_lm and draws.lm_dropout_keep is not None)
+                            else draws.lm_dropout_keep
+                        ),
+                        lm_dropout_keys=(
+                            draws.lm_dropout_keys[sl]
+                            if (per_loop_lm and draws.lm_dropout_keys is not None)
+                            else draws.lm_dropout_keys
+                        ),
+                        msa_column_keep=draws.msa_column_keep,
+                        msa_row_indices=None if draws.msa_row_indices is None else draws.msa_row_indices[sl],
+                    )
+
+                kw: dict[str, Any] = {
+                    "compute": compute,
+                    "lm_dropout": lm_dropout,
+                    "kernel": kernel,
+                    "remat": remat,
+                    "stop_recycling_gradient": False,
+                }
+                return split_recycling(
+                    lambda m, f_, inp_, lm_, dr_, st_: m._trunk(
+                        f_,
+                        inp_,
+                        lm_,
+                        dr_,
+                        num_loops=steps - 2,
+                        initial_state=st_,
+                        return_state=True,
+                        readout=False,
+                        **kw,
+                    )[1],
+                    lambda st: self._trunk(
+                        f, inputs, lm_hidden_states, _slice(slice(-1, None), keep_init=False),
+                        num_loops=0, initial_state=st, return_state=return_state, **kw,
+                    ),
+                    steps,
+                    self, f, inputs, lm_hidden_states, _slice(slice(None, -1), keep_init=True), initial_state,
+                )
+            return self._trunk(
+                f,
+                inputs,
+                lm_hidden_states,
+                draws,
+                compute=compute,
+                num_loops=num_loops,
+                lm_dropout=lm_dropout,
+                kernel=kernel,
+                remat=remat,
+                stop_recycling_gradient=stop_recycling_gradient,
+                initial_state=initial_state,
+                return_state=return_state,
+            )
+
     def trunk(
         self,
         f: Mapping[str, Any],
@@ -338,22 +419,12 @@ class ESMFold2Common(eqx.Module):
         initial_state: RecyclingState | None = None,
     ) -> Float[Array, "n n c"]:
         """The model's recurrence over the pair stream; returns the final pair stream (float32, or bf16 at large N)."""
-        compute = precision_dtype(precision)
-        with autocast(compute):
-            return self._trunk(
-                f,
-                inputs,
-                lm_hidden_states,
-                draws,
-                compute=compute,
-                num_loops=num_loops,
-                lm_dropout=lm_dropout,
-                kernel=kernel,
-                remat=remat,
-                stop_recycling_gradient=stop_recycling_gradient,
-                initial_state=initial_state,
-                return_state=False,
-            )[0]
+        return self._run_trunk(
+            f, inputs, lm_hidden_states, draws,
+            num_loops=num_loops, lm_dropout=lm_dropout, kernel=kernel, remat=remat,
+            stop_recycling_gradient=stop_recycling_gradient, precision=precision,
+            initial_state=initial_state, return_state=False,
+        )[0]
 
     def trunk_with_state(
         self,
@@ -371,24 +442,14 @@ class ESMFold2Common(eqx.Module):
         initial_state: RecyclingState | None = None,
     ) -> tuple[Float[Array, "n n c"], RecyclingState]:
         """`trunk` and the carry it ends on, `RecyclingState(s=None, z=...)`."""
-        compute = precision_dtype(precision)
-        with autocast(compute):
-            z, state = self._trunk(
-                f,
-                inputs,
-                lm_hidden_states,
-                draws,
-                compute=compute,
-                num_loops=num_loops,
-                lm_dropout=lm_dropout,
-                kernel=kernel,
-                remat=remat,
-                stop_recycling_gradient=stop_recycling_gradient,
-                initial_state=initial_state,
-                return_state=True,
-            )
-            assert state is not None
-            return z, state
+        z, state = self._run_trunk(
+            f, inputs, lm_hidden_states, draws,
+            num_loops=num_loops, lm_dropout=lm_dropout, kernel=kernel, remat=remat,
+            stop_recycling_gradient=stop_recycling_gradient, precision=precision,
+            initial_state=initial_state, return_state=True,
+        )
+        assert state is not None
+        return z, state
 
     @abc.abstractmethod
     def _trunk(
@@ -406,6 +467,7 @@ class ESMFold2Common(eqx.Module):
         stop_recycling_gradient: bool,
         initial_state: RecyclingState | None,
         return_state: bool = True,
+        readout: bool = True,
     ) -> tuple[Float[Array, "n n c"], RecyclingState | None]:
         """The recurrence under `autocast` (`compute`: its dtype, or None)."""
 
