@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import Any, NamedTuple
 
 import jax
@@ -17,9 +17,9 @@ from mufold.models.esmfold2.model.msa import (
     subsample_msa,
 )
 from mufold.nn.kernels import TriangleKernel
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState
 
-__all__ = ["MsaLoop", "build_msa_encoder", "draw_msa", "msa_loop", "scan_loops", "starting_pair"]
+__all__ = ["MsaLoop", "build_msa_encoder", "draw_msa", "msa_loop", "starting_pair"]
 
 
 def build_msa_encoder[E: (MSAEncoder, ExperimentalMSAEncoder)](
@@ -148,12 +148,6 @@ def msa_loop(
         None if deletion_value is None else jnp.asarray(deletion_value),
     )
     return loop, draws.msa_row_indices
-
-
-def scan_loops(
-    step: Callable[[Array, Any], tuple[Array, None]], carry: Array, xs: Any, *, steps: int, stop_gradient: bool
-) -> Array:
-    return recycle(lambda c, x: step(c, x)[0], carry, steps, xs, stop_gradient=stop_gradient)
 
 
 def starting_pair(

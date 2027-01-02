@@ -4,6 +4,7 @@ from typing import Any, Literal, overload
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Bool, Float, Int, PRNGKeyArray
 
 from mufold.models.protenix2.config import ModelConfig
@@ -20,7 +21,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle, split_recycling
 from mufold.nn.stages import map_samples
 from mufold.sampling import SamplerDraws
 
@@ -275,6 +276,27 @@ class Protenix(eqx.Module):
         use_bf16_z = bf16_pair_carry(int(token_mask.shape[0]), remat=remat)
         if embedded is None:
             embedded = self.embed_inputs(batch)
+        if stop_recycling_gradient and n_cycle > 1 and hpf_jax.is_differentiating():
+            head = jax.tree.map(lambda a: a[:-1], draws)
+            tail = jax.tree.map(lambda a: a[-1:], draws)
+            kw: dict[str, Any] = {
+                "trimul_kernel": trimul_kernel,
+                "triattn_kernel": triattn_kernel,
+                "remat": remat,
+                "padded": padded,
+            }
+            return split_recycling(
+                lambda m, b, d, st, emb: m.embed_trunk(b, d, n_cycle=n_cycle - 1, initial_state=st, embedded=emb, **kw),
+                lambda early: self.embed_trunk(
+                    batch, tail, n_cycle=1, initial_state=RecyclingState(early.s, early.z), embedded=embedded, **kw
+                ),
+                n_cycle,
+                self,
+                batch,
+                head,
+                initial_state,
+                embedded,
+            )
         s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
         assert s_init is not None
         assert z_init is not None

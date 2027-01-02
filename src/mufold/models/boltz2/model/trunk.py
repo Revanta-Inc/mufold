@@ -4,6 +4,7 @@ from typing import Any, ClassVar, Protocol
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.boltz2.data import const
@@ -22,7 +23,7 @@ from mufold.nn.linear import Linear, linear
 from mufold.nn.msa import OuterProductMean, PairWeightedAveraging, msa_row_update
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import bf16_pair_carry, cast
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle, split_recycling
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_steps, stack_blocks
 from mufold.nn.transition import Transition
 
@@ -599,6 +600,34 @@ def trunk_forward(
     if msa_num_mask is None:
         msa_mask = feats["msa_mask"].astype(jnp.float32)
         msa_num_mask = jnp.maximum(jnp.einsum("si,sj->ij", msa_mask, msa_mask), 1)
+    if stop_recycling_gradient and recycling_steps > 0 and hpf_jax.is_differentiating():
+        kw: dict[str, Any] = {"templates": templates, "kernel": kernel, "remat": remat, "padded": padded}
+        return split_recycling(
+            lambda m, si, s0, z0, f, st, mnm: RecyclingState(
+                *trunk_forward(
+                    m, si, s0, z0, f, recycling_steps=recycling_steps - 1, initial_state=st, msa_num_mask=mnm, **kw
+                )
+            ),
+            lambda st: trunk_forward(
+                model,
+                s_inputs,
+                s_init,
+                z_init,
+                feats,
+                recycling_steps=0,
+                initial_state=st,
+                msa_num_mask=msa_num_mask,
+                **kw,
+            ),
+            recycling_steps + 1,
+            model,
+            s_inputs,
+            s_init,
+            z_init,
+            feats,
+            initial_state,
+            msa_num_mask,
+        )
     template_module = model.template_module if templates else None
     n_tok = int(s_inputs.shape[0])
     z_dtype = jnp.bfloat16 if bf16_pair_carry(n_tok, remat=remat) else jnp.float32

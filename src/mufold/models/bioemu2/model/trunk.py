@@ -17,7 +17,7 @@ from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.pair_block import plan_pair_block, prepare_pair_block
 from mufold.nn.precision import autocast, bf16_pair_carry, cast, compute_dtype, large_n_above
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle, split_recycling
 from mufold.nn.scan import Stacked, cast_stacked_bf16, scan_blocks, stack_blocks
 from mufold.nn.triangle import TriangleMultiplication
 
@@ -573,6 +573,24 @@ class PairMixerSequenceEmbedder(eqx.Module):
                 raise ValueError("this checkpoint has no unconditional trunk")
             assert z_init is not None
             return RecyclingState(s_init, z_init + self.uncond_transition(self.z_norm(z_init)))
+        if stop_recycling_gradient and recycling_steps > 0 and hpf_jax.is_differentiating():
+            emb_in = EmbeddedInputs(s_inputs=s_inputs, s_init=s_init, z_init=z_init) if z_init is not None else None
+            return split_recycling(
+                lambda m, si, f, st, emb: m(
+                    si, f, recycling_steps=recycling_steps - 1, stop_recycling_gradient=False,
+                    initial_state=st, kernel=kernel, remat=remat, embedded=emb,
+                ),
+                lambda st: self(
+                    s_inputs, feats, recycling_steps=0, stop_recycling_gradient=False,
+                    initial_state=st, kernel=kernel, remat=remat, embedded=emb_in,
+                ),
+                recycling_steps + 1,
+                self,
+                s_inputs,
+                feats,
+                initial_state,
+                emb_in,
+            )
         pair_mask = mask[:, None] & mask[None, :]
         z_like: Any = jax.ShapeDtypeStruct((n, n, c_z), z_dtype) if z_init is None else z_init
         carry = initial_carry(

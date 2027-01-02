@@ -39,6 +39,7 @@ from mufold.design.structure import (
     TargetTemplateDistogram,
     contact_log_probability,
 )
+from mufold.nn.recycling import split_recycling
 
 
 def _centers(low: float, high: float, n: int) -> np.ndarray:
@@ -1057,11 +1058,17 @@ def test_members_evaluate_and_rematerialize_sequentially(monkeypatch):
         def trunk(self, sequence, /, *, key=None):
             trace.append((self.tag, "trunk"))
             base = super().trunk(sequence, key=key)
-            return base + 0.1 * jnp.tanh(base)
+            return split_recycling(
+                lambda b: 0.05 * jnp.cbrt(b),
+                lambda early: base + early + 0.1 * jnp.tanh(base),
+                2,
+                base,
+            )
 
         def sample(self, state, *, key):
             trace.append((self.tag, "sample"))
-            return super().sample(state, key=key)
+            base = super().sample(state, key=key)
+            return base + 0.01 * jnp.arcsinh(base)
 
     def collect_trunk_remats(jaxpr):
         found = []
@@ -1104,11 +1111,16 @@ def test_members_evaluate_and_rematerialize_sequentially(monkeypatch):
     pool_remat.evaluate_one(x, key=key)
     assert trace == [("a", "trunk"), ("a", "sample"), ("b", "trunk"), ("b", "sample")]
 
-    # Per-member backward remat2 rematerializes each member's trunk ('tanh') independently.
+    # Per-member backward remat2 rematerializes each member's final trunk ('tanh') independently, while saving
+    # detached early-recycle state ('cbrt') and [S, A, 3] coords ('asinh') so backward recomputes neither.
     vg_remat = jax.value_and_grad(lambda p: pool_remat.evaluate_one(p, key=key), has_aux=True)
     jp_remat = jax.make_jaxpr(vg_remat)(x)
     assert sum(1 for eqn in jp_remat.eqns if eqn.primitive.name == "cond") == 0
-    assert len(collect_trunk_remats(jp_remat.jaxpr)) == 2
+    assert "asinh" in str(jp_remat.jaxpr)
+    assert "cbrt" in str(jp_remat.jaxpr)
+    remats = collect_trunk_remats(jp_remat.jaxpr)
+    assert len(remats) == 2
+    assert all("asinh" not in str(r.params["jaxpr"]) and "cbrt" not in str(r.params["jaxpr"]) for r in remats)
 
     # End-to-end batched value_and_grad matches both without isolation (CPU/MLX) and with nested GPU isolation.
     for isolate in (False, True):

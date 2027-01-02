@@ -4,6 +4,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from highpairformer import jax as hpf_jax
 from jaxtyping import Array, Float, PRNGKeyArray
 
 from mufold.models.opendde.config import ModelConfig
@@ -25,7 +26,7 @@ from mufold.nn.kernels import TriangleKernel
 from mufold.nn.linear import Linear
 from mufold.nn.norm import LayerNorm
 from mufold.nn.precision import autocast, bf16_pair_carry, compute_dtype
-from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle
+from mufold.nn.recycling import EmbeddedInputs, RecyclingState, initial_carry, recycle, split_recycling, split_step_keys
 from mufold.sampling import SamplerDraws
 
 __all__ = [
@@ -305,6 +306,29 @@ class OpenDDE(eqx.Module):
         use_bf16_z = bf16_pair_carry(n_token, remat=remat)
         if embedded is None:
             embedded = self.embed_inputs(batch, n_token)
+        if stop_recycling_gradient and n_cycle > 1 and hpf_jax.is_differentiating():
+            keys = None if msa_key is None else split_step_keys(msa_key, n_cycle)
+            kw: dict[str, Any] = {
+                "msa_depth": msa_depth,
+                "trimul_kernel": trimul_kernel,
+                "triattn_kernel": triattn_kernel,
+                "remat": remat,
+            }
+            return split_recycling(
+                lambda m, b, tf, tm, ms, mk, st, emb: m.embed_trunk(
+                    b, n_token, n_cycle=n_cycle - 1, template_features=tf, template_multiplicity=tm,
+                    msa=ms, msa_key=mk, initial_state=st, embedded=emb, **kw,
+                ),
+                lambda early: self.embed_trunk(
+                    batch, n_token, n_cycle=1, template_features=template_features,
+                    template_multiplicity=template_multiplicity, msa=msa,
+                    msa_key=None if keys is None else keys[-1:],
+                    initial_state=RecyclingState(early.s, early.z), embedded=embedded, **kw,
+                ),
+                n_cycle,
+                self, batch, template_features, template_multiplicity, msa,
+                None if keys is None else keys[:-1], initial_state, embedded,
+            )
         s_inputs, s_init, z_init = embedded.s_inputs, embedded.s_init, embedded.z_init
         assert s_init is not None
         assert z_init is not None
@@ -328,7 +352,7 @@ class OpenDDE(eqx.Module):
         )
         has_templates = self.template_embedder.pairformer_stack.n_blocks > 0
         subsample = msa is not None and msa_key is not None and depth > 0 and msa["msa"].shape[0] > depth
-        cycle_keys = jax.random.split(msa_key, n_cycle) if subsample and msa_key is not None else None
+        cycle_keys = split_step_keys(msa_key, n_cycle) if subsample and msa_key is not None else None
         template_prepared = (
             self.template_embedder.prepare(
                 template_features,
