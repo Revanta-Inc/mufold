@@ -1,7 +1,9 @@
+from copy import copy
 from typing import Any
 
 import equinox as eqx
 import jax
+import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -19,6 +21,8 @@ from mufold.design import (
     StructureOutput,
     UnigramExcess,
     WithinBinderContact,
+    batch_value_and_grad,
+    evaluation,
     pool_distograms,
 )
 from mufold.design.outputs import validate_output
@@ -989,3 +993,179 @@ def test_rebinning_and_boundary_and_tracer_and_aux_edge_cases():
     bad_seq = PooledDistogramLoss(members, names=("a", "b"), output_loss=NonScalarSequence())
     with pytest.raises(ValueError, match="scalar"):
         bad_seq.evaluate_one(jnp.full((5, 20), 0.05), key=jax.random.key(90))
+
+
+@pytest.mark.parametrize("mode", ["distribution", "loss"])
+@pytest.mark.parametrize("isolate", [False, True])
+@pytest.mark.parametrize(("structural", "coordinate_gradients"), [(False, False), (True, False), (True, True)])
+def test_member_checkpointing_and_isolation_preserve_values_aux_and_gradients(
+    monkeypatch, mode, isolate, structural, coordinate_gradients
+):
+    monkeypatch.setattr(evaluation, "_isolates", lambda: isolate)
+    policy = GradientPolicy(coordinate_gradients=coordinate_gradients)
+
+    def build(remat: bool, terms: OutputLoss) -> PooledDistogramLoss:
+        members = [
+            StructureDesigner(
+                jax.random.key(k),
+                5,
+                gain,
+                layout,
+                evaluation=EvaluationOptions(remat=remat, num_samples=2 if structural else 1),
+                gradients=policy,
+            )
+            for k, gain, layout in ((91, 1.0, "protenix2"), (92, 2.5, "boltz2"))
+        ]
+        return PooledDistogramLoss(members, names=("a", "b"), output_loss=terms, weights=(0.35, 0.65), mode=mode)
+
+    terms: OutputLoss = BinderTargetContact() + 0.2 * UnigramExcess()
+    if structural:
+        terms = terms + 0.3 * PLDDTLoss()
+        if coordinate_gradients:
+            terms = terms + 0.1 * ActualRadiusOfGyration(4.0)
+
+    checkpointed, plain = build(True, terms), build(False, terms)
+    x = jax.nn.softmax(jax.random.normal(jax.random.key(93), (5, 20)), -1)
+    key = jax.random.key(94)
+
+    def objective(loss: PooledDistogramLoss, p: jax.Array) -> tuple:
+        value, aux = loss.evaluate_one(p, key=key)
+        # Also differentiate an aux leaf alongside value so checkpointing preserves aux VJPs.
+        return value + 0.25 * aux["pool"]["disagreement_binder_target"], aux
+
+    got = jax.value_and_grad(lambda p: objective(checkpointed, p), has_aux=True)(x)
+    ref = jax.value_and_grad(lambda p: objective(plain, p), has_aux=True)(x)
+    assert jax.tree.structure(got) == jax.tree.structure(ref)
+    for actual, expected in zip(jax.tree.leaves(got), jax.tree.leaves(ref), strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+
+    grad_of_jit = jax.grad(jax.jit(lambda p: checkpointed.evaluate_one(p, key=key)[0]))(x)
+    ref_grad = jax.grad(lambda p: plain.evaluate_one(p, key=key)[0])(x)
+    np.testing.assert_allclose(grad_of_jit, ref_grad, rtol=2e-5, atol=2e-6)
+
+    if structural and not coordinate_gradients and mode == "distribution":
+        # Member-only objective (pooled_loss is None) also matches exactly.
+        member_only_got = jax.value_and_grad(lambda p: build(True, PLDDTLoss()).evaluate_one(p, key=key), has_aux=True)(
+            x
+        )
+        member_only_ref = jax.value_and_grad(
+            lambda p: build(False, PLDDTLoss()).evaluate_one(p, key=key), has_aux=True
+        )(x)
+        for actual, expected in zip(jax.tree.leaves(member_only_got), jax.tree.leaves(member_only_ref), strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+
+
+def test_members_evaluate_and_rematerialize_sequentially(monkeypatch):
+    trace: list[tuple[str, str]] = []
+
+    class TaggedDesigner(StructureDesigner):
+        tag: str = eqx.field(static=True)
+
+        def __init__(self, tag: str, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.tag = tag
+
+        def trunk(self, sequence, /, *, key=None):
+            trace.append((self.tag, "trunk"))
+            base = super().trunk(sequence, key=key)
+            return base + 0.1 * jnp.tanh(base)
+
+        def sample(self, state, *, key):
+            trace.append((self.tag, "sample"))
+            return super().sample(state, key=key)
+
+    def collect_trunk_remats(jaxpr):
+        found = []
+        for eqn in jaxpr.eqns:
+            if (
+                eqn.primitive.name == "remat2"
+                and eqn.params.get("differentiated")
+                and "tanh" in str(eqn.params["jaxpr"])
+            ):
+                found.append(eqn)
+            for sub in jax_core.jaxprs_in_params(eqn.params):
+                found.extend(collect_trunk_remats(sub))
+        return found
+
+    x = jax.nn.softmax(jax.random.normal(jax.random.key(95), (5, 20)), -1)
+    key = jax.random.key(96)
+
+    def make_pool(*, remat: bool) -> PooledDistogramLoss:
+        members = [
+            TaggedDesigner(
+                name,
+                jax.random.key(k),
+                5,
+                gain,
+                layout,
+                evaluation=EvaluationOptions(remat=remat, num_samples=2),
+            )
+            for name, k, gain, layout in (("a", 97, 1.0, "protenix2"), ("b", 98, 2.0, "boltz2"))
+        ]
+        return PooledDistogramLoss(members, names=("a", "b"), output_loss=BinderTargetContact() + PLDDTLoss())
+
+    # Member 'a' finishes trunk + sample before member 'b' starts trunk (states are not held across members).
+    monkeypatch.setattr(evaluation, "_isolates", lambda: False)
+    pool_remat = make_pool(remat=True)
+    trace.clear()
+    pool_remat.evaluate_one(x, key=key)
+    assert trace == [("a", "trunk"), ("a", "sample"), ("b", "trunk"), ("b", "sample")]
+
+    # Per-member backward remat2 rematerializes each member's trunk ('tanh') independently.
+    vg_remat = jax.value_and_grad(lambda p: pool_remat.evaluate_one(p, key=key), has_aux=True)
+    jp_remat = jax.make_jaxpr(vg_remat)(x)
+    assert sum(1 for eqn in jp_remat.eqns if eqn.primitive.name == "cond") == 0
+    assert len(collect_trunk_remats(jp_remat.jaxpr)) == 2
+
+    # Also verify end-to-end batched value_and_grad (including MLX runtime on Apple Silicon).
+    pool_no_remat = make_pool(remat=False)
+    for actual, expected in zip(
+        jax.tree.leaves(batch_value_and_grad(pool_remat, x[None], key[None])),
+        jax.tree.leaves(batch_value_and_grad(pool_no_remat, x[None], key[None])),
+        strict=True,
+    ):
+        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-6)
+
+    # On GPU (_isolates=True), each member's forward and backward live in separate cond / stablehlo.case branches.
+    monkeypatch.setattr(evaluation, "_isolates", lambda: True)
+    vg_iso = jax.value_and_grad(lambda p: pool_remat.evaluate_one(p, key=key), has_aux=True)
+    jp_iso = jax.make_jaxpr(vg_iso)(x)
+    assert sum(1 for eqn in jp_iso.eqns if eqn.primitive.name == "cond") == 4
+    assert len(collect_trunk_remats(jp_iso.jaxpr)) == 2
+    assert "stablehlo.case" in jax.jit(vg_iso).lower(x).as_text()
+
+    # With remat=False or a single-member pool, per-member checkpointing and isolation are skipped.
+    jp_no_remat = jax.make_jaxpr(jax.value_and_grad(lambda p: pool_no_remat.evaluate_one(p, key=key), has_aux=True))(x)
+    assert sum(1 for eqn in jp_no_remat.eqns if eqn.primitive.name == "cond") == 0
+    assert len(collect_trunk_remats(jp_no_remat.jaxpr)) == 0
+
+    def one_member(pool: PooledDistogramLoss) -> PooledDistogramLoss:
+        reduced = copy(pool)
+        object.__setattr__(reduced, "members", pool.members[:1])
+        object.__setattr__(reduced, "names", ("a",))
+        object.__setattr__(reduced, "weights", (1.0,))
+        return reduced
+
+    single, single_plain = one_member(pool_remat), one_member(pool_no_remat)
+    vg_single = jax.value_and_grad(lambda p: single.evaluate_one(p, key=key), has_aux=True)
+    jp_single = jax.make_jaxpr(vg_single)(x)
+    assert sum(1 for eqn in jp_single.eqns if eqn.primitive.name == "cond") == 0
+    assert len(collect_trunk_remats(jp_single.jaxpr)) == 0
+    for actual, expected in zip(
+        jax.tree.leaves(vg_single(x)),
+        jax.tree.leaves(jax.value_and_grad(lambda p: single_plain.evaluate_one(p, key=key), has_aux=True)(x)),
+        strict=True,
+    ):
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+    # Member binder/target length validation still catches mismatches across checkpointed members.
+    mismatched = PooledDistogramLoss(
+        [
+            BilinearDesigner(jax.random.key(99), 5, 1.0, target_length=7),
+            BilinearDesigner(jax.random.key(100), 5, 1.0, target_length=6),
+        ],
+        names=("a", "b"),
+        output_loss=BinderTargetContact(),
+    )
+    with pytest.raises(ValueError, match="same binder and target lengths"):
+        mismatched.evaluate_one(x, key=key)
